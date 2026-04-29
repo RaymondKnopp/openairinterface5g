@@ -655,6 +655,8 @@ static void evaluate_cqi_report(uint8_t *payload,
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
 
   //TODO sub-band CQI report not yet implemented
+  if (ri == -1)
+    ri = 0; // 1 port scenario
   int cqi_bitlen = csi_report->csi_meas_bitlen.cqi_bitlen[ri];
 
   uint8_t temp_cqi = pickandreverse_bits(payload, 4, cumul_bits);
