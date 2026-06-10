@@ -169,6 +169,18 @@ static void scalar_cnProc_group(
     }
 }
 
+// 2D L2 prefetch: `height` rows of `width` bytes, rows spaced `stride` bytes apart.
+// Descriptor format (Hexagon ISA): [stride:16 | width:16 | height:16] in bits [47:0].
+// Useful for strided access patterns that the hardware prefetcher cannot track.
+static inline void hvx_l2fetch_2d(const void *base,
+                                   uint32_t stride, uint32_t width, uint32_t height)
+{
+    uint64_t desc = ((uint64_t)(stride & 0xFFFFu) << 32)
+                  | ((uint64_t)(width  & 0xFFFFu) << 16)
+                  |  (uint64_t)(height & 0xFFFFu);
+    Q6_l2fetch_AP((void *)(uintptr_t)base, desc);
+}
+
 static void hvx_cnProc_group(
     const int8_t *cnProcBuf, int8_t *cnProcBufRes,
     uint32_t startAddr, int numBN, int numCN, uint16_t Z)
@@ -186,6 +198,14 @@ static void hvx_cnProc_group(
 
         // ── HVX path: one 128-byte vector per iteration ──────────────────────
         for (int32_t voff = 0; voff < full; voff += HVX_VLEN) {
+
+            // Prefetch the next (i, voff) chunk for all k-layers.
+            // "next" wraps naturally to the start of row i+1 when voff exhausts Z.
+            int32_t next = row + voff + HVX_VLEN;
+            if (next < numCN * (int32_t)Z) {
+                hvx_l2fetch_2d(cnProcBuf    + startAddr + next, bitOff, HVX_VLEN, numBN);
+                hvx_l2fetch_2d(cnProcBufRes + startAddr + next, bitOff, HVX_VLEN, numBN);
+            }
 
             // Pass 1: accumulate min1, min2, sgn_all across all numBN messages.
             HVX_Vector vmin1    = vmax_ub;
@@ -305,18 +325,6 @@ static inline HVX_Vector hvx_sat8_sub(HVX_Vector va, HVX_Vector vb,
     lo = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(lo, v127), vn128);
     hi = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(hi, v127), vn128);
     return Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(hi, lo));
-}
-
-// 2D L2 prefetch: `height` rows of `width` bytes, rows spaced `stride` bytes apart.
-// Descriptor format (Hexagon ISA): [stride:16 | width:16 | height:16] in bits [47:0].
-// Useful for strided access patterns that the hardware prefetcher cannot track.
-static inline void hvx_l2fetch_2d(const void *base,
-                                   uint32_t stride, uint32_t width, uint32_t height)
-{
-    uint64_t desc = ((uint64_t)(stride & 0xFFFFu) << 32)
-                  | ((uint64_t)(width  & 0xFFFFu) << 16)
-                  |  (uint64_t)(height & 0xFFFFu);
-    Q6_l2fetch_AP((void *)(uintptr_t)base, desc);
 }
 
 // =============================================================================
@@ -524,13 +532,15 @@ static void hvx_bnProc(t_nrLDPC_lut *p_lut,
 
         for (int k = 0; k <= cnidx; k++) {
             uint32_t off = (uint32_t)k * cnOff;
-            // Prefetch first 128 bytes of the next k-layer to hide inter-layer stride latency.
-            if (k < cnidx) {
-                const int8_t *nxt = bnProcBuf + sa + (uint32_t)(k + 1) * cnOff;
-                Q6_dcfetch_A((void *)(uintptr_t)nxt);
-                Q6_dcfetch_A((void *)(uintptr_t)(nxt + 32));
-                Q6_dcfetch_A((void *)(uintptr_t)(nxt + 64));
-                Q6_dcfetch_A((void *)(uintptr_t)(nxt + 96));
+            // Prefetch the full next k-layer for both read (bnProcBuf) and
+            // write-allocate (bnProcBufRes) buffers.  l2fetch issues a single
+            // descriptor that streams the entire layer into L2, hiding the
+            // inter-layer stride latency while the current layer is processed.
+            if (k < cnidx && full > 0) {
+                const int8_t *nxt_r = bnProcBuf    + sa + (uint32_t)(k + 1) * cnOff;
+                const int8_t *nxt_w = bnProcBufRes + sa + (uint32_t)(k + 1) * cnOff;
+                hvx_l2fetch_2d(nxt_r, HVX_VLEN, HVX_VLEN, full / HVX_VLEN);
+                hvx_l2fetch_2d(nxt_w, HVX_VLEN, HVX_VLEN, full / HVX_VLEN);
             }
             for (uint32_t b = 0; b < full; b += HVX_VLEN)
                 *(HVX_UVector *)(bnProcBufRes + sa + off + b) = hvx_sat8_sub(
