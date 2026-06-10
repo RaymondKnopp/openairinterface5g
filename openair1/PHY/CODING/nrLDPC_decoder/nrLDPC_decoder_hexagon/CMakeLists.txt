@@ -98,21 +98,32 @@ set(common_incs
 # ===========================================================================
 if(LDPC_HEX_STANDALONE)
 
+    # DSP_VERSION default must be known before PREBUILT_LIB_DIR derivation below.
+    if(NOT DSP_VERSION)
+        set(DSP_VERSION "v73")
+        message(STATUS "DSP_VERSION not set; defaulting to ${DSP_VERSION}. "
+                       "Check SA9000P ISA version with: "
+                       "adb shell cat /sys/devices/soc0/soc_id")
+    endif()
+
     # hexagon_fun.cmake requires PREBUILT_LIB_DIR = "hexagon_toolv<N>_<DSP_VERSION>".
     # cmake_configure.bash normally passes this, but a direct cmake -B invocation
     # does not.  Derive it from the Hexagon compiler path when it is missing.
-    if(NOT PREBUILT_LIB_DIR AND DSP_VERSION)
+    if(NOT PREBUILT_LIB_DIR)
         # Compiler is at <HEXAGON_TOOLS_ROOT>/bin/hexagon-clang.
-        # Walk up two levels to get <HEXAGON_TOOLS_ROOT>, then one more to
-        # reach the version directory (e.g. "19.0.04").
+        # HEXAGON_TOOLS_ROOT may be a cmake var (passed via -D), an env var, or
+        # inherited from the toolchain file; fall back to CMAKE_C_COMPILER path.
+        if(NOT HEXAGON_TOOLS_ROOT AND DEFINED ENV{HEXAGON_TOOLS_ROOT})
+            set(HEXAGON_TOOLS_ROOT "$ENV{HEXAGON_TOOLS_ROOT}")
+        endif()
         set(_htroot "${HEXAGON_TOOLS_ROOT}")
         if(NOT _htroot AND CMAKE_C_COMPILER)
             get_filename_component(_htroot "${CMAKE_C_COMPILER}" DIRECTORY)
             get_filename_component(_htroot "${_htroot}" DIRECTORY)
         endif()
         if(_htroot)
-            get_filename_component(_ver_dir "${_htroot}" DIRECTORY)
-            get_filename_component(_ver_str "${_ver_dir}" NAME)
+            # _htroot is e.g. ".../HEXAGON_Tools/19.0.04" — get the version leaf
+            get_filename_component(_ver_str "${_htroot}" NAME)
             string(REGEX MATCH "^([0-9]+)" _ "${_ver_str}")
         endif()
         if(CMAKE_MATCH_1)
@@ -153,13 +164,6 @@ if(LDPC_HEX_STANDALONE)
 
     # ── DSP (Hexagon) skel ─────────────────────────────────────────────────
     else()
-
-        if(NOT DSP_VERSION)
-            set(DSP_VERSION "v73")
-            message(STATUS "DSP_VERSION not set; defaulting to ${DSP_VERSION}. "
-                           "Check SA9000P ISA version with: "
-                           "adb shell cat /sys/devices/soc0/soc_id")
-        endif()
 
         add_library(ldpc_hexagon_skel SHARED
             ${CMAKE_CURRENT_BINARY_DIR}/ldpc_hexagon_skel.c

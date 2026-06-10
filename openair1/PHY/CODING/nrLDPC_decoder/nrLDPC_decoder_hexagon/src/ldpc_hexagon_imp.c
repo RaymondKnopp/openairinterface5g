@@ -175,9 +175,10 @@ static void scalar_cnProc_group(
 static inline void hvx_l2fetch_2d(const void *base,
                                    uint32_t stride, uint32_t width, uint32_t height)
 {
-    uint64_t desc = ((uint64_t)(stride & 0xFFFFu) << 32)
-                  | ((uint64_t)(width  & 0xFFFFu) << 16)
-                  |  (uint64_t)(height & 0xFFFFu);
+    uint64_t desc = ((uint64_t)(stride & 0xFFFFu) << 48)
+                  | ((uint64_t)(width  & 0xFFFFu) << 32)
+                  | ((uint64_t)(height & 0xFFFFu) << 16)
+                  | 0ULL;
     Q6_l2fetch_AP((void *)(uintptr_t)base, desc);
 }
 
@@ -187,7 +188,6 @@ static void hvx_cnProc_group(
 {
     int32_t bitOff = (int32_t)numCN * NR_LDPC_ZMAX;
     int32_t full   = (Z / HVX_VLEN) * HVX_VLEN;  // bytes covered by full HVX vectors
-    int32_t tail   = Z - full;
 
     // Constants: initialise once, reuse across all (i, v) iterations.
     HVX_Vector vzero   = Q6_V_vzero();
