@@ -159,26 +159,36 @@ int32_t LDPCinit(void)
 // ---------------------------------------------------------------------------
 // LDPCshutdown — close FastRPC session.
 // ---------------------------------------------------------------------------
+static void print_phase_profile(void)
+{
+    if (g_decode_count == 0) return;
+    static const char * const phase_names[8] = {
+        "scatter", "cnProc", "cn2bn", "bnProcPc",
+        "bnProc",  "bn2cn",  "cnProcPc", "gather"
+    };
+    uint64_t compute_us = 0;
+    for (int i = 0; i < 8; i++) compute_us += g_phase_us_total[i];
+    fprintf(stderr, "\nDSP phase profile (%u codewords, µs/codeword, QTIMER 19.2 MHz):\n",
+            g_decode_count);
+    for (int i = 0; i < 8; i++) {
+        uint64_t avg = g_phase_us_total[i] / g_decode_count;
+        fprintf(stderr, "  %-10s %5llu us  (%3.0f%%)\n",
+                phase_names[i], (unsigned long long)avg,
+                compute_us > 0 ? 100.0 * (double)g_phase_us_total[i] / (double)compute_us : 0.0);
+    }
+    fprintf(stderr, "  %-10s %5llu us  (DSP compute, excl. FastRPC overhead)\n",
+            "total", (unsigned long long)(compute_us / g_decode_count));
+    g_decode_count = 0; // suppress duplicate print if both destructor and LDPCshutdown fire
+}
+
+static void __attribute__((destructor)) ldpc_hexagon_profile_destructor(void)
+{
+    print_phase_profile();
+}
+
 int32_t LDPCshutdown(void)
 {
-    if (g_decode_count > 0) {
-        static const char * const phase_names[8] = {
-            "scatter", "cnProc", "cn2bn", "bnProcPc",
-            "bnProc",  "bn2cn",  "cnProcPc", "gather"
-        };
-        uint64_t compute_us = 0;
-        for (int i = 0; i < 8; i++) compute_us += g_phase_us_total[i];
-        fprintf(stderr, "\nDSP phase profile (%u codewords, µs/codeword, QTIMER 19.2 MHz):\n",
-                g_decode_count);
-        for (int i = 0; i < 8; i++) {
-            uint64_t avg = g_phase_us_total[i] / g_decode_count;
-            fprintf(stderr, "  %-10s %5llu us  (%3.0f%%)\n",
-                    phase_names[i], (unsigned long long)avg,
-                    compute_us > 0 ? 100.0 * (double)g_phase_us_total[i] / (double)compute_us : 0.0);
-        }
-        fprintf(stderr, "  %-10s %5llu us  (DSP compute, excl. FastRPC overhead)\n",
-                "total", (unsigned long long)(compute_us / g_decode_count));
-    }
+    print_phase_profile();
 
     if (dsp_hdl != (remote_handle64)-1) {
         ldpc_hexagon_close(dsp_hdl);
