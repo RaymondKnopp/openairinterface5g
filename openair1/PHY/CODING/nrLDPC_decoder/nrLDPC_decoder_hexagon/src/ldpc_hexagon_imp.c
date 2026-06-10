@@ -45,7 +45,7 @@
 #  include "HAP_perf.h"
 // LDPC_HEX_VTCM: allocate working set in VTCM via HAP_compute_res_acquire.
 // Including HAP_compute_res.h adds weak compute_resource_* symbols to the
-// skel's dynsym; the SA9000P RTLD rejects unresolvable weak symbols at
+// skel's dynsym; the IQ-9075 RTLD rejects unresolvable weak symbols at
 // dlopen time in unsigned-PD.  Guard the include so unsigned-PD builds are
 // unaffected.  Enable at cmake configure time with -DLDPC_HEX_VTCM=ON.
 #  ifdef LDPC_HEX_VTCM
@@ -169,9 +169,20 @@ static void scalar_cnProc_group(
     }
 }
 
+// Bring one 128-byte HVX-vector-sized chunk from L2 into L1 dcache.
+// Q6_dcfetch_A fetches 32 bytes; four calls cover a full 128-byte vector.
+// Use this instead of l2fetch when data is already in L2 (warm working set)
+// and the bottleneck is L1-miss-to-L2 stall latency.
+#define DCFETCH128(p) do {                          \
+    Q6_dcfetch_A((void *)(uintptr_t)(p));           \
+    Q6_dcfetch_A((void *)(uintptr_t)((p) + 32));    \
+    Q6_dcfetch_A((void *)(uintptr_t)((p) + 64));    \
+    Q6_dcfetch_A((void *)(uintptr_t)((p) + 96));    \
+} while (0)
+
 // 2D L2 prefetch: `height` rows of `width` bytes, rows spaced `stride` bytes apart.
-// Descriptor format (Hexagon ISA): [stride:16 | width:16 | height:16] in bits [47:0].
-// Useful for strided access patterns that the hardware prefetcher cannot track.
+// Descriptor format (Hexagon ISA): stride→bits[63:48], width→bits[47:32], height→bits[31:16].
+// Only useful when data is NOT already in L2 (cold working set / DRAM misses).
 static inline void hvx_l2fetch_2d(const void *base,
                                    uint32_t stride, uint32_t width, uint32_t height)
 {
@@ -199,12 +210,15 @@ static void hvx_cnProc_group(
         // ── HVX path: one 128-byte vector per iteration ──────────────────────
         for (int32_t voff = 0; voff < full; voff += HVX_VLEN) {
 
-            // Prefetch the next (i, voff) chunk for all k-layers.
-            // "next" wraps naturally to the start of row i+1 when voff exhausts Z.
-            int32_t next = row + voff + HVX_VLEN;
-            if (next < numCN * (int32_t)Z) {
-                hvx_l2fetch_2d(cnProcBuf    + startAddr + next, bitOff, HVX_VLEN, numBN);
-                hvx_l2fetch_2d(cnProcBufRes + startAddr + next, bitOff, HVX_VLEN, numBN);
+            // Prime L1 for all k-layers at this (i, voff) position.
+            // cnProcBuf reads (pass1+pass2) and cnProcBufRes write-allocates (pass2)
+            // all hit L1 after this block; the dcfetch loop takes ~8*numBN cycles,
+            // long enough for the first L2→L1 transfers to complete before pass1 k=0.
+            for (int k = 0; k < numBN; k++) {
+                const int8_t *pb = cnProcBuf    + startAddr + (int32_t)k * bitOff + row + voff;
+                const int8_t *pw = cnProcBufRes + startAddr + (int32_t)k * bitOff + row + voff;
+                DCFETCH128(pb);
+                DCFETCH128(pw);
             }
 
             // Pass 1: accumulate min1, min2, sgn_all across all numBN messages.
@@ -466,11 +480,12 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
         uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
 
         for (uint32_t b = 0; b < full; b += HVX_VLEN) {
-            // Prefetch next b-chunk across all k-layers: stride=cnOff, width=128, height=cnidx+1.
-            // Covers the strided bnProcBuf accesses the hardware prefetcher cannot detect.
-            if (b + HVX_VLEN < full)
-                hvx_l2fetch_2d(bnProcBuf + sa + b + HVX_VLEN,
-                               cnOff, HVX_VLEN, (uint32_t)cnidx + 1);
+            // Prime L1 for all k-layers at this b position.
+            // The k-loop below accesses bnProcBuf with stride cnOff — each k is an
+            // L1 miss without priming.  The dcfetch loop takes ~4*(cnidx+1) cycles,
+            // enough for k=0 to be in L1 before the first HVX load below.
+            for (int k = 0; k <= cnidx; k++)
+                DCFETCH128(bnProcBuf + sa + (uint32_t)k * cnOff + b);
 
             // Init accumulator with channel LLR (widened to int16)
             HVX_VectorPair wsum = Q6_Wh_vsxt_Vb(*(HVX_UVector *)(llrProcBuf + sl + b));
@@ -530,22 +545,23 @@ static void hvx_bnProc(t_nrLDPC_lut *p_lut,
         uint32_t sl    = sLlr[idxBnGroup];
         uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
 
+        // Prefetch distance: L2 latency (~30 cyc) / compute per b-iter (~8 cyc HVX) = 4.
+        // Use 8 to be safe.
+        const uint32_t BN_PF = 8;
         for (int k = 0; k <= cnidx; k++) {
             uint32_t off = (uint32_t)k * cnOff;
-            // Prefetch the full next k-layer for both read (bnProcBuf) and
-            // write-allocate (bnProcBufRes) buffers.  l2fetch issues a single
-            // descriptor that streams the entire layer into L2, hiding the
-            // inter-layer stride latency while the current layer is processed.
-            if (k < cnidx && full > 0) {
-                const int8_t *nxt_r = bnProcBuf    + sa + (uint32_t)(k + 1) * cnOff;
-                const int8_t *nxt_w = bnProcBufRes + sa + (uint32_t)(k + 1) * cnOff;
-                hvx_l2fetch_2d(nxt_r, HVX_VLEN, HVX_VLEN, full / HVX_VLEN);
-                hvx_l2fetch_2d(nxt_w, HVX_VLEN, HVX_VLEN, full / HVX_VLEN);
-            }
-            for (uint32_t b = 0; b < full; b += HVX_VLEN)
+            for (uint32_t b = 0; b < full; b += HVX_VLEN) {
+                // Prefetch BN_PF steps ahead for all three buffers accessed in this loop.
+                uint32_t b_pf = b + BN_PF * HVX_VLEN;
+                if (b_pf < full) {
+                    DCFETCH128(bnProcBuf    + sa + off + b_pf);
+                    DCFETCH128(bnProcBufRes + sa + off + b_pf);
+                    DCFETCH128(llrRes       + sl       + b_pf);
+                }
                 *(HVX_UVector *)(bnProcBufRes + sa + off + b) = hvx_sat8_sub(
                     *(HVX_UVector *)(llrRes    + sl      + b),
                     *(HVX_UVector *)(bnProcBuf + sa + off + b), v127, vn128);
+            }
             for (uint32_t b = full; b < total; b++)
                 bnProcBufRes[sa + off + b] =
                     sat8_sub(llrRes[sl + b], bnProcBuf[sa + off + b]);
@@ -572,7 +588,7 @@ typedef struct {
 
 #ifdef LDPC_HEX_VTCM
 // VTCM layout: 4 × 121,344 B (cnProc/bnProc) + 2 × 27,008 B (llr, 128 B aligned)
-// Total 539,392 B — fits in the 8 MB VTCM per HTP on SA9000P.
+// Total 539,392 B — fits in the 8 MB VTCM per HTP on IQ-9075.
 #define VTCM_LLR_BUF_SIZE   27008u
 #define VTCM_TOTAL_SIZE     539392u
 #endif
