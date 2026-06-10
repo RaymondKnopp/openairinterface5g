@@ -37,10 +37,12 @@
 // Standalone Hexagon simulator build — no FastRPC / HAP framework.
 #  include <stdio.h>
 #  define FARF(level, fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
+#  define HAP_perf_get_time_us() ((uint64_t)0)
 #else
 #  include <stdio.h>
 #  include "HAP_farf.h"
 #  include "HAP_power.h"
+#  include "HAP_perf.h"
 // LDPC_HEX_VTCM: allocate working set in VTCM via HAP_compute_res_acquire.
 // Including HAP_compute_res.h adds weak compute_resource_* symbols to the
 // skel's dynsym; the SA9000P RTLD rejects unresolvable weak symbols at
@@ -55,6 +57,17 @@
 #include <hvx_hexagon_protos.h>
 
 #define HVX_VLEN 128   // HVX vector width in bytes (-mhvx-length=128B)
+
+// Per-phase timing indices for HAP_perf_get_time_us() profiling (meta[8..39]).
+#define LDPC_PHASE_SCATTER   0  // llr2llrProcBuf + llr2CnProcBuf
+#define LDPC_PHASE_CNPROC    1
+#define LDPC_PHASE_CN2BN     2
+#define LDPC_PHASE_BNPROCPC  3
+#define LDPC_PHASE_BNPROC    4
+#define LDPC_PHASE_BN2CN     5
+#define LDPC_PHASE_CNPROCPC  6
+#define LDPC_PHASE_GATHER    7
+#define LDPC_NUM_PHASES      8
 
 // Portable LDPC decoder headers — no SIMD, no OAI framework dependencies
 #include "nrLDPCdecoder_defs.h"
@@ -634,7 +647,8 @@ static void scalar_ref_bnProc(t_nrLDPC_lut *p_lut,
 static int32_t ldpc_scalar_core(
     const int8_t *p_llr, uint8_t *llr_out, uint32_t numLLR,
     t_nrLDPC_lut *p_lut, uint8_t BG, uint16_t Z, uint8_t numMaxIter,
-    ldpc_dsp_ctx_t *ctx, int skip_gather)
+    ldpc_dsp_ctx_t *ctx, int skip_gather,
+    uint32_t *phase_us)
 {
     int8_t *cnProcBuf    = ctx->cnProcBuf;
     int8_t *cnProcBufRes = ctx->cnProcBufRes;
@@ -643,6 +657,7 @@ static int32_t ldpc_scalar_core(
     int8_t *llrRes       = ctx->llrRes;
     int8_t *llrProcBuf   = ctx->llrProcBuf;
     int32_t numIter = 0;
+    uint64_t _t;
 
     memset(cnProcBuf,    0, NR_LDPC_SIZE_CN_PROC_BUF);
     memset(cnProcBufRes, 0, NR_LDPC_SIZE_CN_PROC_BUF);
@@ -653,55 +668,83 @@ static int32_t ldpc_scalar_core(
     // initialises llrProcBuf on the stack; replicate that here.
     memset(llrProcBuf, 0, NR_LDPC_MAX_NUM_LLR);
 
+    _t = HAP_perf_get_time_us();
     nrLDPC_llr2llrProcBuf(p_lut, (int8_t *)p_llr, llrProcBuf, Z, BG);
-
     if (BG == 1)
         nrLDPC_llr2CnProcBuf_BG1(p_lut, (int8_t *)p_llr, cnProcBuf, Z);
     else
         nrLDPC_llr2CnProcBuf_BG2(p_lut, (int8_t *)p_llr, cnProcBuf, Z);
+    phase_us[LDPC_PHASE_SCATTER] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // First iteration without parity check
+    _t = HAP_perf_get_time_us();
     cnProc(p_lut, cnProcBuf, cnProcBufRes, Z, BG);
+    phase_us[LDPC_PHASE_CNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+    _t = HAP_perf_get_time_us();
     if (BG == 1)
         nrLDPC_cn2bnProcBuf_BG1(p_lut, cnProcBufRes, bnProcBuf, Z);
     else
         nrLDPC_cn2bnProcBuf_BG2(p_lut, cnProcBufRes, bnProcBuf, Z);
+    phase_us[LDPC_PHASE_CN2BN] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+    _t = HAP_perf_get_time_us();
     hvx_bnProcPc(p_lut, bnProcBuf, bnProcBufRes, llrProcBuf, llrRes, Z);
-    hvx_bnProc  (p_lut, bnProcBuf, bnProcBufRes, llrRes, Z);
+    phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+    _t = HAP_perf_get_time_us();
+    hvx_bnProc  (p_lut, bnProcBuf, bnProcBufRes, llrRes, Z);
+    phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+
+    _t = HAP_perf_get_time_us();
     if (BG == 1)
         nrLDPC_bn2cnProcBuf_BG1(p_lut, bnProcBufRes, cnProcBuf, Z);
     else
         nrLDPC_bn2cnProcBuf_BG2(p_lut, bnProcBufRes, cnProcBuf, Z);
+    phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // BP iteration loop with parity check
     int32_t pcRes = 1;
     while (numIter < (int32_t)numMaxIter && pcRes != 0) {
+        _t = HAP_perf_get_time_us();
         cnProc(p_lut, cnProcBuf, cnProcBufRes, Z, BG);
+        phase_us[LDPC_PHASE_CNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+        _t = HAP_perf_get_time_us();
         if (BG == 1)
             nrLDPC_cn2bnProcBuf_BG1(p_lut, cnProcBufRes, bnProcBuf, Z);
         else
             nrLDPC_cn2bnProcBuf_BG2(p_lut, cnProcBufRes, bnProcBuf, Z);
+        phase_us[LDPC_PHASE_CN2BN] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+        _t = HAP_perf_get_time_us();
         hvx_bnProcPc(p_lut, bnProcBuf, bnProcBufRes, llrProcBuf, llrRes, Z);
-        hvx_bnProc  (p_lut, bnProcBuf, bnProcBufRes, llrRes, Z);
+        phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+        _t = HAP_perf_get_time_us();
+        hvx_bnProc  (p_lut, bnProcBuf, bnProcBufRes, llrRes, Z);
+        phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+
+        _t = HAP_perf_get_time_us();
         if (BG == 1)
             nrLDPC_bn2cnProcBuf_BG1(p_lut, bnProcBufRes, cnProcBuf, Z);
         else
             nrLDPC_bn2cnProcBuf_BG2(p_lut, bnProcBufRes, cnProcBuf, Z);
+        phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
+        _t = HAP_perf_get_time_us();
         pcRes = cnProcPc(cnProcBuf, cnProcBufRes, p_lut, Z, BG);
+        phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         numIter++;
     }
 
+    _t = HAP_perf_get_time_us();
     if (skip_gather)
         memcpy(llr_out, llrRes, numLLR);
     else
         nrLDPC_llrRes2llrOut(p_lut, (int8_t *)llr_out, llrRes, Z, BG);
+    phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
+
     return numIter;
 }
 
@@ -960,9 +1003,10 @@ int ldpc_hexagon_decode(remote_handle64 handle,
     ldpc_dsp_ctx_t *ctx = (ldpc_dsp_ctx_t *)(uintptr_t)handle;
 
     int skip_gather = (p.diag == 3) ? 1 : 0;
+    uint32_t phase_us[LDPC_NUM_PHASES] = {0};
     int32_t numIter = ldpc_scalar_core(
         (const int8_t *)llr, llr_out, numLLR,
-        &lut, p.BG, p.Z, p.numMaxIter, ctx, skip_gather);
+        &lut, p.BG, p.Z, p.numMaxIter, ctx, skip_gather, phase_us);
 
     FARF(RUNTIME_HIGH, "ldpc_hexagon: done in %d iter", numIter);
 
@@ -974,6 +1018,8 @@ int ldpc_hexagon_decode(remote_handle64 handle,
         uint32_t clk = ctx->dsp_clk_hz;
         memcpy(meta + 4, &clk, 4);
     }
+    if (metaLen >= (int)(8 + LDPC_NUM_PHASES * 4))
+        memcpy(meta + 8, phase_us, LDPC_NUM_PHASES * sizeof(uint32_t));
 
     return 0;
 }

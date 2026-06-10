@@ -72,11 +72,17 @@ static int             rpcmem_up = 0;
 // Pre-allocated ION-backed rpcmem buffers (allocated once in LDPCinit,
 // freed in LDPCshutdown).  Reusing avoids per-call alloc/free cycles that
 // exhaust the rpcmem pool after a few hundred codewords.
-#define LDPC_HEX_MAX_LLR 27648  // NR_LDPC_MAX_NUM_LLR rounded up to 64-byte boundary
+#define LDPC_HEX_MAX_LLR  27648  // NR_LDPC_MAX_NUM_LLR rounded up to 64-byte boundary
+// meta layout: [0..3] numIter, [4..7] dsp_clk_hz, [8..39] 8×uint32 phase_us (µs each)
+#define LDPC_HEX_META_LEN 40
 static ldpc_hex_params_t *g_rpc_params = NULL;
 static int8_t            *g_rpc_llr    = NULL;
 static int8_t            *g_rpc_llrout = NULL;
 static uint8_t           *g_rpc_meta   = NULL;
+
+// Per-phase profiling accumulators (reset each LDPCinit, printed at LDPCshutdown).
+static uint64_t g_phase_us_total[8];
+static uint32_t g_decode_count;
 
 // ---------------------------------------------------------------------------
 // LDPCinit — open FastRPC session to cDSP and pre-allocate ION buffers.
@@ -128,7 +134,8 @@ int32_t LDPCinit(void)
                                  LDPC_HEX_MAX_LLR);
     g_rpc_llrout = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS,
                                  LDPC_HEX_MAX_LLR);
-    g_rpc_meta   = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 8);
+    g_rpc_meta   = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS,
+                                 LDPC_HEX_META_LEN);
 
     if (!g_rpc_params || !g_rpc_llr || !g_rpc_llrout || !g_rpc_meta) {
         fprintf(stderr, "ldpc_hexagon: rpcmem_alloc for pre-allocated buffers failed\n");
@@ -142,8 +149,10 @@ int32_t LDPCinit(void)
         rpcmem_up = 0;
         return -1;
     }
+    memset(g_phase_us_total, 0, sizeof(g_phase_us_total));
+    g_decode_count = 0;
     fprintf(stderr, "ldpc_hexagon: pre-allocated %d-byte ION buffers (params+llr+llrout+meta)\n",
-            (int)(sizeof(ldpc_hex_params_t) + 2 * LDPC_HEX_MAX_LLR + 8));
+            (int)(sizeof(ldpc_hex_params_t) + 2 * LDPC_HEX_MAX_LLR + LDPC_HEX_META_LEN));
     return 0;
 }
 
@@ -152,6 +161,25 @@ int32_t LDPCinit(void)
 // ---------------------------------------------------------------------------
 int32_t LDPCshutdown(void)
 {
+    if (g_decode_count > 0) {
+        static const char * const phase_names[8] = {
+            "scatter", "cnProc", "cn2bn", "bnProcPc",
+            "bnProc",  "bn2cn",  "cnProcPc", "gather"
+        };
+        uint64_t compute_us = 0;
+        for (int i = 0; i < 8; i++) compute_us += g_phase_us_total[i];
+        fprintf(stderr, "\nDSP phase profile (%u codewords, µs/codeword, QTIMER 19.2 MHz):\n",
+                g_decode_count);
+        for (int i = 0; i < 8; i++) {
+            uint64_t avg = g_phase_us_total[i] / g_decode_count;
+            fprintf(stderr, "  %-10s %5llu us  (%3.0f%%)\n",
+                    phase_names[i], (unsigned long long)avg,
+                    compute_us > 0 ? 100.0 * (double)g_phase_us_total[i] / (double)compute_us : 0.0);
+        }
+        fprintf(stderr, "  %-10s %5llu us  (DSP compute, excl. FastRPC overhead)\n",
+                "total", (unsigned long long)(compute_us / g_decode_count));
+    }
+
     if (dsp_hdl != (remote_handle64)-1) {
         ldpc_hexagon_close(dsp_hdl);
         dsp_hdl = (remote_handle64)-1;
@@ -228,7 +256,7 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
             (uint8_t *)rpc_params, sizeof(*rpc_params),
             (uint8_t *)rpc_llr, (int)numLLR,
             (uint8_t *)rpc_llrout, (int)numLLR,
-            rpc_meta, 8);
+            rpc_meta, LDPC_HEX_META_LEN);
         clock_gettime(CLOCK_MONOTONIC, &tb);
         uint64_t rpc_us = ((uint64_t)(tb.tv_sec - ta.tv_sec) * 1000000ULL +
                            (tb.tv_nsec - ta.tv_nsec) / 1000);
@@ -250,7 +278,7 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
             (uint8_t *)rpc_params, sizeof(*rpc_params),
             (uint8_t *)rpc_llr, (int)numLLR,
             (uint8_t *)rpc_llrout, (int)numLLR,
-            rpc_meta, 8);
+            rpc_meta, LDPC_HEX_META_LEN);
         clock_gettime(CLOCK_MONOTONIC, &tb);
         uint64_t sg_us = ((uint64_t)(tb.tv_sec - ta.tv_sec) * 1000000ULL +
                           (tb.tv_nsec - ta.tv_nsec) / 1000);
@@ -274,7 +302,7 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
             (uint8_t *)rpc_params, sizeof(*rpc_params),
             (uint8_t *)rpc_llr, (int)numLLR,
             (uint8_t *)rpc_llrout, (int)numLLR,
-            rpc_meta, 8);
+            rpc_meta, LDPC_HEX_META_LEN);
         {
             uint32_t hdr[16];
             memcpy(hdr, rpc_llrout, 64);
@@ -313,7 +341,7 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
             (uint8_t *)rpc_params, sizeof(*rpc_params),
             (uint8_t *)rpc_llr, (int)numLLR,
             (uint8_t *)rpc_llrout, (int)numLLR,
-            rpc_meta, 8);
+            rpc_meta, LDPC_HEX_META_LEN);
         {
             int pos = 0, neg = 0, zer = 0;
             for (uint32_t i = 0; i < numLLR; i++) {
@@ -342,7 +370,7 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
                                   (uint8_t *)rpc_params, sizeof(*rpc_params),
                                   (uint8_t *)rpc_llr,    (int)numLLR,
                                   (uint8_t *)rpc_llrout, (int)numLLR,
-                                  rpc_meta, 8);
+                                  rpc_meta, LDPC_HEX_META_LEN);
     if (err) {
         fprintf(stderr, "ldpc_hexagon_decode RPC call failed: %d\n", err);
         return -1;
@@ -351,6 +379,14 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
     uint32_t numIter;
     memcpy(&numIter, rpc_meta, 4);
     ret = (int32_t)numIter;
+
+    {
+        uint32_t ph[8];
+        memcpy(ph, rpc_meta + 8, 32);
+        for (int i = 0; i < 8; i++)
+            g_phase_us_total[i] += ph[i];
+        g_decode_count++;
+    }
 
     // Print DSP clock on first decode (bytes 4-7 of meta, set during ldpc_hexagon_open).
     static int dsp_clk_printed = 0;
