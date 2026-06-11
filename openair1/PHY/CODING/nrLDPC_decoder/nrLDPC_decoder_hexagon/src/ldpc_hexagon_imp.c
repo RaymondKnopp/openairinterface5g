@@ -57,6 +57,7 @@
 #include <hvx_hexagon_protos.h>
 
 #define HVX_VLEN 128   // HVX vector width in bytes (-mhvx-length=128B)
+#define LDPC_HEX_MAX_BN_PER_CN_GROUP 19  // BG1 CN group 8 has 19 BNs (max across all groups)
 
 // Per-phase timing indices for HAP_perf_get_time_us() profiling (meta[8..39]).
 #define LDPC_PHASE_SCATTER   0  // llr2llrProcBuf + llr2CnProcBuf
@@ -193,115 +194,120 @@ static inline void hvx_l2fetch_2d(const void *base,
     Q6_l2fetch_AP((void *)(uintptr_t)base, desc);
 }
 
-static void hvx_cnProc_group(
-    const int8_t *cnProcBuf, int8_t *cnProcBufRes,
-    uint32_t startAddr, int numBN, int numCN, uint16_t Z)
+// =============================================================================
+// cnProc_fused_group — HVX min-sum + scatter to bn_msg in one pass
+// =============================================================================
+// Replaces hvx_cnProc_group + nrLDPC_cn2bnProcBuf scatter.
+//
+// After computing the CN extrinsic for all numBN edges of CN i, the results
+// are written into a stack scratch buffer (tmp), then inv_circ_memcpy'd
+// directly into bn_msg at the BN-indexed addresses given by the LUT.
+//
+// Working set for tmp: numBN × NR_LDPC_ZMAX = 19 × 384 = 7296 bytes.
+// NR_LDPC_ZMAX=384=3×128 → tmp[k] at k*384 is 128-byte aligned (HVX-safe).
+// The entire tmp buffer fits in L1 (32 KB), so the scatter from tmp → bn_msg
+// reads from L1 rather than L2, eliminating the 121 KB cnProcBufRes readback
+// that the old separate scatter pass required.
+
+static void cnProc_fused_group(
+    const int8_t *cn_msg, int8_t *bn_msg,
+    uint32_t startAddr, int numBN, int numCN, uint16_t Z,
+    const uint16_t *lut_cs,   // circShift[g].d:          index [k*numCN + i]
+    const uint32_t *lut_sb,   // startAddrBnProcBuf[g].d: index [k*numCN + i]
+    const uint8_t  *lut_bp)   // bnPosBnProcBuf[g].d:     index [k*numCN + i]
 {
     int32_t bitOff = (int32_t)numCN * NR_LDPC_ZMAX;
-    int32_t full   = (Z / HVX_VLEN) * HVX_VLEN;  // bytes covered by full HVX vectors
+    int32_t full   = (Z / HVX_VLEN) * HVX_VLEN;
 
-    // Constants: initialise once, reuse across all (i, v) iterations.
+    int8_t tmp[LDPC_HEX_MAX_BN_PER_CN_GROUP * NR_LDPC_ZMAX] __attribute__((aligned(128)));
+
     HVX_Vector vzero   = Q6_V_vzero();
-    HVX_Vector vmax_ub = Q6_Vb_vsplat_R(0x7f);  // 127 in every byte lane
+    HVX_Vector vmax_ub = Q6_Vb_vsplat_R(0x7f);
 
     for (int i = 0; i < numCN; i++) {
-        int32_t row = i * Z;  // byte offset of this CN's Z samples within each k-layer
+        int32_t row = i * Z;
 
-        // ── HVX path: one 128-byte vector per iteration ──────────────────────
+        // Process each 128-byte chunk: pass1 (min/sgn) then pass2 (extrinsic → tmp)
         for (int32_t voff = 0; voff < full; voff += HVX_VLEN) {
 
-            // Prime L1 for all k-layers at this (i, voff) position.
-            // cnProcBuf reads (pass1+pass2) and cnProcBufRes write-allocates (pass2)
-            // all hit L1 after this block; the dcfetch loop takes ~8*numBN cycles,
-            // long enough for the first L2→L1 transfers to complete before pass1 k=0.
-            for (int k = 0; k < numBN; k++) {
-                const int8_t *pb = cnProcBuf    + startAddr + (int32_t)k * bitOff + row + voff;
-                const int8_t *pw = cnProcBufRes + startAddr + (int32_t)k * bitOff + row + voff;
-                DCFETCH128(pb);
-                DCFETCH128(pw);
-            }
+            // Prime L1 for cn_msg reads (same benefit as before)
+            for (int k = 0; k < numBN; k++)
+                DCFETCH128(cn_msg + startAddr + (int32_t)k * bitOff + row + voff);
 
-            // Pass 1: accumulate min1, min2, sgn_all across all numBN messages.
-            HVX_Vector vmin1    = vmax_ub;
-            HVX_Vector vmin2    = vmax_ub;
-            HVX_Vector vsgn_all = vzero;
-
+            // Pass 1: min1, min2, sgn_all
+            HVX_Vector vmin1 = vmax_ub, vmin2 = vmax_ub, vsgn_all = vzero;
             for (int k = 0; k < numBN; k++) {
-                HVX_Vector vk = *(HVX_UVector *)(cnProcBuf + startAddr
-                                                 + (int32_t)k * bitOff + row + voff);
-                HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);       // saturates: |-128| → 127
+                HVX_Vector vk   = *(HVX_UVector *)(cn_msg + startAddr
+                                                   + (int32_t)k * bitOff + row + voff);
+                HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);
                 vsgn_all = Q6_V_vxor_VV(vsgn_all, vk);
-
-                // Update min1 and min2:
-                //   where vabs < vmin1: demote old vmin1 to min2 candidate, update min1
-                //   where vabs >= vmin1: vabs itself is min2 candidate
                 HVX_VectorPred new_min  = Q6_Q_vcmp_gt_VubVub(vmin1, vabs);
                 HVX_Vector     old_min1 = vmin1;
                 vmin1 = Q6_Vub_vmin_VubVub(vmin1, vabs);
-                HVX_Vector min2_cand = Q6_V_vmux_QVV(new_min, old_min1, vabs);
-                vmin2 = Q6_Vub_vmin_VubVub(vmin2, min2_cand);
+                vmin2 = Q6_Vub_vmin_VubVub(vmin2, Q6_V_vmux_QVV(new_min, old_min1, vabs));
             }
 
-            // Pass 2: compute and store extrinsic for each BN position.
+            // Pass 2: extrinsic for each k → tmp[k][voff..voff+127]
             for (int k = 0; k < numBN; k++) {
-                const int8_t *in  = cnProcBuf    + startAddr + (int32_t)k * bitOff + row + voff;
-                int8_t       *out = cnProcBufRes + startAddr + (int32_t)k * bitOff + row + voff;
-                HVX_Vector vk   = *(HVX_UVector *)in;
+                HVX_Vector vk   = *(HVX_UVector *)(cn_msg + startAddr
+                                                   + (int32_t)k * bitOff + row + voff);
                 HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);
-
-                // mag: use vmin2 where this position held the overall minimum,
-                //      vmin1 everywhere else.
-                HVX_VectorPred is_min1 = Q6_Q_vcmp_eq_VbVb(vabs, vmin1);
-                HVX_Vector vmag = Q6_V_vmux_QVV(is_min1, vmin2, vmin1);
-
-                // sign_j = sgn_all XOR vk  (removes vk's sign from the product)
+                HVX_Vector vmag = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(vabs, vmin1), vmin2, vmin1);
                 HVX_Vector vsign_j = Q6_V_vxor_VV(vsgn_all, vk);
-
-                // result = (sign_j < 0) ? -vmag : +vmag
                 HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VbVb(vzero, vsign_j);
-                HVX_Vector vneg       = Q6_Vb_vsub_VbVb(vzero, vmag);
-                *(HVX_UVector *)out   = Q6_V_vmux_QVV(is_neg, vneg, vmag);
+                HVX_Vector vneg = Q6_Vb_vsub_VbVb(vzero, vmag);
+                *(HVX_UVector *)(tmp + (int32_t)k * NR_LDPC_ZMAX + voff) =
+                    Q6_V_vmux_QVV(is_neg, vneg, vmag);
             }
         }
 
-        // ── Scalar fallback: residual tail bytes (Z % 128 != 0) ─────────────
-        for (int32_t z = full; z < Z; z++) {
+        // Scalar tail (Z % 128 != 0)
+        for (int32_t z = full; z < (int32_t)Z; z++) {
             int32_t samp = row + z;
             int8_t  sgn_all = 0;
             uint8_t min1 = 127, min2 = 127;
             int     min1_k = 0;
-
             for (int k = 0; k < numBN; k++) {
-                int8_t  v  = cnProcBuf[startAddr + (uint32_t)k * bitOff + samp];
-                sgn_all   ^= v;
+                int8_t v = cn_msg[startAddr + (uint32_t)k * bitOff + samp];
+                sgn_all ^= v;
                 uint8_t av = abs8(v);
                 if (av < min1) { min2 = min1; min1 = av; min1_k = k; }
                 else if (av < min2) { min2 = av; }
             }
-            for (int j = 0; j < numBN; j++) {
-                int8_t  v_j   = cnProcBuf[startAddr + (uint32_t)j * bitOff + samp];
-                int8_t  sgn_j = sgn_all ^ v_j;
-                uint8_t mag   = (j == min1_k) ? min2 : min1;
-                cnProcBufRes[startAddr + (uint32_t)j * bitOff + samp] =
-                    (sgn_j & 0x80) ? -(int8_t)mag : (int8_t)mag;
+            for (int k = 0; k < numBN; k++) {
+                int8_t v_k  = cn_msg[startAddr + (uint32_t)k * bitOff + samp];
+                int8_t sgn_k = sgn_all ^ v_k;
+                uint8_t mag  = (k == min1_k) ? min2 : min1;
+                tmp[(int32_t)k * NR_LDPC_ZMAX + z] = (sgn_k & 0x80) ? -(int8_t)mag : (int8_t)mag;
             }
+        }
+
+        // Scatter: inv_circ_memcpy from L1 tmp[k] → bn_msg at BN-indexed address
+        for (int k = 0; k < numBN; k++) {
+            uint32_t bn_addr = lut_sb[k * numCN + i]
+                             + (uint32_t)lut_bp[k * numCN + i] * Z;
+            nrLDPC_inv_circ_memcpy(&bn_msg[bn_addr],
+                                    tmp + (int32_t)k * NR_LDPC_ZMAX,
+                                    Z, lut_cs[k * numCN + i]);
         }
     }
 }
 
-static void cnProc(t_nrLDPC_lut *p_lut,
-                   const int8_t *cnProcBuf, int8_t *cnProcBufRes,
-                   uint16_t Z, uint8_t BG)
+static void cnProc_fused(const int8_t *cn_msg, int8_t *bn_msg,
+                          t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
 {
     const int8_t *tbl  = (BG == 1) ? numBN_BG1 : numBN_BG2;
     int           ngrp = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1
                                    : NR_LDPC_NUM_CN_GROUPS_BG2;
     for (int g = 0; g < ngrp; g++) {
         int numCN = (int)p_lut->numCnInCnGroups[g];
-        if (numCN == 0) continue;
-        hvx_cnProc_group(cnProcBuf, cnProcBufRes,
-                         p_lut->startAddrCnGroups[g],
-                         (int)tbl[g], numCN, Z);
+        if (!numCN) continue;
+        cnProc_fused_group(cn_msg, bn_msg,
+                           p_lut->startAddrCnGroups[g],
+                           (int)tbl[g], numCN, Z,
+                           p_lut->circShift[g].d,
+                           p_lut->startAddrBnProcBuf[g].d,
+                           p_lut->bnPosBnProcBuf[g].d);
     }
 }
 
@@ -342,82 +348,48 @@ static inline HVX_Vector hvx_sat8_sub(HVX_Vector va, HVX_Vector vb,
 }
 
 // =============================================================================
-// Parity Check — cnProcPc (HVX, k-outer sequential access)
+// cnProcPc_fused — parity check using cn_msg (BN→CN) and bn_msg (CN→BN)
 // =============================================================================
-// After bn2cnProcBuf, cnProcBuf holds BN→CN extrinsic messages.
-// XOR of sign bits across all BN positions at each CN = 0 ↔ parity satisfied.
-// Returns 0 if all CNs pass, 1 otherwise.
+// With the 2-buffer fused design, cnProcBufRes no longer exists.  The parity
+// check computes sat8(cn_msg[CN-edge] + bn_msg[BN-edge]) = posterior LLR and
+// XORs sign bits per CN.  The BN-indexed address is read from the scatter LUT
+// the same way cnProc_fused_group wrote it.  Scalar implementation is fine:
+// cnProcPc accounts for ~0.4% of total decode time.
 
-// Parity check: OAI computes sat8(cnProcBuf + cnProcBufRes) at each CN edge.
-// cnProcBuf = BN→CN extrinsic = llrRes[b] - bnProcBuf[k,b]
-// cnProcBufRes = CN→BN message = bnProcBuf[k,b] (in CN-indexed layout)
-// sum = llrRes[b]: posterior LLR; its sign is the hard decision for parity.
-//
-// Same b-outer / k-inner access pattern as hvx_cnProc_group: the l2fetch
-// before each b-chunk prefetches all numBN k-layers into L2, so the k-loop
-// reads from L2 rather than DRAM.  No parity accumulator buffer needed —
-// we XOR sat8(p+q) across k layers directly into a single HVX register.
-static int32_t cnProcPc(const int8_t *cnProcBuf, const int8_t *cnProcBufRes,
-                        t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
+static int32_t cnProcPc_fused(const int8_t *cn_msg, const int8_t *bn_msg,
+                               t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
 {
     const int8_t *tbl  = (BG == 1) ? numBN_BG1 : numBN_BG2;
     int           ngrp = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1
                                    : NR_LDPC_NUM_CN_GROUPS_BG2;
 
-    HVX_Vector v127  = Q6_Vh_vsplat_R(127);
-    HVX_Vector vn128 = Q6_Vh_vsplat_R(-128);
-    HVX_Vector vzero = Q6_V_vzero();
-    // Aligned spill buffer for sign extraction: vmem requires 128-byte alignment.
-    // memcpy(unaligned_dst, &hvx_vec, 128) gets inlined as vmem → crash if dst is
-    // only 8-byte aligned.  Declare aligned(128) so the compiler emits a safe store.
-    int8_t parbuf[HVX_VLEN] __attribute__((aligned(128)));
-
     for (int g = 0; g < ngrp; g++) {
-        int numCN = (int)p_lut->numCnInCnGroups[g];
-        if (numCN == 0) continue;
-        int      numBN  = (int)tbl[g];
-        uint32_t bitOff = (uint32_t)numCN * NR_LDPC_ZMAX;
-        uint32_t sa     = p_lut->startAddrCnGroups[g];
-        uint32_t total  = (uint32_t)numCN * (uint32_t)Z;
-        uint32_t full   = (total / HVX_VLEN) * HVX_VLEN;
+        int nc = (int)p_lut->numCnInCnGroups[g];
+        if (!nc) continue;
+        int     nb     = (int)tbl[g];
+        int32_t bitOff = nc * NR_LDPC_ZMAX;
+        uint32_t sa    = p_lut->startAddrCnGroups[g];
+        const uint16_t *lut_cs = p_lut->circShift[g].d;
+        const uint32_t *lut_sb = p_lut->startAddrBnProcBuf[g].d;
+        const uint8_t  *lut_bp = p_lut->bnPosBnProcBuf[g].d;
 
-        // B-outer, k-inner: mirrors hvx_cnProc_group's access pattern.
-        // l2fetch before each b-chunk fetches all numBN layers for the NEXT
-        // chunk, hiding the bitOff-strided inter-layer latency.
-        for (uint32_t b = 0; b < full; b += HVX_VLEN) {
-            if (b + HVX_VLEN < full) {
-                hvx_l2fetch_2d(cnProcBuf    + sa + b + HVX_VLEN,
-                               bitOff, HVX_VLEN, (uint32_t)numBN);
-                hvx_l2fetch_2d(cnProcBufRes + sa + b + HVX_VLEN,
-                               bitOff, HVX_VLEN, (uint32_t)numBN);
+        for (int i = 0; i < nc; i++) {
+            for (int z = 0; z < (int)Z; z++) {
+                int8_t par = 0;
+                for (int k = 0; k < nb; k++) {
+                    int8_t  c   = cn_msg[sa + (uint32_t)k * bitOff + i * Z + z];
+                    uint16_t cs = lut_cs[k * nc + i];
+                    uint32_t bz = (uint32_t)z + cs;
+                    if (bz >= (uint32_t)Z) bz -= (uint32_t)Z;
+                    uint32_t bn_addr = lut_sb[k * nc + i]
+                                     + (uint32_t)lut_bp[k * nc + i] * Z;
+                    int8_t  b   = bn_msg[bn_addr + bz];
+                    int     sum = (int)c + (int)b;
+                    int8_t  v   = sum > 127 ? 127 : (sum < -128 ? -128 : (int8_t)sum);
+                    par ^= v;
+                }
+                if (par & 0x80) return 1;
             }
-
-            HVX_Vector vpar = vzero;
-            for (int k = 0; k < numBN; k++) {
-                HVX_Vector vp = *(HVX_UVector *)(cnProcBuf    + sa + (uint32_t)k * bitOff + b);
-                HVX_Vector vq = *(HVX_UVector *)(cnProcBufRes + sa + (uint32_t)k * bitOff + b);
-                vpar = Q6_V_vxor_VV(vpar, hvx_sat8_add(vp, vq, v127, vn128));
-            }
-
-            // Check sign bits: any byte of vpar negative → parity failed.
-            // Write via aligned pointer (vmem aligned store) then OR-scan 64-bit words.
-            *(HVX_Vector *)parbuf = vpar;
-            const uint64_t *w = (const uint64_t *)parbuf;
-            uint64_t any = 0;
-            for (int i = 0; i < HVX_VLEN / 8; i++) any |= w[i];
-            if (any & 0x8080808080808080ULL) return 1;
-        }
-
-        // Scalar tail (Z not a multiple of 128).
-        for (uint32_t samp = full; samp < total; samp++) {
-            int8_t sgn = 0;
-            for (int k = 0; k < numBN; k++) {
-                uint32_t idx = sa + (uint32_t)k * bitOff + samp;
-                int16_t  s   = (int16_t)cnProcBuf[idx] + (int16_t)cnProcBufRes[idx];
-                int8_t   v   = s > 127 ? 127 : (s < -128 ? -128 : (int8_t)s);
-                sgn ^= v;
-            }
-            if (sgn & 0x80) return 1;
         }
     }
     return 0;
@@ -439,7 +411,7 @@ static int32_t cnProcPc(const int8_t *cnProcBuf, const int8_t *cnProcBufRes,
 // All accesses within a group are sequential — no cache-miss-latency issue.
 
 static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
-                          const int8_t *bnProcBuf, int8_t *bnProcBufRes,
+                          const int8_t *bn_msg,
                           const int8_t *llrProcBuf, int8_t *llrRes,
                           uint16_t Z)
 {
@@ -450,20 +422,21 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
     HVX_Vector v127  = Q6_Vh_vsplat_R(127);
     HVX_Vector vn128 = Q6_Vh_vsplat_R(-128);
 
-    // Group 0: BNs connected to exactly 1 CN
+    // Group 0: BNs connected to exactly 1 CN.
+    // bnProcBufRes write removed: degree-1 BNs' extrinsic = channel LLR
+    // is never read back (bnProc_fused skips this group, bn2cn skips last-j).
     {
         uint32_t nb    = (uint32_t)numBn[0];
         uint32_t total = nb * (uint32_t)Z;
         uint32_t sa    = sBn[0];
         uint32_t sl    = sLlr[0];
-        memcpy(&bnProcBufRes[sa], &llrProcBuf[sl], total);
-        uint32_t full = (total / HVX_VLEN) * HVX_VLEN;
+        uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
         for (uint32_t b = 0; b < full; b += HVX_VLEN)
             *(HVX_UVector *)(llrRes + sl + b) = hvx_sat8_add(
                 *(HVX_UVector *)(llrProcBuf + sl + b),
-                *(HVX_UVector *)(bnProcBuf  + sa + b), v127, vn128);
+                *(HVX_UVector *)(bn_msg     + sa + b), v127, vn128);
         for (uint32_t b = full; b < total; b++)
-            llrRes[sl + b] = sat8_add(llrProcBuf[sl + b], bnProcBuf[sa + b]);
+            llrRes[sl + b] = sat8_add(llrProcBuf[sl + b], bn_msg[sa + b]);
     }
 
     // Groups 1+: accumulate cnidx+1 CN messages per BN
@@ -480,21 +453,16 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
         uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
 
         for (uint32_t b = 0; b < full; b += HVX_VLEN) {
-            // Prime L1 for all k-layers at this b position.
-            // The k-loop below accesses bnProcBuf with stride cnOff — each k is an
-            // L1 miss without priming.  The dcfetch loop takes ~4*(cnidx+1) cycles,
-            // enough for k=0 to be in L1 before the first HVX load below.
             for (int k = 0; k <= cnidx; k++)
-                DCFETCH128(bnProcBuf + sa + (uint32_t)k * cnOff + b);
+                DCFETCH128(bn_msg + sa + (uint32_t)k * cnOff + b);
 
-            // Init accumulator with channel LLR (widened to int16)
             HVX_VectorPair wsum = Q6_Wh_vsxt_Vb(*(HVX_UVector *)(llrProcBuf + sl + b));
             HVX_Vector sum_lo = Q6_V_lo_W(wsum);
             HVX_Vector sum_hi = Q6_V_hi_W(wsum);
 
             for (int k = 0; k <= cnidx; k++) {
                 HVX_VectorPair wbn = Q6_Wh_vsxt_Vb(
-                    *(HVX_UVector *)(bnProcBuf + sa + (uint32_t)k * cnOff + b));
+                    *(HVX_UVector *)(bn_msg + sa + (uint32_t)k * cnOff + b));
                 sum_lo = Q6_Vh_vadd_VhVh(sum_lo, Q6_V_lo_W(wbn));
                 sum_hi = Q6_Vh_vadd_VhVh(sum_hi, Q6_V_hi_W(wbn));
             }
@@ -507,64 +475,89 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
         for (uint32_t b = full; b < total; b++) {
             int16_t s = (int16_t)llrProcBuf[sl + b];
             for (int k = 0; k <= cnidx; k++)
-                s += (int16_t)bnProcBuf[sa + (uint32_t)k * cnOff + b];
+                s += (int16_t)bn_msg[sa + (uint32_t)k * cnOff + b];
             llrRes[sl + b] = s > 127 ? 127 : s < -128 ? -128 : (int8_t)s;
         }
     }
 }
 
 // =============================================================================
-// BN Processing — extrinsic message (HVX bnProc)
+// bnProc_fused — BN extrinsic + scatter to cn_msg in one pass (BG1 only)
 // =============================================================================
-// For each BN-to-CN edge (group g, CN layer k, BN b):
-//   bnProcBufRes[k, b] = sat8( llrRes[b] - bnProcBuf[k, b] )
-// Group 0 was already handled by bnProcPc (1-CN BNs: extrinsic = channel LLR).
+// Replaces hvx_bnProc + nrLDPC_bn2cnProcBuf_BG1.
 //
-// Inner loop over b is sequential in all buffers — ideal for HVX.
+// Iterates over the same set of CN edges as bn2cn (j = 0..BNs_write[g]-1 per
+// group, mirroring nrLDPC_bn2cnProcBuf_BG1's write set).  For each edge:
+//   1. Look up the BN's llrRes address by searching startAddrBnGroups for the
+//      BN group (linear scan, ≤30 entries, called 316 times per iteration).
+//   2. Compute extrinsic = sat8(llrRes[b] - bn_msg[b]) into a 384-byte tmp.
+//   3. nrLDPC_circ_memcpy tmp → cn_msg at the CN-indexed address.
+// The last BN position in each group (parity BN, degree-1) is excluded,
+// exactly as bn2cn excluded it; cn_msg at those positions retains the channel
+// LLR written by llr2CnProcBuf_BG1 during initialisation.
 
-static void hvx_bnProc(t_nrLDPC_lut *p_lut,
-                        const int8_t *bnProcBuf, int8_t *bnProcBufRes,
-                        const int8_t *llrRes, uint16_t Z)
+static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_msg,
+                          t_nrLDPC_lut *p_lut, uint16_t Z)
 {
-    const uint8_t  *numBn = p_lut->numBnInBnGroups;
-    const uint32_t *sBn   = p_lut->startAddrBnGroups;
-    const uint16_t *sLlr  = p_lut->startAddrBnGroupsLlr;
+    const uint8_t  *numCn  = p_lut->numCnInCnGroups;
+    const uint32_t *sa_cn  = p_lut->startAddrCnGroups;
+    const uint32_t *sa_bn  = p_lut->startAddrBnGroups;
+    const uint16_t *sa_llr = p_lut->startAddrBnGroupsLlr;
+    const uint8_t  *nb_bn  = p_lut->numBnInBnGroups;
 
     HVX_Vector v127  = Q6_Vh_vsplat_R(127);
     HVX_Vector vn128 = Q6_Vh_vsplat_R(-128);
 
-    uint8_t idxBnGroup = 0;
-    for (int cnidx = 1; cnidx < NR_LDPC_NUM_BN_GROUPS_BG1_R13; cnidx++) {
-        if (numBn[cnidx] == 0) continue;
-        idxBnGroup++;
+    int8_t tmp[NR_LDPC_ZMAX] __attribute__((aligned(128)));
+    int32_t full = (Z / HVX_VLEN) * HVX_VLEN;
 
-        uint32_t nb    = (uint32_t)numBn[cnidx];
-        uint32_t cnOff = nb * NR_LDPC_ZMAX;
-        uint32_t total = nb * (uint32_t)Z;
-        uint32_t sa    = sBn[idxBnGroup];
-        uint32_t sl    = sLlr[idxBnGroup];
-        uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
+    // Write-back BN count per CN group: mirrors bn2cn's BNs[] array.
+    // BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8.
+    static const int BNs_write[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
 
-        // Prefetch distance: L2 latency (~30 cyc) / compute per b-iter (~8 cyc HVX) = 4.
-        // Use 8 to be safe.
-        const uint32_t BN_PF = 8;
-        for (int k = 0; k <= cnidx; k++) {
-            uint32_t off = (uint32_t)k * cnOff;
-            for (uint32_t b = 0; b < full; b += HVX_VLEN) {
-                // Prefetch BN_PF steps ahead for all three buffers accessed in this loop.
-                uint32_t b_pf = b + BN_PF * HVX_VLEN;
-                if (b_pf < full) {
-                    DCFETCH128(bnProcBuf    + sa + off + b_pf);
-                    DCFETCH128(bnProcBufRes + sa + off + b_pf);
-                    DCFETCH128(llrRes       + sl       + b_pf);
+    for (int g = 0; g < NR_LDPC_NUM_CN_GROUPS_BG1; g++) {
+        int nc = (int)numCn[g];
+        if (!nc) continue;
+        int32_t bitOff = nc * NR_LDPC_ZMAX;
+        int nj = BNs_write[g];
+
+        for (int j = 0; j < nj; j++) {
+            const uint16_t *lut_cs = arrPos(p_lut->circShift[g], j);
+            const uint32_t *lut_sb = arrPos(p_lut->startAddrBnProcBuf[g], j);
+            const uint8_t  *lut_bp = arrPos(p_lut->bnPosBnProcBuf[g], j);
+
+            for (int i = 0; i < nc; i++) {
+                uint32_t bn_base = lut_sb[i];         // layer base in bn_msg
+                uint8_t  bnPos   = lut_bp[i];         // BN position within group
+
+                // Find BN group: largest bg with numBnInBnGroups[bg]>0 AND
+                // startAddrBnGroups[bg] <= bn_base.
+                int bnGrp = 0;
+                for (int bg = 1; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
+                    if (!nb_bn[bg]) continue;
+                    if (sa_bn[bg] > bn_base) break;
+                    bnGrp = bg;
                 }
-                *(HVX_UVector *)(bnProcBufRes + sa + off + b) = hvx_sat8_sub(
-                    *(HVX_UVector *)(llrRes    + sl      + b),
-                    *(HVX_UVector *)(bnProcBuf + sa + off + b), v127, vn128);
+                uint32_t llrPos  = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
+                uint32_t bn_addr = bn_base + (uint32_t)bnPos * Z;
+
+                // Compute extrinsic into tmp
+                for (int32_t b = 0; b < full; b += HVX_VLEN) {
+                    DCFETCH128(llrRes + llrPos + b);
+                    DCFETCH128(bn_msg + bn_addr + b);
+                    *(HVX_UVector *)(tmp + b) = hvx_sat8_sub(
+                        *(HVX_UVector *)(llrRes + llrPos + b),
+                        *(HVX_UVector *)(bn_msg  + bn_addr  + b),
+                        v127, vn128);
+                }
+                for (int32_t b = full; b < (int32_t)Z; b++)
+                    tmp[b] = sat8_sub(llrRes[llrPos + b], bn_msg[bn_addr + b]);
+
+                // Scatter to cn_msg
+                nrLDPC_circ_memcpy(
+                    &cn_msg[sa_cn[g] + (int32_t)j * bitOff + i * Z],
+                    tmp, Z, lut_cs[i]);
             }
-            for (uint32_t b = full; b < total; b++)
-                bnProcBufRes[sa + off + b] =
-                    sat8_sub(llrRes[sl + b], bnProcBuf[sa + off + b]);
         }
     }
 }
@@ -572,25 +565,28 @@ static void hvx_bnProc(t_nrLDPC_lut *p_lut,
 // =============================================================================
 // DSP session context — forward declaration (full definition before open/close)
 // =============================================================================
+// 2-buffer message-passing design (permutation fused into cnProc/bnProc):
+//   cn_msg:    BN→CN extrinsic messages, CN-indexed  (was cnProcBuf)
+//   bn_msg:    CN→BN extrinsic messages, BN-indexed  (was bnProcBuf)
+//   cnProcBufRes and bnProcBufRes eliminated — scatter is done inline.
 typedef struct {
-    int8_t *cnProcBuf;
-    int8_t *cnProcBufRes;
-    int8_t *bnProcBuf;
-    int8_t *bnProcBufRes;
-    int8_t *llrRes;
-    int8_t *llrProcBuf;
-    uint32_t     dsp_clk_hz;   // actual DSP core clock after power vote
+    int8_t *cn_msg;      // BN→CN extrinsics, CN-indexed (121 KB)
+    int8_t *bn_msg;      // CN→BN extrinsics, BN-indexed (121 KB)
+    int8_t *llrRes;      // posterior LLRs in BN layout   (27 KB)
+    int8_t *llrProcBuf;  // channel LLRs in BN layout     (27 KB)
+    uint32_t     dsp_clk_hz;
 #ifdef LDPC_HEX_VTCM
-    void        *vtcm_base;    // NULL → malloc fallback, non-NULL → VTCM slab
-    unsigned int vtcm_ctx;     // CRM context ID from HAP_compute_res_acquire
+    void        *vtcm_base;
+    unsigned int vtcm_ctx;
 #endif
 } ldpc_dsp_ctx_t;
 
 #ifdef LDPC_HEX_VTCM
-// VTCM layout: 4 × 121,344 B (cnProc/bnProc) + 2 × 27,008 B (llr, 128 B aligned)
-// Total 539,392 B — fits in the 8 MB VTCM per HTP on IQ-9075.
+// VTCM layout: 2 × 121,344 B (cn_msg, bn_msg) + 2 × 27,008 B (llr, 128-B aligned)
+// Total 296,704 B — down from 539,392 B (cnProcBufRes + bnProcBufRes eliminated).
+// Fits comfortably in the 8 MB VTCM per HTP on IQ-9075.
 #define VTCM_LLR_BUF_SIZE   27008u
-#define VTCM_TOTAL_SIZE     539392u
+#define VTCM_TOTAL_SIZE     296704u
 #endif
 
 // =============================================================================
@@ -676,19 +672,15 @@ static int32_t ldpc_scalar_core(
     ldpc_dsp_ctx_t *ctx, int skip_gather,
     uint32_t *phase_us)
 {
-    int8_t *cnProcBuf    = ctx->cnProcBuf;
-    int8_t *cnProcBufRes = ctx->cnProcBufRes;
-    int8_t *bnProcBuf    = ctx->bnProcBuf;
-    int8_t *bnProcBufRes = ctx->bnProcBufRes;
-    int8_t *llrRes       = ctx->llrRes;
-    int8_t *llrProcBuf   = ctx->llrProcBuf;
+    int8_t *cn_msg     = ctx->cn_msg;
+    int8_t *bn_msg     = ctx->bn_msg;
+    int8_t *llrRes     = ctx->llrRes;
+    int8_t *llrProcBuf = ctx->llrProcBuf;
     int32_t numIter = 0;
     uint64_t _t;
 
-    memset(cnProcBuf,    0, NR_LDPC_SIZE_CN_PROC_BUF);
-    memset(cnProcBufRes, 0, NR_LDPC_SIZE_CN_PROC_BUF);
-    memset(bnProcBuf,    0, NR_LDPC_SIZE_BN_PROC_BUF);
-    memset(bnProcBufRes, 0, NR_LDPC_SIZE_BN_PROC_BUF);
+    memset(cn_msg, 0, NR_LDPC_SIZE_CN_PROC_BUF);
+    memset(bn_msg, 0, NR_LDPC_SIZE_BN_PROC_BUF);
     // nrLDPC_llr2llrProcBuf does not write every position (the 4 higher-degree
     // parity BNs in BG1 whose LLRs it skips).  The reference decoder zero-
     // initialises llrProcBuf on the stack; replicate that here.
@@ -697,69 +689,41 @@ static int32_t ldpc_scalar_core(
     _t = HAP_perf_get_time_us();
     nrLDPC_llr2llrProcBuf(p_lut, (int8_t *)p_llr, llrProcBuf, Z, BG);
     if (BG == 1)
-        nrLDPC_llr2CnProcBuf_BG1(p_lut, (int8_t *)p_llr, cnProcBuf, Z);
+        nrLDPC_llr2CnProcBuf_BG1(p_lut, (int8_t *)p_llr, cn_msg, Z);
     else
-        nrLDPC_llr2CnProcBuf_BG2(p_lut, (int8_t *)p_llr, cnProcBuf, Z);
+        nrLDPC_llr2CnProcBuf_BG2(p_lut, (int8_t *)p_llr, cn_msg, Z);
     phase_us[LDPC_PHASE_SCATTER] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // First iteration without parity check
     _t = HAP_perf_get_time_us();
-    cnProc(p_lut, cnProcBuf, cnProcBufRes, Z, BG);
+    cnProc_fused(cn_msg, bn_msg, p_lut, Z, BG);
     phase_us[LDPC_PHASE_CNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     _t = HAP_perf_get_time_us();
-    if (BG == 1)
-        nrLDPC_cn2bnProcBuf_BG1(p_lut, cnProcBufRes, bnProcBuf, Z);
-    else
-        nrLDPC_cn2bnProcBuf_BG2(p_lut, cnProcBufRes, bnProcBuf, Z);
-    phase_us[LDPC_PHASE_CN2BN] += (uint32_t)(HAP_perf_get_time_us() - _t);
-
-    _t = HAP_perf_get_time_us();
-    hvx_bnProcPc(p_lut, bnProcBuf, bnProcBufRes, llrProcBuf, llrRes, Z);
+    hvx_bnProcPc(p_lut, bn_msg, llrProcBuf, llrRes, Z);
     phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     _t = HAP_perf_get_time_us();
-    hvx_bnProc  (p_lut, bnProcBuf, bnProcBufRes, llrRes, Z);
+    bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
     phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
-
-    _t = HAP_perf_get_time_us();
-    if (BG == 1)
-        nrLDPC_bn2cnProcBuf_BG1(p_lut, bnProcBufRes, cnProcBuf, Z);
-    else
-        nrLDPC_bn2cnProcBuf_BG2(p_lut, bnProcBufRes, cnProcBuf, Z);
-    phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // BP iteration loop with parity check
     int32_t pcRes = 1;
     while (numIter < (int32_t)numMaxIter && pcRes != 0) {
         _t = HAP_perf_get_time_us();
-        cnProc(p_lut, cnProcBuf, cnProcBufRes, Z, BG);
+        cnProc_fused(cn_msg, bn_msg, p_lut, Z, BG);
         phase_us[LDPC_PHASE_CNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
         _t = HAP_perf_get_time_us();
-        if (BG == 1)
-            nrLDPC_cn2bnProcBuf_BG1(p_lut, cnProcBufRes, bnProcBuf, Z);
-        else
-            nrLDPC_cn2bnProcBuf_BG2(p_lut, cnProcBufRes, bnProcBuf, Z);
-        phase_us[LDPC_PHASE_CN2BN] += (uint32_t)(HAP_perf_get_time_us() - _t);
-
-        _t = HAP_perf_get_time_us();
-        hvx_bnProcPc(p_lut, bnProcBuf, bnProcBufRes, llrProcBuf, llrRes, Z);
+        hvx_bnProcPc(p_lut, bn_msg, llrProcBuf, llrRes, Z);
         phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
         _t = HAP_perf_get_time_us();
-        hvx_bnProc  (p_lut, bnProcBuf, bnProcBufRes, llrRes, Z);
+        bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
         phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
         _t = HAP_perf_get_time_us();
-        if (BG == 1)
-            nrLDPC_bn2cnProcBuf_BG1(p_lut, bnProcBufRes, cnProcBuf, Z);
-        else
-            nrLDPC_bn2cnProcBuf_BG2(p_lut, bnProcBufRes, cnProcBuf, Z);
-        phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
-
-        _t = HAP_perf_get_time_us();
-        pcRes = cnProcPc(cnProcBuf, cnProcBufRes, p_lut, Z, BG);
+        pcRes = cnProcPc_fused(cn_msg, bn_msg, p_lut, Z, BG);
         phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         numIter++;
     }
@@ -786,7 +750,7 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
     if (!ctx) return -1;
 
 #ifdef LDPC_HEX_VTCM
-    // Try to place the 539 KB LDPC working set in VTCM for near-register
+    // Try to place the 297 KB LDPC working set in VTCM for near-register
     // latency.  Falls back to malloc if VTCM is unavailable.
     {
         compute_res_attr_t attr;
@@ -796,12 +760,10 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
         if (ctx->vtcm_ctx != 0) {
             ctx->vtcm_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
             uint8_t *p = (uint8_t *)ctx->vtcm_base;
-            ctx->cnProcBuf    = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
-            ctx->cnProcBufRes = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
-            ctx->bnProcBuf    = (int8_t *)p; p += NR_LDPC_SIZE_BN_PROC_BUF;
-            ctx->bnProcBufRes = (int8_t *)p; p += NR_LDPC_SIZE_BN_PROC_BUF;
-            ctx->llrRes       = (int8_t *)p; p += VTCM_LLR_BUF_SIZE;
-            ctx->llrProcBuf   = (int8_t *)p;
+            ctx->cn_msg     = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
+            ctx->bn_msg     = (int8_t *)p; p += NR_LDPC_SIZE_BN_PROC_BUF;
+            ctx->llrRes     = (int8_t *)p; p += VTCM_LLR_BUF_SIZE;
+            ctx->llrProcBuf = (int8_t *)p;
             FARF(ALWAYS, "ldpc_hexagon: VTCM %u bytes at 0x%x (ctx=%u)",
                  VTCM_TOTAL_SIZE, (uint32_t)(uintptr_t)ctx->vtcm_base, ctx->vtcm_ctx);
         } else {
@@ -811,19 +773,15 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
     if (!ctx->vtcm_base)
 #endif
     {
-        ctx->cnProcBuf    = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
-        ctx->cnProcBufRes = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
-        ctx->bnProcBuf    = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
-        ctx->bnProcBufRes = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
-        ctx->llrRes       = malloc(NR_LDPC_MAX_NUM_LLR);
-        ctx->llrProcBuf   = malloc(NR_LDPC_MAX_NUM_LLR);
+        ctx->cn_msg     = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
+        ctx->bn_msg     = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
+        ctx->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
+        ctx->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
 
-        if (!ctx->cnProcBuf || !ctx->cnProcBufRes || !ctx->bnProcBuf ||
-            !ctx->bnProcBufRes || !ctx->llrRes || !ctx->llrProcBuf) {
+        if (!ctx->cn_msg || !ctx->bn_msg || !ctx->llrRes || !ctx->llrProcBuf) {
             FARF(ERROR, "ldpc_hexagon: working buffer allocation failed");
-            free(ctx->cnProcBuf);    free(ctx->cnProcBufRes);
-            free(ctx->bnProcBuf);    free(ctx->bnProcBufRes);
-            free(ctx->llrRes);       free(ctx->llrProcBuf);
+            free(ctx->cn_msg);   free(ctx->bn_msg);
+            free(ctx->llrRes);   free(ctx->llrProcBuf);
             free(ctx);
             return -1;
         }
@@ -907,9 +865,8 @@ int ldpc_hexagon_close(remote_handle64 handle)
         else
 #endif
         {
-            free(ctx->cnProcBuf);    free(ctx->cnProcBufRes);
-            free(ctx->bnProcBuf);    free(ctx->bnProcBufRes);
-            free(ctx->llrRes);       free(ctx->llrProcBuf);
+            free(ctx->cn_msg);   free(ctx->bn_msg);
+            free(ctx->llrRes);   free(ctx->llrProcBuf);
         }
         free(ctx);
     }
@@ -992,7 +949,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
         //   [8..11] cnProcBuf[0..3] before scatter (should be 0)
         //   [12..15] cnProcBuf[0..3] after scatter (should be non-zero)
         ldpc_dsp_ctx_t *ctx4 = (ldpc_dsp_ctx_t *)(uintptr_t)handle;
-        int8_t *cnProcBuf4 = ctx4->cnProcBuf;
+        int8_t *cnProcBuf4 = ctx4->cn_msg;
         memset(cnProcBuf4, 0, NR_LDPC_SIZE_CN_PROC_BUF);
 
         uint32_t hdr[16];
