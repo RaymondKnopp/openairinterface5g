@@ -96,7 +96,7 @@ int main(void)
         cyc_bnProc += t1 - t0;
 
         t0 = hexagon_sim_read_pcycles();
-        cnProcPc_fused(cn_msg, bn_msg, &lut, 384, 1);
+        cnProcPc_fused(llrRes, &lut, 384, 1);
         t1 = hexagon_sim_read_pcycles();
         cyc_pc += t1 - t0;
     }

@@ -348,48 +348,92 @@ static inline HVX_Vector hvx_sat8_sub(HVX_Vector va, HVX_Vector vb,
 }
 
 // =============================================================================
-// cnProcPc_fused — parity check using cn_msg (BN→CN) and bn_msg (CN→BN)
+// cnProcPc_fused — parity check using llrRes (posterior LLRs, BN-indexed)
 // =============================================================================
-// With the 2-buffer fused design, cnProcBufRes no longer exists.  The parity
-// check computes sat8(cn_msg[CN-edge] + bn_msg[BN-edge]) = posterior LLR and
-// XORs sign bits per CN.  The BN-indexed address is read from the scatter LUT
-// the same way cnProc_fused_group wrote it.  Scalar implementation is fine:
-// cnProcPc accounts for ~0.4% of total decode time.
+// llrRes[b] = posterior LLR for BN b, written by hvx_bnProcPc.  The parity
+// check XORs sign(llrRes[b]) across all BNs b connected to each CN.
+//
+// Loop structure: for each edge (g,k,i), compute llrPos ONCE (group search
+// outside z-loop), then XOR Z bytes of rotated llrRes into a per-CN par[]
+// accumulator.  llrRes is 27 KB and fits in L1; all accesses are L1 hits.
+//
+// HVX path: for Z=N*128, use Q6_V_valign_VVR to rotate the 384-byte llrRes
+// column by cs and accumulate with vxor.  Three valign+vxor per edge (k,i).
 
-static int32_t cnProcPc_fused(const int8_t *cn_msg, const int8_t *bn_msg,
+static int32_t cnProcPc_fused(const int8_t *llrRes,
                                t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
 {
     const int8_t *tbl  = (BG == 1) ? numBN_BG1 : numBN_BG2;
     int           ngrp = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1
                                    : NR_LDPC_NUM_CN_GROUPS_BG2;
 
+    const uint8_t  *nb_bn  = p_lut->numBnInBnGroups;
+    const uint32_t *sa_bn  = p_lut->startAddrBnGroups;
+    const uint16_t *sa_llr = p_lut->startAddrBnGroupsLlr;
+
+    int8_t par[NR_LDPC_ZMAX] __attribute__((aligned(128)));
+    int32_t full = (Z / HVX_VLEN) * HVX_VLEN;
+    HVX_Vector vzero = Q6_V_vzero();
+
     for (int g = 0; g < ngrp; g++) {
         int nc = (int)p_lut->numCnInCnGroups[g];
         if (!nc) continue;
-        int     nb     = (int)tbl[g];
-        int32_t bitOff = nc * NR_LDPC_ZMAX;
-        uint32_t sa    = p_lut->startAddrCnGroups[g];
+        int nb = (int)tbl[g];
         const uint16_t *lut_cs = p_lut->circShift[g].d;
         const uint32_t *lut_sb = p_lut->startAddrBnProcBuf[g].d;
         const uint8_t  *lut_bp = p_lut->bnPosBnProcBuf[g].d;
 
         for (int i = 0; i < nc; i++) {
-            for (int z = 0; z < (int)Z; z++) {
-                int8_t par = 0;
-                for (int k = 0; k < nb; k++) {
-                    int8_t  c   = cn_msg[sa + (uint32_t)k * bitOff + i * Z + z];
-                    uint16_t cs = lut_cs[k * nc + i];
+            // Zero the per-CN parity accumulator
+            for (int32_t b = 0; b < full; b += HVX_VLEN)
+                *(HVX_UVector *)(par + b) = vzero;
+            for (int32_t b = full; b < (int32_t)Z; b++)
+                par[b] = 0;
+
+            // Accumulate XOR of sign(llrRes) for each BN edge k
+            for (int k = 0; k < nb; k++) {
+                // Compute llrPos once per edge (constant over z)
+                uint32_t bn_base = lut_sb[k * nc + i];
+                uint8_t  bnPos   = lut_bp ? lut_bp[k * nc + i] : 0;
+                int bnGrp = 0, ci = 1;
+                for (int bg = 1; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
+                    if (!nb_bn[bg]) continue;
+                    if (sa_bn[ci] > bn_base) break;
+                    bnGrp = ci; ci++;
+                }
+                uint32_t llrPos = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
+                uint32_t cs     = (uint32_t)lut_cs[k * nc + i];
+
+                // HVX: rotate llrRes[llrPos..+Z] by cs using valign, then vxor into par
+                // vl[0..2] = three 128-byte chunks of the column, vl[3]=vl[0] (wrap)
+                const int8_t *col = llrRes + llrPos;
+                HVX_Vector vl0 = *(HVX_UVector *)(col);
+                HVX_Vector vl1 = *(HVX_UVector *)(col + 128);
+                HVX_Vector vl2 = *(HVX_UVector *)(col + 256);
+
+                for (int c = 0; c < full / HVX_VLEN; c++) {
+                    uint32_t s  = (cs + (uint32_t)(c * HVX_VLEN)) % (uint32_t)Z;
+                    int      p  = (int)(s / HVX_VLEN);
+                    int      r  = (int)(s % HVX_VLEN);
+                    // vl[] periodic: 0→vl0, 1→vl1, 2→vl2, 3→vl0 (wrap)
+                    // valign(hi, lo, r): extract 128B starting at byte r from [lo|hi]
+                    HVX_Vector vlo = (p == 0) ? vl0 : (p == 1) ? vl1 : vl2;
+                    HVX_Vector vhi = (p == 0) ? vl1 : (p == 1) ? vl2 : vl0;
+                    HVX_Vector q   = Q6_V_valign_VVR(vhi, vlo, r);
+                    *(HVX_UVector *)(par + c * HVX_VLEN) =
+                        Q6_V_vxor_VV(*(HVX_UVector *)(par + c * HVX_VLEN), q);
+                }
+                // Scalar tail (Z % 128 != 0)
+                for (int32_t z = full; z < (int32_t)Z; z++) {
                     uint32_t bz = (uint32_t)z + cs;
                     if (bz >= (uint32_t)Z) bz -= (uint32_t)Z;
-                    uint32_t bn_addr = lut_sb[k * nc + i];
-                    if (lut_bp) bn_addr += (uint32_t)lut_bp[k * nc + i] * Z;
-                    int8_t  b   = bn_msg[bn_addr + bz];
-                    int     sum = (int)c + (int)b;
-                    int8_t  v   = sum > 127 ? 127 : (sum < -128 ? -128 : (int8_t)sum);
-                    par ^= v;
+                    par[z] ^= llrRes[llrPos + bz];
                 }
-                if (par & 0x80) return 1;
             }
+
+            // Check parity: fail if any par[z] has sign bit set
+            for (int32_t z = 0; z < (int32_t)Z; z++)
+                if (par[z] & 0x80) return 1;
         }
     }
     return 0;
@@ -725,7 +769,7 @@ static int32_t ldpc_scalar_core(
         phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
         _t = HAP_perf_get_time_us();
-        pcRes = cnProcPc_fused(cn_msg, bn_msg, p_lut, Z, BG);
+        pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG);
         phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         numIter++;
     }
