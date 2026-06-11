@@ -102,7 +102,7 @@ if(LDPC_HEX_STANDALONE)
     if(NOT DSP_VERSION)
         set(DSP_VERSION "v73")
         message(STATUS "DSP_VERSION not set; defaulting to ${DSP_VERSION}. "
-                       "Check SA9000P ISA version with: "
+                       "Check IQ-9075 ISA version with: "
                        "adb shell cat /sys/devices/soc0/soc_id")
     endif()
 
@@ -173,16 +173,16 @@ if(LDPC_HEX_STANDALONE)
         build_idl(inc/ldpc_hexagon.idl ldpc_hexagon_skel)
         include_directories(${common_incs})
 
-        target_compile_options(ldpc_hexagon_skel PRIVATE -mhvx -mhvx-length=128B)
+        target_compile_options(ldpc_hexagon_skel PRIVATE -O3 -mhvx -mhvx-length=128B)
 
         # VTCM allocation via HAP_compute_res_acquire (CRM API).
         # OFF by default: including HAP_compute_res.h adds weak undefined
-        # compute_resource_* symbols to the skel's dynsym.  The SA9000P RTLD
+        # compute_resource_* symbols to the skel's dynsym.  The IQ-9075 RTLD
         # rejects these at dlopen time in unsigned-PD (AEE_EUNABLETOLOAD).
         # Enable only when running signed-PD or on a device whose DSP runtime
         # exports compute_resource_acquire.
         option(LDPC_HEX_VTCM
-            "Allocate LDPC working set in VTCM via CRM API (requires signed-PD; breaks unsigned-PD on SA9000P)"
+            "Allocate LDPC working set in VTCM via CRM API (requires signed-PD; breaks unsigned-PD on IQ-9075)"
             OFF)
         if(LDPC_HEX_VTCM)
             target_compile_definitions(ldpc_hexagon_skel PRIVATE LDPC_HEX_VTCM)

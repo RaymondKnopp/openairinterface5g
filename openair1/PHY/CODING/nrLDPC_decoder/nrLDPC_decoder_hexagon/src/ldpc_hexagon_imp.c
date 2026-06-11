@@ -404,26 +404,37 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
                 uint32_t llrPos = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
                 uint32_t cs     = (uint32_t)lut_cs[k * nc + i];
 
-                // HVX: rotate llrRes[llrPos..+Z] by cs using valign, then vxor into par
-                // vl[0..2] = three 128-byte chunks of the column, vl[3]=vl[0] (wrap)
+                // HVX: rotate llrRes column by cs using valign, XOR into par.
+                // Z=384=3×128: three 128-byte output chunks, each obtained by
+                // aligning a pair from [vl0|vl1|vl2] (periodic).
+                // if-else on cs avoids runtime conditional vector-register selection
+                // (ternary on HVX_Vector forces spill/reload; scalar branch does not).
+                // valign(hi, lo, r): 128B starting at byte r of the 256B window [lo|hi].
                 const int8_t *col = llrRes + llrPos;
                 HVX_Vector vl0 = *(HVX_UVector *)(col);
                 HVX_Vector vl1 = *(HVX_UVector *)(col + 128);
                 HVX_Vector vl2 = *(HVX_UVector *)(col + 256);
-
-                for (int c = 0; c < full / HVX_VLEN; c++) {
-                    uint32_t s  = (cs + (uint32_t)(c * HVX_VLEN)) % (uint32_t)Z;
-                    int      p  = (int)(s / HVX_VLEN);
-                    int      r  = (int)(s % HVX_VLEN);
-                    // vl[] periodic: 0→vl0, 1→vl1, 2→vl2, 3→vl0 (wrap)
-                    // valign(hi, lo, r): extract 128B starting at byte r from [lo|hi]
-                    HVX_Vector vlo = (p == 0) ? vl0 : (p == 1) ? vl1 : vl2;
-                    HVX_Vector vhi = (p == 0) ? vl1 : (p == 1) ? vl2 : vl0;
-                    HVX_Vector q   = Q6_V_valign_VVR(vhi, vlo, r);
-                    *(HVX_UVector *)(par + c * HVX_VLEN) =
-                        Q6_V_vxor_VV(*(HVX_UVector *)(par + c * HVX_VLEN), q);
+                HVX_Vector q0, q1, q2;
+                if (cs < 128) {
+                    // chunk0 from [vl0|vl1], chunk1 from [vl1|vl2], chunk2 from [vl2|vl0]
+                    q0 = Q6_V_valign_VVR(vl1, vl0, cs);
+                    q1 = Q6_V_valign_VVR(vl2, vl1, cs);
+                    q2 = Q6_V_valign_VVR(vl0, vl2, cs);
+                } else if (cs < 256) {
+                    uint32_t r = cs - 128;
+                    q0 = Q6_V_valign_VVR(vl2, vl1, r);
+                    q1 = Q6_V_valign_VVR(vl0, vl2, r);
+                    q2 = Q6_V_valign_VVR(vl1, vl0, r);
+                } else {
+                    uint32_t r = cs - 256;
+                    q0 = Q6_V_valign_VVR(vl0, vl2, r);
+                    q1 = Q6_V_valign_VVR(vl1, vl0, r);
+                    q2 = Q6_V_valign_VVR(vl2, vl1, r);
                 }
-                // Scalar tail (Z % 128 != 0)
+                *(HVX_UVector *)(par + 0)   = Q6_V_vxor_VV(*(HVX_UVector *)(par + 0),   q0);
+                *(HVX_UVector *)(par + 128) = Q6_V_vxor_VV(*(HVX_UVector *)(par + 128), q1);
+                *(HVX_UVector *)(par + 256) = Q6_V_vxor_VV(*(HVX_UVector *)(par + 256), q2);
+                // Scalar tail for Z not a multiple of 128
                 for (int32_t z = full; z < (int32_t)Z; z++) {
                     uint32_t bz = (uint32_t)z + cs;
                     if (bz >= (uint32_t)Z) bz -= (uint32_t)Z;
