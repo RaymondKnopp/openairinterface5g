@@ -60,6 +60,8 @@
 #define LDPC_HEX_MAX_BN_PER_CN_GROUP 19  // BG1 CN group 8 has 19 BNs (max across all groups)
 // Max numCnInCnGroups across all BG1 and BG2 rate variants (BG1 R=1/3 group 2 = 18, BG2 R=1/5 group 1 = 20)
 #define LDPC_HEX_MAX_NC 24
+// bn_msg has NR_LDPC_NUM_EDGE_BG1 (316) Z-byte slots; bn_base/Z is always in [0,316)
+#define LDPC_HEX_BN_SLOTS NR_LDPC_NUM_EDGE_BG1
 
 // Per-phase timing indices for HAP_perf_get_time_us() profiling (meta[8..39]).
 #define LDPC_PHASE_SCATTER   0  // llr2llrProcBuf + llr2CnProcBuf
@@ -606,8 +608,26 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
     // BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8.
     static const int BNs_write[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
 
-    // Per-(g,j) address tables: hoists the BN-group linear search (≤30 scalar iters)
-    // out of the hot i-loop and provides the leading DCFETCH enough fill distance.
+    // Flat slot→bnGrp table: bn_msg has NR_LDPC_NUM_EDGE_BG1 (316) Z-byte slots, one per
+    // edge.  BN groups occupy contiguous slot ranges delimited by sa_bn[].  Slot boundaries
+    // come from sa_bn[] itself (NOT nb_bn[], which counts BNs not edges).
+    uint8_t  slot_to_bngrp[LDPC_HEX_BN_SLOTS];
+    {
+        int ci = 0, num_ci = 0;
+        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++)
+            if (nb_bn[bg]) num_ci++;
+        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
+            if (!nb_bn[bg]) continue;
+            uint32_t s0 = sa_bn[ci] / Z;
+            uint32_t s1 = (ci + 1 < num_ci) ? sa_bn[ci + 1] / Z : (uint32_t)LDPC_HEX_BN_SLOTS;
+            for (uint32_t s = s0; s < s1; s++)
+                slot_to_bngrp[s] = (uint8_t)ci;
+            ci++;
+        }
+    }
+
+    // Per-(g,j) address tables: hoists the BN-group lookup out of the hot i-loop
+    // and provides the leading DCFETCH enough fill distance.
     uint32_t llrPos_tab[LDPC_HEX_MAX_NC];
     uint32_t bn_addr_tab[LDPC_HEX_MAX_NC];
 
@@ -622,26 +642,17 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
             const uint32_t *lut_sb = arrPos(p_lut->startAddrBnProcBuf[g], j);
             const uint8_t  *lut_bp = arrPos(p_lut->bnPosBnProcBuf[g], j);
 
-            // Pre-compute (llrPos, bn_addr) for all nc positions.
-            // The BN-group linear search executes nc times here rather than inside
-            // the hot loop.  The scalar work also gives the leading DCFETCH (below)
-            // time to fill L1 before the first HVX load in the main loop.
+            // Pre-compute (llrPos, bn_addr) for all nc positions using the slot table.
+            // Gives the leading DCFETCH (below) time to fill L1 before the first HVX load.
             for (int i = 0; i < nc; i++) {
                 uint32_t bn_base = lut_sb[i];
                 uint8_t  bnPos   = lut_bp ? lut_bp[i] : 0;
-                int bnGrp = 0, ci = 1;
-                for (int bg = 1; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
-                    if (!nb_bn[bg]) continue;
-                    if (sa_bn[ci] > bn_base) break;
-                    bnGrp = ci; ci++;
-                }
+                int bnGrp = slot_to_bngrp[bn_base / Z];
                 llrPos_tab[i]  = sa_llr[bnGrp] + (uint32_t)bnPos * Z;
                 bn_addr_tab[i] = bn_base + (uint32_t)bnPos * Z;
             }
 
-            // Leading DCFETCH for i=0: issued after address precomputation so that
-            // nc*30 scalar instructions have elapsed — well beyond the ~12-cycle L2
-            // latency — before the first HVX load in the loop below.
+            // Leading DCFETCH for i=0.
             if (nc > 0) {
                 DCFETCH128(llrRes + llrPos_tab[0]);
                 DCFETCH128(llrRes + llrPos_tab[0] + 128);
