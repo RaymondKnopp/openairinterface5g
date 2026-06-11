@@ -58,6 +58,8 @@
 
 #define HVX_VLEN 128   // HVX vector width in bytes (-mhvx-length=128B)
 #define LDPC_HEX_MAX_BN_PER_CN_GROUP 19  // BG1 CN group 8 has 19 BNs (max across all groups)
+// Max numCnInCnGroups across all BG1 and BG2 rate variants (BG1 R=1/3 group 2 = 18, BG2 R=1/5 group 1 = 20)
+#define LDPC_HEX_MAX_NC 24
 
 // Per-phase timing indices for HAP_perf_get_time_us() profiling (meta[8..39]).
 #define LDPC_PHASE_SCATTER   0  // llr2llrProcBuf + llr2CnProcBuf
@@ -194,6 +196,37 @@ static inline void hvx_l2fetch_2d(const void *base,
     Q6_l2fetch_AP((void *)(uintptr_t)base, desc);
 }
 
+// HVX circular copy for Z = 3 × HVX_VLEN (= 384).
+// Computes dst[z] = src[(z + r) % Z] for z = 0..Z-1.
+// Equivalent to nrLDPC_circ_memcpy (r = cs) and nrLDPC_inv_circ_memcpy
+// (r = cs==0 ? 0 : Z-cs).  Only valid when Z == 3*HVX_VLEN.
+static inline void hvx_circ_copy_384(int8_t * restrict dst,
+                                      const int8_t * restrict src, uint32_t r)
+{
+    HVX_Vector vs0 = *(HVX_UVector *)src;
+    HVX_Vector vs1 = *(HVX_UVector *)(src + 128);
+    HVX_Vector vs2 = *(HVX_UVector *)(src + 256);
+    HVX_Vector q0, q1, q2;
+    if (r < 128) {
+        q0 = Q6_V_valign_VVR(vs1, vs0, r);
+        q1 = Q6_V_valign_VVR(vs2, vs1, r);
+        q2 = Q6_V_valign_VVR(vs0, vs2, r);
+    } else if (r < 256) {
+        uint32_t rr = r - 128;
+        q0 = Q6_V_valign_VVR(vs2, vs1, rr);
+        q1 = Q6_V_valign_VVR(vs0, vs2, rr);
+        q2 = Q6_V_valign_VVR(vs1, vs0, rr);
+    } else {
+        uint32_t rr = r - 256;
+        q0 = Q6_V_valign_VVR(vs0, vs2, rr);
+        q1 = Q6_V_valign_VVR(vs1, vs0, rr);
+        q2 = Q6_V_valign_VVR(vs2, vs1, rr);
+    }
+    *(HVX_UVector *)dst         = q0;
+    *(HVX_UVector *)(dst + 128) = q1;
+    *(HVX_UVector *)(dst + 256) = q2;
+}
+
 // =============================================================================
 // cnProc_fused_group — HVX min-sum + scatter to bn_msg in one pass
 // =============================================================================
@@ -286,9 +319,12 @@ static void cnProc_fused_group(
         for (int k = 0; k < numBN; k++) {
             uint32_t bn_addr = lut_sb[k * numCN + i];
             if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
-            nrLDPC_inv_circ_memcpy(&bn_msg[bn_addr],
-                                    tmp + (int32_t)k * NR_LDPC_ZMAX,
-                                    Z, lut_cs[k * numCN + i]);
+            const int8_t *tsrc = tmp + (int32_t)k * NR_LDPC_ZMAX;
+            uint32_t cs = (uint32_t)lut_cs[k * numCN + i];
+            if (Z == 3u * HVX_VLEN)
+                hvx_circ_copy_384(&bn_msg[bn_addr], tsrc, cs == 0 ? 0u : Z - cs);
+            else
+                nrLDPC_inv_circ_memcpy(&bn_msg[bn_addr], tsrc, Z, (uint16_t)cs);
         }
     }
 }
@@ -563,12 +599,17 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
     HVX_Vector v127  = Q6_Vh_vsplat_R(127);
     HVX_Vector vn128 = Q6_Vh_vsplat_R(-128);
 
-    int8_t tmp[NR_LDPC_ZMAX] __attribute__((aligned(128)));
+    int8_t tmp[NR_LDPC_ZMAX] __attribute__((aligned(128)));  // used by Z != 384 path
     int32_t full = (Z / HVX_VLEN) * HVX_VLEN;
 
     // Write-back BN count per CN group: mirrors bn2cn's BNs[] array.
     // BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8.
     static const int BNs_write[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
+
+    // Per-(g,j) address tables: hoists the BN-group linear search (≤30 scalar iters)
+    // out of the hot i-loop and provides the leading DCFETCH enough fill distance.
+    uint32_t llrPos_tab[LDPC_HEX_MAX_NC];
+    uint32_t bn_addr_tab[LDPC_HEX_MAX_NC];
 
     for (int g = 0; g < NR_LDPC_NUM_CN_GROUPS_BG1; g++) {
         int nc = (int)numCn[g];
@@ -581,39 +622,97 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
             const uint32_t *lut_sb = arrPos(p_lut->startAddrBnProcBuf[g], j);
             const uint8_t  *lut_bp = arrPos(p_lut->bnPosBnProcBuf[g], j);
 
+            // Pre-compute (llrPos, bn_addr) for all nc positions.
+            // The BN-group linear search executes nc times here rather than inside
+            // the hot loop.  The scalar work also gives the leading DCFETCH (below)
+            // time to fill L1 before the first HVX load in the main loop.
             for (int i = 0; i < nc; i++) {
-                uint32_t bn_base = lut_sb[i];         // layer base in bn_msg
+                uint32_t bn_base = lut_sb[i];
                 uint8_t  bnPos   = lut_bp ? lut_bp[i] : 0;
-
-                // Find BN group: largest compressed index ci with sa_bn[ci] <= bn_base.
-                // sa_bn is indexed by compressed count (skips empty raw groups).
-                int bnGrp = 0;
-                int ci = 1;
+                int bnGrp = 0, ci = 1;
                 for (int bg = 1; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
                     if (!nb_bn[bg]) continue;
                     if (sa_bn[ci] > bn_base) break;
-                    bnGrp = ci;
-                    ci++;
+                    bnGrp = ci; ci++;
                 }
-                uint32_t llrPos  = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
-                uint32_t bn_addr = bn_base + (uint32_t)bnPos * Z;
+                llrPos_tab[i]  = sa_llr[bnGrp] + (uint32_t)bnPos * Z;
+                bn_addr_tab[i] = bn_base + (uint32_t)bnPos * Z;
+            }
 
-                // Compute extrinsic into tmp
-                for (int32_t b = 0; b < full; b += HVX_VLEN) {
-                    DCFETCH128(llrRes + llrPos + b);
-                    DCFETCH128(bn_msg + bn_addr + b);
-                    *(HVX_UVector *)(tmp + b) = hvx_sat8_sub(
-                        *(HVX_UVector *)(llrRes + llrPos + b),
-                        *(HVX_UVector *)(bn_msg  + bn_addr  + b),
-                        v127, vn128);
+            // Leading DCFETCH for i=0: issued after address precomputation so that
+            // nc*30 scalar instructions have elapsed — well beyond the ~12-cycle L2
+            // latency — before the first HVX load in the loop below.
+            if (nc > 0) {
+                DCFETCH128(llrRes + llrPos_tab[0]);
+                DCFETCH128(llrRes + llrPos_tab[0] + 128);
+                DCFETCH128(llrRes + llrPos_tab[0] + 256);
+                DCFETCH128(bn_msg + bn_addr_tab[0]);
+                DCFETCH128(bn_msg + bn_addr_tab[0] + 128);
+                DCFETCH128(bn_msg + bn_addr_tab[0] + 256);
+            }
+
+            for (int i = 0; i < nc; i++) {
+                uint32_t llrPos  = llrPos_tab[i];
+                uint32_t bn_addr = bn_addr_tab[i];
+
+                // Look-ahead DCFETCH for i+1: the ~40 HVX ops below (sat8_sub × 3
+                // + valign × 3 + vmemu stores) give 40+ cycles — enough for L2 fill.
+                if (i + 1 < nc) {
+                    DCFETCH128(llrRes + llrPos_tab[i+1]);
+                    DCFETCH128(llrRes + llrPos_tab[i+1] + 128);
+                    DCFETCH128(llrRes + llrPos_tab[i+1] + 256);
+                    DCFETCH128(bn_msg + bn_addr_tab[i+1]);
+                    DCFETCH128(bn_msg + bn_addr_tab[i+1] + 128);
+                    DCFETCH128(bn_msg + bn_addr_tab[i+1] + 256);
                 }
-                for (int32_t b = full; b < (int32_t)Z; b++)
-                    tmp[b] = sat8_sub(llrRes[llrPos + b], bn_msg[bn_addr + b]);
 
-                // Scatter to cn_msg
-                nrLDPC_circ_memcpy(
-                    &cn_msg[sa_cn[g] + (int32_t)j * bitOff + i * Z],
-                    tmp, Z, lut_cs[i]);
+                int8_t *cdst = &cn_msg[sa_cn[g] + (int32_t)j * bitOff + i * Z];
+                uint32_t cs  = (uint32_t)lut_cs[i];
+
+                if (Z == 3u * HVX_VLEN) {
+                    // Z=384: compute 3×128B extrinsic directly in registers and
+                    // scatter with valign — no tmp buffer round-trip.
+                    HVX_Vector res0 = hvx_sat8_sub(
+                        *(HVX_UVector *)(llrRes + llrPos),
+                        *(HVX_UVector *)(bn_msg  + bn_addr), v127, vn128);
+                    HVX_Vector res1 = hvx_sat8_sub(
+                        *(HVX_UVector *)(llrRes + llrPos + 128),
+                        *(HVX_UVector *)(bn_msg  + bn_addr + 128), v127, vn128);
+                    HVX_Vector res2 = hvx_sat8_sub(
+                        *(HVX_UVector *)(llrRes + llrPos + 256),
+                        *(HVX_UVector *)(bn_msg  + bn_addr + 256), v127, vn128);
+                    HVX_Vector q0, q1, q2;
+                    if (cs < 128u) {
+                        q0 = Q6_V_valign_VVR(res1, res0, cs);
+                        q1 = Q6_V_valign_VVR(res2, res1, cs);
+                        q2 = Q6_V_valign_VVR(res0, res2, cs);
+                    } else if (cs < 256u) {
+                        uint32_t rr = cs - 128u;
+                        q0 = Q6_V_valign_VVR(res2, res1, rr);
+                        q1 = Q6_V_valign_VVR(res0, res2, rr);
+                        q2 = Q6_V_valign_VVR(res1, res0, rr);
+                    } else {
+                        uint32_t rr = cs - 256u;
+                        q0 = Q6_V_valign_VVR(res0, res2, rr);
+                        q1 = Q6_V_valign_VVR(res1, res0, rr);
+                        q2 = Q6_V_valign_VVR(res2, res1, rr);
+                    }
+                    *(HVX_UVector *)cdst         = q0;
+                    *(HVX_UVector *)(cdst + 128) = q1;
+                    *(HVX_UVector *)(cdst + 256) = q2;
+                } else {
+                    for (int32_t b = 0; b < full; b += HVX_VLEN) {
+                        DCFETCH128(llrRes + llrPos + b);
+                        DCFETCH128(bn_msg + bn_addr + b);
+                        *(HVX_UVector *)(tmp + b) = hvx_sat8_sub(
+                            *(HVX_UVector *)(llrRes + llrPos + b),
+                            *(HVX_UVector *)(bn_msg  + bn_addr  + b),
+                            v127, vn128);
+                    }
+                    for (int32_t b = full; b < (int32_t)Z; b++)
+                        tmp[b] = sat8_sub(llrRes[llrPos + b], bn_msg[bn_addr + b]);
+                    nrLDPC_circ_memcpy(cdst, tmp, Z, (uint16_t)cs);
+                }
             }
         }
     }
