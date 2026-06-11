@@ -284,8 +284,8 @@ static void cnProc_fused_group(
 
         // Scatter: inv_circ_memcpy from L1 tmp[k] → bn_msg at BN-indexed address
         for (int k = 0; k < numBN; k++) {
-            uint32_t bn_addr = lut_sb[k * numCN + i]
-                             + (uint32_t)lut_bp[k * numCN + i] * Z;
+            uint32_t bn_addr = lut_sb[k * numCN + i];
+            if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
             nrLDPC_inv_circ_memcpy(&bn_msg[bn_addr],
                                     tmp + (int32_t)k * NR_LDPC_ZMAX,
                                     Z, lut_cs[k * numCN + i]);
@@ -381,8 +381,8 @@ static int32_t cnProcPc_fused(const int8_t *cn_msg, const int8_t *bn_msg,
                     uint16_t cs = lut_cs[k * nc + i];
                     uint32_t bz = (uint32_t)z + cs;
                     if (bz >= (uint32_t)Z) bz -= (uint32_t)Z;
-                    uint32_t bn_addr = lut_sb[k * nc + i]
-                                     + (uint32_t)lut_bp[k * nc + i] * Z;
+                    uint32_t bn_addr = lut_sb[k * nc + i];
+                    if (lut_bp) bn_addr += (uint32_t)lut_bp[k * nc + i] * Z;
                     int8_t  b   = bn_msg[bn_addr + bz];
                     int     sum = (int)c + (int)b;
                     int8_t  v   = sum > 127 ? 127 : (sum < -128 ? -128 : (int8_t)sum);
@@ -528,15 +528,17 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
 
             for (int i = 0; i < nc; i++) {
                 uint32_t bn_base = lut_sb[i];         // layer base in bn_msg
-                uint8_t  bnPos   = lut_bp[i];         // BN position within group
+                uint8_t  bnPos   = lut_bp ? lut_bp[i] : 0;
 
-                // Find BN group: largest bg with numBnInBnGroups[bg]>0 AND
-                // startAddrBnGroups[bg] <= bn_base.
+                // Find BN group: largest compressed index ci with sa_bn[ci] <= bn_base.
+                // sa_bn is indexed by compressed count (skips empty raw groups).
                 int bnGrp = 0;
+                int ci = 1;
                 for (int bg = 1; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
                     if (!nb_bn[bg]) continue;
-                    if (sa_bn[bg] > bn_base) break;
-                    bnGrp = bg;
+                    if (sa_bn[ci] > bn_base) break;
+                    bnGrp = ci;
+                    ci++;
                 }
                 uint32_t llrPos  = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
                 uint32_t bn_addr = bn_base + (uint32_t)bnPos * Z;
@@ -905,6 +907,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
     dp.numMaxIter = p.numMaxIter;
 
     t_nrLDPC_lut lut;
+    memset(&lut, 0, sizeof(lut));
     uint32_t numLLR = nrLDPC_init(&dp, &lut);
     if (!numLLR || (int)numLLR > llrLen || (int)numLLR > llr_outLen) {
         FARF(ERROR, "ldpc_hexagon: bad numLLR=%u (llrLen=%d out=%d)",

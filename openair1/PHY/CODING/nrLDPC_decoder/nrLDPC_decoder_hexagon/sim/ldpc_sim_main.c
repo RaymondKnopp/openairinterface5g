@@ -40,6 +40,7 @@ int main(void)
     dp.BG = 1; dp.Z = 384; dp.R = 13; dp.numMaxIter = N_WARMUP + N_ITER + 4;
 
     t_nrLDPC_lut lut;
+    memset(&lut, 0, sizeof(lut));
     uint32_t numLLR = nrLDPC_init(&dp, &lut);
     if (!numLLR) { printf("nrLDPC_init failed\n"); return 1; }
 
