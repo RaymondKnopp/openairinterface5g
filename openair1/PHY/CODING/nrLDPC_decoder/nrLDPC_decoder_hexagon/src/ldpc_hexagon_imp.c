@@ -819,7 +819,9 @@ typedef struct {
     int8_t *llrRes;      // posterior LLRs in BN layout   (27 KB)
     int8_t *llrProcBuf;  // channel LLRs in BN layout     (27 KB)
     uint32_t     dsp_clk_hz;
+#ifndef LDPC_SIM_STANDALONE
     dspqueue_t   dq;     // async packet queue (NULL until worker_start)
+#endif
 #ifdef LDPC_HEX_VTCM
     void        *vtcm_base;
     unsigned int vtcm_ctx;
@@ -956,7 +958,10 @@ static int32_t ldpc_scalar_core(
     bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
     phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
-    // BP iteration loop with parity check
+    // BP iteration loop with parity check.
+    // cnProcPc runs immediately after bnProcPc so llrRes is still hot in L1.
+    // bnProc_fused is skipped when converged or on the last iteration (cn_msg
+    // is not needed again in either case), saving one unnecessary scatter pass.
     int32_t pcRes = 1;
     while (numIter < (int32_t)numMaxIter && pcRes != 0) {
         _t = HAP_perf_get_time_us();
@@ -967,14 +972,19 @@ static int32_t ldpc_scalar_core(
         hvx_bnProcPc(p_lut, bn_msg, llrProcBuf, llrRes, Z);
         phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
-        _t = HAP_perf_get_time_us();
-        bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
-        phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
-
+        // cnProcPc immediately after bnProcPc — llrRes hot in L1.
         _t = HAP_perf_get_time_us();
         pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG);
         phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         numIter++;
+
+        // Skip bnProc_fused when converged or on the last iteration: cn_msg is
+        // not consumed again, and llrRes stays warm for gather.
+        if (pcRes != 0 && numIter < (int32_t)numMaxIter) {
+            _t = HAP_perf_get_time_us();
+            bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
+            phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+        }
     }
 
     _t = HAP_perf_get_time_us();

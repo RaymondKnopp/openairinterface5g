@@ -5,7 +5,7 @@ SIM := $(HEXAGON_TOOLS)/bin/hexagon-sim
 OAI_SRC_ROOT ?= $(abspath ../../../../../..)
 LDPC_DEC_DIR := $(OAI_SRC_ROOT)/openair1/PHY/CODING/nrLDPC_decoder
 
-CFLAGS := -O2 -mv73 -mhvx -mhvx-length=128B
+CFLAGS := -O3 -mv73 -mhvx -mhvx-length=128B
 INCS   := -I$(LDPC_DEC_DIR) -I$(OAI_SRC_ROOT)
 
 all: ldpc_sim_test

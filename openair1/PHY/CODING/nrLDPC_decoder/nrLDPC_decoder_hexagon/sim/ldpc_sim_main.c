@@ -2,31 +2,39 @@
 //
 // ldpc_sim_main.c — Standalone Hexagon simulator profiling harness.
 //
-// Runs the LDPC BP phases (cnProc_fused, bnProcPc, bnProc_fused) in the
-// Hexagon simulator and reports per-phase cycle counts.  Hardware cycle
-// counters work in the simulator even though they return 0 on the device in
-// unsigned-PD mode.
+// Mirrors the phase breakdown of ldpc_scalar_core() on the device:
+//   scatter  (1× per codeword)   — nrLDPC_llr2llrProcBuf + llr2CnProcBuf
+//   cnProc   (N_ITER× accum)     — cnProc_fused
+//   bnProcPc (N_ITER× accum)     — hvx_bnProcPc
+//   bnProc   (N_ITER× accum)     — bnProc_fused
+//   cnProcPc (N_ITER× accum)     — cnProcPc_fused
+//   gather   (1× per codeword)   — nrLDPC_llrRes2llrOut
 //
-// Build:
-//   cd sim/
-//   make          (uses Makefile in this directory)
+// Reports both raw simulator cycles and estimated µs at TURBO clock
+// (1459 MHz, IQ-9075 signed-PD) for direct comparison with on-device
+// HAP_perf_get_time_us() measurements.
 //
-// Run:
-//   make sim      (invokes hexagon-sim and prints phase breakdown)
+// Build:   cd sim/ && make
+// Run:     make sim
 
-// Tell ldpc_hexagon_imp.c to skip FastRPC / HAP-framework sections.
 #define LDPC_SIM_STANDALONE 1
-
-// Pull in the full DSP implementation — gives access to all static functions.
 #include "../src/ldpc_hexagon_imp.c"
-
-// Simulator cycle counter (in Hexagon toolchain standard headers, linked via -lhexagon).
 #include <hexagon_sim_timer.h>
 
-#define N_WARMUP 2    // un-timed warm-up iterations (prime caches)
-#define N_ITER   8    // timed iterations to average
+#define N_WARMUP    2       // un-timed warm-up iterations (prime caches)
+#define N_ITER      8       // timed iterations — matches device numMaxIter at SNR=3dB
+#define CLK_MHZ     1459.0  // TURBO clock on IQ-9075 (signed-PD)
 
-// Weak LLRs that don't converge easily — ensures all N_ITER run.
+// Device reference (IQ-9075, signed-PD TURBO, BG1 Z=384, 8 iters, SNR=3dB, QTIMER)
+#define DEV_SCATTER_US    113
+#define DEV_CNPROC_US     197
+#define DEV_BNPROCPC_US    64
+#define DEV_BNPROC_US     192
+#define DEV_CNPROCPC_US    30
+#define DEV_GATHER_US       8
+#define DEV_TOTAL_US      604
+
+// Weak LLRs that do not converge easily — ensures all N_ITER run.
 static void fill_llr(int8_t *buf, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++)
@@ -62,23 +70,32 @@ int main(void)
     int8_t *llrRes     = ctx.llrRes;
     int8_t *llrProcBuf = ctx.llrProcBuf;
 
-    // Initial scatter (one-time, not part of per-iteration timing)
-    memset(cn_msg, 0, NR_LDPC_SIZE_CN_PROC_BUF);
-    memset(bn_msg, 0, NR_LDPC_SIZE_BN_PROC_BUF);
+    // Warm-up: prime caches, not timed (mirrors steady-state on device where
+    // buffers are warm from previous codewords in the same slot).
     nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, 384, 1);
     nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, 384);
-
-    // Warm-up (prime caches, not timed)
     for (int w = 0; w < N_WARMUP; w++) {
         cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
         hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
         bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
+        cnProcPc_fused(llrRes, &lut, 384, 1);
     }
+    nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, 384, 1);
 
-    // Timed iterations
-    uint64_t cyc_cnProc = 0, cyc_bnProcPc = 0, cyc_bnProc = 0, cyc_pc = 0;
+    // --- Timed region — mirrors ldpc_scalar_core() structure ---
     uint64_t t0, t1;
 
+    // scatter (1× per codeword)
+    memset(llrProcBuf, 0, NR_LDPC_MAX_NUM_LLR);
+    t0 = hexagon_sim_read_pcycles();
+    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, 384, 1);
+    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, 384);
+    t1 = hexagon_sim_read_pcycles();
+    uint64_t cyc_scatter = t1 - t0;
+
+    // BP iterations (accumulated, as on device) — matches ldpc_scalar_core() order:
+    // cnProcPc runs immediately after bnProcPc; bnProc_fused skipped on last iter.
+    uint64_t cyc_cnProc = 0, cyc_bnProcPc = 0, cyc_bnProc = 0, cyc_cnProcPc = 0;
     for (int it = 0; it < N_ITER; it++) {
         t0 = hexagon_sim_read_pcycles();
         cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
@@ -91,29 +108,72 @@ int main(void)
         cyc_bnProcPc += t1 - t0;
 
         t0 = hexagon_sim_read_pcycles();
-        bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
-        t1 = hexagon_sim_read_pcycles();
-        cyc_bnProc += t1 - t0;
-
-        t0 = hexagon_sim_read_pcycles();
         cnProcPc_fused(llrRes, &lut, 384, 1);
         t1 = hexagon_sim_read_pcycles();
-        cyc_pc += t1 - t0;
+        cyc_cnProcPc += t1 - t0;
+
+        if (it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
+            t0 = hexagon_sim_read_pcycles();
+            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
+            t1 = hexagon_sim_read_pcycles();
+            cyc_bnProc += t1 - t0;
+        }
     }
 
-    uint64_t total = cyc_cnProc + cyc_bnProcPc + cyc_bnProc + cyc_pc;
-    uint64_t n = (uint64_t)N_ITER;
+    // gather (1× per codeword) — volatile sink prevents DCE of llrout writes
+    t0 = hexagon_sim_read_pcycles();
+    nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, 384, 1);
+    t1 = hexagon_sim_read_pcycles();
+    uint64_t cyc_gather = t1 - t0;
+    volatile uint8_t _sink = llrout[0]; (void)_sink;
 
-    printf("\n=== LDPC per-phase profile: BG1 Z=384, avg over %d iters ===\n", N_ITER);
-    printf("  cnProc_fused  (HVX + scatter) : %8llu  (%3.0f%%)\n",
-           (unsigned long long)(cyc_cnProc/n),   100.0*cyc_cnProc/total);
-    printf("  bnProcPc      (BN+posterior)  : %8llu  (%3.0f%%)\n",
-           (unsigned long long)(cyc_bnProcPc/n), 100.0*cyc_bnProcPc/total);
-    printf("  bnProc_fused  (BN + scatter)  : %8llu  (%3.0f%%)\n",
-           (unsigned long long)(cyc_bnProc/n),   100.0*cyc_bnProc/total);
-    printf("  cnProcPc      (parity check)  : %8llu  (%3.0f%%)\n",
-           (unsigned long long)(cyc_pc/n),       100.0*cyc_pc/total);
-    printf("  per-iteration total            : %8llu  (simulator cycles)\n",
-           (unsigned long long)(total/n));
+    uint64_t cyc_total = cyc_scatter + cyc_cnProc + cyc_bnProcPc +
+                         cyc_bnProc + cyc_cnProcPc + cyc_gather;
+
+#define US(c)  ((double)(c) / CLK_MHZ)
+#define PCT(c) (100.0 * (double)(c) / (double)cyc_total)
+
+    printf("\n=== LDPC phase profile: BG1 Z=384 R=1/3, %d BP iters, -O3, sim @%.0f MHz ===\n",
+           N_ITER, CLK_MHZ);
+    printf("  %-32s  %8s  %6s  %10s  %10s\n",
+           "phase", "cycles", "%", "sim µs", "dev µs");
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "scatter (1× per cw)",
+           (unsigned long long)cyc_scatter, PCT(cyc_scatter),
+           US(cyc_scatter), DEV_SCATTER_US);
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "cnProc_fused (×8 accum)",
+           (unsigned long long)cyc_cnProc, PCT(cyc_cnProc),
+           US(cyc_cnProc), DEV_CNPROC_US);
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "bnProcPc (×8 accum)",
+           (unsigned long long)cyc_bnProcPc, PCT(cyc_bnProcPc),
+           US(cyc_bnProcPc), DEV_BNPROCPC_US);
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "bnProc_fused (×8 accum)",
+           (unsigned long long)cyc_bnProc, PCT(cyc_bnProc),
+           US(cyc_bnProc), DEV_BNPROC_US);
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "cnProcPc (×8 accum)",
+           (unsigned long long)cyc_cnProcPc, PCT(cyc_cnProcPc),
+           US(cyc_cnProcPc), DEV_CNPROCPC_US);
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "gather (1× per cw)",
+           (unsigned long long)cyc_gather, PCT(cyc_gather),
+           US(cyc_gather), DEV_GATHER_US);
+    printf("  %-32s  %8llu  %5.1f%%  %10.1f  %10d\n",
+           "TOTAL (codeword compute)",
+           (unsigned long long)cyc_total, 100.0,
+           US(cyc_total), DEV_TOTAL_US);
+    printf("\n  per-iter avg (inner 4 phases): %.0f cycles  (%.1f µs@TURBO)\n",
+           (double)(cyc_cnProc + cyc_bnProcPc + cyc_bnProc + cyc_cnProcPc) / N_ITER,
+           US(cyc_cnProc + cyc_bnProcPc + cyc_bnProc + cyc_cnProcPc) / N_ITER);
+    printf("  dev/sim ratio: scatter %.2fx  cnProc %.2fx  bnProc %.2fx  cnProcPc %.2fx\n",
+           (double)DEV_SCATTER_US / US(cyc_scatter),
+           (double)DEV_CNPROC_US  / US(cyc_cnProc),
+           (double)DEV_BNPROC_US  / US(cyc_bnProc),
+           (double)DEV_CNPROCPC_US / US(cyc_cnProcPc));
+    printf("  (dev < sim for iter phases → early termination at SNR=3dB; dev > sim → cache miss penalty)\n");
+
     return 0;
 }
