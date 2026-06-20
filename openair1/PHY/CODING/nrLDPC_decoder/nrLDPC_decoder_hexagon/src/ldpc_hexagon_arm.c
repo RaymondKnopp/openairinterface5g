@@ -17,14 +17,17 @@
 //
 // FastRPC / rpcmem docs: Hexagon SDK → ipc/fastrpc/
 
-#include "ldpc_hexagon.h"   // qaic-generated from ldpc_hexagon.idl
-#include "remote.h"         // DSPRPC_CONTROL_UNSIGNED_MODULE, remote_session_control
+#include "ldpc_hexagon.h"        // qaic-generated from ldpc_hexagon.idl
+#include "ldpc_hexagon_queue.h"  // dspqueue packet format
+#include "remote.h"              // CDSP_DOMAIN_ID, fastrpc_mmap/munmap
 #include "rpcmem.h"
+#include "dspqueue.h"
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <pthread.h>
 
 // OAI LDPC interface
 #include "nrLDPCdecoder_defs.h"
@@ -66,8 +69,34 @@ typedef struct __attribute__((packed)) {
     uint16_t pad1;
 } ldpc_hex_params_t;
 
-static remote_handle64 dsp_hdl  = (remote_handle64)-1;
+static remote_handle64 dsp_hdl   = (remote_handle64)-1;
 static int             rpcmem_up = 0;
+
+// dspqueue spinning worker — created in LDPCinit, used in LDPCdecoder.
+// worker_start blocks permanently on the DSP; a pthread keeps it running.
+static dspqueue_t  g_queue           = NULL;
+static int         g_llr_fd          = -1;
+static int         g_llrout_fd       = -1;
+static int         g_buffers_mapped  = 0;
+static uint64_t    g_queue_id        = 0;    // exported queue ID
+static pthread_t   g_worker_thread;
+static int         g_worker_running  = 0;
+
+typedef struct {
+    remote_handle64 hdl;
+    uint64_t        queue_id;
+} worker_args_t;
+
+static worker_args_t g_worker_args;
+
+static void *worker_thread_func(void *arg)
+{
+    worker_args_t *a = (worker_args_t *)arg;
+    // This call blocks for the lifetime of the spinning DSP worker.
+    int rc = ldpc_hexagon_worker_start(a->hdl, a->queue_id);
+    if (rc) fprintf(stderr, "ldpc_hexagon: worker_start returned %d\n", rc);
+    return NULL;
+}
 
 // Pre-allocated ION-backed rpcmem buffers (allocated once in LDPCinit,
 // freed in LDPCshutdown).  Reusing avoids per-call alloc/free cycles that
@@ -150,7 +179,59 @@ int32_t LDPCinit(void)
     g_decode_count = 0;
     fprintf(stderr, "ldpc_hexagon: pre-allocated %d-byte ION buffers (params+llr+llrout+meta)\n",
             (int)(sizeof(ldpc_hex_params_t) + 2 * LDPC_HEX_MAX_LLR + LDPC_HEX_META_LEN));
+
+    // Pre-map ION buffers to DSP so dspqueue writes don't need per-call mapping.
+    g_llr_fd    = rpcmem_to_fd(g_rpc_llr);
+    g_llrout_fd = rpcmem_to_fd(g_rpc_llrout);
+    if (g_llr_fd < 0 || g_llrout_fd < 0) {
+        fprintf(stderr, "ldpc_hexagon: rpcmem_to_fd failed (llr=%d llrout=%d)\n",
+                g_llr_fd, g_llrout_fd);
+        goto fail_queue;
+    }
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, g_llr_fd, g_rpc_llr, 0, LDPC_HEX_MAX_LLR, FASTRPC_MAP_FD)) {
+        fprintf(stderr, "ldpc_hexagon: fastrpc_mmap llr failed\n");
+        goto fail_queue;
+    }
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, g_llrout_fd, g_rpc_llrout, 0, LDPC_HEX_MAX_LLR, FASTRPC_MAP_FD)) {
+        fastrpc_munmap(CDSP_DOMAIN_ID, g_llr_fd, NULL, 0);
+        fprintf(stderr, "ldpc_hexagon: fastrpc_mmap llrout failed\n");
+        goto fail_queue;
+    }
+    g_buffers_mapped = 1;
+
+    // Create dspqueue (ARM side) — no ARM-side packet callback; we busy-poll reads.
+    {
+        int qerr = dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &g_queue);
+        if (qerr) {
+            fprintf(stderr, "ldpc_hexagon: dspqueue_create failed: 0x%08x\n", (unsigned)qerr);
+            goto fail_queue;
+        }
+        qerr = dspqueue_export(g_queue, &g_queue_id);
+        if (qerr) {
+            fprintf(stderr, "ldpc_hexagon: dspqueue_export failed: 0x%08x\n", (unsigned)qerr);
+            dspqueue_close(g_queue);
+            g_queue = NULL;
+            goto fail_queue;
+        }
+        // Spawn pthread that blocks on worker_start (spinning DSP loop).
+        // The DSP worker runs until we write LDPC_QMSG_STOP to the queue.
+        g_worker_args.hdl      = dsp_hdl;
+        g_worker_args.queue_id = g_queue_id;
+        if (pthread_create(&g_worker_thread, NULL, worker_thread_func, &g_worker_args)) {
+            fprintf(stderr, "ldpc_hexagon: pthread_create for worker failed\n");
+            dspqueue_close(g_queue);
+            g_queue = NULL;
+            goto fail_queue;
+        }
+        g_worker_running = 1;
+        fprintf(stderr, "ldpc_hexagon: dspqueue spinning worker spawned (queue_id=%llu)\n",
+                (unsigned long long)g_queue_id);
+    }
     return 0;
+
+fail_queue:
+    fprintf(stderr, "ldpc_hexagon: dspqueue init failed — falling back to synchronous FastRPC\n");
+    return 0;  // non-fatal: LDPCdecoder falls back to ldpc_hexagon_decode()
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +267,31 @@ static void __attribute__((destructor)) ldpc_hexagon_profile_destructor(void)
 int32_t LDPCshutdown(void)
 {
     print_phase_profile();
+
+    // Stop dspqueue spinning worker: send STOP packet, wait for pthread to join,
+    // then close the ARM-side queue handle (DSP already closed its side).
+    if (g_queue) {
+        ldpc_q_req_t stop_pkt;
+        stop_pkt.msg_type = LDPC_QMSG_STOP;
+        stop_pkt.BG = stop_pkt.R = stop_pkt.numMaxIter = stop_pkt.pad0 = 0;
+        stop_pkt.Z = stop_pkt.numLLR = stop_pkt.pad1 = 0;
+        dspqueue_write(g_queue, 0, 0, NULL,
+                       sizeof(stop_pkt.msg_type), (const uint8_t *)&stop_pkt, 2000000);
+    }
+    if (g_worker_running) {
+        pthread_join(g_worker_thread, NULL);
+        g_worker_running = 0;
+    }
+    if (g_queue) {
+        dspqueue_close(g_queue);
+        g_queue = NULL;
+    }
+    if (g_buffers_mapped) {
+        fastrpc_munmap(CDSP_DOMAIN_ID, g_llr_fd,    NULL, 0);
+        fastrpc_munmap(CDSP_DOMAIN_ID, g_llrout_fd, NULL, 0);
+        g_buffers_mapped = 0;
+    }
+    g_llr_fd = g_llrout_fd = -1;
 
     if (dsp_hdl != (remote_handle64)-1) {
         ldpc_hexagon_close(dsp_hdl);
@@ -373,36 +479,95 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         rpc_params->diag = orig_diag;
     }
 
-    int err = ldpc_hexagon_decode(dsp_hdl,
-                                  (uint8_t *)rpc_params, sizeof(*rpc_params),
-                                  (uint8_t *)rpc_llr,    (int)numLLR,
-                                  (uint8_t *)rpc_llrout, (int)numLLR,
-                                  rpc_meta, LDPC_HEX_META_LEN);
-    if (err) {
-        fprintf(stderr, "ldpc_hexagon_decode RPC call failed: %d\n", err);
-        return -1;
-    }
+    uint32_t numIter = 0;
 
-    uint32_t numIter;
-    memcpy(&numIter, rpc_meta, 4);
-    ret = (int32_t)numIter;
+    if (g_queue) {
+        // Fast path: async dspqueue — no per-call IPC round-trip.
+        struct dspqueue_buffer bufs[2];
+        memset(bufs, 0, sizeof(bufs));
+        bufs[0].fd    = g_llr_fd;
+        bufs[0].size  = numLLR;
+        bufs[0].flags = DSPQUEUE_BUFFER_FLAG_REF |
+                        DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER |
+                        DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+        bufs[1].fd    = g_llrout_fd;
+        bufs[1].size  = numLLR;
+        bufs[1].flags = DSPQUEUE_BUFFER_FLAG_REF |
+                        DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
 
-    {
-        uint32_t ph[8];
-        memcpy(ph, rpc_meta + 8, 32);
+        ldpc_q_req_t req;
+        req.msg_type   = LDPC_QMSG_DECODE;
+        req.BG         = rpc_params->BG;
+        req.R          = rpc_params->R;
+        req.numMaxIter = rpc_params->numMaxIter;
+        req.pad0       = 0;
+        req.Z          = rpc_params->Z;
+        req.numLLR     = (uint16_t)numLLR;
+        req.pad1       = 0;
+
+        // write_noblock: zero-syscall when DSP worker is spinning (awake flag set).
+        int qerr = dspqueue_write_noblock(g_queue, 0, 2, bufs,
+                                          sizeof(req), (const uint8_t *)&req);
+        if (qerr) {
+            fprintf(stderr, "ldpc_hexagon: dspqueue_write_noblock failed: 0x%08x\n", (unsigned)qerr);
+            return -1;
+        }
+
+        // Busy-poll for response — avoids the ARM futex wait overhead
+        // (blocking dspqueue_read costs ~350 µs vs ~5 µs for polling).
+        ldpc_q_resp_t resp;
+        uint32_t resp_flags, resp_len, resp_nbufs;
+        struct dspqueue_buffer resp_bufs[2];
+        for (;;) {
+            qerr = dspqueue_read_noblock(g_queue, &resp_flags, 2, &resp_nbufs, resp_bufs,
+                                         sizeof(resp), &resp_len, (uint8_t *)&resp);
+            if (qerr != AEE_EWOULDBLOCK) break;
+        }
+        if (qerr || resp_len < sizeof(resp)) {
+            fprintf(stderr, "ldpc_hexagon: dspqueue_read_noblock failed: 0x%08x\n", (unsigned)qerr);
+            return -1;
+        }
+
+        numIter = resp.numIter;
+        ret = (int32_t)numIter;
         for (int i = 0; i < 8; i++)
-            g_phase_us_total[i] += ph[i];
+            g_phase_us_total[i] += resp.phase_us[i];
         g_decode_count++;
-    }
 
-    // Print DSP clock on first decode (bytes 4-7 of meta, set during ldpc_hexagon_open).
-    static int dsp_clk_printed = 0;
-    if (!dsp_clk_printed) {
-        dsp_clk_printed = 1;
-        uint32_t clk_hz = 0;
-        memcpy(&clk_hz, rpc_meta + 4, 4);
-        fprintf(stderr, "ldpc_hexagon: DSP core clock = %u Hz (%u MHz)\n",
-                clk_hz, clk_hz / 1000000u);
+        static int dsp_clk_printed = 0;
+        if (!dsp_clk_printed) {
+            dsp_clk_printed = 1;
+            fprintf(stderr, "ldpc_hexagon: DSP core clock = %u Hz (%u MHz) [via dspqueue]\n",
+                    resp.dsp_clk_hz, resp.dsp_clk_hz / 1000000u);
+        }
+    } else {
+        // Fallback: synchronous FastRPC (used when dspqueue init failed).
+        int err = ldpc_hexagon_decode(dsp_hdl,
+                                      (uint8_t *)rpc_params, sizeof(*rpc_params),
+                                      (uint8_t *)rpc_llr,    (int)numLLR,
+                                      (uint8_t *)rpc_llrout, (int)numLLR,
+                                      rpc_meta, LDPC_HEX_META_LEN);
+        if (err) {
+            fprintf(stderr, "ldpc_hexagon_decode RPC call failed: %d\n", err);
+            return -1;
+        }
+        memcpy(&numIter, rpc_meta, 4);
+        ret = (int32_t)numIter;
+        {
+            uint32_t ph[8];
+            memcpy(ph, rpc_meta + 8, 32);
+            for (int i = 0; i < 8; i++)
+                g_phase_us_total[i] += ph[i];
+            g_decode_count++;
+        }
+        static int dsp_clk_printed_fb = 0;
+        if (!dsp_clk_printed_fb) {
+            dsp_clk_printed_fb = 1;
+            uint32_t clk_hz = 0;
+            memcpy(&clk_hz, rpc_meta + 4, 4);
+            fprintf(stderr, "ldpc_hexagon: DSP core clock = %u Hz (%u MHz)\n",
+                    clk_hz, clk_hz / 1000000u);
+        }
     }
 
     // One-shot diagnostic: count pos/neg in first decode to check DSP output quality.

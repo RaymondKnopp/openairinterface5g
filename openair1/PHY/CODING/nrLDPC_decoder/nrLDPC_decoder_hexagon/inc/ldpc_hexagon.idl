@@ -30,4 +30,6 @@ interface ldpc_hexagon : remote_handle64 {
                 in   sequence<uint8> llr,
                 rout sequence<uint8> llr_out,
                 rout sequence<uint8> meta);
+    AEEResult worker_start(in uint64 queue_id);
+    AEEResult worker_stop(rout uint32 status);
 };

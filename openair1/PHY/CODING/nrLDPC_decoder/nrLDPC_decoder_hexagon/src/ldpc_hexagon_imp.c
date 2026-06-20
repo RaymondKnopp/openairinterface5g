@@ -84,6 +84,8 @@
 #ifndef LDPC_SIM_STANDALONE
 // qaic-generated dispatch header (not present in standalone sim build)
 #include "ldpc_hexagon.h"
+#include "dspqueue.h"
+#include "ldpc_hexagon_queue.h"
 #endif
 
 // Wire parameter struct — must match ldpc_hexagon_arm.c
@@ -817,6 +819,7 @@ typedef struct {
     int8_t *llrRes;      // posterior LLRs in BN layout   (27 KB)
     int8_t *llrProcBuf;  // channel LLRs in BN layout     (27 KB)
     uint32_t     dsp_clk_hz;
+    dspqueue_t   dq;     // async packet queue (NULL until worker_start)
 #ifdef LDPC_HEX_VTCM
     void        *vtcm_base;
     unsigned int vtcm_ctx;
@@ -990,6 +993,112 @@ static int32_t ldpc_scalar_core(
 // =============================================================================
 #ifndef LDPC_SIM_STANDALONE
 
+// =============================================================================
+// dspqueue spinning worker — tight DSP polling loop, zero-interrupt decode path.
+// =============================================================================
+// ldpc_hexagon_worker_start is a BLOCKING FastRPC call: DSP imports the queue,
+// then spins in dspqueue_read_noblock() until it receives LDPC_QMSG_STOP.
+// While spinning, the DSP is "awake" — ARM can write packets via
+// dspqueue_write_noblock() with zero syscalls (no doorbell fired).
+// ARM polls the response queue with dspqueue_read_noblock() — no futex wait.
+// Combined overhead: ~2–10 µs (cache flush + ring-buffer round-trip) vs ~305 µs
+// for synchronous FastRPC.
+
+AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
+{
+    ldpc_dsp_ctx_t *ctx = (ldpc_dsp_ctx_t *)(uintptr_t)handle;
+    if (!ctx) return AEE_EBADPARM;
+    if (ctx->dq) return AEE_EITEMBUSY;
+
+    int err = dspqueue_import(queue_id, NULL, NULL, NULL, &ctx->dq);
+    if (err) {
+        FARF(ERROR, "ldpc_hexagon: dspqueue_import failed 0x%08x", (unsigned)err);
+        return err;
+    }
+    FARF(ALWAYS, "ldpc_hexagon: dspqueue worker spinning (queue_id=%llu)",
+         (unsigned long long)queue_id);
+
+    // Tight spinning loop — never sleeps until STOP packet received.
+    // dspqueue_read_noblock() returning AEE_EWOULDBLOCK means queue is empty;
+    // we loop back immediately (no QuRT yield / no sleep).
+    struct dspqueue_buffer bufs[2];
+    ldpc_q_req_t req;
+    uint32_t flags, msg_len, num_bufs;
+
+    while (1) {
+        err = dspqueue_read_noblock(ctx->dq, &flags, 2, &num_bufs, bufs,
+                                    sizeof(req), &msg_len, (uint8_t *)&req);
+        if (err == AEE_EWOULDBLOCK) continue;
+        if (err != 0) {
+            FARF(ERROR, "ldpc_hexagon: dspqueue_read_noblock err 0x%08x", (unsigned)err);
+            break;
+        }
+        if (msg_len < 4) continue;
+
+        if (req.msg_type == LDPC_QMSG_STOP) break;
+
+        if (req.msg_type != LDPC_QMSG_DECODE || msg_len < sizeof(req) || num_bufs < 2) {
+            FARF(ERROR, "ldpc_hexagon: unexpected packet type=%u msg_len=%u bufs=%u",
+                 (unsigned)req.msg_type, (unsigned)msg_len, (unsigned)num_bufs);
+            continue;
+        }
+
+        const int8_t *p_llr  = (const int8_t *)bufs[0].ptr;
+        uint8_t      *llr_out = (uint8_t *)bufs[1].ptr;
+
+        t_nrLDPC_dec_params dp;
+        memset(&dp, 0, sizeof(dp));
+        dp.BG = req.BG; dp.Z = req.Z; dp.R = req.R; dp.numMaxIter = req.numMaxIter;
+
+        t_nrLDPC_lut lut;
+        memset(&lut, 0, sizeof(lut));
+        uint32_t numLLR = nrLDPC_init(&dp, &lut);
+
+        uint32_t phase_us[LDPC_NUM_PHASES] = {0};
+        int32_t numIter = 0;
+        if (numLLR && numLLR == (uint32_t)req.numLLR)
+            numIter = ldpc_scalar_core(p_llr, llr_out, numLLR, &lut,
+                                       req.BG, req.Z, req.numMaxIter, ctx, 0, phase_us);
+
+        // Release input ref; flush+invalidate output so ARM sees updated LLRs.
+        struct dspqueue_buffer resp_bufs[2];
+        resp_bufs[0].fd = bufs[0].fd; resp_bufs[0].size = 0;
+        resp_bufs[0].offset = 0; resp_bufs[0].ptr = NULL; resp_bufs[0].address = 0;
+        resp_bufs[0].flags = DSPQUEUE_BUFFER_FLAG_DEREF;
+        resp_bufs[1].fd = bufs[1].fd; resp_bufs[1].size = req.numLLR;
+        resp_bufs[1].offset = 0; resp_bufs[1].ptr = llr_out; resp_bufs[1].address = 0;
+        resp_bufs[1].flags = DSPQUEUE_BUFFER_FLAG_DEREF |
+                             DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER |
+                             DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+
+        ldpc_q_resp_t resp;
+        resp.msg_type = LDPC_QMSG_RESULT;
+        resp.numIter = (uint32_t)numIter;
+        resp.dsp_clk_hz = ctx->dsp_clk_hz;
+        resp.pad = 0;
+        memcpy(resp.phase_us, phase_us, sizeof(phase_us));
+
+        err = dspqueue_write(ctx->dq, 0, 2, resp_bufs,
+                             sizeof(resp), (const uint8_t *)&resp, DSPQUEUE_TIMEOUT_NONE);
+        if (err != 0)
+            FARF(ERROR, "ldpc_hexagon: dspqueue_write (response) err 0x%08x", (unsigned)err);
+    }
+
+    dspqueue_close(ctx->dq);
+    ctx->dq = NULL;
+    FARF(ALWAYS, "ldpc_hexagon: dspqueue worker exited");
+    return AEE_SUCCESS;
+}
+
+// worker_stop is not used for the spinning worker — ARM sends LDPC_QMSG_STOP via
+// the queue instead.  This stub satisfies the IDL; it's a no-op on the DSP.
+AEEResult ldpc_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
+{
+    (void)handle;
+    *status = 0;
+    return AEE_SUCCESS;
+}
+
 int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
 {
     ldpc_dsp_ctx_t *ctx = calloc(1, sizeof(ldpc_dsp_ctx_t));
@@ -1110,6 +1219,10 @@ int ldpc_hexagon_close(remote_handle64 handle)
 {
     ldpc_dsp_ctx_t *ctx = (ldpc_dsp_ctx_t *)(uintptr_t)handle;
     if (ctx) {
+        if (ctx->dq) {
+            dspqueue_close(ctx->dq);
+            ctx->dq = NULL;
+        }
 #ifdef LDPC_HEX_VTCM
         if (ctx->vtcm_ctx != 0)
             HAP_compute_res_release(ctx->vtcm_ctx);
