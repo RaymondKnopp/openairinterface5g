@@ -175,6 +175,16 @@ if(LDPC_HEX_STANDALONE)
 
         target_compile_options(ldpc_hexagon_skel PRIVATE -O3 -mhvx -mhvx-length=128B)
 
+        # Remove -lc from the shared library link rule.
+        # The hexagon_toolchain.cmake PIC_SHARED_LD_FLAGS template appends -lc,
+        # which pulls in the SDK libc.so.  libc.so's malloc uses fabs/sqrt
+        # internally, causing those symbols to appear as undefined in the skel.
+        # IQ-9075 unsigned-PD does not export these math symbols → AEE_EUNABLETOLOAD.
+        # All libc symbols we actually need (malloc, calloc, free, memcpy, memset,
+        # vsnprintf) are provided by the DSP QuRT runtime at dlopen time anyway.
+        string(REPLACE " -lc" "" CMAKE_C_CREATE_SHARED_LIBRARY
+               "${CMAKE_C_CREATE_SHARED_LIBRARY}")
+
         # VTCM allocation via HAP_compute_res_acquire (CRM API).
         # OFF by default: including HAP_compute_res.h adds weak undefined
         # compute_resource_* symbols to the skel's dynsym.  The IQ-9075 RTLD

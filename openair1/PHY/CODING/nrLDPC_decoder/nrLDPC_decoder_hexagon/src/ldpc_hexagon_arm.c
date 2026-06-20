@@ -96,14 +96,11 @@ int32_t LDPCinit(void)
     if (dsp_hdl != (remote_handle64)-1)
         return 0;
 
-    // On Linux HLOS with fastrpc ≥ 1.0.4 the secure cDSP device is used by
-    // default, which requires signed skels.  Enable unsigned-PD mode so that
-    // our custom skel can be loaded without a hardware signature.
-    // This must be called before the first remote_handle64_open() call.
-    struct remote_rpc_control_unsigned_module um = { .domain = 3, .enable = 1 };
-    int rc = remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
-    if (rc)
-        fprintf(stderr, "ldpc_hexagon: remote_session_control(UNSIGNED_MODULE) returned %d (continuing)\n", rc);
+    // Signed PD: testsig-0xa889b1e6.so deployed to /usr/lib/rfsa/adsp/ enables
+    // signed PD on this board, giving access to VTCM, HAP_power_set, and full
+    // clock voting.  Do NOT set DSPRPC_CONTROL_UNSIGNED_MODULE — that would
+    // force unsigned PD and override the testsig.
+    (void)0; // signed PD — no session control needed
 
     // rpcmem_init() opens /dev/dma_heap/system so libcdsprpc.so can DMA-transfer
     // fastrpc_shell_unsigned_3 (~1.26 MB) during remote_handle64_open() below.

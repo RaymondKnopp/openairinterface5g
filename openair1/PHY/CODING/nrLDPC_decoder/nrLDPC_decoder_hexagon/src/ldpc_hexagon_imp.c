@@ -782,11 +782,15 @@ typedef struct {
 } ldpc_dsp_ctx_t;
 
 #ifdef LDPC_HEX_VTCM
-// VTCM layout: 2 × 121,344 B (cn_msg, bn_msg) + 2 × 27,008 B (llr, 128-B aligned)
-// Total 296,704 B — down from 539,392 B (cnProcBufRes + bnProcBufRes eliminated).
-// Fits comfortably in the 8 MB VTCM per HTP on IQ-9075.
-#define VTCM_LLR_BUF_SIZE   27008u
-#define VTCM_TOTAL_SIZE     296704u
+// VTCM holds only the HVX-accessed message buffers (cn_msg, bn_msg).
+// llrRes and llrProcBuf stay in heap/L2: they are read by scalar memcpy in the
+// gather (nrLDPC_llrRes2llrOut), and scalar reads from VTCM bypass L1/L2 and
+// hit VTCM SRAM at ~20 cy/access — 10× slower than an L2 hit.  Keeping them
+// in heap ensures the gather reads from L2 cache (12 µs, same as no-VTCM).
+// cn_msg and bn_msg are accessed exclusively via HVX vector loads/stores
+// (1-cycle VTCM latency), so they benefit fully from VTCM placement.
+#define VTCM_MSGS_SIZE  (NR_LDPC_SIZE_CN_PROC_BUF + NR_LDPC_SIZE_BN_PROC_BUF)
+// = 2 × 121,344 = 242,688 B — fits easily in 8 MB VTCM per HTP.
 #endif
 
 // =============================================================================
@@ -950,41 +954,46 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
     if (!ctx) return -1;
 
 #ifdef LDPC_HEX_VTCM
-    // Try to place the 297 KB LDPC working set in VTCM for near-register
-    // latency.  Falls back to malloc if VTCM is unavailable.
+    // Place cn_msg and bn_msg in VTCM — accessed exclusively via HVX vector
+    // loads/stores (1-cycle VTCM latency).  llrRes and llrProcBuf stay in heap
+    // so that the scalar gather (nrLDPC_llrRes2llrOut) reads from L2 cache
+    // rather than VTCM SRAM (scalar VTCM reads bypass L1/L2 → ~20 cy/access).
     {
         compute_res_attr_t attr;
         HAP_compute_res_attr_init(&attr);
-        HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_TOTAL_SIZE, 1 /* single_page */);
+        HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_MSGS_SIZE, 1 /* single_page */);
         ctx->vtcm_ctx = HAP_compute_res_acquire(&attr, 0 /* no timeout */);
         if (ctx->vtcm_ctx != 0) {
             ctx->vtcm_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
             uint8_t *p = (uint8_t *)ctx->vtcm_base;
-            ctx->cn_msg     = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
-            ctx->bn_msg     = (int8_t *)p; p += NR_LDPC_SIZE_BN_PROC_BUF;
-            ctx->llrRes     = (int8_t *)p; p += VTCM_LLR_BUF_SIZE;
-            ctx->llrProcBuf = (int8_t *)p;
+            ctx->cn_msg = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
+            ctx->bn_msg = (int8_t *)p;
             FARF(ALWAYS, "ldpc_hexagon: VTCM %u bytes at 0x%x (ctx=%u)",
-                 VTCM_TOTAL_SIZE, (uint32_t)(uintptr_t)ctx->vtcm_base, ctx->vtcm_ctx);
+                 VTCM_MSGS_SIZE, (uint32_t)(uintptr_t)ctx->vtcm_base, ctx->vtcm_ctx);
         } else {
             FARF(ALWAYS, "ldpc_hexagon: VTCM acquire returned 0, falling back to malloc");
         }
     }
-    if (!ctx->vtcm_base)
-#endif
+    if (!ctx->vtcm_base) {
+        ctx->cn_msg = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
+        ctx->bn_msg = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
+    }
+    ctx->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
+    ctx->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
+#else
     {
         ctx->cn_msg     = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
         ctx->bn_msg     = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
         ctx->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
         ctx->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
-
-        if (!ctx->cn_msg || !ctx->bn_msg || !ctx->llrRes || !ctx->llrProcBuf) {
-            FARF(ERROR, "ldpc_hexagon: working buffer allocation failed");
-            free(ctx->cn_msg);   free(ctx->bn_msg);
-            free(ctx->llrRes);   free(ctx->llrProcBuf);
-            free(ctx);
-            return -1;
-        }
+    }
+#endif
+    if (!ctx->cn_msg || !ctx->bn_msg || !ctx->llrRes || !ctx->llrProcBuf) {
+        FARF(ERROR, "ldpc_hexagon: working buffer allocation failed");
+        free(ctx->cn_msg);   free(ctx->bn_msg);
+        free(ctx->llrRes);   free(ctx->llrProcBuf);
+        free(ctx);
+        return -1;
     }
 
     // Step 1: declare this a compute-class client so the system knows we need
@@ -1062,12 +1071,16 @@ int ldpc_hexagon_close(remote_handle64 handle)
 #ifdef LDPC_HEX_VTCM
         if (ctx->vtcm_ctx != 0)
             HAP_compute_res_release(ctx->vtcm_ctx);
-        else
-#endif
-        {
-            free(ctx->cn_msg);   free(ctx->bn_msg);
-            free(ctx->llrRes);   free(ctx->llrProcBuf);
+        else {
+            free(ctx->cn_msg);
+            free(ctx->bn_msg);
         }
+        free(ctx->llrRes);
+        free(ctx->llrProcBuf);
+#else
+        free(ctx->cn_msg);   free(ctx->bn_msg);
+        free(ctx->llrRes);   free(ctx->llrProcBuf);
+#endif
         free(ctx);
     }
     FARF(RUNTIME_HIGH, "ldpc_hexagon: session closed");

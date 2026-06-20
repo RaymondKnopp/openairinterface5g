@@ -1,7 +1,7 @@
 # LDPC Decoder — Hexagon DSP Offload
 
 Offloads 5G NR LDPC belief-propagation decoding from the A78 application cores
-to the Qualcomm Hexagon Compute DSP (cDSP) on the DragonWing SA9000P via
+to the Qualcomm Hexagon Compute DSP (cDSP) on the DragonWing IQ-9075 via
 FastRPC.
 
 ## Directory layout
@@ -188,7 +188,7 @@ cmake -B build-dsp \
 cmake --build build-dsp
 ```
 
-Confirm the correct DSP ISA version for the SA9000P:
+Confirm the correct DSP ISA version for the IQ-9075:
 ```sh
 adb shell cat /sys/devices/soc0/soc_id
 ```
