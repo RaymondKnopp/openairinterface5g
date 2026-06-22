@@ -252,8 +252,32 @@ static inline void hvx_circ_copy(int8_t * restrict dst,
     }
 }
 
+// Linear HVX memcpy: full 128-byte chunks via HVX, scalar byte loop for tail.
+static inline void hvx_memcpy_n(int8_t *dst, const int8_t *src, uint32_t n)
+{
+    uint32_t full = (n / HVX_VLEN) * HVX_VLEN;
+    for (uint32_t i = 0; i < full; i += HVX_VLEN)
+        *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(src + i);
+    for (uint32_t i = full; i < n; i++)
+        dst[i] = src[i];
+}
+
+// Circular copy for arbitrary Z: dst[z] = src[(z+r)%Z] for z in [0,Z).
+// Use hvx_circ_copy instead when Z ∈ {128,256,384} (faster, no scalar tail).
+static inline void hvx_circ_copy_any(int8_t *dst, const int8_t *src,
+                                     uint32_t r, uint16_t Z)
+{
+    if (r == 0) {
+        hvx_memcpy_n(dst, src, (uint32_t)Z);
+        return;
+    }
+    uint32_t rem = (uint32_t)Z - r;
+    hvx_memcpy_n(dst,       src + r, rem);  // src[r..Z-1] → dst[0..rem-1]
+    hvx_memcpy_n(dst + rem, src,     r);    // src[0..r-1] → dst[rem..Z-1]
+}
+
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG1).
-// Only called when Z is a multiple of HVX_VLEN; falls back to scalar otherwise.
+// Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_any otherwise.
 static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
                                     int8_t *cn_msg, uint16_t Z)
 {
@@ -269,13 +293,17 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
             const int8_t *src = llr + (uint32_t)lut_pos[j] * Z;
             for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
                 DCFETCH128(src + off);
-            hvx_circ_copy(&cn_msg[sa[0] + (uint32_t)j * bitOff], src,
-                          (uint32_t)lut_cs[j], Z);
+            int8_t *dst0 = &cn_msg[sa[0] + (uint32_t)j * bitOff];
+            if (Z % (uint16_t)HVX_VLEN == 0)
+                hvx_circ_copy(dst0, src, (uint32_t)lut_cs[j], Z);
+            else
+                hvx_circ_copy_any(dst0, src, (uint32_t)lut_cs[j], Z);
         }
     }
 
     // Groups 1-8: 2D LUT via arrPos, BNs = {4,5,6,7,8,9,10,19}
     static const int BNs[] = {3, 4, 5, 6, 7, 8, 9, 10, 19};
+    int aligned = (Z % (uint16_t)HVX_VLEN == 0);
     for (int bn = 1; bn < (int)(sizeof(BNs) / sizeof(BNs[0])); bn++) {
         int nc = (int)numCn[bn];
         if (!nc)
@@ -295,13 +323,17 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
                     for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
                         DCFETCH128(nxt + off);
                 }
-                hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
+                if (aligned)
+                    hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
+                else
+                    hvx_circ_copy_any(dst, src, (uint32_t)lut_cs[i], Z);
             }
         }
     }
 }
 
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG2).
+// Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_any otherwise.
 static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
                                     int8_t *cn_msg, uint16_t Z)
 {
@@ -309,6 +341,7 @@ static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
     const uint32_t *sa    = p_lut->startAddrCnGroups;
 
     static const int BNs[] = {3, 4, 5, 6, 8, 10};
+    int aligned = (Z % (uint16_t)HVX_VLEN == 0);
     for (int bn = 0; bn < (int)(sizeof(BNs) / sizeof(BNs[0])); bn++) {
         int nc = (int)numCn[bn];
         if (!nc)
@@ -328,7 +361,10 @@ static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
                     for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
                         DCFETCH128(nxt + off);
                 }
-                hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
+                if (aligned)
+                    hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
+                else
+                    hvx_circ_copy_any(dst, src, (uint32_t)lut_cs[i], Z);
             }
         }
     }
@@ -428,10 +464,11 @@ static void cnProc_fused_group(
             if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
             const int8_t *tsrc = tmp + (int32_t)k * NR_LDPC_ZMAX;
             uint32_t cs = (uint32_t)lut_cs[k * numCN + i];
+            uint32_t r = (cs == 0u) ? 0u : (uint32_t)Z - cs;
             if (Z % (uint16_t)HVX_VLEN == 0)
-                hvx_circ_copy(&bn_msg[bn_addr], tsrc, cs == 0u ? 0u : (uint32_t)Z - cs, Z);
+                hvx_circ_copy(&bn_msg[bn_addr], tsrc, r, Z);
             else
-                nrLDPC_inv_circ_memcpy(&bn_msg[bn_addr], tsrc, Z, (uint16_t)cs);
+                hvx_circ_copy_any(&bn_msg[bn_addr], tsrc, r, Z);
         }
     }
 }
@@ -886,7 +923,7 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
                             *(HVX_UVector *)(bn_msg  + bn_addr + voff), v127, vn128);
                     for (int32_t b = full; b < (int32_t)Z; b++)
                         tmp[b] = sat8_sub(llrRes[llrPos + b], bn_msg[bn_addr + b]);
-                    nrLDPC_circ_memcpy(cdst, tmp, Z, (uint16_t)cs);
+                    hvx_circ_copy_any(cdst, tmp, (uint32_t)cs, Z);
                 }
             }
         }
@@ -1035,17 +1072,10 @@ static int32_t ldpc_scalar_core(
     phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     _t = HAP_perf_get_time_us();
-    if (Z % (uint16_t)HVX_VLEN == 0) {
-        if (BG == 1)
-            hvx_llr2CnProcBuf_BG1(p_lut, llrRes, cn_msg, Z);
-        else
-            hvx_llr2CnProcBuf_BG2(p_lut, llrRes, cn_msg, Z);
-    } else {
-        if (BG == 1)
-            nrLDPC_llr2CnProcBuf_BG1(p_lut, (int8_t *)llrRes, cn_msg, Z);
-        else
-            nrLDPC_llr2CnProcBuf_BG2(p_lut, (int8_t *)llrRes, cn_msg, Z);
-    }
+    if (BG == 1)
+        hvx_llr2CnProcBuf_BG1(p_lut, llrRes, cn_msg, Z);
+    else
+        hvx_llr2CnProcBuf_BG2(p_lut, llrRes, cn_msg, Z);
     phase_us[LDPC_PHASE_SCATTER] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // First iteration without parity check
@@ -1213,7 +1243,7 @@ AEEResult ldpc_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
 }
 
 // Increment this counter any time you need to confirm a fresh skel is loaded.
-#define LDPC_SKEL_VERSION 3
+#define LDPC_SKEL_VERSION 4
 
 int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
 {
