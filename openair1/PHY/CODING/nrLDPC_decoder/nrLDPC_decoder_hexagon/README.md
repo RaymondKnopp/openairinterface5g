@@ -157,8 +157,18 @@ cmake -B build-dragonwing \
     -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
     -DHEXAGON_LDPC=ON \
     .
-cmake --build build-dragonwing
+cmake --build build-dragonwing --target ldpc_hexagon --target ldpctest
 ```
+
+**Important:** always pass `--target ldpc_hexagon` (and optionally `--target ldpctest`).
+A bare `cmake --build build-dragonwing` attempts to build the full OAI tree and
+fails on host-native tool targets (`_check_vcd`, `ldpc_generators`) that require
+a prior native build with `-DNATIVE_DIR`.
+
+CMake may print: *"Manually-specified variables were not used by the project:
+CMAKE_TOOLCHAIN_FILE"* — this warning is harmless.  The toolchain is applied
+correctly (the build targets aarch64); cmake emits the warning because the
+variable is consumed implicitly before the project() call.
 
 `libldpc_hexagon.so` is placed alongside the other OAI loadable modules in
 `build-dragonwing/`. The integrated path uses standard CMake directly (no
@@ -181,12 +191,32 @@ cmake --build build-arm
 ```sh
 cmake -B build-dsp \
     -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
+    -DHEXAGON_TOOLS_ROOT=/opt/Hexagon_SDK/6.4.0.2/tools/HEXAGON_Tools/19.0.04 \
     -DOAI_SRC_ROOT=/path/to/openairinterface5g \
     -DCMAKE_TOOLCHAIN_FILE=/opt/Hexagon_SDK/6.4.0.2/build/cmake/hexagon_toolchain.cmake \
     -DDSP_VERSION=v73 \
     <oai>/openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_decoder_hexagon
 cmake --build build-dsp
 ```
+
+On a device with a testsig (signed-PD) add `-DLDPC_HEX_VTCM=ON` to enable VTCM
+and the spinning dspqueue worker:
+
+```sh
+cmake -B build-dsp \
+    -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
+    -DHEXAGON_TOOLS_ROOT=/opt/Hexagon_SDK/6.4.0.2/tools/HEXAGON_Tools/19.0.04 \
+    -DOAI_SRC_ROOT=/path/to/openairinterface5g \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/Hexagon_SDK/6.4.0.2/build/cmake/hexagon_toolchain.cmake \
+    -DDSP_VERSION=v73 \
+    -DLDPC_HEX_VTCM=ON \
+    <oai>/openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_decoder_hexagon
+cmake --build build-dsp
+```
+
+Do **not** pass `-DLDPC_HEX_VTCM=ON` for unsigned-PD builds — the
+`compute_resource_*` symbols are absent from the unsigned DSP runtime and will
+cause `AEE_EUNABLETOLOAD` at skel dlopen time.
 
 Confirm the correct DSP ISA version for the IQ-9075:
 ```sh
@@ -195,10 +225,53 @@ adb shell cat /sys/devices/soc0/soc_id
 
 ### Deploy
 
+Always specify the **full destination path** (not a trailing-slash directory) to
+avoid `adb: remote couldn't create file: Is a directory` errors:
+
 ```sh
-adb push build-dragonwing/libldpc_hexagon.so   /data/oai/lib/
-adb push build-dsp/libldpc_hexagon_skel.so     /vendor/lib/rfsa/adsp/
+adb push build-dragonwing/libldpc_hexagon.so   /usr/lib/rfsa/adsp/libldpc_hexagon.so
+adb push build-dsp/libldpc_hexagon_skel.so     /usr/lib/rfsa/adsp/libldpc_hexagon_skel.so
 ```
+
+`/usr/lib/rfsa/adsp/` is the first FastRPC library directory scanned by **both**
+the ARM linker and the DSP skel loader on DragonWing.  Push both the ARM stub
+and the DSP skel there.  `/vendor/lib/rfsa/adsp/` is scanned second; if a stale
+skel exists there it will be shadowed by the `/usr/lib/` copy, but pushing to
+`/vendor/` while `/usr/lib/` has an older version will silently load the wrong
+binary.
+
+### Test with ldpctest
+
+`ldpctest` is an aarch64 test binary built alongside `libldpc_hexagon.so`.  It
+dynamically loads an LDPC library by suffix; `-v _hexagon` selects
+`libldpc_hexagon.so`.
+
+Push and run:
+
+```sh
+adb push build-dragonwing/ldpctest  /data/local/oai/ldpctest
+adb shell chmod +x /data/local/oai/ldpctest
+
+# BG1, K'=8448 (max transport block segment), rate 1/3, 100 trials, SNR=3 dB
+adb shell /data/local/oai/ldpctest -v _hexagon -l 8448 -r 1 -d 3 -n 100 -s 3
+```
+
+Key options:
+
+| Flag | Meaning | Default |
+|------|---------|---------|
+| `-v _hexagon` | Load `libldpc_hexagon.so` | `""` (loads `libldpc.so`) |
+| `-l <K'>` | Payload bits per segment (K' per 38.212 §5.2.2) | 8448 |
+| `-r <n>` / `-d <d>` | Code rate = n/d; supported: 1/3, 2/3, 22/25 (BG1), 1/5, 1/3, 2/3 (BG2) | 1/3 |
+| `-i <N>` | Max decoder iterations | 5 |
+| `-n <N>` | Number of simulation trials | 1 |
+| `-s <dB>` | SNR per information bit (Eb/N₀) | −2 |
+| `-S <N>` | Number of segments (max 8) | 1 |
+
+`ldpctest` prints per-iteration BLER/BER and a timing summary.  If the Hexagon
+skel is not found (`AEE_EUNABLETOLOAD`), verify that
+`libldpc_hexagon_skel.so` is in `/vendor/lib/rfsa/adsp/` and that the skel
+ABI matches (v73 for IQ-9075, soc_id 0x60D).
 
 ## HVX upgrade path
 

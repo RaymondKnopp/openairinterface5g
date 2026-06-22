@@ -252,6 +252,88 @@ static inline void hvx_circ_copy(int8_t * restrict dst,
     }
 }
 
+// HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG1).
+// Only called when Z is a multiple of HVX_VLEN; falls back to scalar otherwise.
+static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
+                                    int8_t *cn_msg, uint16_t Z)
+{
+    const uint8_t  *numCn = p_lut->numCnInCnGroups;
+    const uint32_t *sa    = p_lut->startAddrCnGroups;
+
+    // Group 0: 3 BN connections, 1D LUT (j-indexed only, no inner i-loop)
+    {
+        uint32_t bitOff         = (uint32_t)lut_numCnInCnGroups_BG1_R13[0] * NR_LDPC_ZMAX;
+        const uint16_t *lut_cs  = p_lut->circShift[0].d;
+        const uint8_t  *lut_pos = p_lut->posBnInCnProcBuf[0].d;
+        for (int j = 0; j < 3; j++) {
+            const int8_t *src = llr + (uint32_t)lut_pos[j] * Z;
+            for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
+                DCFETCH128(src + off);
+            hvx_circ_copy(&cn_msg[sa[0] + (uint32_t)j * bitOff], src,
+                          (uint32_t)lut_cs[j], Z);
+        }
+    }
+
+    // Groups 1-8: 2D LUT via arrPos, BNs = {4,5,6,7,8,9,10,19}
+    static const int BNs[] = {3, 4, 5, 6, 7, 8, 9, 10, 19};
+    for (int bn = 1; bn < (int)(sizeof(BNs) / sizeof(BNs[0])); bn++) {
+        int nc = (int)numCn[bn];
+        if (!nc)
+            continue;
+        uint32_t bitOff = (uint32_t)lut_numCnInCnGroups_BG1_R13[bn] * NR_LDPC_ZMAX;
+        for (int j = 0; j < BNs[bn]; j++) {
+            const uint16_t *lut_cs  = arrPos(p_lut->circShift[bn], j);
+            const uint8_t  *lut_pos = arrPos(p_lut->posBnInCnProcBuf[bn], j);
+            int8_t         *dst     = &cn_msg[sa[bn] + (uint32_t)j * bitOff];
+            const int8_t   *src0    = llr + (uint32_t)lut_pos[0] * Z;
+            for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
+                DCFETCH128(src0 + off);
+            for (int i = 0; i < nc; i++, dst += Z) {
+                const int8_t *src = llr + (uint32_t)lut_pos[i] * Z;
+                if (i + 1 < nc) {
+                    const int8_t *nxt = llr + (uint32_t)lut_pos[i + 1] * Z;
+                    for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
+                        DCFETCH128(nxt + off);
+                }
+                hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
+            }
+        }
+    }
+}
+
+// HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG2).
+static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
+                                    int8_t *cn_msg, uint16_t Z)
+{
+    const uint8_t  *numCn = p_lut->numCnInCnGroups;
+    const uint32_t *sa    = p_lut->startAddrCnGroups;
+
+    static const int BNs[] = {3, 4, 5, 6, 8, 10};
+    for (int bn = 0; bn < (int)(sizeof(BNs) / sizeof(BNs[0])); bn++) {
+        int nc = (int)numCn[bn];
+        if (!nc)
+            continue;
+        uint32_t bitOff = (uint32_t)lut_numCnInCnGroups_BG2_R15[bn] * NR_LDPC_ZMAX;
+        for (int j = 0; j < BNs[bn]; j++) {
+            const uint16_t *lut_cs  = arrPos(p_lut->circShift[bn], j);
+            const uint8_t  *lut_pos = arrPos(p_lut->posBnInCnProcBuf[bn], j);
+            int8_t         *dst     = &cn_msg[sa[bn] + (uint32_t)j * bitOff];
+            const int8_t   *src0    = llr + (uint32_t)lut_pos[0] * Z;
+            for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
+                DCFETCH128(src0 + off);
+            for (int i = 0; i < nc; i++, dst += Z) {
+                const int8_t *src = llr + (uint32_t)lut_pos[i] * Z;
+                if (i + 1 < nc) {
+                    const int8_t *nxt = llr + (uint32_t)lut_pos[i + 1] * Z;
+                    for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
+                        DCFETCH128(nxt + off);
+                }
+                hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
+            }
+        }
+    }
+}
+
 // =============================================================================
 // cnProc_fused_group — HVX min-sum + scatter to bn_msg in one pass
 // =============================================================================
@@ -937,12 +1019,28 @@ static int32_t ldpc_scalar_core(
     // initialises llrProcBuf on the stack; replicate that here.
     memset(llrProcBuf, 0, NR_LDPC_MAX_NUM_LLR);
 
+    // Diagnostic split: cn2bn slot repurposed as llr_copy timer.
     _t = HAP_perf_get_time_us();
-    nrLDPC_llr2llrProcBuf(p_lut, (int8_t *)p_llr, llrProcBuf, Z, BG);
-    if (BG == 1)
-        nrLDPC_llr2CnProcBuf_BG1(p_lut, (int8_t *)p_llr, cn_msg, Z);
-    else
-        nrLDPC_llr2CnProcBuf_BG2(p_lut, (int8_t *)p_llr, cn_msg, Z);
+    memcpy(llrRes, p_llr, numLLR);
+    phase_us[LDPC_PHASE_CN2BN] += (uint32_t)(HAP_perf_get_time_us() - _t);
+
+    // Diagnostic split: bn2cn slot repurposed as llr2llrProcBuf timer.
+    _t = HAP_perf_get_time_us();
+    nrLDPC_llr2llrProcBuf(p_lut, (int8_t *)llrRes, llrProcBuf, Z, BG);
+    phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
+
+    _t = HAP_perf_get_time_us();
+    if (Z % (uint16_t)HVX_VLEN == 0) {
+        if (BG == 1)
+            hvx_llr2CnProcBuf_BG1(p_lut, llrRes, cn_msg, Z);
+        else
+            hvx_llr2CnProcBuf_BG2(p_lut, llrRes, cn_msg, Z);
+    } else {
+        if (BG == 1)
+            nrLDPC_llr2CnProcBuf_BG1(p_lut, (int8_t *)llrRes, cn_msg, Z);
+        else
+            nrLDPC_llr2CnProcBuf_BG2(p_lut, (int8_t *)llrRes, cn_msg, Z);
+    }
     phase_us[LDPC_PHASE_SCATTER] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // First iteration without parity check
@@ -1109,8 +1207,13 @@ AEEResult ldpc_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
     return AEE_SUCCESS;
 }
 
+// Increment this counter any time you need to confirm a fresh skel is loaded.
+#define LDPC_SKEL_VERSION 3
+
 int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
 {
+    FARF(ALWAYS, "ldpc_hexagon_open: skel v%d (diag:cn2bn=ION_cpy,bn2cn=llrProcBuf,scatter=circ)",
+         LDPC_SKEL_VERSION);
     ldpc_dsp_ctx_t *ctx = calloc(1, sizeof(ldpc_dsp_ctx_t));
     if (!ctx) return -1;
 
