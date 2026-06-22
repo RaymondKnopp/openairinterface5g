@@ -428,7 +428,7 @@ static void cnProc_fused_group(
             if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
             const int8_t *tsrc = tmp + (int32_t)k * NR_LDPC_ZMAX;
             uint32_t cs = (uint32_t)lut_cs[k * numCN + i];
-            if (Z >= (uint16_t)HVX_VLEN)
+            if (Z % (uint16_t)HVX_VLEN == 0)
                 hvx_circ_copy(&bn_msg[bn_addr], tsrc, cs == 0u ? 0u : (uint32_t)Z - cs, Z);
             else
                 nrLDPC_inv_circ_memcpy(&bn_msg[bn_addr], tsrc, Z, (uint16_t)cs);
@@ -878,7 +878,12 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
                     *(HVX_UVector *)(cdst + 128) = q1;
                     *(HVX_UVector *)(cdst + 256) = q2;
                 } else {
-                    // Z < 128: scalar path.
+                    // Z not in {128,256,384}: HVX for full 128-byte chunks, scalar tail.
+                    // Covers Z < 128 (full=0, HVX loop skipped) and non-aligned Z like 352.
+                    for (int32_t voff = 0; voff < full; voff += HVX_VLEN)
+                        *(HVX_UVector *)(tmp + voff) = hvx_sat8_sub(
+                            *(HVX_UVector *)(llrRes + llrPos + voff),
+                            *(HVX_UVector *)(bn_msg  + bn_addr + voff), v127, vn128);
                     for (int32_t b = full; b < (int32_t)Z; b++)
                         tmp[b] = sat8_sub(llrRes[llrPos + b], bn_msg[bn_addr + b]);
                     nrLDPC_circ_memcpy(cdst, tmp, Z, (uint16_t)cs);
