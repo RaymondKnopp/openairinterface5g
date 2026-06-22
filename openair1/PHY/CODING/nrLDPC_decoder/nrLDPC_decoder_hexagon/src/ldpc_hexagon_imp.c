@@ -55,6 +55,7 @@
 
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
+#include <hexagon_circ_brev_intrinsics.h>  // Q6_vmaskedstoreq_QAV
 
 #define HVX_VLEN 128   // HVX vector width in bytes (-mhvx-length=128B)
 #define LDPC_HEX_MAX_BN_PER_CN_GROUP 19  // BG1 CN group 8 has 19 BNs (max across all groups)
@@ -252,28 +253,40 @@ static inline void hvx_circ_copy(int8_t * restrict dst,
     }
 }
 
-// Linear HVX memcpy: full 128-byte chunks via HVX, scalar byte loop for tail.
-static inline void hvx_memcpy_n(int8_t *dst, const int8_t *src, uint32_t n)
-{
-    uint32_t full = (n / HVX_VLEN) * HVX_VLEN;
-    for (uint32_t i = 0; i < full; i += HVX_VLEN)
-        *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(src + i);
-    for (uint32_t i = full; i < n; i++)
-        dst[i] = src[i];
-}
-
 // Circular copy for arbitrary Z: dst[z] = src[(z+r)%Z] for z in [0,Z).
-// Use hvx_circ_copy instead when Z ∈ {128,256,384} (faster, no scalar tail).
-static inline void hvx_circ_copy_any(int8_t *dst, const int8_t *src,
-                                     uint32_t r, uint16_t Z)
+// Use hvx_circ_copy instead for Z ∈ {128,256,384} (register-only, no stack).
+//
+// This version is VTCM-safe: all writes to dst go through 128-byte aligned
+// HVX stores plus one masked-store tail (Q6_vmaskedstoreq_QAV requires
+// alignment; dst+full is guaranteed aligned since dst is 128-aligned and
+// full = floor(Z/128)*128).  The intermediate assembly in L1 `tmp` avoids
+// unaligned or byte-at-a-time VTCM writes (scalar VTCM writes cost ~6-20
+// cy/byte; HVX aligned stores cost 1 cy/128 bytes).
+static void hvx_circ_copy_any(int8_t * restrict dst,
+                               const int8_t * restrict src,
+                               uint32_t r, uint16_t Z)
 {
+    int8_t tmp[NR_LDPC_ZMAX] __attribute__((aligned(128)));
+
     if (r == 0) {
-        hvx_memcpy_n(dst, src, (uint32_t)Z);
-        return;
+        __builtin_memcpy(tmp, src, (size_t)Z);
+    } else {
+        uint32_t rem = (uint32_t)Z - r;
+        __builtin_memcpy(tmp,       src + r, rem);  // src[r..Z-1] → tmp[0..rem-1]
+        __builtin_memcpy(tmp + rem, src,     r);    // src[0..r-1] → tmp[rem..Z-1]
     }
-    uint32_t rem = (uint32_t)Z - r;
-    hvx_memcpy_n(dst,       src + r, rem);  // src[r..Z-1] → dst[0..rem-1]
-    hvx_memcpy_n(dst + rem, src,     r);    // src[0..r-1] → dst[rem..Z-1]
+
+    // Write tmp[0..Z-1] → dst (VTCM) via aligned HVX stores + masked tail.
+    // dst is 128-aligned; dst+full is 128-aligned since full is a multiple of 128.
+    uint32_t full = ((uint32_t)Z / HVX_VLEN) * HVX_VLEN;
+    for (uint32_t i = 0; i < full; i += HVX_VLEN)
+        *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(tmp + i);
+    uint32_t tail = (uint32_t)Z - full;
+    if (tail > 0) {
+        HVX_VectorPred qmask = Q6_Q_vsetq2_R((int32_t)tail);
+        Q6_vmaskedstoreq_QAV(qmask, (void *)(dst + full),
+                             *(HVX_UVector *)(tmp + full));
+    }
 }
 
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG1).
@@ -1243,7 +1256,7 @@ AEEResult ldpc_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
 }
 
 // Increment this counter any time you need to confirm a fresh skel is loaded.
-#define LDPC_SKEL_VERSION 4
+#define LDPC_SKEL_VERSION 5
 
 int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
 {
