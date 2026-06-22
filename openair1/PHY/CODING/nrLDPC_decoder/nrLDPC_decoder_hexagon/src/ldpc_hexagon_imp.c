@@ -1228,10 +1228,10 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
                              DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
 
         ldpc_q_resp_t resp;
-        resp.msg_type = LDPC_QMSG_RESULT;
-        resp.numIter = (uint32_t)numIter;
-        resp.dsp_clk_hz = ctx->dsp_clk_hz;
-        resp.pad = 0;
+        resp.msg_type    = LDPC_QMSG_RESULT;
+        resp.numIter     = (uint32_t)numIter;
+        resp.dsp_clk_hz  = ctx->dsp_clk_hz;
+        resp.skel_version = LDPC_SKEL_VERSION;
         memcpy(resp.phase_us, phase_us, sizeof(phase_us));
 
         err = dspqueue_write(ctx->dq, 0, 2, resp_bufs,

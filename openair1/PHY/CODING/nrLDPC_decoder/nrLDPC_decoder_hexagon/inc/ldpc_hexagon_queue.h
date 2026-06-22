@@ -34,11 +34,11 @@ typedef struct __attribute__((packed)) {
 // Response message sent DSP→ARM when decoding is complete.
 // 48 bytes, one buffer reference: bufs[0]=llr_out (flushed).
 typedef struct __attribute__((packed)) {
-    uint32_t msg_type;    // LDPC_QMSG_RESULT
+    uint32_t msg_type;      // LDPC_QMSG_RESULT
     uint32_t numIter;
     uint32_t dsp_clk_hz;
-    uint32_t pad;
-    uint32_t phase_us[8]; // per-phase timing (LDPC_NUM_PHASES = 8)
+    uint32_t skel_version;  // LDPC_SKEL_VERSION — visible to ARM without FARF/logcat
+    uint32_t phase_us[8];   // per-phase timing (LDPC_NUM_PHASES = 8)
 } ldpc_q_resp_t;
 
 #endif // LDPC_HEXAGON_QUEUE_H

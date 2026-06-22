@@ -537,8 +537,8 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         static int dsp_clk_printed = 0;
         if (!dsp_clk_printed) {
             dsp_clk_printed = 1;
-            fprintf(stderr, "ldpc_hexagon: DSP core clock = %u Hz (%u MHz) [via dspqueue]\n",
-                    resp.dsp_clk_hz, resp.dsp_clk_hz / 1000000u);
+            fprintf(stderr, "ldpc_hexagon: DSP core clock = %u Hz (%u MHz) [via dspqueue], skel v%u\n",
+                    resp.dsp_clk_hz, resp.dsp_clk_hz / 1000000u, resp.skel_version);
         }
     } else {
         // Fallback: synchronous FastRPC (used when dspqueue init failed).
