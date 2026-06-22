@@ -1149,6 +1149,10 @@ static int32_t ldpc_scalar_core(
 // =============================================================================
 #ifndef LDPC_SIM_STANDALONE
 
+// Increment this counter any time you need to confirm a fresh skel is loaded.
+// Returned in every dspqueue response so the ARM can print it without FARF/logcat.
+#define LDPC_SKEL_VERSION 5
+
 // =============================================================================
 // dspqueue spinning worker — tight DSP polling loop, zero-interrupt decode path.
 // =============================================================================
@@ -1254,9 +1258,6 @@ AEEResult ldpc_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
     *status = 0;
     return AEE_SUCCESS;
 }
-
-// Increment this counter any time you need to confirm a fresh skel is loaded.
-#define LDPC_SKEL_VERSION 5
 
 int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
 {
