@@ -144,7 +144,7 @@ cd <oai-root>
 mkdir build        # must not contain a prior CMakeCache.txt
 cd build
 cmake ..
-make -j$(nproc) ldpc_generators generate_T
+make -j$(nproc) generate_T
 cd ..
 ```
 
@@ -234,10 +234,18 @@ OAI supports two xran release tracks:
 | xran release | xran version | DPDK version |
 |---|---|---|
 | F | 6.1.9  | 20.11.9 |
-| K | 11.1.1 | 24.11.4 (minimum 22) |
+| K | 11.1.1 | 25.11.2 (minimum 25.07 for RTL8127; xran K technically works down to 22 but see notes below) |
 
 The K release is recommended for new deployments.  The commands below show
 the K release; swap version strings for F where noted.
+
+> **Note on DPDK 25.11 for DragonWing:** Upstream RTL8127 support first landed
+> in **DPDK 25.07** ([PATCH v3 0/8 net/r8169, June 2025](https://mails.dpdk.org/archives/dev/2025-June/319584.html)).
+> Earlier versions (24.11 and older) do not recognise the RTL8127 chip revision
+> and fall back to the RTL8126A ops, which does not correctly initialise the
+> RTL8127 TX descriptor engine.  Symptoms with older DPDK: `rte_eth_tx_burst`
+> returns 0 accepted forever, xran's `xran_tx_from_ring` spin loop traps the
+> timing thread, whole gNB stalls.  Use DPDK ≥ 25.07 (25.11.2 recommended).
 
 #### 3.1.1 Build tools
 
@@ -279,10 +287,10 @@ EOF
 
 ```shell
 cd ~
-wget http://fast.dpdk.org/rel/dpdk-24.11.4.tar.xz   # K release
+wget http://fast.dpdk.org/rel/dpdk-25.11.2.tar.xz   # K release
 # wget http://fast.dpdk.org/rel/dpdk-20.11.9.tar.xz # F release
-tar xf dpdk-24.11.4.tar.xz
-cd dpdk-stable-24.11.4
+tar xf dpdk-25.11.2.tar.xz
+cd dpdk-stable-25.11.2
 
 # Always wipe the build directory — meson caches pkg-config results and will
 # silently reuse x86 libelf paths if the previous setup run was bad.
@@ -299,6 +307,9 @@ ninja -C build-dragonwing
 ninja -C build-dragonwing install
 ```
 
+DPDK 25.11 uses ABI version 26; installed libraries are named `librte_*.so.26.0`
+(vs `.so.25.0` in DPDK 24.11).  Update any `LD_PRELOAD` snippets accordingly.
+
 > **Note:** `PKG_CONFIG_LIBDIR` replaces (not appends) the pkg-config search
 > path, ensuring meson finds arm64 `.pc` files rather than x86 ones.
 > `-Ddisable_libs=bpf` drops the libelf dependency (only needed for eBPF
@@ -312,6 +323,18 @@ Verify pkg-config can see it:
 PKG_CONFIG_PATH=$DW_SYSROOT/lib/pkgconfig \
     pkg-config --modversion libdpdk
 ```
+
+#### 3.1.4 RTL8127 support (upstream in DPDK 25.07+)
+
+The DPDK r8169 PMD gained proper RTL8127 support in DPDK 25.07 (`CFG_METHOD_91`,
+dedicated `rtl8127_ops`, correct MAC/PHY MCU firmware, TX descriptor engine
+initialisation).  No local patches are required when using DPDK ≥ 25.11.2.
+
+If you must build against an older DPDK (e.g. 24.11), the RTL8127 falls back
+to the RTL8126A ops, which does not initialise the TX descriptor engine
+correctly and produces `rte_eth_tx_burst` returning 0 forever.  The workaround
+is documented at [[project_rtl8127_dpdk_tx]] in the auto-memory, but the real
+fix is: **upgrade DPDK**.
 
 ### 3.2 libxran
 
@@ -327,6 +350,75 @@ git checkout oran_k_release_v1.1
 # git checkout oran_f_release_v1.9
 # git apply ~/openairinterface5g/cmake_targets/tools/oran_fhi_integration_patches/F/oaioran_F.patch
 ```
+
+**DPDK 25.07+ `__rte_packed` compatibility patch** — required for xran K
+release 11.1.1 (and probably F release too).  DPDK 25.07 deprecated the
+trailing-attribute form of `__rte_packed`; libxran still uses it, so the
+build fails with `error: expected identifier or '(' before ')' token` in
+`rte_common.h`.  Restore the old semantics locally by adding an override
+right after `#include <rte_common.h>` in `fhi_lib/lib/api/xran_pkt.h`:
+
+```c
+#include <rte_common.h>
+/* DPDK 25.07+ deprecates trailing-attribute use of __rte_packed in favour
+ * of __rte_packed_begin/__rte_packed_end.  Restore the old semantics
+ * locally so this header keeps compiling. */
+#undef __rte_packed
+#define __rte_packed __attribute__((__packed__))
+#include <rte_ether.h>
+#include <rte_byteorder.h>
+```
+
+Not needed if you stay on DPDK 24.11.
+
+**RTL8127 TX retry-limit patch** — required to stop xran hanging when the
+RTL8127 briefly can't drain its TX ring (which happens on C-plane bursts,
+particularly around PRACH slots).  Upstream `xran_tx_from_ring()` has an
+unbounded `while(1) { rte_eth_tx_burst(...); }` that traps the timing
+thread if the NIC returns 0 accepted.  Patch `fhi_lib/lib/ethernet/xran_ethdi.c`
+to bound the retry count and drop the un-sent mbufs after a limit is
+reached:
+
+```c
+static inline uint16_t xran_tx_from_ring(int port, struct rte_ring *r)
+{
+    struct rte_mbuf *mbufs[BURST_SIZE];
+    uint16_t dequeued, sent = 0;
+    uint32_t remaining;
+    long t1 = MLogXRANTick();
+
+    dequeued = rte_ring_dequeue_burst(r, (void **)mbufs, BURST_SIZE, &remaining);
+    if (!dequeued)
+        return 0;
+
+    uint32_t retry = 0;
+    const uint32_t retry_warn  = 0x100;    /* ~256 retries */
+    const uint32_t retry_limit = 0x400;    /* ~1024 retries, ~1 ms max */
+    while (1) {
+        sent += rte_eth_tx_burst(port, 0, &mbufs[sent], dequeued - sent);
+        if (sent == dequeued) {
+            MLogXRANTask(PID_RADIO_ETH_TX_BURST, t1, MLogXRANTick());
+            return remaining;
+        }
+        if (++retry >= retry_limit) {
+            print_err("port %d: rte_eth_tx_burst wedged (sent=%u/%u), "
+                      "dropping %u undelivered mbufs to avoid hang",
+                      port, sent, dequeued, dequeued - sent);
+            for (uint16_t k = sent; k < dequeued; k++)
+                rte_pktmbuf_free(mbufs[k]);
+            return remaining;
+        }
+        if ((retry & (retry_warn - 1)) == 0)
+            print_err("port %d: rte_eth_tx_burst back-pressure retry=%u sent=%u/%u",
+                      port, retry, sent, dequeued);
+    }
+}
+```
+
+Without this patch, RTL8127 TX backpressure hangs the whole gNB.  With the
+patch, TX back-pressure produces a bounded ~1 ms timing hiccup and a small
+number of dropped packets per burst.  Not a permanent fix but keeps the gNB
+running.  See [[project_rtl8127_dpdk_tx]] in auto-memory for details.
 
 #### 3.2.2 Cross-compile
 
@@ -390,7 +482,7 @@ ninja install
 cd ~/openairinterface5g
 
 # Step 1 — native host tools (skip if already done)
-mkdir -p build && cd build && cmake .. && make -j$(nproc) ldpc_generators generate_T && cd ..
+mkdir -p build && cd build && cmake .. && make -j$(nproc) generate_T && cd ..
 
 # Step 2 — DragonWing cross-compile with FHI 7.2
 rm -rf dragonwing_build && mkdir dragonwing_build && cd dragonwing_build
@@ -641,7 +733,7 @@ adb push ~/rtl8127/r8127.ko \
 adb shell depmod -a
 ```
 
-#### 3.7 Deploy FHI 7.2 binaries via adb
+### 3.7 Deploy FHI 7.2 binaries via adb
 
 ```shell
 adb shell mkdir -p /data/oai/lib
@@ -670,6 +762,168 @@ adb push $DW_SYSROOT/lib/libarmral.so            /data/oai/lib/
 # Run with combined LD_LIBRARY_PATH
 adb shell "export LD_LIBRARY_PATH=/data/oai/lib && /data/oai/nr-softmodem --help"
 ```
+
+### 3.8 Runtime setup on the DragonWing
+
+This section covers everything needed to actually start the gNB after the
+binaries are deployed.  Run these steps on the host (via `adb shell`) each time
+the device is power-cycled.
+
+#### 3.8.1 Hugepage allocation
+
+DPDK requires 2 MB hugepages.  Allocate 2048 pages (4 GB):
+
+```shell
+adb shell "echo 2048 > /proc/sys/vm/nr_hugepages"
+adb shell "grep HugePages /proc/meminfo"   # confirm HugePages_Free >= 2048
+```
+
+To make this persistent across reboots, install a systemd one-shot service:
+
+```shell
+cat > /tmp/oai-hugepages.service <<'EOF'
+[Unit]
+Description=Allocate 2MB hugepages for DPDK/xRAN
+DefaultDependencies=no
+Before=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo 2048 > /proc/sys/vm/nr_hugepages'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+adb push /tmp/oai-hugepages.service /etc/systemd/system/oai-hugepages.service
+adb shell "systemctl enable oai-hugepages && systemctl start oai-hugepages"
+```
+
+#### 3.8.2 VFIO binding
+
+The RTL8127 must be unbound from the `r8127` kernel driver and rebound to
+`vfio-pci` before DPDK can use it.  The setup script handles this along with
+two required kernel-parameter tweaks:
+
+```shell
+adb push setup_vfio_rtl8127.sh /data/oai/
+adb shell "sh /data/oai/setup_vfio_rtl8127.sh"
+```
+
+`setup_vfio_rtl8127.sh` content:
+
+```sh
+#!/bin/sh
+IF_NAME=enP1p1s0
+PCI_ADDR=0001:01:00.0
+MTU=9000
+DPDK_DEVBIND=/usr/local/bin/dpdk-devbind.py
+
+# ARM SMMU has no interrupt remapping; DPDK VFIO TYPE1 requires this opt-in.
+echo 1 > /sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts
+
+# RTL8127 has no FLR; the only reset method is a PCIe secondary bus reset,
+# which drops the PCIe link and leaves the device inaccessible until power
+# cycle.  Disable reset so DPDK skips VFIO_DEVICE_RESET entirely.
+echo none > /sys/bus/pci/devices/$PCI_ADDR/reset_method
+
+ip link set $IF_NAME up 2>/dev/null || true
+ethtool -G $IF_NAME rx 8160 tx 8160 2>/dev/null || true
+ip link set $IF_NAME mtu $MTU 2>/dev/null || true
+ip link set $IF_NAME down 2>/dev/null || true
+
+echo vfio-pci > /sys/bus/pci/devices/$PCI_ADDR/driver_override 2>/dev/null || true
+$DPDK_DEVBIND --unbind $PCI_ADDR
+$DPDK_DEVBIND --bind vfio-pci $PCI_ADDR
+
+echo "RTL8127 ($PCI_ADDR) bound to vfio-pci"
+$DPDK_DEVBIND --status-dev net
+```
+
+> **Why `allow_unsafe_interrupts`:** The ARM SMMU (Qualcomm SA8775P) does not
+> implement x86-style interrupt remapping.  Without this flag,
+> `vfio_iommu_type1_attach_group` refuses to attach the group and DPDK logs
+> `"0001:01:00.0 failed to select IOMMU type"`.  The kernel dmesg shows:
+> `"No interrupt remapping support. Use the module param allow_unsafe_interrupts"`.
+>
+> **Why `reset_method=none`:** RTL8127 has no PCIe Function Level Reset (FLR)
+> capability.  DPDK calls `VFIO_DEVICE_RESET` on any device that reports reset
+> support.  The kernel falls back to a PCIe secondary bus reset, which kills the
+> link for >100 ms; the RTL8127 does not retrain and is left in D3cold — the
+> device is inaccessible until a hardware power cycle.  Setting `reset_method=none`
+> clears the reset capability flag, causing DPDK to skip `VFIO_DEVICE_RESET`.
+
+#### 3.8.3 DPDK PMD shared-linkage workaround
+
+DPDK was cross-compiled as shared libraries.  At startup, DPDK loads bus and
+mempool PMDs from a compiled-in plugin path
+(`$DW_SYSROOT/lib/dpdk/pmds-25.0`).  That host path does not exist on the
+device, so no bus or mempool PMDs are loaded — DPDK cannot parse PCI address
+strings and `rte_pktmbuf_pool_create` fails with no registered ops.
+
+Workaround: preload the four required PMDs via `LD_PRELOAD` before the gNB.
+Their ELF constructors register the PCI bus, vdev bus, ring mempool ops, and
+r8169 NIC driver before `rte_eal_init()` is called:
+
+```shell
+export LD_PRELOAD=\
+/data/oai/lib/librte_bus_pci.so.26.0:\
+/data/oai/lib/librte_bus_vdev.so.26.0:\
+/data/oai/lib/librte_mempool_ring.so.26.0:\
+/data/oai/lib/librte_net_r8169.so.26.0
+```
+
+> **ABI note:** DPDK 25.11 uses ABI 26 (`.so.26.0`).  If you upgrade from 24.11
+> (`.so.25.0`) you must update every `LD_PRELOAD` entry — the two ABIs are not
+> forward/backward compatible and mixing them causes "failed to parse device"
+> or "Cannot init EAL" panics.
+
+#### 3.8.4 Running nr-softmodem
+
+Always clean stale DPDK hugepage files from previous (especially crashed) runs
+before starting — if DPDK panics or is killed, cleanup does not run and the
+hugepage files remain, consuming all pages:
+
+```shell
+adb shell "cd /data/oai && \
+    rm -f /dev/hugepages/fhi_72map_* && \
+    rm -rf /var/run/dpdk/fhi_72 && \
+    LD_PRELOAD=/data/oai/lib/librte_bus_pci.so.26.0:/data/oai/lib/librte_bus_vdev.so.26.0:/data/oai/lib/librte_mempool_ring.so.26.0:/data/oai/lib/librte_net_r8169.so.26.0 \
+    LD_LIBRARY_PATH=/data/oai:/data/oai/lib \
+    ./nr-softmodem -O gnb.sa.band77.273prb.fhi72.4x4-benetel550-dragonwing.conf \
+        --thread-pool 0,1,2,3 2>&1 | tee /tmp/nr-softmodem.log"
+```
+
+#### 3.8.5 gNB configuration for DragonWing
+
+Relevant `fhi_72` parameters:
+
+```
+fhi_72 = {
+  dpdk_devices    = ("0001:01:00.0");   # RTL8127 PCI address (domain 0001:)
+  system_core     = 6;
+  io_core         = 7;
+  worker_cores    = (5);
+  du_addr         = ("88:c9:b3:bc:50:9c");  # DragonWing RTL8127 MAC
+  ru_addr         = ("8c:1f:64:d1:11:c0");  # Benetel RAN550 MAC
+  mtu             = 9000;
+  dpdk_mem_size   = 4096;               # MB — 4 GB of 2 MB hugepages
+  dpdk_iova_mode  = "VA";               # required for AArch64 VFIO
+  file_prefix     = "fhi_72";
+  ...
+};
+```
+
+`dpdk_iova_mode = "VA"` is required: the ARM SMMU is configured in DMA/VA mode.
+Without it DPDK defaults to PA mode, which requires physical address passthrough
+and fails under VFIO TYPE1.
+
+> **DragonWing PCI domain:** The RTL8127 is at `0001:01:00.0` (domain `0001:`),
+> not the conventional `0000:`.  The xRAN library previously hardcoded
+> `-a0000:00:00.0` as a dummy EAL allowlist entry; this was patched to use the
+> actual device address from `io_cfg->dpdk_dev[0]` so the VFIO container has a
+> real device group attached (required for hugepage IOMMU mappings to succeed).
 
 ---
 
@@ -710,3 +964,11 @@ export PKG_CONFIG_LIBDIR=$(pwd)/dragonwing-sysroot/usr/lib/pkgconfig:$(pwd)/drag
 | `Unsupported architecture` from apt | Host apt sources not configured for arm64 | Redo Section 1.3.1 |
 | Binary crashes with `SIGILL` on device | Wrong `-mcpu` / `-march` flag | The toolchain defaults to `cortex-a78`; if running on a Silver (A55) core, add `-DCMAKE_C_FLAGS=-mcpu=cortex-a55` |
 | `adb: error: failed to copy` | `/data/oai` directory doesn't exist or no permission | `adb shell mkdir -p /data/oai` or use a writable path like `/data/local/tmp/oai` |
+| `EAL: failed to parse device "0001:01:00.0"` | DPDK shared-linkage mode: compiled-in PMD plugin path (`$DW_SYSROOT/lib/dpdk/pmds-26.0`) doesn't exist on the device; PCI bus PMD never loads.  Also fires if `LD_PRELOAD` mixes DPDK 24.11 (`.so.25`) and 25.11 (`.so.26`) libs. | Use `LD_PRELOAD` to force-load `librte_bus_pci.so.26.0` before EAL init (§ 3.8.3); ensure every preload entry matches the DPDK ABI in use |
+| `EAL: 0001:01:00.0 failed to select IOMMU type` | ARM SMMU lacks x86-style interrupt remapping; `vfio_iommu_type1` refuses to attach the group | `echo 1 > /sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts` (done by setup script, § 3.8.2) |
+| `EAL: Driver cannot attach the device` / `Network port doesn't exist` | RTL8127 (0x8127) not in r8169 PMD PCI ID table | Apply the DPDK r8169 PMD patch (§ 3.1.4) |
+| `EAL: Getting a vfio_dev_fd for 0001:01:00.0 failed` / device stuck in D3cold | DPDK issued `VFIO_DEVICE_RESET`; the resulting PCIe secondary bus reset dropped the link permanently | Set `reset_method=none` before binding (done by setup script, § 3.8.2); power-cycle to recover a dead device |
+| `Cannot create mbuf pool: Invalid argument` (`EINVAL`) | Stale `/dev/hugepages/fhi_72map_*` files from a previous crashed run consuming all hugepages | `rm -f /dev/hugepages/fhi_72map_* && rm -rf /var/run/dpdk/fhi_72`; confirm `HugePages_Free > 0` |
+| `Cannot create mbuf pool` with no mempool ops registered | `librte_mempool_ring.so.26.0` not loaded | Add it to `LD_PRELOAD` (§ 3.8.3) |
+| `rte_common.h:...error: expected identifier or '(' before ')' token` (compiling libxran) | DPDK 25.07+ deprecated the trailing-attribute form of `__rte_packed`; libxran K release 11.1.1 still uses it | Add `#undef __rte_packed` + `#define __rte_packed __attribute__((__packed__))` right after `#include <rte_common.h>` in `fhi_lib/lib/api/xran_pkt.h` (see § 3.2) |
+| `xran_tx_from_ring:... port 0: rte_eth_tx_burst wedged (sent=0/N)` | RTL8127 TX ring can't drain fast enough during C-plane bursts (esp. PRACH slots).  This can spin the timing thread forever if unbounded. | libxran patched to bound retries and drop excess mbufs; timing thread survives but small packet drops occur on bursts.  Investigation ongoing — likely mitigated by reducing per-slot C-plane burst size or by adding software rate-limit in xran. |
