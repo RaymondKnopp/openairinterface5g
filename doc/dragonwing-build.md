@@ -198,6 +198,38 @@ adb push dragonwing_build/librfsimulator.so      /data/oai/
 adb shell "export LD_LIBRARY_PATH=/data/oai && /data/oai/nr-softmodem --help"
 ```
 
+> **Warning — `adb push` dereferences symlinks.**
+> Several OAI device libraries are built as *symlink aliases*: the FHI 7.2
+> transport, for instance, is `liboai_transpro.so -> liboran_fhlib_5g.so`, and it
+> is the **alias** name that `load_module_shlib()` actually opens at runtime.
+> `adb push` copies the link *target's contents* and creates a plain file on the
+> device, so the alias silently becomes a frozen snapshot. Refreshing only
+> `liboran_fhlib_5g.so` after a rebuild leaves the stale copy in place and the
+> loader keeps using it.
+>
+> The failure mode is nasty: a new `nr-softmodem` calling into an old library
+> across a changed signature. When `transport_init()` lost its third
+> `eth_params` argument, this produced a `SIGSEGV` in `transport_init` at a
+> source line *beyond the end of* `oran_isolate.c` — the giveaway that the
+> loaded object did not come from the current tree. `info symbol $pc` under gdb
+> names the offending file.
+
+Deploy by resolving symlinks and verifying checksums, rather than pushing
+individual files by hand:
+
+```shell
+# Push every runtime object, dereferencing aliases (-L) and verifying
+for f in nr-softmodem nr-cuup nr-uesoftmodem *.so; do
+    [ -e "dragonwing_build/$f" ] || continue
+    cp -L "dragonwing_build/$f" "/tmp/$f"          # collapse symlink aliases
+    adb push "/tmp/$f" /data/oai/lib/"$f"
+done
+
+# Confirm nothing on the device is stale
+adb shell "find /data/oai -maxdepth 2 -name '*.so' -exec md5sum {} +" | sort
+md5sum dragonwing_build/*.so | sort
+```
+
 If the standard system libraries (libgnutls, libssl, libconfig, …) are not
 present on the device, they must be pushed alongside the OAI binaries:
 
