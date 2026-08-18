@@ -234,7 +234,7 @@ OAI supports two xran release tracks:
 | xran release | xran version | DPDK version |
 |---|---|---|
 | F | 6.1.9  | 20.11.9 |
-| K | 11.1.1 | 25.11.2 (minimum 25.07 for RTL8127; xran K technically works down to 22 but see notes below) |
+| K | 11.1.6 | 25.11.2 (minimum 25.07 for RTL8127; xran K technically works down to 22 but see notes below) |
 
 The K release is recommended for new deployments.  The commands below show
 the K release; swap version strings for F where noted.
@@ -344,8 +344,10 @@ fix is: **upgrade DPDK**.
 git clone https://github.com/openairinterface/o-du-phy.git ~/phy
 cd ~/phy
 
-# K release — tag must match K_VERSION in radio/fhi_72/CMakeLists.txt
-git checkout oran_k_release_v1.1
+# K release — tag must match K_VERSION in radio/fhi_72/CMakeLists.txt exactly
+# (the check is VERSION_EQUAL, so an older tag fails configure). As of
+# develop 2026.w33 that is 11.1.6.
+git checkout 11.1.6
 # F release alternative:
 # git checkout oran_f_release_v1.9
 # git apply ~/openairinterface5g/cmake_targets/tools/oran_fhi_integration_patches/F/oaioran_F.patch
@@ -437,14 +439,16 @@ make -j$(nproc) XRAN_LIB_SO=1 \
     AS=${DW_TC}-as \
     LD=${DW_TC}-gcc \
     WIRELESS_SDK_TOOLCHAIN=gcc \
-    TARGET=armv8 \
+    TARGET=aarch64 \
     RTE_SDK=$DW_SYSROOT \
     XRAN_DIR=~/phy/fhi_lib
 ```
 
 The output is `~/phy/fhi_lib/lib/build/libxran.so`.
 
-> **Note:** The xran Makefile for `TARGET=armv8` hardcodes `CC := gcc`,
+> **Note:** Since o-du-phy PR #4 the Makefile derives `TARGET` from `uname -m`,
+> so the value is `aarch64` (it was `armv8` up to tag 11.1.1).  The Makefile
+> hardcodes `CC := gcc`,
 > `CPP := g++` etc., so the cross-compiler must be passed as **make
 > command-line arguments** (after `make`) — not as shell environment variables
 > — so they override the Makefile assignments.  `PKG_CONFIG_PATH` and `CPATH`
