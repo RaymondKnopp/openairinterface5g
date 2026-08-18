@@ -961,6 +961,253 @@ and fails under VFIO TYPE1.
 > actual device address from `io_cfg->dpdk_dev[0]` so the VFIO container has a
 > real device group attached (required for hugepage IOMMU mappings to succeed).
 
+#### 3.8.6 SR-IOV setup and real-time tuning (Broadcom BCM57414)
+
+This supersedes § 3.8.1 and § 3.8.2 for the Broadcom NIC, which replaced the
+RTL8127 (whose r8169 PMD cannot transmit — see § 5).  One PF carries all three
+interfaces as VFs: U-plane and C-plane on `vfio-pci`, midhaul on `bnxt_en`.
+
+Nothing here survives a reboot, so run it after every power cycle:
+
+```shell
+adb push setup-sriov.sh /data/oai/ && adb shell "sh /data/oai/setup-sriov.sh"
+```
+
+`setup-sriov.sh` content:
+
+```sh
+#!/bin/sh
+# SR-IOV layout, Broadcom BCM57414 port 0.  Re-run after EVERY boot (nothing persists).
+#
+#   PF   0001:01:00.0 -> bnxt_en   (mandatory: VFs CANNOT be created with PF on vfio-pci)
+#   VF0  0001:01:02.0 -> vfio-pci  U-plane   00:11:22:33:44:66   (XRAN_UP_VF = 0)
+#   VF1  0001:01:02.1 -> vfio-pci  C-plane   00:11:22:33:44:67   (XRAN_CP_VF = 1)
+#   VF2  0001:01:02.2 -> bnxt_en   midhaul   10.10.0.182/8, untagged
+#
+# MACs match the O-RU's existing /etc/ru_config.cfg (u_plane_du_mac / c_plane_du_mac)
+# so NOTHING needs changing on the Benetel.
+#
+# NOTE: no `vlan 9` on the VFs - libxran inserts VLAN 9 in SOFTWARE on this platform
+# (cp_vlan_tag/up_vlan_tag). Setting it here too would double-tag and the RU drops it.
+#
+# Requires the DT iommu-map fix (~/dragonwing-dt-patch on hafnium) for VF iommu_groups.
+PF_PCI=0001:01:00.0
+VF0=0001:01:02.0; VF1=0001:01:02.1; VF2=0001:01:02.2
+UP_MAC=00:11:22:33:44:66
+CP_MAC=00:11:22:33:44:67
+MH_MAC=02:00:00:00:81:02; MH_IP=10.10.0.182/8
+MTU=9000
+CU_HOST=10.0.0.202          # host running the CU/5GC containers
+CN_NET=192.168.70.128/26    # 5GC docker net behind it (CU itself is .150)
+HK_CORE=0                   # housekeeping core: DPDK control threads get pinned here
+
+# 0. boot-time prerequisites for DPDK/VFIO (neither survives a reboot)
+#    - hugepages: nr-softmodem dies silently at xran_init_mbuf_pool without them
+#    - allow_unsafe_interrupts: QCOM has no MSI-X remapping, so vfio_iommu_type1
+#      refuses to attach a VF's IOMMU group without it (also in /etc/modprobe.d/vfio.conf)
+echo 5120 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+echo 1 > /sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts 2>/dev/null
+rm -f /dev/hugepages/*fhi_72* 2>/dev/null   # stale maps from a crashed run hold pages
+rm -rf /run/dpdk/fhi_72 2>/dev/null
+
+modprobe sctp 2>/dev/null   # N2/F1-C need SCTP; not auto-loaded before nr-softmodem
+
+# 0b. CPU governor.  MANDATORY, not an optimisation: the vendor default `schedutil`
+#     leaves cores at 1267-2016 MHz of a 2361.6 MHz max, because the DU's per-slot work
+#     is short and bursty and schedutil never ramps for it.  Measured 24 TTI
+#     "processing delay detected" events under schedutil vs 0 under performance.
+for g in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+  echo performance > $g 2>/dev/null
+done
+
+# 1. PF onto bnxt_en
+[ -e /sys/bus/pci/devices/$PF_PCI/driver ] && echo $PF_PCI > /sys/bus/pci/devices/$PF_PCI/driver/unbind
+echo > /sys/bus/pci/devices/$PF_PCI/driver_override    # must be a newline, not zero-length
+echo $PF_PCI > /sys/bus/pci/drivers/bnxt_en/bind 2>/dev/null
+sleep 4
+PF=$(ls /sys/bus/pci/devices/$PF_PCI/net/ 2>/dev/null | head -1)
+
+# 2. three VFs, host driver kept off them
+echo 0 > /sys/bus/pci/devices/$PF_PCI/sriov_drivers_autoprobe
+echo 0 > /sys/bus/pci/devices/$PF_PCI/sriov_numvfs
+echo 3 > /sys/bus/pci/devices/$PF_PCI/sriov_numvfs
+sleep 4
+
+# 3. pin MACs (VF MACs are random otherwise); spoofchk off so libxran may set src MAC
+ip link set $PF vf 0 mac $UP_MAC spoofchk off
+ip link set $PF vf 1 mac $CP_MAC spoofchk off
+ip link set $PF vf 2 mac $MH_MAC spoofchk off
+ip link set $PF mtu $MTU 2>/dev/null
+ip link set $PF up
+
+# 4. bind drivers.  bnxt VFs need driver_override - a plain `bind` returns ENODEV.
+for V in $VF0 $VF1; do
+  echo vfio-pci > /sys/bus/pci/devices/$V/driver_override
+  echo $V > /sys/bus/pci/drivers/vfio-pci/bind 2>/dev/null
+done
+echo bnxt_en > /sys/bus/pci/devices/$VF2/driver_override
+echo $VF2 > /sys/bus/pci/drivers/bnxt_en/bind 2>/dev/null
+sleep 4
+
+# 5. midhaul address via NetworkManager (NM flushes manually-added addresses, and its
+#    auto-created "Wired connection N" profiles run DHCP and fight the static config)
+MH=$(ls /sys/bus/pci/devices/$VF2/net/ 2>/dev/null | head -1)
+ip link set $MH up 2>/dev/null
+nmcli -t -f NAME connection show 2>/dev/null | grep -i '^Wired connection' \
+  | while read c; do nmcli connection delete "$c" >/dev/null 2>&1; done
+nmcli connection delete midhaul >/dev/null 2>&1
+nmcli connection add type ethernet ifname $MH con-name midhaul \
+  ipv4.method manual ipv4.addresses $MH_IP ipv6.method disabled \
+  connection.autoconnect yes >/dev/null 2>&1
+nmcli connection up midhaul >/dev/null 2>&1
+sleep 3
+
+# 5b. route to the 5GC docker net behind the CU host.  The DU reaches the CU at
+#     192.168.70.150 (F1-C on SCTP 38472, hardcoded F1AP_PORT_NUMBER - the
+#     remote_n_portc in the .conf is NOT used for F1).  Note .128 is the network
+#     address of the /26, not a host.
+ip route replace $CN_NET via $CU_HOST dev $MH 2>/dev/null
+
+echo "PF=$PF  midhaul=$MH"
+ip -d link show $PF 2>/dev/null | grep -E 'vf [0-2] '
+for d in $VF0 $VF1 $VF2; do
+  echo "  $d -> $(readlink /sys/bus/pci/devices/$d/driver 2>/dev/null | rev | cut -d/ -f1 | rev)  group $(readlink /sys/bus/pci/devices/$d/iommu_group 2>/dev/null | rev | cut -d/ -f1 | rev)"
+done
+ip -br addr show $MH 2>/dev/null
+ip route show $CN_NET 2>/dev/null
+
+# The DPDK control threads only exist once nr-softmodem runs, so they cannot be pinned
+# from here - see pin-dpdk-ctrl.sh for why they must be moved off the ru_thread core.
+echo "next: start nr-softmodem, then  /data/oai/pin-dpdk-ctrl.sh $HK_CORE"
+```
+
+##### Core assignment
+
+OAI runs `ru_thread`, `L1_rx_thread`, `L1_tx_thread` and the `Tpool*` workers at
+**`SCHED_RR` priority 97**; libxran's poll threads run at `SCHED_FIFO` 98.  Equal
+priority `SCHED_RR` threads on one core must round-robin even when CPU is
+abundant, so the three L1 threads must each get their own core.  Measured with
+`/proc/<pid>/task/<tid>/schedstat` over 20 s:
+
+| layout | `ru_thread` wait | per activation |
+|---|---|---|
+| `ru_thread` + `L1_rx` both on core 4 | 2381 ms | ~69 µs |
+| `L1_rx` moved to core 6 | 0.038 ms | ~0 µs |
+
+Five orders of magnitude, at only ~34 % combined utilisation of that core — so
+pairing `ru_thread` with `L1_rx` (which some deployments do) is a bad trade.
+`schedstat` `wait` is also a far better tuning metric than counting
+`processing delay detected` events, which are threshold crossings rare enough
+(~0.07/min) to need 45+ minutes per configuration to compare.
+
+The working 8-core layout, with the matching `.conf` keys:
+
+| core | thread | set by |
+|---|---|---|
+| 0 | housekeeping + DPDK control threads | `pin-dpdk-ctrl.sh` |
+| 1,2,3 | L1 thread pool | `--thread-pool 0,1,2` |
+| 3 | `L1_tx_thread` | `L1_tx_thread_core` |
+| 4 | `ru_thread` | `ru_thread_core` |
+| 5 | xran worker | `worker_cores` |
+| 6 | `L1_rx_thread` + `system_core` | `L1_rx_thread_core`, `system_core` |
+| 7 | xran timing loop | `io_core` (the only `isolcpus` core) |
+
+> **`system_core` is only DPDK's `--main-lcore`.**  It is declared
+> `/**< reserved */` in `xran_fh_o_du.h`; libxran merely ORs it into the EAL
+> coremask and passes `--main-lcore=N`.  It runs `rte_eal_init()` and then idles
+> — xran launches nothing on it.  The comment in `radio/fhi_72/oran-config.c`
+> calling it "absolute CPU core ID for DPDK control threads" is wrong: DPDK
+> places control threads on the *complement* of the lcore coremask, so they can
+> never land there.  It needs neither isolation nor a core of its own.
+
+> **`nohz_full` does not work on the vendor kernel.**  `CONFIG_NO_HZ_FULL` is
+> unset (and `CONFIG_RCU_NOCB_CPU` absent entirely), so `nohz_full=` and
+> `rcu_nocbs=` on the cmdline are silently ignored — dmesg prints
+> "Housekeeping: nohz unsupported. Build with CONFIG_NO_HZ_FULL" and passes them
+> to userspace as unknown parameters.  Only `isolcpus=` is honoured
+> (`CONFIG_CPU_ISOLATION=y`).  Verify with `/sys/devices/system/cpu/isolated` and
+> `/sys/devices/system/cpu/nohz_full` rather than trusting `/proc/cmdline`.
+
+##### Pinning the DPDK control threads
+
+Run this *after* `nr-softmodem` starts — the threads do not exist until then:
+
+```shell
+adb shell "/data/oai/pin-dpdk-ctrl.sh 0"
+```
+
+`pin-dpdk-ctrl.sh` content:
+
+```sh
+#!/bin/sh
+# Pin DPDK's control threads off the ru_thread core.
+#
+# Why this is needed:
+#   libxran calls rte_eal_init() from OAI's ru_thread, which is already SCHED_RR
+#   prio 97, so the control threads (dpdk-intr, dpdk-mp-msg, dpdk-telemet-v2)
+#   INHERIT SCHED_RR 97 - the same priority as ru_thread, L1_rx_thread and
+#   L1_tx_thread.  DPDK then places them on the complement of the xran lcore
+#   coremask, which on this layout is core 4 - the ru_thread core.
+#
+#   They are normally dormant (measured 0 runtime / 0 timeslices over 20 s), so
+#   this is a latent hazard rather than a live fault.  But sched_rr_timeslice_ms
+#   is 100, and equal-priority SCHED_RR threads round-robin, so a single wakeup
+#   can hold the core against ru_thread for up to 100 ms = 200 slots at 30 kHz.
+#
+# Usage:  ./pin-dpdk-ctrl.sh [housekeeping_core]      (default 0)
+
+HK=${1:-0}
+TIMEOUT=90
+
+P=""
+i=0
+while [ $i -lt $TIMEOUT ]; do
+    P=$(pgrep -x nr-softmodem | head -1)
+    [ -n "$P" ] && break
+    i=$((i + 1)); sleep 1
+done
+if [ -z "$P" ]; then
+    echo "pin-dpdk-ctrl: no nr-softmodem process after ${TIMEOUT}s" >&2
+    exit 1
+fi
+
+# EAL creates the control threads a few seconds into startup; wait for them.
+while [ $i -lt $TIMEOUT ]; do
+    for t in $(ls /proc/$P/task 2>/dev/null); do
+        case "$(cat /proc/$P/task/$t/comm 2>/dev/null)" in
+            dpdk-*) i=$TIMEOUT; break ;;
+        esac
+    done
+    [ $i -ge $TIMEOUT ] && break
+    i=$((i + 1)); sleep 1
+done
+
+n=0
+for t in $(ls /proc/$P/task 2>/dev/null); do
+    c=$(cat /proc/$P/task/$t/comm 2>/dev/null)
+    case "$c" in
+        dpdk-*)
+            if taskset -pc "$HK" "$t" >/dev/null 2>&1; then
+                echo "  pinned $c (tid $t) -> cpu $HK"
+                n=$((n + 1))
+            else
+                echo "  FAILED to pin $c (tid $t)" >&2
+            fi
+            ;;
+    esac
+done
+
+if [ "$n" -eq 0 ]; then
+    echo "pin-dpdk-ctrl: no dpdk-* threads found in pid $P" >&2
+    exit 1
+fi
+echo "pin-dpdk-ctrl: pinned $n thread(s) to cpu $HK"
+```
+
+> Verify with `taskset -pc <tid>`, **not** `ps -o psr`.  `psr` reports the CPU a
+> thread last *ran* on, and these threads are dormant, so it keeps showing the
+> old core long after the affinity has changed.
+
 ---
 
 ## 4 Alternative: sysroot from device
