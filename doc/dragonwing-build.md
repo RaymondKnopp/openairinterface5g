@@ -1020,6 +1020,22 @@ for g in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
   echo performance > $g 2>/dev/null
 done
 
+# 0c. Disable PSCI deep idle states.  ALSO MANDATORY.  This board exposes:
+#       WFI          exit latency    1 us
+#       cpu-sleep-0  exit latency 1450 us
+#       cpu-sleep-1  exit latency 1763 us   <- menu governor picks this constantly
+#     Waking a core out of cpu-sleep-1 costs up to 1.76 ms, against 50-200 us of actual
+#     per-task work, so every thread-pool dispatch (and every per-slot wake of ru_thread /
+#     L1_rx / L1_tx) can pay it.  Measured with nr_dlsim -X 4,5,6 -Y1: PHY proc tx
+#     2755 us with deep idle on vs 460 us with it off -- the pool went from 4.2x WORSE
+#     than single-core to 1.44x better.  nr_ulsim -C3 scaling went 1.09x -> 2.61x.
+#     Keep WFI (1 us); disable everything below it.
+for c in /sys/devices/system/cpu/cpu[0-9]*/cpuidle; do
+  for s in $c/state[1-9]; do
+    [ -d "$s" ] && echo 1 > "$s"/disable 2>/dev/null
+  done
+done
+
 # 1. PF onto bnxt_en
 [ -e /sys/bus/pci/devices/$PF_PCI/driver ] && echo $PF_PCI > /sys/bus/pci/devices/$PF_PCI/driver/unbind
 echo > /sys/bus/pci/devices/$PF_PCI/driver_override    # must be a newline, not zero-length
@@ -1080,6 +1096,41 @@ ip route show $CN_NET 2>/dev/null
 # from here - see pin-dpdk-ctrl.sh for why they must be moved off the ru_thread core.
 echo "next: start nr-softmodem, then  /data/oai/pin-dpdk-ctrl.sh $HK_CORE"
 ```
+
+##### PSCI deep idle: the thread-pool killer
+
+If the OAI thread pool appears to give little or no speed-up on this platform — or
+actively makes things *slower* — the cause is almost certainly cpuidle, not the pool.
+The board exposes three idle states:
+
+```shell
+$ for s in /sys/devices/system/cpu/cpu0/cpuidle/state*; do \
+      echo "$(cat $s/name) latency=$(cat $s/latency)us"; done
+WFI          latency=1us
+cpu-sleep-0  latency=1450us
+cpu-sleep-1  latency=1763us     # the menu governor selects this constantly
+```
+
+Waking a core out of `cpu-sleep-1` costs up to **1.76 ms**, against 50–200 µs of actual
+per-task work.  Every thread-pool dispatch — and every per-slot wake of `ru_thread`,
+`L1_rx_thread` or `L1_tx_thread` — can pay it.  Single-core timings are unaffected, so
+the symptom is specifically that parallelism fails to help.  Measured with `nr_dlsim`:
+
+| | deep idle ON | deep idle OFF |
+|---|---|---|
+| `PHY proc tx`, `-X 4,5,6 -Y1` | 2755 µs | **460 µs** |
+| vs single core (662 µs) | 4.2× **worse** | 1.44× better |
+| `nr_ulsim -C3` 1 layer, total rx | 4323 µs (1.09× scaling) | **1780 µs** (2.61×) |
+| `nr_ulsim -C3` 2 layers, total rx | 11930 µs (2.00× scaling) | **8648 µs** (2.72×) |
+
+This is why the pool behaves well on server-class parts (Neoverse, DGX Spark — shallow or
+disabled idle states) and poorly on mobile/embedded SoCs.  `setup-sriov.sh` (§ 3.8.6)
+disables everything below `WFI` at boot; nothing here persists across a reboot.
+
+> Note the granularity flag interacts with this: with deep idle enabled, coarse tasks
+> (`-Y14`) looked *better* because they meant fewer wake-ups.  Once wakes are cheap the
+> opposite holds — `-Y1` parallelises properly (PDSCH generation 416 → 206 µs) and `-Y14`
+> is no better than no pool at all.  Benchmark granularity only after disabling deep idle.
 
 ##### Core assignment
 
