@@ -1127,6 +1127,30 @@ This is why the pool behaves well on server-class parts (Neoverse, DGX Spark —
 disabled idle states) and poorly on mobile/embedded SoCs.  `setup-sriov.sh` (§ 3.8.6)
 disables everything below `WFI` at boot; nothing here persists across a reboot.
 
+> **`cpupower idle-set` does not work here.**  The usual x86 route relies on the
+> `intel_idle`/`acpi_idle` drivers; this platform uses `psci_idle`
+> (`/sys/devices/system/cpu/cpuidle/current_driver`), and `cpupower` isn't installed on the
+> device image either.  Writing the per-state `disable` attributes in sysfs directly is the
+> reliable interface on aarch64, which is what the setup script does.
+
+A portable alternative, if you would rather not disable states permanently, is the PM QoS
+interface — it works the same on x86 and aarch64 and is what `tuned`'s low-latency profiles
+use.  Write a 32-bit microsecond bound to `/dev/cpu_dma_latency` and **keep the descriptor
+open**; the constraint is released as soon as it is closed, so it must be held by a live
+process:
+
+```shell
+# hold a 0 us latency constraint for as long as this shell lives
+exec 3<> /dev/cpu_dma_latency
+printf '\0\0\0\0' >&3
+# ... run the gNB ...
+exec 3>&-        # releases the constraint
+```
+
+That self-releasing behaviour is the advantage: nothing is left clamped if the process
+dies.  The disadvantage is that something must stay alive to hold it, which is why the
+setup script uses the sysfs route instead.
+
 > Note the granularity flag interacts with this: with deep idle enabled, coarse tasks
 > (`-Y14`) looked *better* because they meant fewer wake-ups.  Once wakes are cheap the
 > opposite holds — `-Y1` parallelises properly (PDSCH generation 416 → 206 µs) and `-Y14`
