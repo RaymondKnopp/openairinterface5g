@@ -522,7 +522,7 @@ int xran_fh_rx_read_slot(ru_info_t *ru, int *frame, int *slot)
   const struct xran_fh_init *fh_init = get_xran_fh_init();
   int fftsize = 1 << fh_cfg->perMu[mu].nULFftSize;
 
-  int slot_offset_rxdata = 3 & (*slot);
+  int slot_offset_rxdata = *slot % RU_RX_SLOT_DEPTH;
   uint32_t slot_size = 4 * 14 * fftsize;
   uint8_t *rx_data = (uint8_t *)ru->rxdataF[0];
   uint8_t *start_ptr = NULL;

@@ -160,7 +160,22 @@ typedef struct {
  task_ans_t *ans;
 } feptx_cmd_t;
 
-#define RU_RX_SLOT_DEPTH 4
+/* Depth of the rxdataF ring, in slots.  Sets how far L1_rx may fall behind ru_thread
+   before ru_thread overwrites samples L1 has not read yet -- which destroys them silently
+   (the fronthaul delivered fine, so no rx_err_* counter moves) and surfaces only as an L1
+   DTX on a strong signal.  See wait_free_rx_tti(), which detects but cannot prevent this
+   on a real radio: ru_thread drives fronthaul timing and must not stall.
+
+   4 slots = 2 ms was not enough.  Measured on a DragonWing DU at 273 PRB / 4x4, six of the
+   eight UL-bearing slots of a 2.5 ms TDD period had worst-case RX processing ABOVE 2 ms at
+   500 Mbps DL (up to 3578 us on the mixed slot), so overwrites were structurally
+   unavoidable rather than a marginal race: 2020 of them, with pucch0_DTX at 2542.  Note
+   only every RU_RX_SLOT_DEPTH-th slot shares a ring index, so with 4 the UL-bearing slots
+   paired up just 4 slots apart.  8 slots = 4 ms clears the worst case with margin.
+
+   Every indexer derives its offset from this macro; three sites used to hardcode
+   (slot & 3), one of them in the PUCCH format 0 receiver. */
+#define RU_RX_SLOT_DEPTH 8
 typedef struct RU_proc_t_s {
   /// Pointer to associated RU descriptor
   struct RU_t_s *ru;

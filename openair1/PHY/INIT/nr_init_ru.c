@@ -81,7 +81,7 @@ void nr_phy_init_RU(RU_t *ru)
     // allocate FFT output buffers (RX)
     ru->common.rxdataF = (int32_t**)malloc16(nb_rx_streams * sizeof(int32_t*));
     for (int i = 0; i < nb_rx_streams; i++) {
-      // allocate 4 slots of I/Q signal data (frequency)
+      // allocate RU_RX_SLOT_DEPTH slots of I/Q signal data (frequency)
       int size = RU_RX_SLOT_DEPTH * fp->symbols_per_slot * fp->ofdm_symbol_size;
       ru->common.rxdataF[i] = (int32_t*)malloc16_clear(sizeof(**ru->common.rxdataF) * size);
       LOG_D(PHY, "rxdataF[%d] %p for RU %d\n", i, ru->common.rxdataF[i], ru->idx);
