@@ -175,7 +175,15 @@ typedef struct {
 
    Every indexer derives its offset from this macro; three sites used to hardcode
    (slot & 3), one of them in the PUCCH format 0 receiver. */
-#define RU_RX_SLOT_DEPTH 8
+/* 8 slots (4 ms) was tried and made things WORSE on the DragonWing DU: overwrites only
+   fell 707 -> 505 (so L1_rx lags by more than 4 ms; the lag accumulates rather than being
+   a per-slot excursion), while the RX tails GREW -- slot 4 went 746 -> 2274 us, because a
+   deeper ring lets L1_rx run later before anything forces the issue.  Goodput halved
+   (412 -> 200 Mbps) and MCS collapsed to 5, since HARQ feedback has its own MAC deadline
+   and late feedback is as fatal as corrupted feedback.  Buffering cannot fix a receiver
+   that does not keep up, it only changes how it fails.  Now that every indexer derives
+   from this macro, changing it is a one-line experiment again. */
+#define RU_RX_SLOT_DEPTH 4
 typedef struct RU_proc_t_s {
   /// Pointer to associated RU descriptor
   struct RU_t_s *ru;
