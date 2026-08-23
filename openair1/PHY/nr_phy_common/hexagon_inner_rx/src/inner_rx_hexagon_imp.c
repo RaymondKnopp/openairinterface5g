@@ -419,6 +419,23 @@ static void irx_worker_body(void *argp)
     ready.msg_type = INNER_RX_QMSG_READY;
     ready.skel_version = INNER_RX_SKEL_VERSION;
     ready.dsp_clk_hz = irx_dsp_clk_hz();
+    /* Report the REAL VTCM geometry, rather than trusting "8 MB". The fused
+     * stage-2 fan-out width is bounded by whichever runs out first, HVX contexts
+     * or VTCM, and that has to be measured on the part. */
+    {
+      unsigned total = 0, avail = 0;
+      compute_res_vtcm_page_t tl, al;
+      memset(&tl, 0, sizeof tl);
+      memset(&al, 0, sizeof al);
+      if (HAP_compute_res_query_VTCM(0, &total, &tl, &avail, &al) == 0) {
+        ready.phase_us[0] = total;
+        ready.phase_us[1] = avail;
+        ready.phase_us[2] = tl.page_list_len ? tl.page_list[0].page_size : 0;
+        ready.phase_us[3] = tl.page_list_len ? tl.page_list[0].num_pages : 0;
+        ready.phase_us[4] = al.page_list_len ? al.page_list[0].page_size : 0;
+        ready.phase_us[5] = al.page_list_len ? al.page_list[0].num_pages : 0;
+      }
+    }
     ready.status = (uint32_t)qurt_thread_get_priority(qurt_thread_get_id());
     const int werr =
         dspqueue_write(c->dq, 0, 0, NULL, sizeof ready, (const uint8_t *)&ready, DSPQUEUE_TIMEOUT_NONE);

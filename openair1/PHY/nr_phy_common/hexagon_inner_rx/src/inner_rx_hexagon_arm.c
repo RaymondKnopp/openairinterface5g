@@ -267,6 +267,13 @@ int inner_rx_hex_init(const char *uri)
                 "inner_rx_hexagon: DSP worker ready, skel v%u, clock %u Hz (%u MHz), worker prio %u\n",
                 (unsigned)ready.skel_version, (unsigned)ready.dsp_clk_hz,
                 (unsigned)(ready.dsp_clk_hz / 1000000u), (unsigned)ready.status);
+fprintf(stderr,
+                "inner_rx_hexagon: VTCM total %u B (%.2f MB, %u pages of %u B),"
+                " available %u B (%.2f MB, %u pages of %u B)\n",
+                (unsigned)ready.phase_us[0], ready.phase_us[0] / 1048576.0,
+                (unsigned)ready.phase_us[3], (unsigned)ready.phase_us[2],
+                (unsigned)ready.phase_us[1], ready.phase_us[1] / 1048576.0,
+                (unsigned)ready.phase_us[5], (unsigned)ready.phase_us[4]);
         break;
       }
       if (rerr != AEE_EWOULDBLOCK) {

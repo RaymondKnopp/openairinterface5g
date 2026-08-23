@@ -1568,3 +1568,53 @@ is the next structural win, worth more than any remaining kernel tuning.
 
 Remaining DSP-side headroom is the LLR kernel (1,205 us of 2,442). Everything
 else is already under 700 us.
+
+---
+
+## §13 VTCM budget for the fused stage-2 fan-out (measured, not assumed)
+
+Queried on the part via `HAP_compute_res_query_VTCM()`, reported in the skel's
+READY packet:
+
+    VTCM total     8,388,608 B (8.00 MB)   one 8 MB page
+    VTCM available 7,340,032 B (7.00 MB)   largest contiguous page 4 MB
+
+Two things that matter more than the headline number:
+
+  - **Allocation is granular at ~1 MB.** We hold 394,624 B and 1 MB of the 8 MB
+    is gone. So do ONE acquire for the whole fused working set and carve it by
+    hand (as irx_vtcm_setup already does), never one acquire per worker thread --
+    N separate acquires could cost ~1 MB each and would blow the budget at a
+    width VTCM can otherwise absorb easily.
+  - **Largest contiguous page is 4 MB, not 7.** A single-page request is bounded
+    by 4 MB. The code already retries with single_page = 0, so >4 MB is possible,
+    but a design that needs one contiguous block should stay under 4 MB.
+
+### The budget
+
+LDPC per decoder is cn_msg + bn_msg only = 2 x NR_LDPC_NUM_EDGE_BG1(316) x
+NR_LDPC_ZMAX(384) = **237.0 kB**. llrRes and llrProcBuf (27 kB each) deliberately
+stay in heap: the LDPC skel documents that they are read by scalar memcpy in the
+gather, and scalar reads of VTCM bypass L1/L2 -- the same lesson the 4,486 us
+copy-out taught us here, already written down there.
+
+    shared     : invariant 153.8 kB + slot codeword 883.0 kB   = 1036.7 kB
+    per thread : rxC 25.6 + tl 102.5 + LLR scratch 18.8 + LDPC 237.0 = 383.9 kB
+
+| N threads | total | vs 4 MB single page | vs 7 MB available |
+|---|---|---|---|
+| 1 | 1.39 MB | fits | fits |
+| 2 | 1.76 MB | fits | fits |
+| **4** | **2.51 MB** | **fits** | fits |
+| 6 | 3.26 MB | fits | fits |
+| 8 | 4.01 MB | needs >1 page | fits |
+
+**VTCM is NOT the binding constraint.** At 4 threads we use 2.51 MB, 63% of even
+the conservative single-page limit. The fan-out width will be set by HVX contexts
+(4 per CDSP), not by memory.
+
+Note the per-thread `cw` staging buffer (102.5 kB) is gone from that table: fused,
+the demap scatters straight into the shared slot codeword in VTCM, so there is no
+per-thread staging and no DDR round trip at all. That also removes the
+descramble's DDR store -- it becomes an in-VTCM pass again, which is what the
+LDPC decode wants.
