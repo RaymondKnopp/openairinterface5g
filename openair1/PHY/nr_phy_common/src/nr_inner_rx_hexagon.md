@@ -1680,3 +1680,74 @@ own thread when the response lands. Two cautions if anyone builds it:
 
 Worth doing only if the 0.8 ms proves too expensive on the real DU, or once the
 stage-2 fan-out shrinks the DSP time to ~0.6 ms and the wait stops dominating.
+
+---
+
+## §15 The 70% throughput operating point, and why the LDPC comparison is blocked
+
+`ldpctest` numbers are per code block at a chosen SNR; the number that matters is
+the end-to-end slot cost where a real system operates. Found by sweeping
+`nr_ulsim` (273 PRB, MCS 20, 2 layers, 4 Rx, HARQ enabled):
+
+| SNR | round-0 BLER | avg rounds | eff. throughput |
+|---|---|---|---|
+| 12.0 | 1.00 | 2.00 | 50% |
+| **12.6** | **0.55** | **1.55** | **72.5%** |
+| 13.2 | 0.00 | 1.00 | 100% |
+
+So the ~70% point is **SNR 12.6 dB**, and the waterfall is sharp -- barely 1 dB
+from 50% to 100%. ARM ULSCH decode there is **10,230 us/slot** against
+8,760 us at 100% throughput: the operating point costs ~17% more decode than the
+high-SNR case, because 55% of first transmissions fail and those code blocks run
+to the iteration limit. Measuring the decoder at SNR 30 understates it.
+
+### The Hexagon LDPC cannot be measured end to end yet
+
+`--loader.ldpc.shlibversion _hexagon` fails with
+`undefined symbol: nrLDPC_coding_init`. This is not a bug, it is documented in
+nrLDPC_decoder_hexagon/CMakeLists.txt: the non-SDK cross-compile path
+deliberately omits `ldpc_segment` and `ldpc_gen_HEADERS`, because they need
+host-native generator executables (`ldpc_generators`, `generate_T` -> `_check_vcd`)
+that cannot run in a cross build. The consequence, stated there: the resulting
+library exports only the four legacy symbols (`LDPCinit`, `LDPCshutdown`,
+`LDPCdecoder`, `LDPCencoder`) used by ldpctest and nrLDPC_load.c, and NOT the
+TB-level `nrLDPC_coding_*` the production softmodem loads.
+
+Prerequisite for the measurement, per that file:
+
+    cmake -B build-native . && cmake --build build-native --target ldpc_generators generate_T
+    cmake -B build-dragonwing ... -DNATIVE_DIR=../build-native && cmake --build build-dragonwing
+
+Until that two-step build exists, the LDPC offload is reachable only from
+`ldpctest`, i.e. per code block, never in a slot context. Worth doing before any
+more LDPC optimisation, because per-CB numbers cannot show the HARQ-weighted cost
+that actually sizes the design.
+
+### What the per-CB numbers do say
+
+At matched rate 1/3 (the configuration our MCS 20 case selects -- verified:
+BG=1 Z=384 C=30 E=15060 E2=15072 first_rE2=6, decoder R=13):
+
+| SNR | ARM iters / us | Hexagon iters / us | ratio |
+|---|---|---|---|
+| 3 | 4.00 / 358.8 | 4.00 / 554 | 1.54 |
+| 5 | 2.95 / 324.8 | 2.90 / 501 | 1.54 |
+| 8 | 1.20 / 221.4 | 1.55 / 403 | 1.82 |
+| 12 | 0.10 / 159.5 | 0.05 / 283 | 1.77 |
+
+Early termination is NOT the gap -- iterations track ARM closely. The gap is a
+fixed per-CB cost, and the phase breakdown at SNR 12 (0.1 iterations) locates it:
+
+    scatter 126 us (44%)  cnProc 67 (24%)  bnProc 34 (12%)
+    cnProcPc 27 (9%)  bnProcPc 22 (8%)  gather 9 (3%)   total 287
+
+The rate-dematch **scatter into cnProcBuf is 44% of the decode** and independent
+of iterations. For scale: our HVX vscatter demap moves 452,088 LLRs in 40 us
+(0.088 ns/LLR); this scatter moves ~15,060 LLRs in 126 us (8.4 ns/LLR) -- about
+**95x less efficient per LLR**, the same class of mistake as the 4,486 us VTCM
+memcpy fixed in §9.
+
+Two ways out, and the second is free: vectorise it, or fuse -- in stage 2 the
+inner-RX demap scatters straight into cnProcBuf and the LDPC scatter disappears
+entirely. At 126 us x 30 CBs = 3.8 ms/slot, that single term is worth more than
+everything else on the LDPC side put together.
