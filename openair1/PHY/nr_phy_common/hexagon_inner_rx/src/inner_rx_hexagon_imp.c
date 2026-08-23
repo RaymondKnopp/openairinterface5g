@@ -67,6 +67,8 @@ void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1, const INNER_RX_C16 *z2,
                                int16_t *out, const INNER_RX_C16 *rho, uint32_t length, int pattern);
 void inner_rx_demap_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw);
 void inner_rx_descramble_hvx(uint32_t n, int16_t *cw, const int16_t *scramble);
+void inner_rx_descramble_out_hvx(uint32_t n, const int16_t *cw, const int16_t *scramble, int16_t *out);
+void inner_rx_copy_out_hvx(uint32_t n, const int16_t *cw, int16_t *out);
 
 /* ---- VTCM scratch ----
  * Q6_vscatter* (used by the demap) only works on VTCM, so the codeword staging
@@ -211,7 +213,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   t1 = HAP_perf_get_time_us();
   phase_us[0] = (uint32_t)(t1 - t0);
 
-  uint32_t mrc = 0, llr = 0, dem = 0, written = 0;
+  uint32_t mrc = 0, llr = 0, dem = 0, descr = 0, cpy = 0, written = 0;
   for (uint32_t s = 0; s < r->nsym; s++) {
     /* Data REs per symbol are NOT uniform: a DMRS symbol carries fewer. Using
      * r->length here instead of re_per_sym[] would write past each symbol's slice
@@ -256,20 +258,31 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     irx_progress(c, IRX_PHASE_DEMAP, (int)s);
     dg[1] = IRX_PHASE_DEMAP;
     inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
-    if (r->has_scramble) {
-      irx_progress(c, IRX_PHASE_DESCRAMBLE, (int)s);
-      dg[1] = IRX_PHASE_DESCRAMBLE;
-      inner_rx_descramble_hvx(per_sym_llr, c->cw, scramble + r->llr_off_per_sym[s]);
-    }
-    memcpy(out, c->cw, per_sym_llr * sizeof(int16_t));
+    uint64_t t2 = HAP_perf_get_time_us();
+    dem += (uint32_t)(t2 - t0);
+
+    /* Descramble VTCM -> shared DDR in ONE vector pass. This used to be an
+     * in-place VTCM descramble followed by memcpy(out, cw): the memcpy alone was
+     * 4486 us/slot (904 kB at ~200 MB/s) because scalar reads of VTCM are
+     * pathologically slow, against 399 us for the vector descramble over the same
+     * data. Fusing removes the scalar traffic and one whole pass. */
+    irx_progress(c, IRX_PHASE_DESCRAMBLE, (int)s);
+    dg[1] = IRX_PHASE_DESCRAMBLE;
+    if (r->has_scramble)
+      inner_rx_descramble_out_hvx(per_sym_llr, c->cw, scramble + r->llr_off_per_sym[s], out);
+    else
+      inner_rx_copy_out_hvx(per_sym_llr, c->cw, out);
     t1 = HAP_perf_get_time_us();
-    dem += (uint32_t)(t1 - t0);
+    descr += (uint32_t)(t1 - t2);
+    cpy = 0; /* the separate copy is gone */
 
     written += per_sym_llr;
   }
   phase_us[1] = mrc;
   phase_us[2] = llr;
   phase_us[3] = dem;
+  phase_us[4] = descr;
+  phase_us[5] = cpy;
   irx_progress(c, IRX_PHASE_DONE, -1);
   dg[1] = IRX_PHASE_DONE;
   return written;

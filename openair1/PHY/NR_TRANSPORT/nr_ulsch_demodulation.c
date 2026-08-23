@@ -743,8 +743,10 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
   if (!ok_logged) {
     ok_logged = true;
     LOG_W(PHY,
-          "inner RX offload ACTIVE: backend v%u, %u LLRs, phases inv=%u mrc=%u llr=%u demap=%u us\n",
-          st.backend_version, n_llr, st.phase_us[0], st.phase_us[1], st.phase_us[2], st.phase_us[3]);
+          "inner RX offload ACTIVE: backend v%u, %u LLRs, phases inv=%u mrc=%u llr=%u"
+          " scatter=%u descr=%u copyout=%u us\n",
+          st.backend_version, n_llr, st.phase_us[0], st.phase_us[1], st.phase_us[2],
+          st.phase_us[3], st.phase_us[4], st.phase_us[5]);
   }
 
   memcpy(pv->llr, bufs.llr, n_llr * sizeof(int16_t));

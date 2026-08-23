@@ -93,7 +93,7 @@ typedef struct {
 } nr_innerrx_slot_t;
 
 /* Per-slot timing, in microseconds. Purely informational. */
-#define NR_INNERRX_NUM_PHASES 4
+#define NR_INNERRX_NUM_PHASES 6
 typedef struct {
   uint32_t phase_us[NR_INNERRX_NUM_PHASES];
   uint32_t backend_version;

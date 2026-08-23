@@ -139,3 +139,40 @@ void inner_rx_descramble_hvx(uint32_t n, int16_t *cw, const int16_t *scramble)
   for (; i < n; i++)
     cw[i] = (int16_t)(cw[i] * scramble[i]);
 }
+
+/*
+ * Descramble OUT OF PLACE: out[i] = cw[i] * scramble[i], with `cw` in VTCM and
+ * `out` the shared DDR buffer.
+ *
+ * WHY THIS EXISTS. The staged codeword used to be descrambled in place in VTCM
+ * and then memcpy'd to DDR. On hardware that memcpy cost 4486 us/slot -- 904 kB
+ * at ~200 MB/s, and 66% of the entire slot -- while the HVX descramble touching
+ * the same VTCM data cost 399 us. VTCM is built for vector access; a scalar
+ * memcpy reading it is pathologically slow. Folding the copy into the descramble
+ * removes both the scalar traffic and a whole pass: the vector store simply
+ * targets DDR instead of VTCM.
+ *
+ * `out` need not be aligned (vstu), and cw/out must not overlap.
+ */
+void inner_rx_descramble_out_hvx(uint32_t n, const int16_t *cw, const int16_t *scramble, int16_t *out)
+{
+  uint32_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    const HVX_Vector a = vldu(cw + i);
+    const HVX_Vector q = vldu(scramble + i);
+    *(HVX_UVector *)(out + i) = Q6_Vh_vmpyi_VhVh(a, q);
+  }
+  for (; i < n; i++)
+    out[i] = (int16_t)(cw[i] * scramble[i]);
+}
+
+/* Same VTCM -> DDR move with no descramble, for has_scramble == 0. Vector loads
+ * for the same reason: scalar reads of VTCM are the thing being avoided. */
+void inner_rx_copy_out_hvx(uint32_t n, const int16_t *cw, int16_t *out)
+{
+  uint32_t i = 0;
+  for (; i + 64 <= n; i += 64)
+    *(HVX_UVector *)(out + i) = vldu(cw + i);
+  for (; i < n; i++)
+    out[i] = cw[i];
+}

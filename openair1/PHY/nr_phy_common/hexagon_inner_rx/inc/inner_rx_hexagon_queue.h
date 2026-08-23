@@ -74,7 +74,12 @@ enum {
  * diag[4]=bl diag[5]=maxlen diag[6]=nsym diag[7]=nb_rx_ant */
 
 #define INNER_RX_SKEL_VERSION 2u
-#define INNER_RX_NUM_PHASES 4 /* invariant, MRC, LLR, demap */
+/* invariant, MRC, LLR, demap-scatter, descramble, copy-out.
+ * The last three were one "demap" bucket; splitting them was needed because that
+ * bucket measured 4,922 us/slot on hardware against 120 us in the simulator, and
+ * the three do very different things: a VTCM-resident scatter, a VTCM-resident
+ * elementwise pass, and a VTCM->DDR staging copy. */
+#define INNER_RX_NUM_PHASES 6
 #define INNER_RX_MAX_SYM 14u
 
 /*

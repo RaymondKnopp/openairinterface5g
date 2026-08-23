@@ -85,6 +85,8 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in, const INNER_RX_C16 *z2in
 #define KERNEL_NAME "hvx"
 #define HAVE_SPLIT 1
 #define HAVE_LLR64 1
+void inner_rx_descramble_out_hvx(uint32_t n, const int16_t *cw, const int16_t *scramble, int16_t *out);
+void inner_rx_copy_out_hvx(uint32_t n, const int16_t *cw, int16_t *out);
 void inner_rx_demap_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw);
 void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1in, const INNER_RX_C16 *z2in,
                                const INNER_RX_C16 *cm0in, const INNER_RX_C16 *cm1in,
@@ -422,6 +424,31 @@ int main(int argc, char **argv)
           }
           const unsigned long long h1 = READ_PCYCLES();
           const double hc = (double)(h1 - h0) / N_ITER;
+          /* The production path no longer descrambles in place and memcpy's out of
+           * VTCM -- it descrambles VTCM -> DDR in one pass, because that memcpy
+           * cost 4486 us/slot on hardware. Prove the fused kernel is identical to
+           * the in-place one it replaced. */
+          {
+            int16_t *fused = xalloc(n_llr * sizeof(int16_t));
+            int16_t *plain = xalloc(n_llr * sizeof(int16_t));
+            if (fused && plain) {
+              inner_rx_demap_hvx(nre, tl0, tl1, cwv);
+              inner_rx_descramble_out_hvx(n_llr, cwv, scr, fused);
+              inner_rx_demap_hvx(nre, tl0, tl1, cwv);
+              inner_rx_descramble_hvx(n_llr, cwv, scr);
+              memcpy(plain, cwv, n_llr * sizeof(int16_t));
+              uint32_t fbad = 0, ffirst = 0;
+              for (uint32_t k = 0; k < n_llr; k++)
+                if (fused[k] != plain[k]) { if (!fbad) ffirst = k; fbad++; }
+              printf("  fused descramble->DDR vs in-place+copy: %s",
+                     fbad ? "" : "IDENTICAL\n");
+              if (fbad)
+                printf("%u/%u differ, first at %u (%d vs %d)\n", fbad, n_llr, ffirst,
+                       fused[ffirst], plain[ffirst]);
+              /* leave cwv holding the in-place result for the check below */
+            }
+          }
+
           uint32_t hbad = 0, hfirst = 0;
           for (uint32_t k = 0; k < n_llr; k++)
             if (cwv[k] != golden[k]) { if (!hbad) hfirst = k; hbad++; }

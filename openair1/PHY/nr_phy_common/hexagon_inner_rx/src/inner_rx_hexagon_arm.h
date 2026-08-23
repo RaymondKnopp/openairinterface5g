@@ -17,7 +17,7 @@
 
 #include <stdint.h>
 
-#define INNER_RX_HEX_NUM_PHASES 4 /* invariant, MRC, LLR, demap */
+#define INNER_RX_HEX_NUM_PHASES 6 /* invariant, MRC, LLR, scatter, descramble, copy-out */
 
 /* Shared (rpcmem/ION) buffers, mapped into both address spaces.
  *
