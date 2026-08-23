@@ -1512,3 +1512,59 @@ Option 1 is preferred and matches what the HVX kernel already does. Left for a
 decision because it changes LLR values on the CPU path that everyone runs -- for
 the better, but it should be a deliberate change rather than a side effect of
 Hexagon work.
+
+---
+
+## §12 The offload beats the CPU L-best path (2026-08-23)
+
+50 slots, 273 PRB, MCS 20, 2 layers, 4 Rx, `-i 0,1`, shipped kernel:
+
+| | total RX | symbol proc | decode |
+|---|---|---|---|
+| native, default full-ML | 24,791 us | 15,738 | 5,430 |
+| native, L-best (`OAI_LBEST=1 OAI_FUSE=1 OAI_LBEST_PAT=2`) | 14,312 us | 5,312 | 5,373 |
+| **CDSP offload** | **12,474 us** | **3,413** | 5,364 |
+
+1.15x against L-best, 1.99x against the default. 50/50 CRCs pass.
+
+### MEASUREMENT TRAP: amortise the FastRPC init
+
+At `-n10` the same build reported 15,1xx us total and 6,3xx us symbol
+processing, i.e. LOSING to L-best. That was the FIRST SLOT's one-time setup --
+FastRPC session open, rpcmem allocation, 5x fastrpc_mmap, VTCM acquire, worker
+start, ~35 ms -- averaged into ten trials. It inflated symbol processing by
+~2.9 ms/slot and hid a win as a loss. Use `-n50` or more for any offload
+measurement, and treat a first-slot-inclusive average as meaningless. The lazy
+init also sits INSIDE the measured region because it happens on first use in
+nr_rx_pusch_group_tp; moving it to configuration time would remove the trap.
+
+### Where the time now goes
+
+DSP, per slot (2,442 us total):
+
+    invariant 125   MRC 678   LLR 1,205   scatter 40   descramble 410   copy-out 0
+
+ARM, per slot (~2,868 us of the 3,413 symbol-processing):
+
+    extract 153   submit+wait 2,642   llr copy-out 73
+
+The wait is 2,642 us against 2,442 us of DSP compute, so FastRPC/dspqueue
+round-trip overhead is only ~200 us. The ARM busy-polls for the whole DSP
+duration, which is right for a latency benchmark but wrong for a DU: that core
+is doing nothing for 2.4 ms. Overlapping it (submit, go do other work, collect)
+is the next structural win, worth more than any remaining kernel tuning.
+
+### Two things that were NOT worth what I assumed
+
+  - **The scramble copy.** Predicted milliseconds; measured ~90 us. The sequence
+    is slot-invariant (nr_codeword_unscrambling_init takes rnti / q /
+    data_scrambling_id and a length, no slot or frame, and gold_cache already
+    caches the packed sequence), so it is now filled ONCE, keyed on c_init, and
+    the buffer's cache flush is skipped when unchanged. Correct, kept, but worth
+    ~0.1% not the 25% I guessed. Packing it 1 bit/LLR would buy nothing on top.
+  - **The llr copy-out.** 73 us for 904 kB. Also not worth chasing; it
+    disappears anyway when the decoder reads the shared buffer under stage-2
+    fusion.
+
+Remaining DSP-side headroom is the LLR kernel (1,205 us of 2,442). Everything
+else is already under 700 us.

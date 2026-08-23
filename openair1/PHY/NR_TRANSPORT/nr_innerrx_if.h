@@ -81,6 +81,18 @@ typedef struct {
   const uint16_t *re_per_sym;
   const uint32_t *llr_off_per_sym;
   uint8_t has_scramble;
+  /* The PUSCH scrambling sequence is SLOT-INVARIANT: nr_codeword_unscrambling_init()
+   * derives it from (rnti, q, data_scrambling_id) and a length only -- no slot, no
+   * frame (38.211 6.3.1.1). So the caller fills bufs.scramble once and leaves it
+   * there, rather than re-copying ~904 kB every slot for a 273-PRB MCS-20 slot.
+   *
+   * scramble_tag identifies the sequence currently in the buffer: same c_init and
+   * a length that still covers this slot means the buffer is already correct.
+   * scramble_refilled tells the backend whether the caller wrote it THIS slot, so
+   * it can skip the cache flush for the buffer when nothing changed -- flushing
+   * 904 kB per slot is itself the kind of cost this is meant to remove. */
+  uint64_t scramble_tag;
+  uint8_t scramble_refilled;
   /* chest_time == 1 means the channel estimates are extracted at a fixed DMRS
    * symbol and are therefore constant across the slot. That is what lets a
    * backend hoist rho/mag/swapconj out of the symbol loop (1.88x). With 0 the

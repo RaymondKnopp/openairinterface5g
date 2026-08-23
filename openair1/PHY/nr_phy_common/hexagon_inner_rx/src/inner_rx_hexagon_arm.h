@@ -50,6 +50,7 @@ typedef struct {
   uint8_t chest_time; /* 1 enables the slot-invariant hoist (1.88x) */
   uint8_t pattern; /* L-best candidate pattern: 64QAM 0, 256QAM 1 */
   uint8_t has_scramble;
+  uint8_t scramble_refilled; /* 0 => buffer unchanged, skip its cache flush */
   uint32_t nvar;
   uint32_t frame_slot; /* (frame << 8) | slot, tracing only */
 } inner_rx_hex_params_t;

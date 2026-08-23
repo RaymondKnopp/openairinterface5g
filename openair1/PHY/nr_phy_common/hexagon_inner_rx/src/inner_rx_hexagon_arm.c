@@ -357,7 +357,10 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   bufs[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
   bufs[2].fd = g_fd_scr; bufs[2].ptr = g_bufs.scramble;
   bufs[2].size = pp->has_scramble ? nll * sizeof(int16_t) : 0;
-  bufs[2].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
+  /* Flush only when the caller actually rewrote the sequence. It is slot-
+   * invariant, so in steady state this is a ~904 kB cache flush per slot that
+   * buys nothing. */
+  bufs[2].flags = pp->scramble_refilled ? DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER : 0;
   /* output: no flush needed on the way in, the DSP overwrites it */
   /* Declare the FULL allocation, not just nll: the DSP stamps progress markers
    * into the tail (see inner_rx_diag) and referencing memory outside the

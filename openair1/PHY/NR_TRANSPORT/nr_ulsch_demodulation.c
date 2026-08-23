@@ -672,6 +672,9 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
     return -1;
   }
 
+  struct timespec ta, tb, tc, td;
+  clock_gettime(CLOCK_MONOTONIC, &ta);
+
   /* extract into the backend's buffers */
   const int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
   int chest_done = 0;
@@ -714,15 +717,41 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
     return -1;
   }
 
+  clock_gettime(CLOCK_MONOTONIC, &tb);
+
   const uint32_t n_llr = llr_off[nsym - 1] + (uint32_t)re_per_sym[nsym - 1] * nb_layer * qm;
-  if (scrambling_seq)
+
+  /* Fill the scramble buffer ONCE, not every slot.
+   *
+   * nr_codeword_unscrambling_init() derives the sequence from
+   * (rnti, q, data_scrambling_id) and a length -- no slot, no frame (38.211
+   * 6.3.1.1) -- and the underlying gold sequence is already cached by
+   * gold_cache(). So for a stable UE the bytes never change, and copying them
+   * again each slot was ~904 kB memcpy plus a ~904 kB cache flush per slot at
+   * 273 PRB / MCS 20, for nothing.
+   *
+   * The tag is c_init exactly as gold_cache keys it, so a different UE or
+   * scrambling identity refills. A longer slot refills too; a shorter one does
+   * not need to, because the sequence for length G is the PREFIX of the same
+   * PRBS -- the buffer already holds a valid superset. */
+  static uint64_t scr_tag = 0;
+  static uint32_t scr_len = 0;
+  uint8_t scr_refilled = 0;
+  const uint64_t tag = ((uint64_t)pdu->rnti << 15) + (0ull << 14) + (uint64_t)pdu->data_scrambling_id;
+  if (scrambling_seq && (tag != scr_tag || n_llr > scr_len)) {
     memcpy(bufs.scramble, scrambling_seq, n_llr * sizeof(int16_t));
+    scr_tag = tag;
+    scr_len = n_llr;
+    scr_refilled = 1;
+  }
 
   nr_innerrx_slot_t req = {.geom = geom,
                            .bufs = bufs,
                            .re_per_sym = re_per_sym,
                            .llr_off_per_sym = llr_off,
                            .has_scramble = scrambling_seq ? 1 : 0,
+                           .scramble_tag = tag,
+                           .scramble_refilled = scr_refilled,
                            .chest_time = (uint8_t)gNB->chest_time,
                            .log2_maxh = (int8_t)pv->log2_maxh,
                            .lbest_pattern = (qm == 8) ? 1 : 0,
@@ -749,7 +778,25 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
           st.phase_us[3], st.phase_us[4], st.phase_us[5]);
   }
 
+  clock_gettime(CLOCK_MONOTONIC, &tc);
   memcpy(pv->llr, bufs.llr, n_llr * sizeof(int16_t));
+  clock_gettime(CLOCK_MONOTONIC, &td);
+
+  {
+#define IRX_US(a, b) \
+  ((unsigned)((uint64_t)((b).tv_sec - (a).tv_sec) * 1000000u + ((b).tv_nsec - (a).tv_nsec) / 1000))
+    static bool t_logged = false;
+    if (!t_logged) {
+      t_logged = true;
+      LOG_W(PHY,
+            "inner RX offload ARM side: extract=%u us, submit+wait=%u us, llr copyout=%u us"
+            " (of which the DSP reports %u us of compute)\n",
+            IRX_US(ta, tb), IRX_US(tb, tc), IRX_US(tc, td),
+            st.phase_us[0] + st.phase_us[1] + st.phase_us[2] + st.phase_us[3] + st.phase_us[4]
+                + st.phase_us[5]);
+    }
+#undef IRX_US
+  }
   return 0;
 }
 
