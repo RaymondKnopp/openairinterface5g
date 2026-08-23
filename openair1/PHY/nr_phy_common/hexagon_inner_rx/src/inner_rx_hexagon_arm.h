@@ -35,7 +35,12 @@ typedef struct {
 } inner_rx_hex_bufs_t;
 
 typedef struct {
-  uint16_t length; /* valid REs per symbol */
+  /* Per-symbol data-RE counts and LLR offsets, [nsym] each. NOT uniform across a
+   * slot -- DMRS symbols carry fewer data REs -- so `length` below is only the
+   * maximum, used for sizing. */
+  const uint16_t *re_per_sym;
+  const uint32_t *llr_off_per_sym;
+  uint16_t length; /* MAX valid REs over the slot */
   uint16_t buffer_length; /* padded RE stride */
   uint8_t nb_rx_ant;
   uint8_t nb_layer; /* 2 */

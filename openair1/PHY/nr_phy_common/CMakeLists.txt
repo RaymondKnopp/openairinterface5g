@@ -14,3 +14,18 @@ target_link_libraries(nr_ue_phy_meas PUBLIC utils)
 if (ENABLE_TESTS)
   add_subdirectory(tests)
 endif()
+
+# Build the Hexagon PUSCH inner-RX offload ARM stub (libinnerrx_hexagon.so).
+# Requires the Hexagon SDK. The DSP skel (libinner_rx_hexagon_skel.so) is built
+# separately with the hexagon-clang toolchain -- see hexagon_inner_rx/dsp/Makefile.
+#
+# Enable with: cmake ... -DHEXAGON_INNERRX=ON -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2
+# Select at runtime with: --loader.innerrx.shlibversion _hexagon
+option(HEXAGON_INNERRX "Build Hexagon inner-RX offload ARM stub (libinnerrx_hexagon.so)" OFF)
+
+if(HEXAGON_INNERRX)
+  if(NOT HEXAGON_SDK_ROOT)
+    message(FATAL_ERROR "HEXAGON_INNERRX=ON requires -DHEXAGON_SDK_ROOT=<path>")
+  endif()
+  add_subdirectory(hexagon_inner_rx)
+endif()

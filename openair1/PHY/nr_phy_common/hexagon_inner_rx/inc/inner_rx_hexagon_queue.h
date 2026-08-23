@@ -40,8 +40,9 @@
 #define INNER_RX_QMSG_DONE 2u /* DSP -> ARM: LLRs ready */
 #define INNER_RX_QMSG_STOP 3u /* ARM -> DSP: terminate the spinning worker */
 
-#define INNER_RX_SKEL_VERSION 1u
+#define INNER_RX_SKEL_VERSION 2u
 #define INNER_RX_NUM_PHASES 4 /* invariant, MRC, LLR, demap */
+#define INNER_RX_MAX_SYM 14u
 
 /*
  * Request, ARM -> DSP. One packet per slot.
@@ -49,8 +50,8 @@
  * Buffers:
  *   bufs[0] rxFext    [nsym][nb_rx_ant][buffer_length] c16   FLUSH_SENDER
  *   bufs[1] chFext    [nb_layer][nb_rx_ant][buffer_length] c16   FLUSH_SENDER
- *   bufs[2] scramble  [nsym][length*nb_layer*mod_order] int16 (+-1)  FLUSH_SENDER
- *   bufs[3] llr_out   [nsym][length*nb_layer*mod_order] int16
+ *   bufs[2] scramble  int16 (+-1), packed by llr_off_per_sym   FLUSH_SENDER
+ *   bufs[3] llr_out   int16, packed by llr_off_per_sym
  *
  * chFext carries ONE symbol's worth: with chest_time == 1 the estimates are
  * extracted at a fixed DMRS-symbol offset, so rho/mag/swapconj(chFext) are
@@ -72,6 +73,12 @@ typedef struct __attribute__((packed)) {
   uint8_t has_scramble; /* 0 => skip the descramble pass */
   uint32_t nvar;
   uint32_t frame_slot; /* (frame << 8) | slot, for tracing only */
+  /* Per-symbol shape. The count of data REs is NOT uniform across a slot -- a
+   * DMRS symbol carries fewer -- so it cannot be derived from `length`, which is
+   * only the maximum. 14 entries is 84 bytes, small enough to ride in the
+   * message rather than needing a fifth buffer. */
+  uint16_t re_per_sym[INNER_RX_MAX_SYM];
+  uint32_t llr_off_per_sym[INNER_RX_MAX_SYM]; /* offset into llr_out, int16 units */
 } inner_rx_q_req_t;
 
 /*

@@ -12,6 +12,7 @@
 #include "PHY/defs_nr_common.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "nr_layer_demapping.h"
+#include "nr_innerrx_if.h"
 #include "common/utils/nr/nr_common.h"
 #include <openair1/PHY/TOOLS/phy_scope_interface.h>
 #include "PHY/sse_intrin.h"
@@ -570,6 +571,123 @@ static uint32_t average_u32(const uint32_t *x, uint16_t size)
   return (uint32_t)(sum_x / size);
 }
 
+
+/*
+ * Hand the whole slot's symbol processing to a loaded inner-RX backend
+ * (see nr_innerrx_if.h). Returns 0 if the backend produced the LLRs, non-zero if
+ * the caller must run the native path.
+ *
+ * The backend owns the buffers, so extraction goes straight into them -- for the
+ * Hexagon backend those are rpcmem and the DSP reads them in place. Extraction
+ * itself stays here because nr_ulsch_extract_rbs() is static and takes the nfapi
+ * PDU; keeping it on this side spares every backend an nfapi dependency.
+ */
+static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
+                                  NR_DL_FRAME_PARMS *frame_parms,
+                                  const nfapi_nr_pusch_pdu_t *pdu,
+                                  NR_gNB_PUSCH *pv,
+                                  uint32_t nvar,
+                                  int ant_port_start,
+                                  int slot,
+                                  int frame,
+                                  const int16_t *scrambling_seq,
+                                  int group_size)
+{
+  const int nb_layer = pdu->nrOfLayers;
+  const int nb_rx = pdu->param_v4.numSpatialStreamIndices;
+  const int qm = pdu->qam_mod_order;
+
+  /* Only the ported configuration. Anything else falls through to native. */
+  if (group_size != 1 || nb_layer != 2 || (qm != 6 && qm != 8)
+      || (pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS)
+      || pdu->transform_precoding == transformPrecoder_enabled)
+    return -1;
+
+  const int end_symbol = pdu->start_symbol_index + pdu->nr_of_symbols;
+  const uint32_t bl = ceil_mod(pdu->rb_size * NR_NB_SC_PER_RB, 16);
+
+  /* Per-symbol data-RE counts are NOT uniform (DMRS symbols carry fewer), so the
+   * backend gets them explicitly along with each symbol's LLR offset. */
+  uint16_t re_per_sym[14] = {0};
+  uint32_t llr_off[14] = {0};
+  uint16_t maxlen = 0;
+  int nsym = 0;
+  for (int sym = pdu->start_symbol_index; sym < end_symbol; sym++, nsym++) {
+    const uint16_t n = pv->ul_valid_re_per_slot[sym];
+    re_per_sym[nsym] = n;
+    llr_off[nsym] = pv->llr_offset[sym] * nb_layer;
+    if (n > maxlen)
+      maxlen = n;
+  }
+
+  nr_innerrx_geom_t geom = {.length = maxlen,
+                            .buffer_length = (uint16_t)bl,
+                            .nb_rx_ant = (uint8_t)nb_rx,
+                            .nb_layer = (uint8_t)nb_layer,
+                            .qam_mod_order = (uint8_t)qm,
+                            .nsym = (uint8_t)nsym};
+  nr_innerrx_bufs_t bufs;
+  if (!nr_innerrx_itf.buffers || nr_innerrx_itf.buffers(&geom, &bufs) != 0)
+    return -1;
+
+  /* extract into the backend's buffers */
+  const int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
+  int chest_done = 0;
+  int si = 0;
+  for (int sym = pdu->start_symbol_index; sym < end_symbol; sym++, si++) {
+    if (re_per_sym[si] == 0)
+      continue;
+    const int dmrs_flag = (pdu->ul_dmrs_symb_pos >> sym) & 0x01;
+    int dmrs_symbol;
+    if (gNB->chest_time == 0)
+      dmrs_symbol = dmrs_flag ? sym : get_valid_dmrs_idx_for_channel_est(pdu->ul_dmrs_symb_pos, sym);
+    else
+      dmrs_symbol = get_next_dmrs_symbol_in_slot(pdu->ul_dmrs_symb_pos, pdu->start_symbol_index, end_symbol);
+
+    for (int aarx = 0; aarx < nb_rx; aarx++) {
+      for (int aatx = 0; aatx < nb_layer; aatx++) {
+        c16_t *rxdst = bufs.rxFext + ((size_t)si * nb_rx + aarx) * bl;
+        /* chFext is one symbol's worth when chest_time == 1; extracting it on
+         * every symbol would be correct but wasteful, so do it once. */
+        c16_t *chdst = bufs.chFext + ((size_t)aatx * nb_rx + aarx) * bl;
+        nr_ulsch_extract_rbs(gNB->common_vars.rxdataF[ant_port_start + aarx],
+                             (c16_t *)pv->ul_ch_estimates[aatx * nb_rx + aarx],
+                             rxdst,
+                             chdst,
+                             soffset + (sym * frame_parms->ofdm_symbol_size),
+                             dmrs_symbol * frame_parms->ofdm_symbol_size,
+                             dmrs_flag,
+                             pdu,
+                             frame_parms);
+      }
+    }
+    chest_done = 1;
+  }
+  if (!chest_done)
+    return -1;
+
+  const uint32_t n_llr = llr_off[nsym - 1] + (uint32_t)re_per_sym[nsym - 1] * nb_layer * qm;
+  if (scrambling_seq)
+    memcpy(bufs.scramble, scrambling_seq, n_llr * sizeof(int16_t));
+
+  nr_innerrx_slot_t req = {.geom = geom,
+                           .bufs = bufs,
+                           .re_per_sym = re_per_sym,
+                           .llr_off_per_sym = llr_off,
+                           .has_scramble = scrambling_seq ? 1 : 0,
+                           .chest_time = (uint8_t)gNB->chest_time,
+                           .log2_maxh = (int8_t)pv->log2_maxh,
+                           .lbest_pattern = (qm == 8) ? 1 : 0,
+                           .nvar = nvar,
+                           .frame_slot = ((uint32_t)frame << 8) | (uint32_t)slot};
+  nr_innerrx_stats_t st = {0};
+  if (nr_innerrx_itf.slot(&req, &st) != 0)
+    return -1;
+
+  memcpy(pv->llr, bufs.llr, n_llr * sizeof(int16_t));
+  return 0;
+}
+
 int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                          NR_gNB_PUSCH **pusch_vars_group,
                          const nfapi_nr_pusch_pdu_t **rel15_ul_group,
@@ -895,8 +1013,26 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   stop_meas(&gNB->rx_pusch_init_stats);
 
   start_meas(&gNB->rx_pusch_symbol_processing_stats);
-  int numSymbols = gNB->num_pusch_symbols_per_thread;
+
+  /* A loaded inner-RX backend takes the whole slot at once; the slot-invariant
+   * hoist it relies on only exists at slot scope. A non-zero return means we run
+   * the native path below, so a backend refusing an unsupported configuration
+   * degrades rather than fails. */
+  /* used by the scope copy after the gate, so it must outlive it */
   int total_res = 0;
+  const bool offloaded = nr_innerrx_itf.slot
+                         && nr_innerrx_try_offload(gNB, frame_parms, &joint_pdu, joint_pv, nvar,
+                                                   ant_port_start, slot, frame,
+                                                   group_size == 1 ? scrambling_sequences_arr[0] : NULL,
+                                                   group_size)
+                                == 0;
+  if (offloaded) {
+    for (uint8_t sym = rel15_ul_ref->start_symbol_index; sym < end_symbol; sym++)
+      total_res += joint_pv->ul_valid_re_per_slot[sym];
+  }
+
+  if (!offloaded) {
+  int numSymbols = gNB->num_pusch_symbols_per_thread;
   int const loop_iter = CEILIDIV(rel15_ul_ref->nr_of_symbols, numSymbols);
   puschSymbolProc_t arr[loop_iter];
   task_ans_t ans;
@@ -1014,6 +1150,8 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     merge_meas(&gNB->ulsch_layer_demapping_stats, &rdata->ul_demap);
     merge_meas(&gNB->ulsch_unscrambling_stats, &rdata->ul_unscram);
   }
+  } /* !offloaded */
+
   for (int u = 0; u < group_size; u++) {
     NR_gNB_PUSCH *pv = pusch_vars_group[u];
     // Copy unavailable resources per UE

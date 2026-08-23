@@ -160,9 +160,8 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
                              int16_t *llr_out,
                              uint32_t phase_us[INNER_RX_NUM_PHASES])
 {
-  const uint32_t len = r->length, bl = r->buffer_length;
+  const uint32_t maxlen = r->length, bl = r->buffer_length;
   const uint32_t per_sym_rxf = (uint32_t)r->nb_rx_ant * bl;
-  const uint32_t per_sym_llr = len * r->nb_layer * r->mod_order;
   const int hoist = (r->chest_time == 1);
   uint64_t t0, t1;
 
@@ -170,15 +169,22 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
    *     channel estimates are the same for every symbol (chest_time == 1). --- */
   t0 = HAP_perf_get_time_us();
   if (hoist)
-    inner_rx_stage1_slot_inv_hvx(len, bl, r->nb_rx_ant, chFext, r->mod_order, r->output_shift,
+    inner_rx_stage1_slot_inv_hvx(maxlen, bl, r->nb_rx_ant, chFext, r->mod_order, r->output_shift,
                                  c->mag0, c->mag1, c->rho01, c->rho10, c->scF);
   t1 = HAP_perf_get_time_us();
   phase_us[0] = (uint32_t)(t1 - t0);
 
   uint32_t mrc = 0, llr = 0, dem = 0, written = 0;
   for (uint32_t s = 0; s < r->nsym; s++) {
+    /* Data REs per symbol are NOT uniform: a DMRS symbol carries fewer. Using
+     * r->length here instead of re_per_sym[] would write past each symbol's slice
+     * and corrupt the codeword. */
+    const uint32_t len = r->re_per_sym[s];
+    if (len == 0)
+      continue;
+    const uint32_t per_sym_llr = len * r->nb_layer * r->mod_order;
     const INNER_RX_C16 *rxf = rxFext + (size_t)s * per_sym_rxf;
-    int16_t *out = llr_out + (size_t)s * per_sym_llr;
+    int16_t *out = llr_out + r->llr_off_per_sym[s];
 
     t0 = HAP_perf_get_time_us();
     if (hoist)
@@ -206,7 +212,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     t0 = t1;
     inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
     if (r->has_scramble)
-      inner_rx_descramble_hvx(per_sym_llr, c->cw, scramble + (size_t)s * per_sym_llr);
+      inner_rx_descramble_hvx(per_sym_llr, c->cw, scramble + r->llr_off_per_sym[s]);
     memcpy(out, c->cw, per_sym_llr * sizeof(int16_t));
     t1 = HAP_perf_get_time_us();
     dem += (uint32_t)(t1 - t0);

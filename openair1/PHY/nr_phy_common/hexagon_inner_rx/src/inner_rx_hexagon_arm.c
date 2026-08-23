@@ -158,10 +158,20 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   req.has_scramble = pp->has_scramble;
   req.nvar = pp->nvar;
   req.frame_slot = pp->frame_slot;
+  if (pp->nsym > INNER_RX_MAX_SYM)
+    return -1;
+  memcpy(req.re_per_sym, pp->re_per_sym, pp->nsym * sizeof(req.re_per_sym[0]));
+  memcpy(req.llr_off_per_sym, pp->llr_off_per_sym, pp->nsym * sizeof(req.llr_off_per_sym[0]));
 
   const uint32_t rxf = inner_rx_rxf_bytes(pp->nsym, pp->nb_rx_ant, pp->buffer_length);
   const uint32_t chf = inner_rx_chf_bytes(pp->nb_layer, pp->nb_rx_ant, pp->buffer_length);
-  const uint32_t nll = inner_rx_llr_count(pp->nsym, pp->length, pp->nb_layer, pp->mod_order);
+  /* total LLRs = last symbol's offset + its own count */
+  uint32_t nll = 0;
+  for (unsigned i = 0; i < pp->nsym; i++) {
+    const uint32_t end = pp->llr_off_per_sym[i] + pp->re_per_sym[i] * pp->nb_layer * pp->mod_order;
+    if (end > nll)
+      nll = end;
+  }
 
   struct dspqueue_buffer bufs[4];
   memset(bufs, 0, sizeof bufs);
