@@ -1390,3 +1390,87 @@ Something in the block depends on `n` without depending on what the pad lanes
 contain. Resolve that and bug 2 falls. Impact meanwhile is small and bounded:
 12 of 3276 REs on a data symbol, 6 of 1638 on a DMRS symbol -- ~0.4% of LLRs,
 which the code absorbs at SNR 30 (CRC passes, BLER 0).
+
+---
+
+## §11 Bug 2 root cause: the CPU kernel's tail uses a DIFFERENT detector
+
+Not a Hexagon bug. `nr_lbest_qam64_simd.c.inc`:
+
+```c
+  for (; re + NRLB_N <= length; re += NRLB_N) {   /* full vectors: 3x3 GRID */
+      ...
+  }
+  if (re < length)                                 /* leftover: LIST L-best */
+    nr_qam64_llr_2layer_lbest_q15_layer(..., length - re, 9);
+```
+
+The vector body implements the **grid** given by `pattern`: 3 I-levels x 3 Q-levels
+around the seed, per-axis maxima, per-bit max-log over that grid. The tail calls
+`nr_qam64_llr_2layer_lbest_q15_layer(..., L = 9)`, which is the **candidate-list**
+L-best: it builds the 9 constellation points NEAREST to x_hat1 by sorting
+`cand_d = dI*dI + dQ*dQ` and reduces over that list.
+
+Nine grid points are not the nine nearest points. The two produce different LLRs,
+so the last `length % NRLB_N` REs of every symbol are detected by a different
+algorithm from the other 99.6%.
+
+Everything measured follows exactly. NRLB_N = 16 for w256, so the divergence is
+`(length % 16)` REs x 2 layers x 6 bits:
+
+    length 3276  ->  12 * 12 = 144 LLRs    (measured: 144)
+    length 3272  ->   8 * 12 =  96 LLRs    (measured:  96)
+    length 3264, 3280, 3328, 3360 (all % 16 == 0) -> 0   (measured: bit-exact)
+
+Proof that the reference is the one that moves, not us:
+
+  1. An n-dependence probe in the harness runs the HVX kernel twice on the SAME
+     input arrays with `length` 3276 and 3280 and compares REs [3264, 3276).
+     IDENTICAL -- the HVX kernel's output for an RE does not depend on the tail
+     size. It applies the grid uniformly, so it is self-consistent.
+  2. Diffing the two golden files for those same REs shows 144 differing LLRs
+     starting exactly at RE 3264. The ARM reference gives a DIFFERENT answer for
+     the same RE depending only on `length`:
+
+         RE 3264 layer 0, len 3276:  29165  -7438   8192   8192 -10957 -10958
+         RE 3264 layer 0, len 3280:   8192  -8192  -8192  -8192  15808  -4888
+
+     Note `-32768` appears in the len-3276 golden (RE 3264 layer 1 bit 5): that is
+     the raw SENT sentinel reaching the output, which cannot happen in the grid
+     path -- it substitutes +-NR_LBEST_Q_LLR_SAT wherever max0/max1 is still SENT.
+     The list path's own sentinel handling does not cover the same cases.
+
+So the HVX port is correct and the golden is wrong. THE HEXAGON SIDE NEEDS NO
+CHANGE for bug 2.
+
+### This is a live CPU bug, and 256QAM has it too
+
+`OAI_LBEST=1` is the configuration we recommend for the CPU path (1.86x total RX),
+so this is in production today: the last 12 REs of every 273-PRB data symbol and
+the last 6 of every DMRS symbol get LLRs from the wrong detector, sometimes an
+unsubstituted sentinel. ~0.4% of LLRs -- absorbed at high SNR, but it is real
+degradation at the margin and it is silent.
+
+`nr_lbest_qam256_simd.c.inc` is built the same way:
+
+```c
+  nr_qam256_llr_2layer_lbest_q15_layer(..., length - re, (pattern == 3) ? 256 : 25);
+```
+
+a 5x5 grid body against a 25-nearest list tail. Same bug, same shape.
+
+### Fix options (NOT applied -- changes shared CPU numerics)
+
+1. **Masked final vector.** Run the grid body over one more vector and store only
+   `length - re` REs, exactly as the HVX kernel does. Bit-exact with the body by
+   construction, and the cheapest correct answer. Needs the loads to tolerate
+   reading up to NRLB_N-1 REs past `length`; the caller's buffers are
+   `ceil_mod(rb*12, 16)` so for w256 that padding already exists, but w512 would
+   need checking.
+2. **A scalar grid tail** mirroring the body's candidate construction, replacing
+   the list call. Slower per RE but no over-read.
+
+Option 1 is preferred and matches what the HVX kernel already does. Left for a
+decision because it changes LLR values on the CPU path that everyone runs -- for
+the better, but it should be a deliberate change rather than a side effect of
+Hexagon work.

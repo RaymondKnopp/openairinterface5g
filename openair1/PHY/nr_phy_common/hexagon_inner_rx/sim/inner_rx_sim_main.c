@@ -345,6 +345,46 @@ int main(int argc, char **argv)
       const unsigned long long d1 = READ_PCYCLES();
       const double dc = (double)(d1 - d0) / N_ITER;
 
+      /* ------------------------------------------------------------------
+       * n-DEPENDENCE PROBE. Same input arrays, two different `length` values,
+       * so the ONLY difference is how many REs the final 64-RE block holds.
+       * Compares the kernel against ITSELF -- no golden, no demap involved.
+       *   run A: length = nre            (partial tail, e.g. 12)
+       *   run B: length = nre rounded UP to a multiple of 16
+       * If RE `nre & ~15` differs between them, the kernel's output for a given
+       * RE depends on the tail size, with identical inputs.
+       * ------------------------------------------------------------------ */
+      {
+        const uint32_t nre_up = (nre + 15u) & ~15u;
+        if (nre_up != nre && nre_up <= h.buffer_length) {
+          int16_t *tA = xalloc(((size_t)nre_up + 64) * 8 * sizeof(int16_t));
+          int16_t *tB = xalloc(((size_t)nre_up + 64) * 8 * sizeof(int16_t));
+          if (tA && tB) {
+            memset(tA, 0, ((size_t)nre_up + 64) * 8 * sizeof(int16_t));
+            memset(tB, 0, ((size_t)nre_up + 64) * 8 * sizeof(int16_t));
+            inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tA, g_rho01, nre);
+            inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tB, g_rho01, nre_up);
+            const uint32_t blk = nre & ~63u; /* first RE of the final 64-block */
+            uint32_t nd = 0, fd = 0;
+            for (uint32_t re = blk; re < nre; re++)
+              for (int b = 0; b < 6; b++) {
+                const uint32_t k = re * 8u + (uint32_t)b;
+                if (tA[k] != tB[k]) { if (!nd) fd = re; nd++; }
+              }
+            printf("\nn-dependence probe: length %u (tail %u) vs %u (tail %u), REs [%u,%u)\n",
+                   nre, nre - blk, nre_up, nre_up - blk, blk, nre);
+            if (nd == 0) {
+              printf("  IDENTICAL -- the kernel's output does NOT depend on the tail size,\n"
+                     "  so the divergence is in the REFERENCE's partial 16-RE group\n");
+            } else {
+              printf("  %u LLRs differ, first at RE %u: tailA=%d tailB=%d\n", nd, fd,
+                     tA[fd * 8], tB[fd * 8]);
+              printf("  => the kernel IS n-dependent with identical inputs\n");
+            }
+          }
+        }
+      }
+
       uint32_t lbad = 0, first = 0; long absmax = 0, abssum = 0;
       for (uint32_t k = 0; k < n_llr; k++) {
         const long d = (long)cw[k] - golden[k];
