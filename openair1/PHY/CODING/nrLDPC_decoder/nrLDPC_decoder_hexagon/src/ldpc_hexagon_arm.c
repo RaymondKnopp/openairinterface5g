@@ -329,6 +329,19 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         return -1;
     }
 
+    {
+      static int p_logged = 0;
+      if (!p_logged) {
+        p_logged = 1;
+        fprintf(stderr,
+                "ldpc_hexagon: params BG=%u Z=%u R=%u maxIter=%u Kprime=%d outMode=%d"
+                " crc_type=%d check_crc=%s numLLR=%u\n",
+                (unsigned)p_decParams->BG, (unsigned)p_decParams->Z, (unsigned)p_decParams->R,
+                (unsigned)p_decParams->numMaxIter, p_decParams->Kprime, (int)p_decParams->outMode,
+                p_decParams->crc_type, p_decParams->check_crc ? "set" : "NULL", numLLR);
+      }
+    }
+
     /* Lazy init.
      *
      * LDPCinit() is called explicitly by the LEGACY loader (nrLDPC_load.c, used

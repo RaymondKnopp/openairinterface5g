@@ -1790,3 +1790,41 @@ assumes. Also worth checking Z/BG/R/rv and `abort_decode` handling.
 
 Net: the end-to-end LDPC measurement at the 70% point is now one bug away rather
 than blocked on a build process that no longer exists.
+
+### §15b Why the Hexagon LDPC decodes correctly in ldpctest and fails in nr_ulsim
+
+Not concurrency (single- and multi-threaded fail identically, and the residual
+error count is stable at ~5.9% rather than scattering), and not `numLLR` -- both
+paths report 26112, so the "exceeds Ncb" lead in §15a was wrong.
+
+Dumping `t_nrLDPC_dec_params` from inside the backend on both paths:
+
+| field | ldpctest (works) | nr_ulsim (fails) |
+|---|---|---|
+| BG / Z / R / numMaxIter | 1 / 384 / 13 / 5 | same |
+| **Kprime** | **8448** | **8360** |
+| outMode | 0 | 0 |
+| **crc_type** | **0** | **1** |
+| **check_crc** | **NULL** | **set** |
+| numLLR | 26112 | 26112 |
+
+**`Kprime` is never used by the Hexagon backend.** It appears nowhere in
+ldpc_hexagon_arm.c, the IDL, the wire struct or the skel. With Kprime == K it does
+not matter, and ldpctest always has Kprime = K = 22*Z = 8448 -- so ldpctest cannot
+exercise this at all. Real PUSCH has Kprime = 8360 against K = 8448, i.e. **88
+FILLER BITS**, which per 38.212 must be
+
+  - fed to the decoder as known zeros (saturated LLR), not as unknown data, and
+  - excluded from the decoded output.
+
+The backend does neither, so 88 systematic positions are decoded as unknowns.
+That is precisely a *systematic* failure with mostly-correct output: ~5.9%
+residual BER, CRC fail, every trial, non-racy.
+
+Fix: carry `Kprime` (and `crc_type`) in ldpc_hex_params_t, and on the DSP set the
+filler LLRs to maximum confidence before the first iteration and truncate the
+output to Kprime. Nothing in the kernels changes.
+
+Worth noting how this hid: ldpctest is the only harness the backend had, and its
+parameter space happens to exclude the one field that was unimplemented. A
+backend can be "verified" at BLER 0/20 and still be unusable in the system.
