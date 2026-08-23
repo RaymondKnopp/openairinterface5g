@@ -1,0 +1,7 @@
+# build + run artifacts
+sim/inner_rx_sim_scalar
+sim/inner_rx_sim_hvx
+sim/sim_stats.txt
+gen_vectors
+stub.c
+*.bin

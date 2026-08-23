@@ -1,0 +1,1063 @@
+# Hexagon (HVX) offload of the PUSCH inner receiver
+
+Design note for moving `inner_rx` — the per-symbol PUSCH receive kernel — onto the Hexagon
+CDSP of the Qualcomm DragonWing IQ-9075 (SA8775P). Companion to
+[`nr_mimo_lbest_detector.md`](nr_mimo_lbest_detector.md), which specifies the detector itself.
+
+## 1. Measured baseline — and what it says about *whether* to offload
+
+DragonWing A78C @ 2.36 GHz, `performance` governor, deep idle disabled, `nr_ulsim`,
+273 PRB, mu=1, MCS 20, 4 Rx, **single thread**, per slot (12 PUSCH symbols):
+
+| | 1 layer | 2 layers |
+|---|---|---|
+| Total PHY proc rx | 4349 | **12048** |
+| ULSCH channel estimation | 308 | 529 |
+| **inner_rx (symbol processing)** | **663 (15%)** | **4840 (40%)** |
+| — LLR within it | 543 | 4651 |
+| **LDPC segment decoding** | **2685 (62%)** | **5375 (45%)** |
+
+Best config in both columns is the in-tree opt-in path
+(`OAI_LBEST=1 OAI_FUSE=1 OAI_LBEST_PAT=2`); see the ulsim numbers in §1a. Threaded (`-C3`,
+wall): 2-layer total 4488 µs with inner_rx 1734 µs; 1-layer total 1708 µs with inner_rx 260 µs.
+
+**The offload case is a 2-layer case.** At 1 layer, inner_rx is 15% of RX and LDPC is 62% —
+moving inner_rx to the DSP would buy almost nothing, and the lever there is the *existing*
+LDPC Hexagon offload (`openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_decoder_hexagon`, measured
+604 µs on-device for BG1 Z=384, 8 iterations). At 2 layers the joint ML LLR dominates inner_rx
+(4651 of 4840 µs) and the offload is worth ~40% of RX.
+
+Plan accordingly: **inner_rx on HVX is the 2-layer play; LDPC on HVX is the 1-layer play.**
+Both can coexist — they are different DSP entry points over the same FastRPC session.
+
+### 1a. First, turn on what already exists
+
+The L-best reduced search and the fused inner RX are both in-tree and both **opt-in**:
+
+| 2-layer config | Total PHY rx | inner_rx | LLR |
+|---|---|---|---|
+| default (full-ML) | 22387 | 15148 | 13260 |
+| `OAI_LBEST=1` | 12480 | 5279 | 3387 |
+| `OAI_LBEST=1 OAI_FUSE=1` | 12175 | 4998 | 4807\* |
+| `+ OAI_LBEST_PAT=2` | **12048** | **4840** | 4651\* |
+
+\* with `OAI_FUSE` the ch-comp / demap / unscramble lines fold **into** the LLR line — compare
+sums, never individual lines. Under `-C3` the LLR line is a CPU **sum** across threads
+(`merge_meas`); only "Symbol Processing time" is wall.
+
+That is **1.86× on total RX and 3.13× on inner_rx before any DSP work.** Do this first, so the
+DSP is measured against real work rather than against an avoidable full-ML search.
+
+## 1b. What to offload at all: partitioning options
+
+Before choosing *how* to offload inner RX, decide *whether* it is the right thing to move. TX is
+also a candidate, and TX is the platform's throughput constraint. Measured on the same box and
+operating point (273 PRB, MCS 20, 2 layers, 4 Tx/4 Rx, single thread, per 500 us slot):
+
+| TX (`nr_dlsim -X n`) | us | | RX (`nr_ulsim -C1`) | us |
+|---|---|---|---|---|
+| DLSCH encoding | 173 | | ULSCH channel estimation | 529 |
+| PDSCH generation | 308 | | **inner RX** | **4840** |
+| -- scrambling | 12 | | rate matching | 574 |
+| -- mod/lm | 47 | | segment deinterleaving | 379 |
+| -- RE mapping | 38 | | **LDPC segment decoding** | **5375** |
+| -- **precoding** | **206** | | | |
+| **TX total** | **482** | | **RX total** | **12048** |
+| (fronthaul BFP compression, RU pool) | ~115 | | (UL data chain subtotal) | 11168 |
+
+**TX is 4% of the platform's compute; the UL data chain is 89% of RX.** That 25x asymmetry is the
+dominant fact. A vector engine is worth spending on the big block.
+
+### The options
+
+| | moves off ARM | leaves on ARM |
+|---|---|---|
+| **A** whole TX on DSP, whole RX on ARM | 482 us (+115 if BFP goes too) | RX 12048 |
+| **B** FEC on ARM; TX mod/precoding + inner RX on DSP | 291 + 4840 = 5131 us | encoding 173, LDPC 5375 |
+| **C** whole UL data chain on DSP, whole TX on ARM | 11168 us | TX 482, chest 529 |
+
+### Four discriminators
+
+**1. Compute mass.** A moves 482 us, C moves 11168 us. C is 23x more offload for the same
+interface effort.
+
+**2. Deadline risk.** TX has a hard fronthaul deadline every slot -- the IQ must be on the wire
+at the right time. RX has slots of slack before the HARQ deadline. Putting TX behind a FastRPC
+round trip puts DSP scheduling jitter directly onto a hard deadline, and this platform is known
+to punish exactly that: the 25% DL BLER episode was PSCI wake latency delivering *stale content
+on time*. RX offload has somewhere to absorb jitter; TX does not. **This is the strongest
+argument against A.**
+
+**3. Which side needs ARM cores.** TX is the throughput constraint, so the goal is to give TX
+more ARM cores. Moving TX *off* ARM does not do that -- it removes TX and leaves RX occupying the
+cores. Moving RX off is what hands TX the machine.
+
+**4. Boundary traffic** (per slot):
+
+| | in | out |
+|---|---|---|
+| A: TX on DSP | TB bits ~33 kB | compressed IQ ~418 kB -- but it goes straight to the wire, copy-free if the DSP writes the DPDK mbuf region |
+| B: inner RX on DSP, LDPC on ARM | rxdataF ~630 kB | **LLRs int8 ~472 kB** |
+| C: UL chain on DSP | rxdataF ~630 kB (already arriving from the NIC; copy-free if `ru_thread` writes DSP-visible memory) | decoded bits ~31 kB |
+
+**B is the weakest**: it reintroduces the 472 kB LLR return path -- the exact transfer the fused
+design exists to eliminate -- and forfeits the ~45% scatter saving, while moving only 291 us of
+TX. It splits the UL chain at the worst possible place.
+
+### Recommendation
+
+**Option C: the whole UL data chain on Hexagon, the whole TX on ARM.** Biggest compute moved,
+frees cores for the constrained *and* deadline-critical side, keeps the hard deadline off IPC,
+best boundary in both directions, and it reuses the LDPC HVX kernel that already exists (nothing
+of TX exists on the DSP today).
+
+**Keep A as the fallback.** Its real virtues are that it is a smaller self-contained port -- no
+segment-to-RE mapping -- and that with BFP compression moved too, the DSP emits exactly what the
+NIC sends. If HVX inner RX disappoints, A is the retreat.
+
+### This decision does not block the work
+
+Both leading options need **HVX inner RX**; only A does not, and A is the weakest on the
+discriminators above. Within C, "does LDPC stay on the DSP" *is* the scatter measurement of
+section 2a. So build HVX inner RX next, and the partition resolves once its number and the
+scatter number exist.
+
+Note also that the two CDSPs are **separate FastRPC domains**, so this need not be a permanent
+either/or -- UL chain on CDSP0 and, later, TX precoding on CDSP1 is available. Pick one for the
+demo, not forever.
+
+**Caveat on the framing above:** TX at 482 us single-thread nearly fills a 500 us slot on one
+core, so TX is not cheap in *wall* terms -- it is cheap in *total compute* relative to RX. If the
+target were DL-only peak rate rather than balanced DL+UL capacity, the weighting changes and A
+becomes more attractive.
+
+## 2. Offload boundary
+
+`nr_pusch_symbol_processing()` (`nr_ulsch_demodulation.c`) is already a self-contained
+thread-pool task, and with `OAI_FUSE=1` its `inner_rx()` call is a clean function of its
+inputs:
+
+    inputs   rxdataF[nb_rx_ant]          (frequency-domain samples, per Rx antenna)
+             ul_ch_estimates[layer][rx]  (one DMRS symbol's worth when chest_time==1)
+             scrambling sequence          (int16 +-1, per codeword bit)
+             rel15_ul params, output_shift, nvar
+    output   llr_cw                       final codeword LLRs — layer demap and
+                                           descramble already folded into the store
+
+That is the FastRPC call. Nothing else in the slot pipeline needs to move: channel estimation
+stays on ARM (529 µs, and it feeds the estimate set the DSP reads), LDPC stays on ARM.
+
+## 2a. Partition by LDPC segment, not by symbol (preferred design)
+
+Rather than shipping LLRs back to ARM for decoding, **give each HVX thread one LDPC code
+segment: it runs the inner RX for exactly that segment's LLRs, then decodes it.** The LLRs are
+produced and consumed on the same thread, in VTCM, and never cross the DSP boundary at all --
+only decoded bits return.
+
+Measured operating point (273 PRB, MCS 20, 2 layers, 64QAM): TBS 250056 bits, G = 452088 coded
+bits, **C = 30 segments** (BG1, Kcb 8424, Z = 384), so ~15070 LLRs per segment.
+
+    per slot, DSP -> ARM
+      LLRs int8, symbol-partitioned design ....... 472 kB
+      decoded bits, segment-partitioned design ....  31 kB   (TBS 250056 bits)
+
+That is a 15x reduction in the return path, and it removes the int8-vs-int16 LLR question
+entirely. It also lets rate dematching and deinterleaving move to the DSP with the segment
+(they are per-segment and today cost 574 + 379 us on ARM), which would put the whole UL data
+chain -- 11168 of the 12048 us -- behind one interface.
+
+**Segments do not align with OFDM symbols**, and that is the one thing the interface must get
+right. A segment is a contiguous range of *codeword bits*; the mapping to REs is deterministic
+from what the ARM side already computes:
+
+    llr_offset[symbol]        = sum over previous symbols of nb_re[prev] * mod_order
+    ul_valid_re_per_slot[sym] = get_nb_re_pusch(...)
+
+so segment k's bit range [b0,b1) maps to an RE range that generally starts and ends mid-symbol
+and spans several symbols. inner_rx is per-RE independent given chFext, so a thread simply
+loops over the symbols its RE range touches. Pass the (symbol, first_re, n_re) triples per
+segment, or recompute them DSP-side from the PDU -- either way it is arithmetic, not a redesign.
+
+Shared state is small and read-only: chFext is one 105 kB set for the whole slot when
+`chest_time == 1`, so all threads read the same estimates.
+
+**LDPC cost, with the comparison actually matched.** Measured per codeword:
+
+| | rate 1/3 | rate ~0.554 (MCS 20) | rate 2/3 |
+|---|---|---|---|
+| A78C, `ldpctest` | **355 us** | ~179 us (ulsim-derived) | **160 us** |
+| Hexagon HVX, BG1 Z=384, 8 iters | **604 us** | ~305 us (rate-scaled) | -- |
+
+The Hexagon figure is at **rate 1/3** (`dp.R = 13` in the sim harness), so it compares against
+355 us, not 160: **1.7x slower than one A78C core, both vectorized.** (The Hexagon kernel IS
+HVX -- `cnProc_group()` uses 128B intrinsics with a pure-HVX path at Z=384. The "HVX upgrade
+path" section in `nrLDPC_decoder_hexagon/README.md` predates that work and is stale.)
+
+**Now apply the fused design's own premise.** Of those 604 us, the `scatter` phase is 113 us
+and is nothing but LLR rearrangement -- `nrLDPC_llr2llrProcBuf` + `nrLDPC_llr2CnProcBuf_BG1`:
+
+    scatter   113 us   LLR -> llrProcBuf + cnProcBuf layout   <- pure format conversion
+    cnProc    197 us   |
+    bnProcPc   64 us   |  8 belief-propagation iterations
+    bnProc    192 us   |  = 483 us, 60.4 us/iteration
+    cnProcPc   30 us   |
+    gather      8 us
+    total     604 us
+
+If inner RX writes its LLRs **directly in cnProcBuf layout in VTCM** -- which is exactly what
+partitioning by segment makes possible, since the producer and consumer are the same thread --
+most of that 113 us disappears, giving ~491 us, i.e. **1.38x an A78C core**. And the
+per-iteration cost is 60.4 us, so at the 1-2 iterations that high-SNR traffic actually needs
+(ulsim reports "Avg round 1.00"), a codeword is ~130-190 us rather than 604.
+
+**Retracting the earlier claim that this "does not fit on the CDSPs".** That was wrong on two
+counts: it compared an 8-iteration rate-1/3 DSP number against a ~1-iteration rate-0.554 ARM
+number, and it implied ARM fits when it does not. Per segment at the MCS 20 point ARM costs
+161 us inner RX + 179 us LDPC = 340 us; 30 segments is 10.2 ms single-threaded, ~3.4 ms across
+3 cores -- also far outside a 500 us slot. **Full-rate 2-layer 273 PRB UL is beyond this whole
+SoC, not beyond the CDSPs specifically.** The DSPs' value is that they add roughly two more
+vector engines' worth of capacity alongside the 8 A78C cores, and the fused per-segment design
+is what makes that capacity usable without paying for LLR transport.
+
+### Measured sweep -- SIMULATOR numbers (us @1459 MHz)
+
+The harness now takes `-DSIM_R` and `-DN_ITER`. **Read the provenance carefully:** the
+scatter/BP/TOTAL columns are `hexagon-sim` cycle counts divided by 1459 MHz; the ARM column is
+`ldpctest` measured **on device**. These are not directly comparable -- see the caveat below.
+
+| rate | iters | **scatter** (sim) | BP iters (sim) | gather (sim) | TOTAL (sim) | ARM (DEVICE) |
+|---|---|---|---|---|---|---|
+| 1/3 | 8 | 112.6 | 655.8 | 0.3 | 768.7 | **355** |
+| 1/3 | 2 | 112.6 | 136.8 | 0.3 | **249.8** | 355 |
+| 2/3 | 8 | 54.6 | 320.9 | 0.3 | 375.7 | **160** |
+| 2/3 | 2 | 54.6 | 66.6 | 0.3 | **121.5** | 160 |
+
+Per-iteration BP cost is 40.1 us at rate 2/3, 82.0 us at rate 1/3. The device's measured 604 us
+is *below* the 768.7 us sim figure for the same nominal config because the device terminates
+early at SNR 3 dB, so it ran fewer than 8 effective iterations.
+
+**Scatter is 45% of the total at 2 iterations** -- and at the 1-2 iterations high-SNR traffic
+actually needs (ulsim reports "Avg round 1.00"), that is where the LDPC time goes. Removing it:
+
+| rate 2/3, 2 iters | us | source |
+|---|---|---|
+| ARM A78C | 160 | device (`ldpctest`) |
+| DSP as-is | 121.5 | **simulator** |
+| DSP minus scatter | 66.9 | **simulator** |
+
+**Do not quote that as "2.4x faster than ARM".** It compares a simulator figure against a device
+figure. The harness's own `dev/sim` ratios show the simulator diverging from hardware by up to
+3.4x per phase at matched config (rate 1/3, 8 iters: cnProc 0.68x, bnProc 0.76x, cnProcPc
+3.37x), and its own comment notes `dev > sim -> cache miss penalty` -- the simulator
+underestimates memory stalls, which is exactly what a scatter/permute phase is dominated by. The
+honest statement is: **the simulator says the LLR-format phase is ~45% of LDPC at realistic
+iteration counts, which is large enough to be worth attacking. The size of the win must be
+measured on hardware.**
+
+Two further limits on the sweep: the `DEV_*_US` constants baked into the harness are rate 1/3 at
+8 iterations, so the printed `dev us` column and `dev/sim` ratios are meaningless for any other
+configuration; and the harness has **no correctness check** at all (`fill_llr` uses deliberately
+weak LLRs so that every iteration runs), so it is a profiler only -- the rate-2/3 timings were
+never validated against a real decode.
+
+**Caveat on "minus scatter": it is a ceiling, not a free lunch.** `nrLDPC_llr2CnProcBuf_BG1`
+applies a base-graph-dependent permutation. For inner RX to emit LLRs already in cnProcBuf
+order, its store becomes a *permuted* store instead of a contiguous one, and HVX has no cheap
+scatter. So the 54.6 us is the maximum recoverable, and how much is actually recovered has to be
+measured on the fused kernel. Rate dematching and deinterleaving sit in the same seam and should
+be folded into the same analysis.
+
+### The real payoff is the ARM core budget
+
+Even where the DSP is only *comparable* per codeword, moving inner RX **and** LDPC off ARM buys
+something the per-codeword comparison does not capture: **cores for TX.** TX is the established
+constraint on this platform -- 400 Mbps DL is TX-bound, not RX-bound, with precoding and
+fronthaul BFP compression dominating -- so ARM cores freed from the UL data chain go straight to
+the side that actually limits throughput. The UL chain currently costs 11168 of the 12048 us of
+RX (inner RX 4840 + rate matching 574 + deinterleaving 379 + LDPC 5375); moving all of it behind
+one DSP interface is what frees the RX pool and the L1_rx thread for TX work.
+
+That is the argument for the fused per-segment design even under pessimistic DSP throughput --
+and it means the decision metric is **end-to-end DL+UL capacity with a given core map**, not
+LDPC us/codeword.
+
+### Still to measure, in order
+
+1. **The scatter saving on a fused kernel** -- how much of the 54.6 us is really recoverable
+   once inner RX has to store in cnProcBuf order. This is the number the design hinges on.
+2. **Rate ~0.554** (the actual MCS 20 point) rather than interpolating 1/3 and 2/3.
+3. **Effective iteration counts** at the SNRs we actually operate at, since the whole comparison
+   is iteration-sensitive.
+4. Only then the HVX inner RX itself.
+
+Note also that realistic UL load is far below this operating point (1 layer, lower MCS, fewer
+PRBs), where C drops proportionally and the fused design fits comfortably.
+
+## 3. Data flow, transfer budget, VTCM
+
+273 PRB → 3276 REs/symbol; `buffer_length = ceil_mod(3276,16) = 3280`. 2 layers, 4 Rx, 64QAM
+(`mod_order = 6`), 12 PUSCH symbols/slot:
+
+| buffer | per symbol | per slot |
+|---|---|---|
+| `rxFext` (4 ant × 3280 × 4 B) | 52.5 kB | 630 kB |
+| `chFext` (2 × 4 × 3280 × 4 B) | 105 kB | **105 kB — once**, when `chest_time==1` |
+| `llr_cw` out, int16 | 78.6 kB | 944 kB |
+| `llr_cw` out, **int8** | 39.3 kB | **472 kB** |
+| scramble as int16 ±1 | 78.6 kB | 944 kB |
+| scramble as packed bits | 4.9 kB | 59 kB |
+
+Three consequences:
+
+1. **Emit int8 LLRs.** LDPC narrows int16→int8 (`packs`, saturating ±127) anyway, so the DSP
+   should saturate on the DSP side and halve the return traffic. Only do this once the int16
+   path is bit-exact — it changes the LDPC input, so it needs its own BLER check.
+2. **Generate the scrambling sequence on the DSP.** It is a Gold sequence from
+   (`data_scrambling_id`, `rnti`); shipping it as int16 ±1 costs more than `rxFext` does.
+3. **Do not copy `rxdataF`.** At ~1.15 MB/slot and a 500 µs slot that is ~2.3 GB/s of pure
+   memcpy. The fronthaul already writes `rxdataF` once; have the `ru_thread` write it directly
+   into the ION/dma-buf region mapped into the DSP, so the DSP reads it in place and only cache
+   maintenance crosses. This is the architecture to design for from the start — retrofitting it
+   later means redoing the buffer ownership.
+
+**VTCM (8 MB) is not a constraint.** Per-symbol working set is `rxFext` 52.5 kB + `llr_cw`
+int8 39.3 kB + ~2.3 kB tile scratch ≈ 94 kB, plus the 105 kB `chFext` shared across the slot.
+A whole slot resident is ~1.2 MB — room for double buffering symbol N+1's DMA against symbol
+N's compute.
+
+## 4. HVX mapping
+
+Target: Hexagon **v73**, HVX 128-byte vectors, `hexagon-clang 19.0.04`,
+`-mv73 -mhvx -mhvx-length=128B`. **4 HVX 128B units per CDSP**; two CDSP domains (HTP0/HTP1)
+exist but are separate FastRPC domains — using both means explicitly splitting symbols across
+two sessions, not free parallelism. TURBO clock 1459 MHz (signed PD, as measured for LDPC).
+
+### 4a. It plugs into the existing width seam
+
+The detector kernels are written **once** and instantiated per vector width through
+`nr_lbest_simd_width.h` (`NRLB_W ∈ {128, 256, 512}`), which defines ~20 macros: the vector
+type, the elementwise op prefix `NRLB_MM()`, name mangling, and cross-lane helpers. Crucially,
+the **AVX-512 branch already abstracted predicate-based compares and blends**
+(`NRLB_BLENDV`, `NRLB_CMPGT16`, `NRLB_CMPEQ16`) because k-masks broke the vector-mask model.
+HVX vector predicates (`Q6_Q`) need exactly that abstraction. So `NRLB_W == 1024` is a new
+branch in one header, not a new kernel.
+
+The one structural difference: `NRLB_MM(op)` expands to an x86 intrinsic *name*
+(`simde_mm256_##op`). HVX names look nothing like that, so the 1024 branch needs a thin
+per-op wrapper layer (`nrlbw_add_epi16(a,b)` → `Q6_Vh_vadd_VhVh(a,b)`) rather than token
+pasting. That is mechanical but it does touch the macro contract.
+
+### 4b. Op table — all present on v73 (verified against `hvx_hexagon_protos.h`)
+
+| kernel op | HVX intrinsic |
+|---|---|
+| `madd_epi16` (pairwise mult-add → i32) | `Q6_Vw_vdmpy_VhVh_sat` |
+| widening vector×vector multiply | `Q6_Ww_vmpy_VhVh` |
+| `mulhrs_epi16` | `Q6_Vh_vmpy_VhVh_s1_rnd_sat` |
+| `packs_epi32` (i32→i16 sat) | `Q6_Vh_vpack_VwVw_sat` |
+| `add_epi16` / `adds_epi16` | `Q6_Vh_vadd_VhVh` / `..._sat` |
+| `sub_epi16` / `abs_epi16` | `Q6_Vh_vsub_VhVh` / `Q6_Vh_vabs_Vh` |
+| `slli_epi16` / `srai_epi32` | `Q6_Vh_vasl_VhR` / `Q6_Vw_vasr_VwR` |
+| `cmpgt_epi16` | `Q6_Q_vcmp_gt_VhVh` (predicate) |
+| `blendv_epi8` | `Q6_V_vmux_QVV` |
+| `set1_epi16` | `Q6_Vh_vsplat_R` |
+
+Fixed-point semantics to preserve exactly (from `sse_intrin.h`):
+
+    smadd(a,b,sh)         = srai32(madd16(a,b), sh)
+    cpx_mult_conj(a,b,sh) = sat16( conj(a)*b >> sh )
+      re = (a.r*b.r + a.i*b.i) >> sh
+      im = (a.r*b.i - a.i*b.r) >> sh
+
+**Note the asymmetry in the accumulation loop:** `rxC0/rxC1` accumulate with *non-saturating*
+`add_epi16`, while `rho01/rho10` use *saturating* `adds_epi16`, and `mag0/mag1` use
+non-saturating `add_epi16`. Getting this wrong is bit-inexact but not obviously wrong, so the
+harness (§6) must catch it.
+
+### 4c. The register-resident 2-layer form — an HVX-only opportunity
+
+`OAI_FUSE=2` selects `nr_inner_rx_1layer_reg`, which keeps the tile state in registers instead
+of scratch. It exists **only for 1 layer, and only on the UE DL path** — the gNB PUSCH path
+tests `OAI_FUSE` for truthiness only, so on the gNB `=2` is identical to `=1` (measured: 4995
+vs 4998 µs at 2 layers, 664 vs 663 at 1 layer). There is no 2-layer reg variant anywhere.
+
+The arithmetic says why, and why HVX is different. The 2-layer tile state is six `c16_t`
+arrays (`rxC0/1`, `mag0/1`, `rho01/10`) of `TILE` REs:
+
+| | vector | c16/vec | TILE=96 → vec/array | 6 arrays |
+|---|---|---|---|---|
+| NEON | 16 B | 4 | 24 | **144** — impossible in 32 regs |
+| AVX2 | 32 B | 8 | 12 | 72 — impossible |
+| **HVX** | **128 B** | **32** | **3** | **18 — fits, 14 to spare** |
+
+At `TILE=64` it is 12 vectors, very comfortable. So a **register-resident 2-layer inner_rx is
+reachable on HVX and on no ARM or x86 target we build for**, which is exactly the case where
+the tile round-trip through L1 is the overhead. This is the main reason to expect HVX to beat a
+naive lane-count scaling — and the reason an RK3588 measurement of `FUSE=2` predicts nothing
+here.
+
+## 5. The float seed — resolved: no float, no division needed
+
+**HVX v73's float surface is rich; the ONE missing operation is divide.** (An earlier revision of
+this note claimed there was no float compare, min/max or round either. That was wrong — it came
+from a truncated grep. Corrected list:)
+
+| operation | HVX v73 |
+|---|---|
+| compare | `Q6_Q_vcmp_gt_VsfVsf`, `Q6_Q_vcmp_eq_VsfVsf` (+ `and`/`or`/`xacc` accumulating forms) |
+| min / max | `Q6_Vsf_vmin_VsfVsf`, `Q6_Vsf_vmax_VsfVsf`, `vfmin`/`vfmax` |
+| add / sub / mpy | `Q6_Vsf_vadd_VsfVsf`, `Q6_Vsf_vsub_VsfVsf`, `Q6_Vsf_vmpy_VsfVsf` |
+| int32 <-> float | `Q6_Vsf_equals_Vw`, `Q6_Vw_equals_Vsf` |
+| abs / neg / ilog2 | `Q6_Vsf_vabs_Vsf`, `Q6_Vsf_vfneg_Vsf`, `Q6_Vw_vilog2_Vsf` |
+| qf32 / fp16 | full parallel sets, incl. `Q6_Vh_equals_Vhf_rnd` |
+| **divide / reciprocal** | **ABSENT — the only real gap** |
+
+**But the seed does not need division, or float, at all.** For pattern 0 (the default 3x3 grid)
+`dirImask`/`dirQmask` are explicitly unused, so the seed's only output is `centerI`/`centerQ` — an
+integer level in {-7,-5,...,7}. That level is a staircase with breakpoints at even integers, and
+
+    est = num*sqrt42 / det   and   est > T   <=>   num*sqrt42 > T*det      (det >= 1, guarded)
+
+so each breakpoint is a **comparison against a multiple of `det`** — structurally the same as the
+kernel's own integer `nrlbw_level()`. Count how many of {2,4,6} `|num|*sqrt42` exceeds, take the
+sign from `num`, done.
+
+### Measured: the staircase is exact, but it needs >32 bits
+
+Host experiment (`hexagon_inner_rx`-adjacent, reads the vector file's stage-1 golden block, which
+*is* the seed's input set) comparing the float seed against the integer staircase, 6552 axes per
+run:
+
+| output_shift | full-precision staircase | 32-bit-lane variant | observed `det` range | max `\|num\|` |
+|---|---|---|---|---|
+| 4 | **100%** | 99.542% (5 off-1, 25 off->1) | 1 .. 6.2e8 | 2.81e9 |
+| 6 | **100%** | **100%** | 1 .. 1.78e9 | 2.98e9 |
+| 8 | 99.985% (1 off-1) | 99.557% (5 off-1, 24 off->1) | 1 .. 2.60e9 | 3.09e9 |
+| 10 | **100%** | **100%** | 3.7e6 .. 3.5e8 | 1.77e8 |
+| 12 | 99.985% (1 off-1) | 99.985% (1 off-1) | 2.3e5 .. 2.2e7 | 1.11e7 |
+
+The rare full-precision disagreements are float rounding ties: the center moves one level, and the
+3x3 window still spans the true point.
+
+The scaling is provably safe — `num` carries one power of mag and one of z, `det` two powers of
+mag, so shifting mag, rho **and** z right by a common `a` scales both by 2^-2a and preserves the
+comparison exactly. The 32-bit failures are **truncation** of small operands in deep fades, not a
+scaling error: exactly the regime the original comment cites for choosing float.
+
+### RESOLVED: float det/num + division-free staircase, compared as integers
+
+Measured 100.0000% exact agreement with the ARM float seed at output_shift 4/6/8/10/12 (6552
+axes each). This is the design:
+
+    det, num   computed in FLOAT -- mul/sub/add only, the identical ops the ARM kernel uses,
+               so det and num are bit-identical to ARM
+    level      from  |num|*sqrt42 > T*det   for T in {2,4,6}   (no divide, no round)
+    compare    as int32 on the IEEE bit patterns: both operands are NON-NEGATIVE, and for
+               non-negative IEEE floats integer ordering == float ordering, so
+               Q6_Q_vcmp_gt_VwVw is a valid float compare
+
+HVX has everything this needs: `Q6_Vsf_equals_Vw` (int32->float), `Q6_Vqf32_vmpy_VsfVsf`,
+`Q6_Vqf32_vsub_VsfVsf`, `Q6_Vqf32_vadd_VsfVsf`, `Q6_Vsf_equals_Vqf32`, and integer word compare.
+The only residual risk is whether qf32 arithmetic rounds identically to IEEE single; since the
+output is a 15-level quantization, a 1-LSB rounding difference essentially never moves the level
+(and the harness measures it).
+
+For the record, the alternatives that were measured and rejected:
+
+| approach | result |
+|---|---|
+| int32 lanes, no pre-shift | 100% exact but **188-691 int32 overflows** per symbol |
+| int32 lanes, pre-shift a=1 | no overflow, but 99.54% (25 axes off by >1 level) at shift 4 |
+| int32 lanes, pre-shift a=2/3 | 99.19% |
+| int64 intermediates | exact, but needs 32x32->64 composed from partial products |
+| **float det/num + int-pattern compare** | **100% at every shift, ~15 float ops per RE** |
+
+(Also note the kernel's constant is `NR_LBEST_Q_SQRT42_OVER4_Q14 = 26545`, not 26546.)
+
+### Superseded recommendation
+
+An earlier revision said "do the seed with 64-bit intermediates** (32x32 products composed from `Q6_Vw_vmpye`/`vmpyo`), not
+32-bit-with-normalization. Two reasons:
+
+1. `det` and `|num|` demonstrably reach 2.6e9 and 3.1e9 — past int32 — and the failures land in
+   deep fades, which is exactly where BLER is decided.
+2. **The seed is computed once per RE, then amortized over 9 candidate evaluations.** Precision is
+   cheap here; the per-candidate metric loop is where the cycles are. Spending ops on the seed to
+   keep it exact is the right trade.
+
+Since the staircase is exact at full precision, a 64-bit seed makes the **whole ML LLR bit-exact**
+apart from the handful of float rounding ties — so the memcmp oracle survives after all, just via
+integer arithmetic rather than float.
+
+**The remaining untested regime is real TDL fades.** These vectors are uniform PRNG inputs. The
+tracer can capture real `rxFext`/`chFext` (section 6), and the seed check should be re-run on
+captured data before trusting the 100% figures.
+
+## 5a. Scope: L-best for BOTH 64QAM and 256QAM; drop full-ML for both
+
+**Drop full-ML (`nr_qam64_llr_2layer`, and the 256QAM full search) -- we do not run it.**
+With `OAI_LBEST=1` the reduced-search kernels execute; the full-ML branches are
+default-but-unused in our configuration.
+
+**Keep L-best for both 64QAM and 256QAM.** Two kernels:
+
+| kernel | lines | seed needs |
+|---|---|---|
+| `nr_lbest_qam64_simd.c.inc` | 244 | **integer level only** -> comparison reformulation, no divide, 100% exact |
+| `nr_lbest_qam256_simd.c.inc` | 337 | **the SOFT estimate `est`** -> needs a reciprocal |
+
+The 256QAM difference matters. Its graded-MSB fallback `nrlbw_axis_llr(est, g, out[4])` takes the
+soft float estimate and computes squared distances from it in closed form -- `NR_DSQ(clamp(o,...),
+est)` -- precisely because a 3x3 window never spans a PAM-16 axis's MSB. So 256QAM cannot use the
+divide-free staircase alone; it needs `est = num/det * sqrt(170)` as a real quotient.
+
+**That is the one place a reciprocal is required.** Plan: Newton-Raphson in float -- seed from the
+exponent (`Q6_Vw_vilog2_Vsf`, or the classic bit-pattern estimate), then 2-3 iterations of
+`y <- y*(2 - det*y)` using `Q6_Vsf_vmpy/vsub`. Converges to ~1 ulp. Not bit-exact, but `est` feeds
+squared distances that are then scaled and quantized to int16 LLRs, so a 1-ulp reciprocal error is
+far below the quantization. Validate by exact-match rate against golden rather than strict memcmp,
+and treat any residual as a BLER question.
+
+Everything else 256QAM needs -- float compare, min/max, round, abs -- exists (see the table in
+section 5), so the reciprocal is the whole of the extra work.
+
+## 6. Validation strategy
+
+The CDSP FastRPC failure on our own kernel (see `~/qcom-cdsp-fastrpc-issue.md`) does **not**
+block this work, because the Hexagon SDK ships an instruction-set simulator:
+
+    hexagon-clang -O3 -mv73 -mhvx -mhvx-length=128B ...
+    hexagon-sim -mv73 --statsfile sim_stats.txt ./inner_rx_sim_test
+
+The LDPC offload already uses exactly this (`nrLDPC_decoder_hexagon/sim/`), reporting simulator
+cycles and µs at 1459 MHz against on-device reference numbers. So kernels can be written,
+made bit-exact, and cycle-counted with **no DSP, no FastRPC, and no fixed kernel**.
+
+**Status: the harness exists and works.** `hexagon_inner_rx/` (see its README) generates
+vectors whose golden output comes from `nr_inner_rx_2layer_ml()` itself, and the portable scalar
+stage-1 model is **verified bit-exact against it** over 8 configurations (nb_rx_ant 1/2/4,
+mod_order 2/4/6/8, shift 5/6/8, length 1200/3276, and all three L-best gate settings). The
+Hexagon side builds with `hexagon-clang -mv73 -mhvx -mhvx-length=128B` and runs under
+`hexagon-sim`, reading the same vector file and checking all six stage-1 arrays:
+
+    stage-1 vs golden: rxC0 rxC1 mag0 mag1 rho01 rho10 -- all OK (3276 REs)
+    cycles/symbol = 1543024  ->  1057.6 us @ 1459 MHz
+    per-slot estimate (12 PUSCH symbols) = 12691 us      RESULT: PASS
+
+That is the **scalar** baseline on Hexagon — ~8x slower than the A78C at the same stage
+(ARM's standalone-compensation line is ~1501 µs/slot), which is what to expect before
+vectorizing. HVX has 32 int16 lanes per 128-byte vector against NEON's 8, so this is the number
+the HVX kernel is measured against, on the same vectors, with the same pass/fail oracle.
+
+Two things that cost time and are worth knowing before touching this: do **not** build
+`gen_vectors` with `-march=native` (simde/AVX-512 immediate bug under GCC 13 — use `-mavx2`),
+and all buffers must be **at least 64-byte aligned** because the kernels do aligned vector
+loads; `calloc`'s 16 bytes segfaults inside `nr_inner_rx_2layer_ml_w256`. HVX wants 128, so the
+harness allocates 128 throughout.
+
+Oracle: the production ARM kernel. `hexagon_inner_rx/` (§7) contains
+
+1. `gen_vectors` — runs on host or ARM, fills `rxFext`/`chFext` from a deterministic PRNG,
+   calls the real `nr_inner_rx_2layer_ml()`, and dumps `{params, rxFext, chFext, scramble,
+   golden llr_cw}` to a versioned binary file. It additionally recomputes the same result via
+   an untiled scalar stage-1 plus the public `nr_compute_ML_llr()` and asserts it equals the
+   fused golden — which proves the portable scalar reference is bit-exact before any Hexagon
+   code exists. (The kernel comment guarantees this: the LLR kernels are RE-sub-range
+   composable with RE-exact stores, so tiled and untiled must agree.)
+2. `sim/inner_rx_sim_main.c` — loads the vector file, runs the candidate kernel under
+   `hexagon-sim`, `memcmp`s against golden, and reports cycles and µs at 1459 MHz.
+
+Real-signal vectors are also available without new code: the tracer already records exactly
+these buffers — `T_GNB_PHY_UL_FD_PUSCH_IQ` (`rxFext`) and
+`T_GNB_PHY_UL_FD_CHAN_EST_DMRS_INTERPL` (`chFext`) — so a captured slot can be replayed
+through the same harness. Note the tracer paths are 1-layer/1-antenna only today.
+
+## 6a. HVX stage 1: DONE, bit-exact
+
+`hexagon_inner_rx/src/inner_rx_stage1_hvx.c`. Bit-exact against golden from the production ARM
+kernel on the first run, and verified over 8 configurations (nb_rx_ant 1/2/3/4, mod_order
+2/4/6/8, output_shift 5-8, lengths 3276/1200/1000 -- the latter two leave a partial vector so the
+scalar tail path is exercised).
+
+| | cycles/symbol | us/symbol | us/slot (12 sym) |
+|---|---|---|---|
+| scalar (v73) | 1,543,024 | 1057.6 | 12691 |
+| **HVX (v73)** | **38,376** | **26.3** | **315.6** |
+| ARM NEON, `ch comp` line | -- | -- | ~1501 |
+
+**40x over scalar; ~4.8x faster than ARM NEON for the same stage.** Cost scales as ~9.1k cycles
+per Rx antenna + ~2k fixed; dropping the magnitudes (mod_order 2) saves 8.5k.
+
+Structure, all of it verified by probing the hardware model rather than read from the manual
+(the probe is worth repeating for any new op -- guessing lane order wastes more time than
+measuring it):
+
+- `Q6_Vw_vdmpy_VhVh_sat` is `madd_epi16`: `Vu.h[2i]*Vv.h[2i] + Vu.h[2i+1]*Vv.h[2i+1]`.
+  It saturates where x86 `pmaddwd` wraps, reachable only when both components are exactly
+  -32768.
+- `Q6_Vh_vshuffe_VhVh(im_words, re_words)` builds the interleaved complex result in **one
+  instruction**, taking the low 16 bits of each word. `Q6_Vh_vpack_VwVw_sat` does NOT interleave
+  -- it concatenates (low half = Vv, high half = Vu).
+- swap+conjugate, `(lo=r,hi=i) -> (lo=-i,hi=r)`, in 4 cheap ops and no constants:
+  `vasl(a,16)` | `vlsr(a,16)` -> `vsub(0,·)` -> `vor`. The logical shift zeroes the high half so
+  the halfword negate leaves it alone.
+- Rows are only 64-B aligned in general (`buffer_length` 3280 -> 13120 B = 102.5 vectors), so
+  **unaligned loads are required**. Do not "fix" this to aligned loads.
+- `mulhrs_epi16` is exactly `Q6_Vh_vmpy_VhVh_s1_rnd_sat` (`:<<1:rnd:sat`).
+
+### 6b. Slot-invariant hoisting: DONE, 167.6 us/slot
+
+Implemented as a split pair in the same file, with the combined wrapper routed through both so
+the harness's memcmp oracle validates the code that actually ships:
+
+    inner_rx_stage1_slot_inv_hvx()   rho01/rho10/mag0/mag1 + swapconj(chFext) -- ONCE per slot
+    inner_rx_stage1_sym_hvx()        rxC0/rxC1 (MRC only), reading precomputed swapconj -- per symbol
+
+Measured (273 PRB, 4 Rx, 2 layers, 64QAM, shift 6):
+
+    invariant pass    40,152 cyc    27.5 us   x1
+    per-symbol MRC    17,030 cyc    11.7 us   x12
+    => per slot      244,515 cyc   167.6 us
+
+| | us/slot | vs ARM |
+|---|---|---|
+| ARM NEON, `ch comp` line | ~1501 | 1.0x |
+| HVX monolithic | 315.6 | 4.8x |
+| **HVX hoisted** | **167.6** | **~9.0x** |
+
+**1.88x over the monolithic HVX kernel, ~9x over ARM NEON.** Bit-exact across the same 8
+configurations. Per-config slot totals (inv + 12x sym):
+
+| config | inv | sym | slot |
+|---|---|---|---|
+| 4 Rx, 64QAM | 27.5 | 11.7 | **167.9** |
+| 2 Rx | 14.3 | 7.3 | 101.9 |
+| 1 Rx | 7.5 | 4.0 | 55.5 |
+| 4 Rx, QPSK (no mag) | 20.0 | 11.7 | 160.4 |
+| 1200 RE, 4 Rx | 12.9 | 5.6 | 80.1 |
+
+Two notes for whoever touches this next:
+
+- The **combined wrapper is now slower** than the old monolithic kernel (60,453 vs 38,376
+  cyc/symbol) because it loads `chFext` twice. That is fine and expected -- the wrapper exists
+  only as the correctness oracle. Do not "optimize" it by re-merging the passes; the slot model
+  is what ships.
+- Don't read the invariant pass's cost as 6/10 of the monolithic kernel (23k predicted vs 40k
+  measured). It also writes `scFext` -- two extra vector stores per inner iteration -- and carries
+  its own loop overhead. The per-symbol pass came in at 17,030 against a 15,350 prediction, so the
+  4/10 half of the estimate held up well.
+
+### Remaining instruction-level headroom
+
+At 38,376 cycles the kernel is ~19x off its own multiply-bound floor (10 `vdmpy` per inner
+iteration, 2 VX slots per packet, 408 inner iterations => ~2040 packets), so the ancillary
+saturate/shuffle/swapconj work dominates. But the bigger opportunity is above the kernel:
+
+The rationale, now implemented (see 6b): **with `chest_time == 1`, `rho01`, `rho10`, `mag0` and
+`mag1` are slot-invariant.** They are functions of `chFext` alone, and `chFext` is extracted at a
+fixed `dmrs_symbol` offset for every symbol in the slot, so all four are identical across all 12
+PUSCH symbols -- as is `swapconj(chFext)`. Only `rxC0`/`rxC1` depend on `y`.
+
+**Gate it on `chest_time`**: with `chest_time == 0` the DMRS symbol varies per data symbol and the
+invariance does not hold. The caller must not use the split pair in that case.
+
+## 6c. 64QAM L-best ML LLR (pattern 0): DONE, bit-exact
+
+`hexagon_inner_rx/src/inner_rx_llr64_hvx.c`. 64 REs per block. **Bit-exact against the codeword
+golden** (which comes from the production ARM kernel) at lengths 3264 / 2048 / 640 -- 39168 /
+24576 / 7680 LLRs, both layers, full chain: divide-free float seed -> 3x3 metric grid -> per-axis
+max -> 6-bit blend -> LLR with +-SAT overrides -> transposed store.
+
+Needs `-mhvx-ieee-fp`: the `Q6_Vsf_*` IEEE ops are declared in the header but not selectable on
+v73 without it (`Cannot select: intrinsic llvm.hexagon.V6.vadd.sf.sf.128B`). With the flag they
+work correctly under `hexagon-sim`.
+
+### Timing
+
+| | cyc/symbol (both layers) | us/slot | vs ARM |
+|---|---|---|---|
+| ARM NEON, `RX PUSCH LLR` line | -- | 4651 | 1.0x |
+| HVX, scalar transposed store | 286,703 | 2358 | 2.0x |
+| **HVX, vectorized store** | **170,429** | **1401.7** | **3.3x** |
+| (store removed entirely -- timing A/B, wrong output) | 171,035 | 1407 | -- |
+
+**The store is now free.** The scalar version cost 115,668 of 286,703 cycles (40%); the
+vectorized version lands at 170,429, marginally *below* the no-store A/B, i.e. the transpose has
+disappeared into the shadow of the surrounding work.
+
+Cost scales linearly with RE count -- 52.2 / 52.3 / 52.6 cycles per RE at 3264 / 2048 / 640 --
+so there is no remaining per-block overhead worth chasing. The next suspect, if more is wanted,
+is register spilling: `met[3][3]` + `bI[3][3]` + `bQ[3][3]` plus ten more 3-element vector arrays
+is ~40 live vectors against 32 registers.
+
+#### The vectorized store
+
+`store_t8()`: a 12-`vshuff` network doing an 8-way interleave of 8 vectors
+(`out[j*8+p] = res[p]` lane `j`), then 8 vector stores -- replacing 384 scalar stores per block
+per layer. `vshuff(B, A, stride)` interleaves groups of `|stride|/2` halfwords (probed), so the
+network is stride -2 / -4 / -8 across three levels. Verified exact, 512/512, against a scalar
+transpose under `hexagon-sim` before being wired in.
+
+**Output stride is 8, not Qm = 6.** Qm does not divide the vector, and padding to 8 keeps the
+store a pure vector write; the two spare lanes per RE are ignored by
+`inner_rx_demap_descramble_s8()`. Consequence for callers: `out` must hold
+`ceil(length/64)*64*8` int16, because full 64-RE blocks are always written.
+
+### The tail is not bit-exact, and that is ARM's doing
+
+At a length that is not a multiple of 64, 0.366% of LLRs differ -- exactly the `length % 64`
+REs. **ARM handles its own tail with a different function**
+(`nr_qam64_llr_2layer_lbest_q15_layer`, L=9) rather than its SIMD path, so ARM's body and tail
+are not bit-identical to each other either. Our padded-vector tail is a valid detector but not
+that one. To be bit-exact at arbitrary lengths, port that scalar function too; otherwise prefer
+RE counts that are multiples of 64, or accept a different (not wrong) result on up to 63 REs.
+
+### Bugs found, both by probing rather than inspection
+
+1. **`Q6_Vw_vmpyi_VwRh` applies the scalar register's LOW halfword to EVEN lanes and its HIGH
+   halfword to ODD lanes.** Passing a bare 16-bit constant multiplies every odd lane by zero.
+   This produced 11.6% wrong LLRs. Fix: `dup16(x) = x | (x << 16)`. There is now a `dup16()`
+   helper in the kernel with a comment; use it for every `_VwRh` / `_VhRh` scalar operand.
+2. `HVX_Q` is not the predicate type name -- it is `HVX_VectorPred`.
+
+Confirmed correct by probe (so they can be relied on): `Q6_V_vmux_QVV(q, Vtrue, Vfalse)`;
+`Q6_Vsf_equals_Vw` is a numeric int32->float convert, not a reinterpretation; IEEE float
+mul/sub/max and `Q6_Q_vcmp_gt_VsfVsf` all behave correctly on v73 under the simulator.
+
+## 6d. Which OAI_FUSE shape is right for Hexagon?
+
+Short answer: **none of the three as-is.** The three ARM options are
+
+| | shape |
+|---|---|
+| `OAI_FUSE=0` | standalone compensation writes rxComp/mag/rho to memory; LLR reads them; demap and unscramble are separate passes |
+| `OAI_FUSE=1` | fused inner RX, **tiled at TILE=96**, keeps rxC/mag/rho in L1 tile scratch, and folds layer demap + descramble into the LLR store |
+| `OAI_FUSE=2` | register-resident, 1-layer only, UE-DL only (identical to `=1` on the gNB) |
+
+Hexagon wants a fourth shape, and the two halves of `FUSE=1` pull in opposite directions here.
+
+**Reject FUSE=1's per-symbol tiling.** Tiling exists on ARM because the L1/L2 round-trip of
+rxComp/mag/rho costs more than recomputing them per symbol. On Hexagon that trade inverts:
+VTCM is 8 MB against a ~1.2 MB slot working set, so staging intermediates is scratchpad-cheap,
+while recomputing rho/mag per symbol is not. Hoisting them to once per slot measured **1.88x**
+(315.6 -> 167.6 us/slot) -- and hoisting is *impossible* under per-symbol tiling, because a
+slot-invariant quantity cannot live in a per-symbol tile. So: slot-scoped staging in VTCM, not
+tiles.
+
+**The other half of FUSE=1 -- folding demap + descramble into the LLR store -- is worth revisiting,
+but read the number below carefully.** Measured, 3264 RE, 4 Rx, 2 layers, 64QAM:
+
+| | us/slot |
+|---|---|
+| stage 1 (hoisted) | 167.6 |
+| 64QAM L-best LLR, both layers | 1401.7 |
+| **demap + descramble, separate SCALAR pass** | **1933.0** |
+| **total inner RX on HVX** | **3502.4** |
+| ARM fused inner RX (`OAI_FUSE=1`) | 4840 |
+
+So the whole HVX chain is currently only **1.38x** ARM -- and 55% of it is a pass that is **still
+the scalar reference implementation**. `inner_rx_demap_descramble_s8()` was written as the
+bit-exact model for the harness and then left in the production path; no HVX version was ever
+written. ARM's equivalent *is* vectorized (`nr_layer_demapping` plus a `mullo_epi16` unscrambling
+loop), which is why fusing it there was worth only ~4%.
+
+**Do not read the 1933 us as evidence that store-fusion matters more on Hexagon.** It is mostly
+the cost of an unvectorized pass. The correct order of work is:
+
+1. **Vectorize demap + descramble on its own.** The descramble is elementwise `s * (+-1)` --
+   `Q6_Vh_vmpyi_VhVh`, or a `vmux` sign flip. The demap is a stride-8 -> stride-6 compaction plus
+   a two-layer interleave: a permute, same class as `store_t8`, and the only part needing thought
+   because Qm = 6 does not divide the vector (so `vlut`/`vdelta`, or fold it into the store
+   network).
+2. **Then** measure whether folding it into the store buys anything further. ARM's 4% suggests
+   that increment is small once both sides are SIMD.
+
+**Therefore, for Hexagon:**
+
+1. slot-invariant hoisting (a FUSE=1 impossibility) -- **done**, 1.88x on stage 1;
+2. intermediates staged in VTCM rather than tiled -- **done**, and cheap by construction;
+3. demap + descramble **vectorized** -- the biggest remaining win, 1933 us/slot, and it is an
+   unfinished-work item rather than a design question. Folding it into the store afterwards is a
+   separate, probably small, increment.
+
+For (3) the store network already does the hard part. `store_t8()` interleaves 8 vectors; the
+codeword wants layer 0's 6 bits then layer 1's 6 per RE, and the descramble is a multiply by
++-1. Either widen the network to consume both layers' `res[6]` at once and apply the scramble
+vector on the way out, or -- simpler first step -- vectorize the existing stride-8 -> stride-6
+compaction, which alone should take 1933 us down to roughly 200.
+
+**Correction to an earlier revision:** this section previously concluded "FUSE=1 is the option to
+carry over, because its store-fusion is worth 55% here". That conflated an unvectorized pass of
+ours with a property of the target. FUSE=1's *tiling* is still the wrong shape for Hexagon
+(see above, VTCM vs L1), and its store-fusion is still probably worth having -- but the 55%
+belongs to vectorizing the pass, not to fusing it.
+
+**Correction to an earlier revision of this note:** it reported the HVX inner RX total as
+~1569 us/slot for a 3.1x speedup. That excluded the demap pass while the ARM 4840 us figure
+includes it. The correct like-for-like figure is 3502.4 us and 1.38x.
+
+## 6e. Rate matching: puncturing and repetition are different problems
+
+**Raymond's observation, 2026-08-22, not exploited in the existing CPU implementations.**
+
+On the receive side NR rate matching (38.212 5.4.2) splits on the sign of `E - N`:
+
+| regime | condition | dematch operation |
+|---|---|---|
+| **puncturing** | `E < N` (high rate -- the throughput case) | each received LLR maps to exactly ONE circular-buffer position; untransmitted positions are zero. **Pure injective scatter** |
+| repetition | `E > N` (low rate) | several received LLRs land on the same position and must be **summed**. Read-modify-write |
+
+Two consequences.
+
+**1. Both regimes fuse -- the hardware has an accumulating scatter.** The composite
+demap -> descramble -> dematch -> `llr2CnProcBuf` is a single index map when the dematch is
+injective (puncturing), and HVX's `Q6_vscatteracc_RMVhV` handles the repetition case directly:
+verified under the simulator, 64 values summing correctly onto 8 slots. So the regime selects the
+*instruction* (`vscatter` vs `vscatteracc`), not the structure.
+
+*(An earlier revision of this section said repetition "no longer composes into one store, so a
+fused path must detect the regime and fall back". That was written before the scatter primitives
+were probed. The regime distinction still matters for point 2 below.)*
+
+**2. High rate touches far less of the buffer.** With BG1, Z = 384: `K = 22Z = 8448`,
+`N = 66Z = 25344`, `E = K/R`:
+
+| R | E | E/N |
+|---|---|---|
+| 1/3 | 25344 | 1.00 |
+| 2/3 | 12672 | **0.50** |
+| 8/9 | 9504 | **0.375** |
+
+So at rate 2/3 the scatter needs to write half the circular buffer, and at 8/9 three eighths --
+against a generic implementation that zero-fills and scatters over all of it. The `scatter` phase
+measured **45% of LDPC time** at realistic iteration counts (section 2a), so halving its footprint
+is worth roughly a fifth of the whole decode.
+
+This is the rate-matching analogue of what the decoder already does: it specialises on
+R in {1/3, 2/3, 8/9} to shrink the graph it walks. The same rate knowledge shrinks the *scatter*,
+and that has not been exploited on the CPU side either -- so it is a win available to both
+targets, not just Hexagon.
+
+**Implication for the demap work below:** do not over-commit to a stride-6 packed codeword as the
+detector's output layout. If the fused path targets cnProcBuf directly, the packed codeword is an
+intermediate that need not exist. Build the permutation machinery so the *index map* is a
+parameter.
+
+## 6f. VTCM and the scatter/gather primitives (working under hexagon-sim)
+
+`vscatter` / `vgather` are the right primitives for every permutation in this pipeline -- demap,
+rate dematch, `llr2CnProcBuf` -- because they make the **index map a parameter** rather than a
+hand-built shuffle network. They are VTCM-only, and VTCM now works in the harness.
+
+**Getting VTCM in a standalone/simulator program** (`hexagon_standalone.h`):
+
+    #include <hexagon_standalone.h>
+    void *vtcm = (void *)(uintptr_t)(__rdcfg(__vtcm_base) << 16);   /* 0xD9000000 */
+    uint32_t kb = __rdcfg(__tcm_size);                              /* 8192 KB = 8 MB */
+
+Three traps, each of which cost a crash or a wrong answer:
+
+1. **`__rdcfg(__vtcm_base)` returns an address STRAP, not an address.** It reads `0x0000d900`;
+   the base is that `<< 16`. Same convention as the sim's `--l2tcm_base` default of `0xd800`.
+   Using it unshifted gives `Coprocessor VMEM address error`.
+2. **Scatter/gather only work on VTCM.** A `.bss` or stack destination raises the same
+   `Coprocessor VMEM address error`. There is no `--vtcm` sim option; the config-space read above
+   is the way.
+3. **`vgather`'s DESTINATION must also be in VTCM**, not just its source. Pointing it at a stack
+   union silently returns zeros -- no fault, just wrong data.
+
+`__tcm_size` reporting 8192 KB matches the 8388608 bytes `dspcaps` reports on real hardware, so
+the simulator is modelling the right VTCM size.
+
+Note also, from the LDPC kernel's own source: **scalar VTCM writes cost ~6-20 cycles**, so
+anything touching VTCM should go through vector stores or the scatter/gather units.
+
+On device VTCM comes from `HAP_compute_res_acquire` (`HAP_compute_res.h`) rather than config
+space -- the LDPC offload already does this behind `-DLDPC_HEX_VTCM=ON`, and its sim harness does
+*not*, which is why this had not been needed before.
+
+## 6g. Demap + descramble on HVX: DONE, 16.4x
+
+`hexagon_inner_rx/src/inner_rx_demap_hvx.c`. **Bit-exact** vs the codeword golden at 3264 / 2048 /
+640 REs.
+
+| | cyc/symbol | us/slot |
+|---|---|---|
+| scalar reference | 235,023 | 1933.0 |
+| **HVX (`vscatter` + elementwise descramble)** | **14,354** | **118.1** |
+| | | **16.4x** |
+
+Split deliberately into two stages:
+
+- **demap = a permutation**, done with `Q6_vscatter_QRMVhV`, so the index map is a *parameter*.
+  Retargeting to cnProcBuf for the fused detector->LDPC path means changing offsets, not the
+  kernel.
+- **descramble = elementwise**, applied *after* the scatter in codeword order where both operands
+  are contiguous: one `vmpyi` per vector. Doing it before the scatter would need the scramble
+  sequence gathered into per-layer stride-8 order -- a second permutation for no benefit.
+
+The index map collapses very neatly. For lane `k` of input vector `v` in a block starting at RE
+`b`:
+
+    p = k % 8              (constant across v -- 64 is a multiple of 8)
+    j = b + v*8 + k/8
+    target byte = [ b*24 + v*192 + l*12 ] + [ (k/8)*24 + (k%8)*2 ]
+                    scalar base              ONE constant offset vector
+
+so the whole demap is 8 predicated scatters per layer per 64-RE block, with one constant offset
+vector and one constant predicate (`k%8 < 6`) that drops the stride-8 pad lanes. Keeping the block
+advance in the *scalar base* matters: it holds the offsets at a peak of 182 bytes, well inside the
+unsigned-16-bit range the `Vh` scatter form allows.
+
+### inner_rx on HVX, complete
+
+At 3264 RE, 4 Rx, 2 layers, 64QAM:
+
+| stage | us/slot |
+|---|---|
+| stage 1 (hoisted invariants + per-symbol MRC) | 167.6 |
+| 64QAM L-best ML LLR, both layers | 1401.7 |
+| demap + descramble | 118.1 |
+| **total** | **1687.4** |
+| ARM fused inner RX (`OAI_FUSE=1`) | 4840 |
+| | **2.87x** |
+
+The LLR kernel is now 83% of the total, so that is where any further work goes -- the register
+spill noted in 6c is the remaining lead.
+
+**A caveat the harness now enforces.** The 4840 us ARM figure and the 167.6 us stage-1 term are
+both full-273-PRB numbers. Comparing them against a short test vector shrinks only the DSP side
+of the ratio and flatters it -- a 640-RE vector "shows" 10.3x. The harness therefore refuses to
+print an ARM ratio below 3264 REs and says why.
+
+## 6h. 256QAM L-best: the reciprocal is validated (kernel not yet written)
+
+256QAM needs the **soft** estimate, not just a level, because its graded-MSB fallback
+`nrlbw_axis_llr(est, g, out[4])` computes closed-form squared distances from `est` -- a 5x5 window
+never spans a PAM-16 axis's MSB. So the divide-free staircase used for 64QAM is not sufficient
+here and a reciprocal is required. HVX has no divide, so: Newton-Raphson from an integer
+bit-trick seed, using only the mul/sub it does have.
+
+    union { float f; uint32_t u; } y;
+    y.u = 0x7EF311C3u - det_bits;        /* integer estimate of 1/det */
+    for (k = 0; k < 3; k++)
+        y.f = y.f * (2.0f - det * y.f);  /* Q6_Vsf_vmpy / Q6_Vsf_vsub */
+    est = num * y * sqrt(170);
+
+Validated host-side against exact float division on real stage-1 vectors, 6528 axes per shift:
+
+| N-R iters = 3 | level mismatches | max rel err in `est` | axisLLR mismatches (of 19584) | max diff |
+|---|---|---|---|---|
+| shift 4 | **0** | 1.86e-7 | 2 | **1 LSB** |
+| shift 6 | **0** | 2.11e-7 | 0 | 0 |
+| shift 8 | **0** | 2.41e-7 | 2 | 1 LSB |
+| shift 10 | **0** | 2.30e-7 | 3 | 1 LSB |
+
+**Two iterations suffice for the level** (one iteration slips 9 of 6528 at shift 8); three for the
+graded fallback. The level never differs at >= 2 iterations, and the fallback differs by at most
+1 LSB on ~0.015% of values -- and only where a bit is unspanned, so only a fraction of those are
+ever read.
+
+**A methodology note worth keeping.** A first pass compared the *raw float* axisLLR values and
+reported a max difference of 6.6e11, which looked alarming. It was meaningless: the kernel does
+`cvtps_epi32` then a **saturating** pack to int16, so values that large saturate to the same rail
+in both paths. Always compare after the kernel's own quantisation, not before.
+
+### Scope and remaining risk
+
+Port **pattern 0 (5x5, 25 candidates)**; drop pattern 3 (full 256-point ML), consistent with
+dropping full-ML for 64QAM. Pattern 0 does not use `dirImask`/`dirQmask`, so those drop out.
+
+One thing to probe before trusting the port: **x86 `cvtps_epi32` yields `INT_MIN` for
+out-of-range inputs, which then packs to -32768.** If `Q6_Vw_equals_Vsf` instead clamps to
+`INT_MAX`, a huge positive `est` would produce +32767 where ARM produces -32768 -- a sign flip on
+the fallback LLR. The host check above deliberately mimics the x86 behaviour; the HVX side needs
+verifying.
+
+## 6i. 256QAM L-best: DONE — bit-exact on the default pattern
+
+`hexagon_inner_rx/src/inner_rx_llr256_hvx.c`. Pattern 1 (3x3, 9 candidates -- **the production
+default**) and pattern 0 (5x5).
+
+| pattern 1, 3264 RE, both layers | |
+|---|---|
+| correctness | **BIT-EXACT** vs codeword golden (52224 LLRs) at output_shift 10 and 12 |
+| | 1-LSB differences on 0.011-0.015% of values at shift 4/6/8 |
+| cost | 343,151 cyc/symbol -> **2822.4 us/slot** |
+
+The residual is exactly what the reciprocal validation predicted (<= 1 LSB on ~0.015% of values,
+section 6h) and is irreducible without a divide instruction. It appears only at the small shifts,
+where these synthetic vectors drive magnitudes into wraparound -- `mag1` goes negative, `det`
+clamps to its floor and `est` becomes astronomical. One value at shift 4 flips a saturated rail
+(max|d| 65535); the rest are +-1.
+
+### FIVE bugs, and what each one teaches
+
+1. **`pat256` defaults to 1 (3x3), not 0.** "3x3/9-candidate L-best is the ML default". Building
+   5x5 and comparing against a 3x3 golden gave 42% mismatch that looked structural and was purely
+   the wrong reference. *Check the reference's default before assuming pattern 0.*
+2. **`Q_SQRT170_Q12 = 53405 does not fit in a signed halfword.** `Q6_Vw_vmpyi_VwRh` takes a
+   halfword scalar, so it silently became **-12131** -- wrong sign and magnitude. This was the
+   dominant bug. The 64QAM equivalent is 26545, which fits, which is exactly why the same code
+   shape was correct there. Fixed by decomposing `x*53405 = (x<<16) - x*12131`, which is modular
+   in int32 and so reproduces `mullo_epi32`'s wrapping exactly.
+   *Check every scalar constant against the operand width of the intrinsic taking it.*
+3. **x86 `abs_epi16(-32768)` WRAPS to -32768; `Q6_Vh_vabs_Vh_sat` SATURATES to +32767.** Reachable
+   once the degenerate path makes intermediates huge. Fixed with a non-saturating negate
+   (`abs_x86()`) in **both** kernels. A/B on the 64QAM kernel showed the change is neutral on the
+   current vectors (identical results before and after at shift 8/10/12), so it removes a latent
+   divergence rather than fixing an observed one -- `subs_epi16` can saturate to -32768 at any
+   shift, so it was reachable in principle.
+4. **Float bit patterns must be generated, never hand-computed.** I derived `sqrt(170)` as
+   `0x41506279` (13.024041, 0.11% low) and `0.5/170` as `0x3b1758e2` (**21% low**). Correct:
+   `0x41509d4e`, `0x3b40c0c1`. Every integer-valued constant I wrote by hand was right; both
+   irrational ones were wrong.
+5. **PAM-16 thresholds must be built structurally**, not as `t*2m`: non-saturating shifts for
+   `t2/t4/t8`, then **saturating** adds for `t6/t10/t12/t14`, with `t14` from the already-saturated
+   `t6`. Latent on these vectors but wrong at higher magnitudes.
+
+### Debugging note
+
+The per-bit mismatch histogram was the single most useful diagnostic -- but it also misled once.
+At shift 6 it showed 97.5% of errors on b3, which looked like a b3-specific bug; in fact `est` was
+astronomical there so every level pinned to +-15 and the other bits agreed *by accident*. Testing
+across `output_shift` separated the artifact from the real fault immediately. **Sweep the shift
+before trusting a per-bit histogram.**
+
+### Harness limitation
+
+`hexagon-sim` does not propagate host environment variables into the simulated program, so
+`getenv("OAI_LBEST_PAT256")` inside the kernel always sees the default. Pattern 0 therefore cannot
+be selected from the shell -- it needs a `-D` or an argv path. Pattern 1 is the production default,
+so this is not currently blocking.
+
+## 7. Staging
+
+| stage | deliverable | oracle |
+|---|---|---|
+| 0 | `gen_vectors` + scalar reference proven == fused golden on host | memcmp |
+| 1 | scalar kernel compiled for v73, running under `hexagon-sim` | memcmp vs golden |
+| 2 | **DONE** -- HVX compensation/Gram/mag, bit-exact, 315.6 us/slot | memcmp |
+| 3 | HVX ML LLR (float seed, per §5a) | memcmp |
+| 4 | register-resident 2-layer tile (§4c), `TILE` swept 64/96 | memcmp + cycles |
+| 5 | FastRPC/dspqueue wiring, `rxdataF` in shared memory (§3) | ulsim BLER + wall |
+| 6 | int8 LLR output, DSP-side scramble generation | BLER |
+
+Stages 2, 3 and the demap are done and bit-exact; see 6b, 6c, 6g.
+
+Stages 0-4 need no DSP hardware. Stage 5 is where the CDSP kernel issue bites; it can be done
+on the shipped `-dirty` kernel meanwhile.
+
+## 8. Open questions
+
+- **Where does the 4651 µs actually go** inside the L-best 64QAM kernel — seed solve, candidate
+  metrics, or the LLR reduction? Stage 1 under `hexagon-sim` gives a per-phase cycle breakdown
+  cheaply; do that before optimizing anything.
+- **Is 4 HVX units of parallelism usable per slot**, or does per-symbol dependency on the shared
+  `chFext` serialize it? The symbols are independent given the estimates, so it should scale —
+  needs confirming.
+- **Does the 2-layer case even occur** in the traffic we care about? The measured prize assumes
+  MCS 20 / 273 PRB / 2 layers. If real UL stays at 1 layer, the LDPC offload matters far more
+  than this does (§1).
+- **`nvar`/`log2_maxh` handling** — currently computed on ARM in `rx_pusch_init` per symbol
+  group. Cheap, but it is an ARM→DSP dependency per slot that the interface must carry.

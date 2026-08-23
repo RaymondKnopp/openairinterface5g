@@ -1,0 +1,113 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ *
+ * inner_rx_demap_hvx.c — HVX layer demap + descramble, replacing the scalar
+ * reference (inner_rx_demap_descramble_s8) that was left in the production path.
+ *
+ * Two stages, deliberately separate:
+ *
+ *   demap      a PERMUTATION: per-layer stride-8 LLRs -> codeword order.
+ *              Done with Q6_vscatter, so the index map is a parameter rather
+ *              than a hand-built shuffle network. Retargeting this to cnProcBuf
+ *              (the fused detector->LDPC path) means changing the offsets, not
+ *              the kernel.
+ *   descramble ELEMENTWISE +-1 multiply, applied afterwards in codeword order
+ *              where it is contiguous and needs no permutation at all.
+ *
+ * Applying the descramble after the scatter rather than before is what keeps it
+ * free: in codeword order both operands are contiguous, so it is one vmpyi per
+ * vector. Before the scatter it would need the scramble sequence gathered into
+ * per-layer stride-8 order, i.e. a second permutation.
+ *
+ * ---------------------------------------------------------------------------
+ * The index map. For lane k of input vector v, in a block starting at RE b:
+ *
+ *     p = k % 8            (constant across v: 64 is a multiple of 8)
+ *     j = b + v*8 + k/8
+ *     target byte = ((j*2 + l)*6 + p) * 2
+ *                 = [ b*24 + v*192 + l*12 ]  +  [ (k/8)*24 + (k%8)*2 ]
+ *                     scalar base               one constant offset vector
+ *
+ * so the whole demap is 8 predicated scatters per layer per 64-RE block, with a
+ * single constant offset vector and a single constant predicate (k%8 < 6) that
+ * drops the two pad lanes the stride-8 layout carries.
+ *
+ * Offsets are unsigned 16-bit (the Vh scatter form), max 65535. Ours peak at
+ * 7*24 + 7*2 = 182 because the block advance lives in the scalar base -- keep it
+ * that way if the block size changes.
+ *
+ * VTCM: Q6_vscatter* only works on VTCM. `cw` MUST point into it, or the store
+ * raises "Coprocessor VMEM address error". See section 6f of the design note.
+ * ---------------------------------------------------------------------------
+ */
+
+#include <stdint.h>
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+
+#include "../inner_rx_stage1_scalar.h"
+
+#define RE_PER_BLK 64
+#define QM 6
+#define SRC_STRIDE 8 /* per-layer LLR stride from the 64QAM kernel */
+
+static inline HVX_Vector vldu(const void *p)
+{
+  return *(const HVX_UVector *)p;
+}
+
+/*
+ * Layer demap: per-layer stride-8 LLRs -> codeword order, via vscatter.
+ *
+ *   tl0, tl1   [ceil(length/64)*64 * 8] int16, as emitted by inner_rx_llr64_lbest_hvx
+ *   cw         [length * 2 * QM] int16, MUST BE IN VTCM
+ *
+ * Does not descramble -- call inner_rx_descramble_hvx() afterwards.
+ */
+void inner_rx_demap_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw)
+{
+  /* constant offset vector: O[k] = (k/8)*24 + (k%8)*2 */
+  union {
+    HVX_Vector v;
+    uint16_t u[64];
+  } off;
+  /* constant predicate: keep lanes with k%8 < 6 */
+  union {
+    HVX_Vector v;
+    int16_t h[64];
+  } keep;
+  for (int k = 0; k < 64; k++) {
+    off.u[k] = (uint16_t)((k / 8) * 24 + (k % 8) * 2);
+    keep.h[k] = ((k % 8) < QM) ? -1 : 0;
+  }
+  const HVX_VectorPred Q = Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), keep.v); /* true where keep == -1 */
+  const uint32_t range = length * 2u * QM * 2u - 1u; /* byte bound for the scatter */
+
+  for (uint32_t b = 0; b < length; b += RE_PER_BLK) {
+    const int16_t *s[2] = {tl0 + (size_t)b * SRC_STRIDE, tl1 + (size_t)b * SRC_STRIDE};
+    for (int l = 0; l < 2; l++) {
+      const uint32_t base_l = (uint32_t)(uintptr_t)cw + b * 24u + (uint32_t)l * 12u;
+      for (int v = 0; v < 8; v++)
+        Q6_vscatter_QRMVhV(Q, base_l + (uint32_t)v * 192u, range, off.v, vldu(s[l] + v * 64));
+    }
+  }
+}
+
+/*
+ * Descramble in codeword order: cw[k] *= scramble[k]. Contiguous, so this is a
+ * plain elementwise multiply -- no permutation, and cheap enough that keeping it
+ * separate from the scatter costs nothing.
+ *
+ * `n` is the codeword length in int16 (length * 2 * QM).
+ */
+void inner_rx_descramble_hvx(uint32_t n, int16_t *cw, const int16_t *scramble)
+{
+  uint32_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    const HVX_Vector a = vldu(cw + i);
+    const HVX_Vector q = vldu(scramble + i);
+    *(HVX_UVector *)(cw + i) = Q6_Vh_vmpyi_VhVh(a, q);
+  }
+  for (; i < n; i++)
+    cw[i] = (int16_t)(cw[i] * scramble[i]);
+}
