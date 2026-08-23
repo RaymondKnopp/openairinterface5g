@@ -1031,6 +1031,64 @@ before trusting a per-bit histogram.**
 be selected from the shell -- it needs a `-D` or an argv path. Pattern 1 is the production default,
 so this is not currently blocking.
 
+## 6j. Stage-1 offload plumbing: written, both sides compile
+
+Files, mirroring `nrLDPC_decoder_hexagon/`:
+
+    inc/inner_rx_hexagon.idl          FastRPC surface: worker_start / worker_stop only
+    inc/inner_rx_hexagon_queue.h      the dspqueue wire contract
+    src/inner_rx_hexagon_imp.c        DSP: spinning worker + per-slot pipeline
+    src/inner_rx_hexagon_arm.c        ARM: rpcmem, queue, submit/poll
+    src/inner_rx_hexagon_arm.h        the ONLY header OAI sees
+
+`qaic` generates the stub/skel/header from the IDL cleanly. The DSP side compiles with
+`hexagon-clang -mv73 -mhvx -mhvx-length=128B -mhvx-ieee-fp`; the ARM side with the aarch64 cross
+compiler.
+
+### Why the FastRPC surface is two calls
+
+Per-slot work does **not** go through FastRPC. `worker_start` blocks on the DSP, which imports the
+dspqueue once and then polls `dspqueue_read_noblock()`, so a slot submission costs no syscall and
+fires no doorbell. A synchronous RPC per slot would spend a meaningful slice of a 500 us budget in
+call overhead. `worker_stop` exists only for symmetry -- ARM actually terminates the worker with an
+`INNER_RX_QMSG_STOP` packet, as the LDPC offload does.
+
+### No copies
+
+Every buffer is rpcmem/ION and mapped into both address spaces. `inner_rx_hex_buffers()` hands the
+caller the pointers so `nr_ulsch_extract_rbs()` can extract *straight into* them. At ~1.68 MB in
+and ~944 kB out per slot, a copy-based interface would need >5 GB/s.
+
+### Two constraints that fell out of the SDK, not the design
+
+1. **This skel requires SIGNED PD.** VTCM is mandatory, not an optimisation -- `Q6_vscatter` (the
+   demap) only works on VTCM, so unlike the LDPC skel there is no malloc fallback. And including
+   `HAP_compute_res.h` puts weak `compute_resource_*` symbols in the skel's dynsym, which the
+   IQ-9075 RTLD rejects at dlopen time in unsigned PD. The LDPC skel guards that include behind
+   `-DLDPC_HEX_VTCM`; we cannot, so unsigned PD is simply unavailable for inner RX.
+2. **VTCM is acquired via `HAP_compute_res_acquire`**, not a `HAP_request_VTCM`-style call. ~394 kB
+   of the 8 MB is enough for the worst case (273 PRB): rho/mag 52.5 kB, scFext 105 kB, rxC 26 kB,
+   per-layer LLR staging 105 kB, codeword staging 105 kB.
+
+### What stage 1 deliberately leaves on ARM
+
+Channel estimation (~529 us/slot); `nr_ulsch_extract_rbs()` (~143 us/slot -- ARM hands over
+already-extracted rxFext/chFext so no new kernel is needed); and the scrambling sequence, passed as
+int16 +-1. That last one is the ugly part of this interface at ~944 kB/slot -- generating the Gold
+sequence DSP-side, or passing it packed at 1 bit per LLR (~59 kB), is a stage-2 item.
+
+### Not done yet
+
+- **CMake integration.** The LDPC offload's `CMakeLists.txt` is the template (it drives `qaic`,
+  builds the ARM `.so` and the DSP skel, and handles signing).
+- **The OAI plug point.** `inner_rx()` is `static` inside `nr_ulsch_demodulation.c`, so unlike LDPC
+  there is no existing shared-library seam. Stage 1 needs a gated branch in
+  `nr_pusch_symbol_processing()`/`nr_rx_pusch_group_tp()` that, when the offload is enabled,
+  extracts into the shared buffers, calls `inner_rx_hex_slot()` once per slot, and skips the ARM
+  symbol-processing loop.
+- **On-device test.** Blocked on CDSP FastRPC (`~/qcom-cdsp-fastrpc-issue.md`) unless run on the
+  shipped `-dirty` kernel.
+
 ## 7. Staging
 
 | stage | deliverable | oracle |

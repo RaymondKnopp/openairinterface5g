@@ -1,0 +1,106 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ *
+ * inner_rx_hexagon_queue.h — dspqueue packet format for the PUSCH inner-RX
+ * offload. Shared verbatim between the ARM stub and the DSP skel; included by
+ * inner_rx_hexagon_arm.c and inner_rx_hexagon_imp.c.
+ *
+ * ---------------------------------------------------------------------------
+ * STAGE 1: unfused. The DSP runs extraction-free inner RX -- MRC, ML LLR, layer
+ * demap and descramble -- and returns codeword LLRs. LDPC stays behind the
+ * existing libldpc_hexagon.so offload, so the LLRs make a round trip.
+ *
+ * That round trip is the thing stage 2 removes (scatter straight into cnProcBuf
+ * and decode on the same HVX context), but keeping it here means every piece is
+ * checkable against the ARM path, and the parameter marshalling / buffer
+ * placement / queue plumbing get proven against a known-good reference first.
+ *
+ * DELIBERATELY LEFT ON ARM FOR STAGE 1:
+ *   - channel estimation (feeds chFext; ~529 us/slot on ARM)
+ *   - nr_ulsch_extract_rbs() -- the DMRS-aware gather from rxdataF. ARM hands
+ *     over already-extracted rxFext/chFext, so no new kernel is needed. ~143
+ *     us/slot, and a stage-2 port candidate.
+ *   - the scrambling sequence. Passed as int16 +-1, which is the ugly part of
+ *     this interface: ~944 kB/slot. Generating the Gold sequence DSP-side (or
+ *     passing it packed, 1 bit per LLR = ~59 kB) is a stage-2 item.
+ *
+ * BUFFER OWNERSHIP: every buffer is rpcmem/ION and mapped into both address
+ * spaces, so nothing is copied -- ARM writes in place, the DSP reads in place,
+ * and only cache maintenance crosses. At ~1.68 MB in and ~944 kB out per slot a
+ * copy-based interface would need >5 GB/s and is a non-starter.
+ * ---------------------------------------------------------------------------
+ */
+
+#ifndef INNER_RX_HEXAGON_QUEUE_H
+#define INNER_RX_HEXAGON_QUEUE_H
+
+#include <stdint.h>
+
+#define INNER_RX_QMSG_SLOT 1u /* ARM -> DSP: process one slot */
+#define INNER_RX_QMSG_DONE 2u /* DSP -> ARM: LLRs ready */
+#define INNER_RX_QMSG_STOP 3u /* ARM -> DSP: terminate the spinning worker */
+
+#define INNER_RX_SKEL_VERSION 1u
+#define INNER_RX_NUM_PHASES 4 /* invariant, MRC, LLR, demap */
+
+/*
+ * Request, ARM -> DSP. One packet per slot.
+ *
+ * Buffers:
+ *   bufs[0] rxFext    [nsym][nb_rx_ant][buffer_length] c16   FLUSH_SENDER
+ *   bufs[1] chFext    [nb_layer][nb_rx_ant][buffer_length] c16   FLUSH_SENDER
+ *   bufs[2] scramble  [nsym][length*nb_layer*mod_order] int16 (+-1)  FLUSH_SENDER
+ *   bufs[3] llr_out   [nsym][length*nb_layer*mod_order] int16
+ *
+ * chFext carries ONE symbol's worth: with chest_time == 1 the estimates are
+ * extracted at a fixed DMRS-symbol offset, so rho/mag/swapconj(chFext) are
+ * slot-invariant and the DSP hoists them out of the symbol loop (worth 1.88x).
+ * With chest_time == 0 that invariance does not hold and the DSP must fall back
+ * to recomputing per symbol -- hence the flag, which is not decoration.
+ */
+typedef struct __attribute__((packed)) {
+  uint32_t msg_type; /* INNER_RX_QMSG_SLOT */
+  uint16_t length; /* valid REs per symbol (nb_re_pusch) */
+  uint16_t buffer_length; /* padded RE stride, ceil_mod(rb*12,16) */
+  uint8_t nb_rx_ant;
+  uint8_t nb_layer; /* 2 for the near-ML path */
+  uint8_t mod_order; /* 6 or 8 */
+  uint8_t nsym; /* PUSCH symbols in this slot */
+  int8_t output_shift; /* log2_maxh, computed on ARM */
+  uint8_t chest_time; /* 1 => slot-invariant hoist is valid */
+  uint8_t pattern; /* L-best candidate pattern (64QAM: 0; 256QAM: 1) */
+  uint8_t has_scramble; /* 0 => skip the descramble pass */
+  uint32_t nvar;
+  uint32_t frame_slot; /* (frame << 8) | slot, for tracing only */
+} inner_rx_q_req_t;
+
+/*
+ * Response, DSP -> ARM.
+ *
+ * Buffers:
+ *   bufs[0] llr_out   FLUSH_SENDER + INVALIDATE_RECIPIENT + DEREF
+ */
+typedef struct __attribute__((packed)) {
+  uint32_t msg_type; /* INNER_RX_QMSG_DONE */
+  uint32_t n_llr; /* int16 LLRs written across the slot */
+  uint32_t dsp_clk_hz;
+  uint32_t skel_version; /* visible to ARM without FARF/logcat */
+  uint32_t status; /* 0 = ok */
+  uint32_t phase_us[INNER_RX_NUM_PHASES];
+} inner_rx_q_resp_t;
+
+/* Per-slot buffer sizes, so both sides agree on allocation. */
+static inline uint32_t inner_rx_rxf_bytes(uint32_t nsym, uint32_t nb_rx_ant, uint32_t buffer_length)
+{
+  return nsym * nb_rx_ant * buffer_length * 4u;
+}
+static inline uint32_t inner_rx_chf_bytes(uint32_t nb_layer, uint32_t nb_rx_ant, uint32_t buffer_length)
+{
+  return nb_layer * nb_rx_ant * buffer_length * 4u;
+}
+static inline uint32_t inner_rx_llr_count(uint32_t nsym, uint32_t length, uint32_t nb_layer, uint32_t mod_order)
+{
+  return nsym * length * nb_layer * mod_order;
+}
+
+#endif /* INNER_RX_HEXAGON_QUEUE_H */

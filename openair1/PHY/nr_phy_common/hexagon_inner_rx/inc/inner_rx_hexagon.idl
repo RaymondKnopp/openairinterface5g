@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: LicenseRef-CSSL-1.0
+//
+// inner_rx_hexagon.idl — FastRPC surface for the PUSCH inner-RX offload.
+//
+// qaic compiles this into:
+//   inner_rx_hexagon_stub.c   (linked into the ARM libinner_rx_hexagon.so)
+//   inner_rx_hexagon_skel.c   (linked into the DSP libinner_rx_hexagon_skel.so)
+//   inner_rx_hexagon.h        (included by both sides)
+//
+// The surface is deliberately tiny. Per-slot work does NOT go through FastRPC:
+// worker_start blocks on the DSP and the slot packets travel over a dspqueue
+// (see inner_rx_hexagon_queue.h), so a submission costs no syscall and fires no
+// doorbell. A synchronous RPC per slot would spend a meaningful slice of a
+// 500 us budget in call overhead.
+//
+// worker_stop exists only for symmetry with the LDPC offload; ARM actually
+// terminates the worker with an INNER_RX_QMSG_STOP packet.
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface inner_rx_hexagon : remote_handle64 {
+    AEEResult worker_start(in uint64 queue_id);
+    AEEResult worker_stop(rout uint32 status);
+};
