@@ -43,7 +43,28 @@
 
 #include "../inner_rx_stage1_scalar.h"
 
+#include "../inc/inner_rx_llr_scratch.h"
+
 #define RE_PER_BLK 64 /* int16 lanes per HVX vector */
+
+/* Working set held in caller-provided memory rather than on the stack; see
+ * inc/inner_rx_llr_scratch.h for why (16 kB FastRPC thread stack vs a 15,616 B
+ * frame). Kept as ARRAY MEMBERS, not pointers, so sizeof() inside the kernel
+ * still measures the array -- the padding memsets below rely on that. */
+typedef struct {
+  INNER_RX_C16 pz1[RE_PER_BLK], pz2[RE_PER_BLK], pc0[RE_PER_BLK], pc1[RE_PER_BLK], pr[RE_PER_BLK];
+  int16_t tmpout[RE_PER_BLK * 8];
+  HVX_Vector bI[3][3], bQ[3][3];
+  HVX_Vector met[3][3];
+} llr64_scratch_t;
+
+/* ONE instance, file-static. The kernel is called from a single worker thread and
+ * one call at a time, so there is nothing to share. A static keeps the calling
+ * convention unchanged -- no scratch argument to thread through the skel, the
+ * plumbing, and the simulator harness. */
+static llr64_scratch_t g_llr64_sc __attribute__((aligned(INNER_RX_LLR_ALIGN)));
+_Static_assert(sizeof(llr64_scratch_t) <= INNER_RX_LLR64_SCRATCH_BYTES,
+               "INNER_RX_LLR64_SCRATCH_BYTES too small");
 
 /* constants, from nr_compute_llr.c */
 #define Q_SQRT42_Q12 26545 /* round(sqrt(42) * 2^12); same value serves /4 in Q14 */
@@ -265,6 +286,7 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
                               const INNER_RX_C16 *rho01,
                               uint32_t length)
 {
+  llr64_scratch_t *const sc = &g_llr64_sc;
   const HVX_Vector SENT = vsplath(SENT_I16);
   const HVX_Vector VFLOOR = vsplath(FLOORM);
   const HVX_Vector V1 = vsplath(1), V4 = vsplath(4), V7 = vsplath(7), Vm7 = vsplath(-7);
@@ -274,17 +296,16 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
   for (uint32_t base = 0; base < length; base += RE_PER_BLK) {
     const uint32_t n = (length - base < RE_PER_BLK) ? (length - base) : RE_PER_BLK;
     /* pad the final partial block so the vector body is uniform */
-    INNER_RX_C16 pz1[RE_PER_BLK], pz2[RE_PER_BLK], pc0[RE_PER_BLK], pc1[RE_PER_BLK], pr[RE_PER_BLK];
     const INNER_RX_C16 *sz1 = z1in + base, *sz2 = z2in + base;
     const INNER_RX_C16 *sc0 = cm0in + base, *sc1 = cm1in + base, *sr = rho01 + base;
-    int16_t tmpout[RE_PER_BLK * 8] __attribute__((aligned(128)));
     if (n != RE_PER_BLK) {
-      memset(pz1, 0, sizeof(pz1)); memset(pz2, 0, sizeof(pz2));
-      memset(pc0, 0, sizeof(pc0)); memset(pc1, 0, sizeof(pc1)); memset(pr, 0, sizeof(pr));
-      memcpy(pz1, sz1, n * sizeof(INNER_RX_C16)); memcpy(pz2, sz2, n * sizeof(INNER_RX_C16));
-      memcpy(pc0, sc0, n * sizeof(INNER_RX_C16)); memcpy(pc1, sc1, n * sizeof(INNER_RX_C16));
-      memcpy(pr, sr, n * sizeof(INNER_RX_C16));
-      sz1 = pz1; sz2 = pz2; sc0 = pc0; sc1 = pc1; sr = pr;
+      memset(sc->pz1, 0, sizeof sc->pz1); memset(sc->pz2, 0, sizeof sc->pz2);
+      memset(sc->pc0, 0, sizeof sc->pc0); memset(sc->pc1, 0, sizeof sc->pc1);
+      memset(sc->pr, 0, sizeof sc->pr);
+      memcpy(sc->pz1, sz1, n * sizeof(INNER_RX_C16)); memcpy(sc->pz2, sz2, n * sizeof(INNER_RX_C16));
+      memcpy(sc->pc0, sc0, n * sizeof(INNER_RX_C16)); memcpy(sc->pc1, sc1, n * sizeof(INNER_RX_C16));
+      memcpy(sc->pr, sr, n * sizeof(INNER_RX_C16));
+      sz1 = sc->pz1; sz2 = sc->pz2; sc0 = sc->pc0; sc1 = sc->pc1; sr = sc->pr;
     }
 
     HVX_Vector z1r, z1i, z2r, z2i, rr, ri, cm0, cm1, dummy;
@@ -305,7 +326,6 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
     /* three levels per axis, with per-level bit masks and corr0/energy0 parts */
     HVX_Vector Iv[3], Qv[3], c0I[3], c0Q[3], eI[3], eQ[3];
     HVX_Vector rrI[3], riI[3], rrQ[3], riQ[3];
-    HVX_Vector bI[3][3], bQ[3][3]; /* stored as 0/-1 int16 masks */
     static const int16_t offs3[3] = {-2, 0, 2};
     for (int k = 0; k < 3; k++) {
       const HVX_Vector off = vsplath(offs3[k]);
@@ -315,13 +335,13 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
       Qv[k] = Q1;
       const HVX_Vector aI = abs_x86(I1), aQ = abs_x86(Q1);
       const HVX_Vector ones = vsplath(-1);
-      bI[k][0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Z, I1), ones, Z);
-      bI[k][1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(aI, V4), ones, Z);
-      bI[k][2] = Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(aI, V1), ones, Z),
+      sc->bI[k][0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Z, I1), ones, Z);
+      sc->bI[k][1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(aI, V4), ones, Z);
+      sc->bI[k][2] = Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(aI, V1), ones, Z),
                              Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(aI, V7), ones, Z));
-      bQ[k][0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Z, Q1), ones, Z);
-      bQ[k][1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(aQ, V4), ones, Z);
-      bQ[k][2] = Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(aQ, V1), ones, Z),
+      sc->bQ[k][0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Z, Q1), ones, Z);
+      sc->bQ[k][1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(aQ, V4), ones, Z);
+      sc->bQ[k][2] = Q6_V_vor_VV(Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(aQ, V1), ones, Z),
                              Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VhVh(aQ, V7), ones, Z));
       c0I[k] = mulhi(z1r, mullo(I1, VC13));
       c0Q[k] = mulhi(z1i, mullo(Q1, VC13));
@@ -334,7 +354,6 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
     }
 
     /* 3x3 metric grid */
-    HVX_Vector met[3][3];
     for (int a = 0; a < 3; a++) {
       for (int b = 0; b < 3; b++) {
         const HVX_Vector A2I = Q6_Vh_vsub_VhVh_sat(z2r42, Q6_Vh_vadd_VhVh_sat(rrI[a], riQ[b]));
@@ -351,23 +370,23 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
         const HVX_Vector cross = Q6_Vh_vadd_VhVh_sat(mulhi(rr, mullo(aa, VCX)), mulhi(ri, mullo(bb, VCX)));
         const HVX_Vector sum = Q6_Vh_vsub_VhVh_sat(
             Q6_Vh_vadd_VhVh_sat(Q6_Vh_vsub_VhVh_sat(corr0, energy0), Q6_Vh_vsub_VhVh_sat(corr1, energy1)), cross);
-        met[a][b] = Q6_Vh_vmax_VhVh(sum, VFLOOR);
+        sc->met[a][b] = Q6_Vh_vmax_VhVh(sum, VFLOOR);
       }
     }
 
     /* per-axis max: the bit subsets factorise, so reduce per axis first */
     HVX_Vector maxI[3], maxQ[3];
     for (int i = 0; i < 3; i++)
-      maxI[i] = Q6_Vh_vmax_VhVh(met[i][0], Q6_Vh_vmax_VhVh(met[i][1], met[i][2]));
+      maxI[i] = Q6_Vh_vmax_VhVh(sc->met[i][0], Q6_Vh_vmax_VhVh(sc->met[i][1], sc->met[i][2]));
     for (int q = 0; q < 3; q++)
-      maxQ[q] = Q6_Vh_vmax_VhVh(met[0][q], Q6_Vh_vmax_VhVh(met[1][q], met[2][q]));
+      maxQ[q] = Q6_Vh_vmax_VhVh(sc->met[0][q], Q6_Vh_vmax_VhVh(sc->met[1][q], sc->met[2][q]));
 
     HVX_Vector max0[6], max1[6];
     for (int p = 0; p < 6; p++) { max0[p] = SENT; max1[p] = SENT; }
     for (int k = 0; k < 3; k++)
       for (int i = 0; i < 3; i++) {
-        const HVX_VectorPred qi = Q6_Q_vcmp_eq_VhVh(bI[i][k], vsplath(-1));
-        const HVX_VectorPred qq = Q6_Q_vcmp_eq_VhVh(bQ[i][k], vsplath(-1));
+        const HVX_VectorPred qi = Q6_Q_vcmp_eq_VhVh(sc->bI[i][k], vsplath(-1));
+        const HVX_VectorPred qq = Q6_Q_vcmp_eq_VhVh(sc->bQ[i][k], vsplath(-1));
         max0[2 * k] = Q6_Vh_vmax_VhVh(max0[2 * k], Q6_V_vmux_QVV(qi, SENT, maxI[i]));
         max1[2 * k] = Q6_Vh_vmax_VhVh(max1[2 * k], Q6_V_vmux_QVV(qi, maxI[i], SENT));
         max0[2 * k + 1] = Q6_Vh_vmax_VhVh(max0[2 * k + 1], Q6_V_vmux_QVV(qq, SENT, maxQ[i]));
@@ -389,8 +408,8 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in,
     if (n == RE_PER_BLK) {
       store_t8(&out[(size_t)base * 8], res, 6);
     } else {
-      store_t8(tmpout, res, 6);
-      memcpy(&out[(size_t)base * 8], tmpout, (size_t)n * 8 * sizeof(int16_t));
+      store_t8(sc->tmpout, res, 6);
+      memcpy(&out[(size_t)base * 8], sc->tmpout, (size_t)n * 8 * sizeof(int16_t));
     }
   }
 }

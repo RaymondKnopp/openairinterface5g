@@ -156,6 +156,26 @@ static int irx_vtcm_setup(irx_ctx_t *c)
  * codeword. For Qm=8 the stride happens to equal Qm, but the code path is the
  * same either way.
  */
+/* Progress over the QUEUE, not shared memory. A dying PD does not reliably make
+ * its shared-memory writes visible to ARM -- the uncached diag page read as
+ * "never started" for a slot that had in fact run -- but packets already written
+ * to the queue do arrive. Compiled in only for bring-up. */
+#define IRX_PROGRESS_PACKETS 0
+static void irx_progress(irx_ctx_t *c, int phase, int sym)
+{
+#if IRX_PROGRESS_PACKETS
+  inner_rx_q_resp_t p;
+  memset(&p, 0, sizeof p);
+  p.msg_type = INNER_RX_QMSG_DONE;
+  p.skel_version = INNER_RX_SKEL_VERSION;
+  p.status = 0xD0 | (uint32_t)(phase & 0xF);
+  p.n_llr = (uint32_t)sym;
+  dspqueue_write(c->dq, 0, 0, NULL, sizeof p, (const uint8_t *)&p, DSPQUEUE_TIMEOUT_NONE);
+#else
+  (void)c; (void)phase; (void)sym;
+#endif
+}
+
 static uint32_t irx_run_slot(irx_ctx_t *c,
                              const inner_rx_q_req_t *r,
                              const INNER_RX_C16 *rxFext,
@@ -183,6 +203,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   /* --- slot-invariant pass: rho, mag, swapconj(chFext). Only valid when the
    *     channel estimates are the same for every symbol (chest_time == 1). --- */
   dg[1] = IRX_PHASE_SLOT_INV;
+  irx_progress(c, IRX_PHASE_SLOT_INV, -1);
   t0 = HAP_perf_get_time_us();
   if (hoist)
     inner_rx_stage1_slot_inv_hvx(maxlen, bl, r->nb_rx_ant, chFext, r->mod_order, r->output_shift,
@@ -198,6 +219,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     const uint32_t len = r->re_per_sym[s];
     if (len == 0)
       continue;
+    irx_progress(c, IRX_PHASE_SYM_LOOP, (int)s);
     dg[1] = IRX_PHASE_SYM_LOOP;
     dg[2] = (int16_t)s;
     dg[3] = (int16_t)len;
@@ -215,6 +237,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     t1 = HAP_perf_get_time_us();
     mrc += (uint32_t)(t1 - t0);
 
+    irx_progress(c, IRX_PHASE_LLR, (int)s);
     dg[1] = IRX_PHASE_LLR;
     t0 = t1;
     if (r->mod_order == 8) {
@@ -230,9 +253,11 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     /* demap scatters into VTCM (vscatter is VTCM-only), then the descramble is a
      * contiguous elementwise pass, then one linear copy out to the shared buffer. */
     t0 = t1;
+    irx_progress(c, IRX_PHASE_DEMAP, (int)s);
     dg[1] = IRX_PHASE_DEMAP;
     inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
     if (r->has_scramble) {
+      irx_progress(c, IRX_PHASE_DESCRAMBLE, (int)s);
       dg[1] = IRX_PHASE_DESCRAMBLE;
       inner_rx_descramble_hvx(per_sym_llr, c->cw, scramble + r->llr_off_per_sym[s]);
     }
@@ -245,6 +270,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   phase_us[1] = mrc;
   phase_us[2] = llr;
   phase_us[3] = dem;
+  irx_progress(c, IRX_PHASE_DONE, -1);
   dg[1] = IRX_PHASE_DONE;
   return written;
 }
@@ -423,9 +449,15 @@ static void irx_worker_body(void *argp)
     memset(&rb, 0, sizeof rb);
     rb.fd = bufs[3].fd;
     rb.ptr = bufs[3].ptr;
-    rb.size = bufs[3].size;
-    rb.flags = DSPQUEUE_BUFFER_FLAG_REF | DSPQUEUE_BUFFER_FLAG_DEREF
-               | DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+    /* Only the bytes actually written, so the flush/invalidate does not walk the
+     * whole 1.4 MB worst-case allocation every slot. */
+    rb.size = resp.n_llr * sizeof(int16_t);
+    /* Cache flags ONLY -- no REF/DEREF. Those maintain a reference count for
+     * buffers mapped through the queue; ours are fastrpc_mmap'd for the session
+     * lifetime, so there is no count to maintain. Passing REF|DEREF together is
+     * self-cancelling nonsense and this write never completed with them set.
+     * Matches the LDPC skel's response, which works on this hardware. */
+    rb.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
     err = dspqueue_write(c->dq, 0, 1, &rb, sizeof resp, (const uint8_t *)&resp, DSPQUEUE_TIMEOUT_NONE);
     if (err)
       FARF(ERROR, "inner_rx: write (response) 0x%08x", (unsigned)err);

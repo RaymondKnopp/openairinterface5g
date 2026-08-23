@@ -352,20 +352,23 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   memset(bufs, 0, sizeof bufs);
   /* inputs: flush our writes so the DSP sees them; it does not write them back */
   bufs[0].fd = g_fd_rxf; bufs[0].ptr = g_bufs.rxFext; bufs[0].size = rxf;
-  bufs[0].flags = DSPQUEUE_BUFFER_FLAG_REF | DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
+  bufs[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
   bufs[1].fd = g_fd_chf; bufs[1].ptr = g_bufs.chFext; bufs[1].size = chf;
-  bufs[1].flags = DSPQUEUE_BUFFER_FLAG_REF | DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
+  bufs[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
   bufs[2].fd = g_fd_scr; bufs[2].ptr = g_bufs.scramble;
   bufs[2].size = pp->has_scramble ? nll * sizeof(int16_t) : 0;
-  bufs[2].flags = DSPQUEUE_BUFFER_FLAG_REF | DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
+  bufs[2].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
   /* output: no flush needed on the way in, the DSP overwrites it */
   /* Declare the FULL allocation, not just nll: the DSP stamps progress markers
    * into the tail (see inner_rx_diag) and referencing memory outside the
    * declared range would fault on the DSP instead of reporting anything. */
   bufs[3].fd = g_fd_llr; bufs[3].ptr = g_bufs.llr; bufs[3].size = g_sz_llr;
-  bufs[3].flags = DSPQUEUE_BUFFER_FLAG_REF;
+  /* No flags: the DSP overwrites it, and cache maintenance for the result comes
+   * back on the response packet. No REF either -- see the DSP side; a REF per
+   * slot with no matching DEREF would climb without bound over a real run. */
+  bufs[3].flags = 0;
   bufs[4].fd = g_fd_dg; bufs[4].ptr = g_diag; bufs[4].size = INNER_RX_DIAG_BYTES;
-  bufs[4].flags = DSPQUEUE_BUFFER_FLAG_REF; /* uncached: needs no flush/invalidate */
+  bufs[4].flags = 0; /* uncached diag page: no cache maintenance, no refcount */
 
   int err = dspqueue_write_noblock(g_queue, 0, INNER_RX_NUM_BUFS, bufs, sizeof req,
                                    (const uint8_t *)&req);
@@ -409,6 +412,29 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
       return -1;
     }
   }
+  /* Progress packets (0xD0|phase) arrive ahead of the real response; print and
+   * keep waiting. See irx_progress() on the DSP side. */
+  while (resp.msg_type == INNER_RX_QMSG_DONE && (resp.status & 0xF0) == 0xD0) {
+    fprintf(stderr, "inner_rx_hexagon: DSP progress phase %u sym %d\n", resp.status & 0xF,
+            (int)resp.n_llr);
+    for (;;) {
+      err = dspqueue_read_noblock(g_queue, &flags, 1, &nb, rb, sizeof resp, &mlen, (uint8_t *)&resp);
+      if (err == 0)
+        break;
+      if (err != AEE_EWOULDBLOCK) {
+        fprintf(stderr, "inner_rx_hexagon: progress read 0x%x\n", (unsigned)err);
+        return -1;
+      }
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      const uint64_t us2 = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000u
+                           + (now.tv_nsec - t0.tv_nsec) / 1000;
+      if (us2 > IRX_SLOT_TIMEOUT_US) {
+        fprintf(stderr, "inner_rx_hexagon: stalled after progress phase %u\n", resp.status & 0xF);
+        return -1;
+      }
+    }
+  }
+
   if (resp.msg_type != INNER_RX_QMSG_DONE || resp.status != 0) {
     fprintf(stderr, "inner_rx_hexagon: slot failed, status 0x%x\n", resp.status);
     return -1;

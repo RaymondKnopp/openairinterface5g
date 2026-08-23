@@ -1228,3 +1228,92 @@ answer, but they are real gaps:
   throughput but is needed for coverage
 - **2-layer QPSK (Qm=2)** and **2-layer 16QAM (Qm=4)** — needed for low-MCS and
   for any BLER sweep that walks MCS from 0
+
+---
+
+## §9 The offload runs on hardware (2026-08-23, later)
+
+`nr_ulsim -n10 -R 273 -m 20 -W 2 -y 2 -z 4 -i 0,1` on the shipped kernel:
+
+```
+inner RX offload ACTIVE: backend v2, 452088 LLRs,
+                         phases inv=126 mrc=675 llr=1197 demap=4922 us
+```
+
+452,088 LLRs is exactly G. `RX PUSCH LLR` drops to 0 (the native kernel is not
+called), the CRC passes on every trial, and `errors_scrambling` (1221/4520880)
+sits in the same band as the native runs (880-1073/4520880), so the DSP's LLRs
+are right.
+
+| 10 slots, 273 PRB, MCS 20, 2 layers, 4 Rx | total RX | symbol proc | LLR |
+|---|---|---|---|
+| native, default full-ML | 24,791 us | 15,738 | 13,281 |
+| **CDSP offload** | **18,943 us** | 10,233 | 0 |
+| native, L-best (`OAI_LBEST=1 OAI_FUSE=1 OAI_LBEST_PAT=2`) | **14,583 us** | 5,533 | 4,652 |
+
+So the offload beats the default CPU path by 1.31x and is still 1.30x SLOWER
+than the L-best CPU path, which is the honest baseline to beat.
+
+### What made it work
+
+1. **Kernel stack off the stack.** The working sets moved into file-static
+   scratch (`inc/inner_rx_llr_scratch.h`), taking the frames from 15,616 ->
+   9,856 B (64QAM) and 27,264 -> 11,648 B (256QAM), both now under the 16 kB
+   FastRPC thread. Verified neutral in the harness: identical mismatch counts,
+   identical instruction count, same speed -- because those arrays were already
+   being spilled. This is the same shape as the LDPC skel, whose cnProcBuf /
+   bnProcBuf were never on the stack either.
+
+   File-static rather than a caller-passed pointer: one worker thread, one call
+   at a time, and it keeps the signature unchanged so the skel, the plumbing and
+   the simulator harness need no edits.
+
+2. **`REF | DEREF` on the response packet.** The DSP's response referenced its
+   output buffer with `REF | DEREF | FLUSH_SENDER | INVALIDATE_RECIPIENT`. REF
+   adds a reference and DEREF removes one; passing both is self-cancelling, and
+   the write never completed. Our buffers are `fastrpc_mmap`'d for the session
+   lifetime, so there is no reference count to maintain -- cache flags only, as
+   the LDPC skel does. The request path had the mirror-image bug: ARM sent REF on
+   every slot with no matching DEREF, which would have climbed without bound.
+
+   This code had never executed before, because every earlier run died in the LLR
+   kernel first. Fixing the stack simply exposed the next untested layer.
+
+### CORRECTION to §8: the diag page is unreliable, and two conclusions were wrong
+
+§8 reported that enlarging the DSP thread stack "breaks queue delivery", based on
+`FASTRPC_THREAD_PARAMS` and `qurt_thread_create` runs where the diag page said
+the DSP never entered the slot. **That was an instrumentation artifact.** The
+uncached diag page does not reliably reflect DSP writes -- with the working build
+it read as "never started" for slots that had in fact completed. Both of those
+experiments most likely completed the slot and then hung in the same broken
+response write fixed above.
+
+So: the claim that a larger stack breaks delivery is NOT established, and neither
+is "the queue must be read by the FastRPC invocation thread". Both were
+misdiagnoses. They no longer matter -- the frames now fit 16 kB, which is a
+better answer than enlarging the stack -- but the record should not stand.
+
+**The reliable channel is a queue packet, not shared memory.** `irx_progress()`
+(compiled out via `IRX_PROGRESS_PACKETS`) writes one small response per phase.
+That is what actually localised the state: it showed `slot_inv` then
+`sym_loop -> llr -> demap -> descramble` marching through symbols to `DONE`,
+proving the pipeline ran when the diag page claimed it never started. Packets
+already in the queue arrive even when the PD dies. Leave the diag page for the
+crash case only, and do not trust its silence.
+
+### Next, in order
+
+1. **The demap phase is 4,922 us against 120 us simulated -- 41x.** It is the
+   whole gap to the L-best CPU path. Almost certainly the `memcpy` of the staged
+   codeword out of VTCM into the shared LLR buffer (904 kB/slot) plus the
+   response's cache maintenance, neither of which the simulator models. Options:
+   scatter straight into the shared buffer (needs a non-VTCM scatter path), a
+   vector copy instead of scalar `memcpy`, or DMA. Fix this before anything else.
+2. `llr` at 1,197 us/slot vs 1,437 simulated is close enough to trust; `inv` and
+   `mrc` (126 + 675) are also in line. Only the demap is anomalous.
+3. The harness still reports the PRE-EXISTING mismatches (144/39312 LLRs in the
+   final partial block, 656/39312 in the HVX demap) -- identical at HEAD, so not
+   caused by any of this work, but real and still unfixed. They are small enough
+   that the CRC passes at SNR 30; they should not be left.
+4. Single-layer, 2-layer QPSK and 2-layer 16QAM detectors remain unported.
