@@ -81,14 +81,42 @@ void inner_rx_demap_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1,
     keep.h[k] = ((k % 8) < QM) ? -1 : 0;
   }
   const HVX_VectorPred Q = Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), keep.v); /* true where keep == -1 */
+  /* lane -> which RE of the 8 this vector covers: rei[k] = k / 8 */
+  union {
+    HVX_Vector v;
+    int16_t h[64];
+  } rei;
+  for (int k = 0; k < 64; k++)
+    rei.h[k] = (int16_t)(k / 8);
+
   const uint32_t range = length * 2u * QM * 2u - 1u; /* byte bound for the scatter */
 
   for (uint32_t b = 0; b < length; b += RE_PER_BLK) {
+    /* REs actually present in this block. The final block is partial whenever
+     * length % 64 != 0, which for PUSCH is EVERY symbol: 273 PRB gives 3276 data
+     * REs (%64 = 12) and a DMRS symbol 1638 (%64 = 38).
+     *
+     * Without the mask below this loop scattered a full 64 REs regardless, so the
+     * last block wrote up to 52 REs PAST the codeword. It is a VTCM overrun: in
+     * the harness it landed on the adjacent scramble buffer, so the descramble
+     * then corrupted the codeword from index 0 -- which is why the failure looked
+     * like a demap that had gone wrong everywhere rather than only at the end. */
+    const uint32_t rem = length - b;
+    const int full = (rem >= RE_PER_BLK);
     const int16_t *s[2] = {tl0 + (size_t)b * SRC_STRIDE, tl1 + (size_t)b * SRC_STRIDE};
     for (int l = 0; l < 2; l++) {
       const uint32_t base_l = (uint32_t)(uintptr_t)cw + b * 24u + (uint32_t)l * 12u;
-      for (int v = 0; v < 8; v++)
-        Q6_vscatter_QRMVhV(Q, base_l + (uint32_t)v * 192u, range, off.v, vldu(s[l] + v * 64));
+      for (int v = 0; v < 8; v++) {
+        const uint32_t first = (uint32_t)v * 8u; /* first RE this vector covers */
+        if (!full && first >= rem)
+          break; /* wholly past the end */
+        HVX_VectorPred Qv = Q;
+        if (!full && (rem - first) < 8u) {
+          /* partial vector: keep lanes whose RE index is still inside the block */
+          Qv = Q6_Q_and_QQ(Q, Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R((int)(rem - first)), rei.v));
+        }
+        Q6_vscatter_QRMVhV(Qv, base_l + first * 24u, range, off.v, vldu(s[l] + v * 64));
+      }
     }
   }
 }

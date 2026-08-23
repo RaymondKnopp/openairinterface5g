@@ -1317,3 +1317,76 @@ crash case only, and do not trust its silence.
    caused by any of this work, but real and still unfixed. They are small enough
    that the CRC passes at SNR 30; they should not be left.
 4. Single-layer, 2-layer QPSK and 2-layer 16QAM detectors remain unported.
+
+---
+
+## §10 The LLR/demap mismatches, root-caused (2026-08-23)
+
+§8/§9 recorded "144/39312 LLRs differ, 656 in the demap" as a pre-existing
+unexplained failure. Two separate bugs; one is fixed, one is characterised.
+
+First, a trap: the harness golden must be generated with the SAME gates the HVX
+kernel implements. `gen_vectors` with `OAI_LBEST` unset emits a FULL-ML golden,
+against which the L-best HVX kernel differs in 99.98% of LLRs -- a number that
+looks catastrophic and means nothing. Always:
+
+    OAI_LBEST=1 OAI_LBEST_PAT=0 ./gen_vectors vec.bin <length> 4 6 6 1
+
+`stub.c`, which `gen_vectors` needs, was missing from the tree and is now
+committed -- the generator could not be rebuilt at all.
+
+### Attribution, by choosing lengths that separate the block boundaries
+
+The HVX kernels block at 64 REs, the ARM reference tiles at 96 and vectorises 16
+REs at a time. Picking lengths that make each boundary partial independently:
+
+| length | buffer_len | HVX 64-tail | ARM 96-tile | ARM 16-group | LLR | demap |
+|---|---|---|---|---|---|---|
+| 3264 = 51x64 = 34x96 | 3264 | - | - | - | exact | exact |
+| 3328 = 52x64 | 3328 | - | partial | - | exact | exact |
+| 3360 = 35x96 | 3360 | 32 | - | - | **exact** | 320 wrong |
+| 3280 = 205x16 | 3280 | 16 | partial | - | **exact** | exact |
+| 3272 | 3280 | 8 | partial | partial | 96 wrong | 96 wrong |
+| 3276 | 3280 | 12 | partial | partial | 144 wrong | 144 wrong |
+
+Two conclusions fall straight out:
+
+**The LLR kernel's 64-RE tail is CORRECT.** Length 3360 has a 32-RE tail and is
+bit-exact; 3280 has a 16-RE tail and is bit-exact. The tail path was the obvious
+suspect and it is not guilty.
+
+**BUG 1, FIXED: the demap scattered a full 64 REs for the final partial block**,
+writing up to 52 REs past the codeword. `Q6_vscatter`'s `range` did not save us.
+It is a VTCM overrun, and in the harness it landed on the adjacent scramble
+buffer, so the descramble then corrupted the codeword from index 0 -- which is
+exactly why the failure presented as "the demap is wrong everywhere" (first
+mismatch at 0) rather than "the demap is wrong at the end". Fixed with a
+per-vector predicate (`rem - first < 8` masks the partial vector, `first >= rem`
+skips whole ones). Costs 120.2 -> 123.9 us/slot, 3%. This mattered in production:
+every symbol is partial (3276 % 64 = 12, DMRS 1638 % 64 = 38). On hardware
+errors_scrambling dropped 1221 -> 931 per 4520880, back into the native band
+(880-1073).
+
+**BUG 2, characterised but NOT root-caused: mismatches = (length % 16) * 12
+LLRs**, always in the final partial 16-RE group, deterministic, and identical in
+value run to run (RE 3264 bit 0: HVX 8192, reference 29165). Equivalently it
+appears exactly when `buffer_length != length` -- the same condition, since
+`buffer_length = ceil_mod(length, 16)`, so the two cannot be separated by
+experiment. 8192 is `NR_LBEST_LLR_SAT`, the documented fallback the kernel emits
+when a bit-subset is empty, so the HVX kernel is deciding "no candidate" where
+the reference finds one.
+
+There is a contradiction still to resolve, and it is the thread to pull:
+
+  - RE 3264's HVX result DEPENDS on the tail size: with `length` 3280 (n=16) it
+    matches the reference; with 3276 (n=12) it emits the fallback. Same input
+    data, same stage-1 outputs (verified bit-exact for all six arrays), same
+    store path (n=16 takes the tmpout+memcpy branch too).
+  - Yet it does NOT depend on the pad VALUE: replacing the zero padding with a
+    replication of the last valid RE reproduced the failure byte for byte, same
+    max|diff| and mean, which rules out cross-lane contamination.
+
+Something in the block depends on `n` without depending on what the pad lanes
+contain. Resolve that and bug 2 falls. Impact meanwhile is small and bounded:
+12 of 3276 REs on a data symbol, 6 of 1638 on a DMRS symbol -- ~0.4% of LLRs,
+which the code absorbs at SNR 30 (CRC passes, BLER 0).
