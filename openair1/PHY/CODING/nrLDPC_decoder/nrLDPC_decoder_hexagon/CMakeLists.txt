@@ -155,9 +155,6 @@ if(LDPC_HEX_STANDALONE)
         if(TARGET ldpc_segment)
             target_link_libraries(ldpc_hexagon PRIVATE ldpc_segment)
         endif()
-        if(TARGET ldpc_gen_HEADERS)
-            target_link_libraries(ldpc_hexagon PRIVATE ldpc_gen_HEADERS)
-        endif()
 
         set_common_compile_and_link_options(ldpc_hexagon)
         install(TARGETS ldpc_hexagon LIBRARY DESTINATION lib)
@@ -295,25 +292,19 @@ else()
 
     target_link_libraries(ldpc_hexagon PRIVATE "${CDSPRPC_LIB}")
 
-    # ldpc_segment and ldpc_gen_HEADERS are intentionally omitted here.
+    # Link ldpc_segment so this library exports the TB-level nrLDPC_coding_*
+    # entry points the softmodem and the phy simulators load, not just the four
+    # legacy LDPC* symbols ldpctest uses.
     #
-    # ldpc_gen_HEADERS pulls in the AVX2/AVX512 generated decoder tables via
-    # host-native generator executables that cannot run in a cross-compile build
-    # without -DNATIVE_DIR pointing to a prior native build.
-    #
-    # ldpc_segment (segmentation-layer objects) links PUBLIC against log_headers,
-    # which transitively add_dependencies on generate_T → _check_vcd — another
-    # host-native tool.  The encoder source itself does not include any of those
-    # generated headers, so omitting both is safe for compilation.
-    #
-    # Consequence: libldpc_hexagon.so built this way exports only the four old-API
-    # symbols (LDPCinit, LDPCshutdown, LDPCdecoder, LDPCencoder) needed by
-    # ldpctest and the legacy loader (nrLDPC_load.c).  The newer
-    # nrLDPC_coding_* symbols (required by the production softmodem) are absent.
-    # For a fully-featured build, use the two-step cross-compile process described
-    # in the toolchain file (cmake_targets/cross-arm-dragonwing.cmake):
-    #   Step 1:  cmake -B build-native . && cmake --build build-native --target ldpc_generators generate_T
-    #   Step 2:  cmake -B build-dragonwing ... -DNATIVE_DIR=../build-native && cmake --build build-dragonwing
+    # This block used to omit it, on the grounds that ldpc_segment and
+    # ldpc_gen_HEADERS pulled in host-native generators (ldpc_generators,
+    # generate_T -> _check_vcd) that cannot run in a cross build. That reasoning
+    # is now stale: ldpc_generators and ldpc_gen_HEADERS no longer exist -- libldpc
+    # itself links only ldpc_segment -- and the T dependency is satisfied by the
+    # ordinary build (T_IDs.h is generated for every target in the tree). The
+    # omission was silently producing a library the production loader could not
+    # use: "undefined symbol: nrLDPC_coding_init".
+    target_link_libraries(ldpc_hexagon PRIVATE ldpc_segment)
 
     set_target_properties(ldpc_hexagon PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

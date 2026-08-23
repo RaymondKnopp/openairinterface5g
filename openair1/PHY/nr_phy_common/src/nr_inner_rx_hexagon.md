@@ -1751,3 +1751,42 @@ Two ways out, and the second is free: vectorise it, or fuse -- in stage 2 the
 inner-RX demap scatters straight into cnProcBuf and the LDPC scatter disappears
 entirely. At 126 us x 30 CBs = 3.8 ms/slot, that single term is worth more than
 everything else on the LDPC side put together.
+
+### §15a The LDPC integration blocker was stale documentation
+
+The "needs a two-step NATIVE_DIR build" conclusion in §15 was wrong, and the
+CMakeLists comment it came from is out of date:
+
+  - `ldpc_generators` and `ldpc_gen_HEADERS` NO LONGER EXIST. In the current tree
+    they appear only inside nrLDPC_decoder_hexagon/CMakeLists.txt itself -- as a
+    stale Step-1 instruction and a permanently-false `if(TARGET ldpc_gen_HEADERS)`
+    guard. `libldpc.so` links only `ldpc_segment` now.
+  - The remaining host-native dependency is just the T tracer
+    (`generate_T` -> `_check_vcd`) via `log_headers`, and the ordinary build
+    already satisfies it -- `T_IDs.h` is generated in dragonwing_build.
+
+So linking `ldpc_segment` into ldpc_hexagon just works, and with it the library
+exports `nrLDPC_coding_init/decoder/encoder` as well as the legacy four. No
+native build needed.
+
+Second fix on top: nothing was calling `LDPCinit()`. It is invoked by the LEGACY
+loader (nrLDPC_load.c, ldpctest); under the TB-level ABI the entry point is
+`nrLDPC_coding_init()`, which comes from ldpc_segment and knows nothing about this
+backend, so every decode failed with "pre-allocated buffers not ready". Now
+initialised lazily on first decode, which works under both ABIs.
+
+With both fixes `--loader.ldpc.shlibversion _hexagon` runs in nr_ulsim: the
+FastRPC session opens, the spinning worker spawns, the DSP reports 1459 MHz.
+
+**But the decode is WRONG under this path.** At SNR 13.4, where ARM decodes
+cleanly, the Hexagon backend gives `n_errors 3/3` with ~5.8% residual bit errors
+(79170/1356264) -- a failed decode, not a marginal one. The same decoder is
+correct under ldpctest (BLER 0/20). So this is a parameter-marshalling difference
+between the TB-level path and ldpctest, not a kernel bug. First things to check:
+`numLLR=26112` is reported here, and 26112 = 68*384 while Ncb for BG1 Z=384 is
+66*384 = 25344 -- the LLR count exceeds the circular buffer, so the rate-dematch
+inputs the segment path supplies are probably not shaped the way this backend
+assumes. Also worth checking Z/BG/R/rv and `abort_decode` handling.
+
+Net: the end-to-end LDPC measurement at the 70% point is now one bug away rather
+than blocked on a build process that no longer exists.

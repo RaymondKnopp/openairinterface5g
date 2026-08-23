@@ -329,6 +329,20 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         return -1;
     }
 
+    /* Lazy init.
+     *
+     * LDPCinit() is called explicitly by the LEGACY loader (nrLDPC_load.c, used
+     * by ldpctest). Under the TB-level ABI the entry point is nrLDPC_coding_init()
+     * -- which comes from ldpc_segment and knows nothing about this backend -- so
+     * nothing ever opened the FastRPC session and every decode failed with
+     * "pre-allocated buffers not ready". Initialise on first use so the library
+     * works under both ABIs. LDPCinit() is itself idempotent (it returns early
+     * when the session is already open). */
+    if (!g_rpc_params && LDPCinit() != 0) {
+        fprintf(stderr, "ldpc_hexagon: lazy LDPCinit failed\n");
+        return -1;
+    }
+
     // Use pre-allocated ION-backed rpcmem buffers (avoids per-call alloc/free).
     ldpc_hex_params_t *rpc_params = g_rpc_params;
     int8_t  *rpc_llr    = g_rpc_llr;
