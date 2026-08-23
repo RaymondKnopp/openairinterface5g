@@ -3,5 +3,8 @@ sim/inner_rx_sim_scalar
 sim/inner_rx_sim_hvx
 sim/sim_stats.txt
 gen_vectors
-stub.c
 *.bin
+
+# NOT ignored: stub.c. It is hand-written source and a documented build input for
+# gen_vectors (see README), not a generated artifact -- listing it here meant the
+# generator could not be rebuilt from a fresh clone.
