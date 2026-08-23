@@ -47,6 +47,11 @@ static dspqueue_t g_queue = NULL;
 static pthread_t g_worker;
 static int g_worker_up = 0, g_rpcmem_up = 0, g_mapped = 0;
 static volatile uint32_t g_dsp_error = 0;
+/* Wait policy. Sleeping is the default: on a DU the calling core is L1_rx_thread's
+ * and is wanted for DL TX, which is the known ARM bottleneck, so giving it back
+ * for the DSP's ~2.4 ms beats shaving latency off one slot. OAI_INNERRX_SPIN=1
+ * restores the busy-poll for latency measurements. */
+static int g_spin_wait = 0;
 
 /* Generous against a ~500 us slot budget, but bounded. Sized for bring-up: the
  * CDSP may be at the 19.2 MHz XO if clocks are not voted, which slows the
@@ -56,6 +61,8 @@ static volatile uint32_t g_dsp_error = 0;
 /* 256 kB: ~9x the deepest measured kernel frame (27,264 B), leaving room for the
  * skel dispatch and worker frames above it. */
 #define IRX_DSP_STACK_BYTES (64u * 1024u)
+/* mirrors IRX_EARLY_WAKEUP_US in the skel, for the tuning printout only */
+#define IRX_EARLY_WAKEUP_HINT_US 570u
 
 /* Without this the host passes NULL and a DSP-side fault is INVISIBLE -- the PD
  * dies and the only symptom is a response that never arrives. */
@@ -160,6 +167,8 @@ int inner_rx_hex_init(const char *uri)
 
   /* rpcmem_init opens /dev/dma_heap/system so libcdsprpc can DMA the fastrpc
    * shell during remote_handle64_open. Must precede the open. */
+  g_spin_wait = getenv("OAI_INNERRX_SPIN") != NULL;
+
   rpcmem_init();
   g_rpcmem_up = 1;
 
@@ -393,55 +402,69 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   inner_rx_q_resp_t resp;
   uint32_t flags = 0, nb = 0, mlen = 0;
   struct dspqueue_buffer rb[1];
-  /* BOUNDED wait. An unbounded spin here is not acceptable: if the DSP faults
-   * inside a kernel the PD dies silently, no response is ever queued, and the
-   * caller -- a real-time DU thread -- spins forever. A deadline turns that into
-   * a fallback to the native path, which is merely slow instead of fatal. */
-  struct timespec t0, now;
-  clock_gettime(CLOCK_MONOTONIC, &t0);
-  for (;;) {
-    err = dspqueue_read_noblock(g_queue, &flags, 1, &nb, rb, sizeof resp, &mlen, (uint8_t *)&resp);
-    if (err == 0)
-      break;
-    if (err != AEE_EWOULDBLOCK) {
-      fprintf(stderr, "inner_rx_hexagon: read_noblock 0x%x\n", err);
-      return -1;
-    }
-    if (g_dsp_error) {
-      fprintf(stderr, "inner_rx_hexagon: DSP reported error 0x%x, abandoning slot\n", g_dsp_error);
-      irx_dump_diag();
-      return -1;
-    }
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    const uint64_t us = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000u
-                        + (now.tv_nsec - t0.tv_nsec) / 1000;
-    if (us > IRX_SLOT_TIMEOUT_US) {
-      fprintf(stderr, "inner_rx_hexagon: no response in %u us (DSP wedged or faulted)\n",
-              (unsigned)IRX_SLOT_TIMEOUT_US);
-      irx_dump_diag();
-      return -1;
-    }
-  }
-  /* Progress packets (0xD0|phase) arrive ahead of the real response; print and
-   * keep waiting. See irx_progress() on the DSP side. */
-  while (resp.msg_type == INNER_RX_QMSG_DONE && (resp.status & 0xF0) == 0xD0) {
-    fprintf(stderr, "inner_rx_hexagon: DSP progress phase %u sym %d\n", resp.status & 0xF,
-            (int)resp.n_llr);
+  /* SLEEP, do not spin.
+   *
+   * This runs on OAI's L1_rx_thread. Busy-polling here burned a whole ARM core
+   * for the DSP's entire ~2.4 ms, which on a DU is the most expensive thing in
+   * the slot: that core is wanted for DL TX, which is the known ARM bottleneck.
+   * dspqueue_read() blocks in the kernel instead, so the scheduler can run
+   * something useful, and the DSP's early wakeup (see IRX_EARLY_WAKEUP_US) hides
+   * most of the wake latency.
+   *
+   * Still BOUNDED: if the DSP faults inside a kernel the PD dies silently and no
+   * response is ever queued. The timeout turns that into a fallback to the native
+   * path -- merely slow, instead of a real-time thread blocked forever. */
+  if (g_spin_wait) {
+    /* Spin policy: lowest latency, but occupies the calling core for the DSP's
+     * entire compute. Measured ~0.7 ms/slot better than sleeping in nr_ulsim --
+     * which has no other thread wanting the core, so it sees only the benefit of
+     * spinning and none of its cost. Keep for latency experiments and for
+     * A/B-ing on a real DU. */
+    struct timespec t0, now;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
       err = dspqueue_read_noblock(g_queue, &flags, 1, &nb, rb, sizeof resp, &mlen, (uint8_t *)&resp);
       if (err == 0)
         break;
-      if (err != AEE_EWOULDBLOCK) {
-        fprintf(stderr, "inner_rx_hexagon: progress read 0x%x\n", (unsigned)err);
-        return -1;
-      }
+      if (err != AEE_EWOULDBLOCK)
+        break;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      const uint64_t us2 = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000u
-                           + (now.tv_nsec - t0.tv_nsec) / 1000;
-      if (us2 > IRX_SLOT_TIMEOUT_US) {
-        fprintf(stderr, "inner_rx_hexagon: stalled after progress phase %u\n", resp.status & 0xF);
-        return -1;
+      const uint64_t us = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000u
+                          + (now.tv_nsec - t0.tv_nsec) / 1000;
+      if (us > IRX_SLOT_TIMEOUT_US) {
+        err = AEE_EEXPIRED;
+        break;
       }
+    }
+  } else {
+    err = dspqueue_read(g_queue, &flags, 1, &nb, rb, sizeof resp, &mlen, (uint8_t *)&resp,
+                        IRX_SLOT_TIMEOUT_US);
+  }
+  if (err) {
+    if (err == AEE_EEXPIRED)
+      fprintf(stderr, "inner_rx_hexagon: no response in %u us (DSP wedged or faulted)\n",
+              (unsigned)IRX_SLOT_TIMEOUT_US);
+    else
+      fprintf(stderr, "inner_rx_hexagon: dspqueue_read 0x%x\n", (unsigned)err);
+    if (g_dsp_error)
+      fprintf(stderr, "inner_rx_hexagon: DSP reported error 0x%x\n", g_dsp_error);
+    irx_dump_diag();
+    return -1;
+  }
+  /* Drain any progress packets (status 0xD0|phase) that precede the real
+   * response. They only exist when the skel is built with
+   * IRX_PROGRESS_PACKETS = 1, which is off by default, so this normally does not
+   * loop at all -- but it must stay, or enabling them on the DSP would make ARM
+   * mistake the first progress packet for the result. */
+  while (resp.msg_type == INNER_RX_QMSG_DONE && (resp.status & 0xF0) == 0xD0) {
+    fprintf(stderr, "inner_rx_hexagon: DSP progress phase %u sym %d\n", resp.status & 0xF,
+            (int)resp.n_llr);
+    err = dspqueue_read(g_queue, &flags, 1, &nb, rb, sizeof resp, &mlen, (uint8_t *)&resp,
+                        IRX_SLOT_TIMEOUT_US);
+    if (err) {
+      fprintf(stderr, "inner_rx_hexagon: stalled after progress phase %u (0x%x)\n",
+              resp.status & 0xF, (unsigned)err);
+      return -1;
     }
   }
 
@@ -449,6 +472,20 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
     fprintf(stderr, "inner_rx_hexagon: slot failed, status 0x%x\n", resp.status);
     return -1;
   }
+  {
+    static int stat_logged = 0;
+    if (!stat_logged) {
+      stat_logged = 1;
+      uint64_t wait_us = 0, misses = 0;
+      dspqueue_get_stat(g_queue, DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME, &wait_us);
+      dspqueue_get_stat(g_queue, DSPQUEUE_STAT_EARLY_WAKEUP_MISSES, &misses);
+      fprintf(stderr, "inner_rx_hexagon: wait=%s, early wakeup hint %u us -> wait %llu us,"
+                      " misses %llu\n",
+              g_spin_wait ? "spin" : "sleep", (unsigned)IRX_EARLY_WAKEUP_HINT_US,
+              (unsigned long long)wait_us, (unsigned long long)misses);
+    }
+  }
+
   if (st) {
     st->n_llr = resp.n_llr;
     st->skel_version = resp.skel_version;
@@ -462,6 +499,7 @@ void inner_rx_hex_shutdown(void)
 {
   if (!g_worker_up)
     return;
+
   inner_rx_q_req_t stop;
   memset(&stop, 0, sizeof stop);
   stop.msg_type = INNER_RX_QMSG_STOP;

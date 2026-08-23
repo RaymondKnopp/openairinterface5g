@@ -163,6 +163,11 @@ static int irx_vtcm_setup(irx_ctx_t *c)
  * "never started" for a slot that had in fact run -- but packets already written
  * to the queue do arrive. Compiled in only for bring-up. */
 #define IRX_PROGRESS_PACKETS 0
+
+/* Work remaining when the early wakeup fires: one symbol of LLR + demap +
+ * descramble, ~190 us at 1171 MHz for a 273-PRB 2-layer 64QAM slot. */
+#define IRX_EARLY_WAKEUP_SYMS 3u /* symbols of work left when the hint is sent */
+#define IRX_EARLY_WAKEUP_US (190u * IRX_EARLY_WAKEUP_SYMS)
 static void irx_progress(irx_ctx_t *c, int phase, int sym)
 {
 #if IRX_PROGRESS_PACKETS
@@ -256,6 +261,14 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
      * contiguous elementwise pass, then one linear copy out to the shared buffer. */
     t0 = t1;
     irx_progress(c, IRX_PHASE_DEMAP, (int)s);
+    /* Early wakeup: tell ARM we are nearly done so it can come out of its wait
+     * before the real packet lands, instead of paying the wake latency after it.
+     * Fired once, entering the LAST symbol, with wakeup_delay set to roughly the
+     * work left. Tune with DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME (want ~0) and
+     * DSPQUEUE_STAT_EARLY_WAKEUP_MISSES (>0 means fired too early). */
+    if (s + IRX_EARLY_WAKEUP_SYMS == r->nsym)
+      dspqueue_write_early_wakeup_noblock(c->dq, IRX_EARLY_WAKEUP_US, 0);
+
     dg[1] = IRX_PHASE_DEMAP;
     inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
     uint64_t t2 = HAP_perf_get_time_us();

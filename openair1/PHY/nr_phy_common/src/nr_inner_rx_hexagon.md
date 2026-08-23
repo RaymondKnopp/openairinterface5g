@@ -1618,3 +1618,65 @@ the demap scatters straight into the shared slot codeword in VTCM, so there is n
 per-thread staging and no DDR round trip at all. That also removes the
 descramble's DDR store -- it becomes an in-VTCM pass again, which is what the
 LDPC decode wants.
+
+---
+
+## §14 Not busy-waiting: measured, and it is a trade not a win
+
+The ARM side blocked in a `dspqueue_read_noblock` spin for the DSP's whole
+~2.5 ms. Replaced with `dspqueue_read(..., timeout_us)` (sleeps in the kernel)
+plus `dspqueue_write_early_wakeup_noblock()` from the skel, and A/B'd from one
+binary via `OAI_INNERRX_SPIN`:
+
+| wait policy | symbol proc | total RX | early-wakeup WAIT_TIME | MISSES |
+|---|---|---|---|---|
+| spin | **3,336 us** | **12,307 us** | 120 us | 0 |
+| sleep, hint 190 us (1 symbol out) | 4,166 us | 13,191 us | 0 us | 0 |
+| sleep, hint 570 us (3 symbols out) | 4,016 us | 13,206 us | 422 us | 0 |
+
+So **sleeping costs ~830 us/slot** of added latency, and the early-wakeup
+mechanism claws back only ~150 us of it -- by spinning 422 us in the wakeup loop,
+which is the core time we were trying to release. The counters say the tuning is
+right, not broken: MISSES is 0 at both settings (never fired too early), and
+WAIT_TIME moves 0 -> 422 us exactly as the hint moves earlier. The trade is
+roughly 1:1 -- every microsecond of latency you reclaim costs a microsecond of
+core occupancy.
+
+### So what does the ARM actually do with the time?
+
+Nothing, in `nr_ulsim`: with `-C1` there is no other thread wanting the core, so
+the simulator can only ever measure the COST of sleeping and never the benefit.
+That makes it the wrong instrument for this decision, and the numbers above
+should not be read as "spinning is better".
+
+On a DU the freed core has an obvious consumer: **DL TX**, which is the known ARM
+bottleneck here (the DL work found the platform TX-bound, not RX-bound). Handing
+L1_rx_thread's core back for 2.4 ms per UL slot is worth far more than 0.8 ms of
+UL slot latency, provided the slot budget has that 0.8 ms of slack.
+
+Default is therefore SLEEP with the 570 us hint; `OAI_INNERRX_SPIN=1` restores
+the busy-poll for latency work and for A/B-ing on the real DU.
+
+### What a fuller overlap would need, and why it is not done here
+
+OAI's `nrLDPC_coding_interface_t` is SYNCHRONOUS -- `decoder` and `encoder`, no
+enqueue/collect split -- and even the hardware-accelerator path spins inside the
+call (`nrLDPC_coding_aal.c` enqueues to BBDEV then dequeues in a loop). So there
+is no existing async plumbing to inherit; blocking inside the call is the house
+pattern, and sleeping instead of spinning is the whole of what can be done
+without restructuring.
+
+A real submit/collect split would mean: submit inner-RX + decode for slot N,
+return from `rx_func`, and collect at a defined later point before the UL
+indication deadline. The mechanism exists -- `dspqueue_create()` takes a host
+packet callback we currently pass NULL for, and the framework invokes it on its
+own thread when the response lands. Two cautions if anyone builds it:
+
+  - that callback runs on a framework thread, so calling OAI's `NR_UL_indication`
+    (and therefore MAC) from it is not safe. It should only signal; a collector
+    (or L1_rx_thread at a later point) does the indication.
+  - CRC/rx indications must still reach MAC in slot order, so the collect point
+    has to be ordered even though completions need not be.
+
+Worth doing only if the 0.8 ms proves too expensive on the real DU, or once the
+stage-2 fan-out shrinks the DSP time to ~0.6 ms and the wait stops dominating.
