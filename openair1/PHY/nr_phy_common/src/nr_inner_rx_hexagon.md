@@ -1459,7 +1459,45 @@ degradation at the margin and it is silent.
 
 a 5x5 grid body against a 25-nearest list tail. Same bug, same shape.
 
-### Fix options (NOT applied -- changes shared CPU numerics)
+### FIXED (commit "NR PHY: L-best SIMD tail used a different detector")
+
+Option 1 below was implemented in both kernels: run the grid over one more
+vector with zero-padded staging and store only the valid REs. Results:
+
+| check | before | after |
+|---|---|---|
+| ARM self-consistency (len 3276 vs 3280, shared REs) | 144 differ | **0** |
+| harness 64QAM, length 3276 | 144 wrong | **bit-exact, PASS** |
+| harness 256QAM, length 3276 | 193 wrong | **1** (see below) |
+| lengths % 16 == 0 (3264/3280/3328/3360) | exact | exact |
+
+The 256QAM residual is ONE LLR at RE 1316 -- mid-array, not the tail -- differing
+by 1 (-32768 vs -32767), an axisLLR saturation edge that is present with the
+unpatched kernel too. 193 - 1 = 192 = 12 REs x 16 LLRs, exactly the tail, so the
+fix removed precisely what it was meant to.
+
+On-board (A78C, 10 slots, 273 PRB, 2 layers, 4 Rx): 64QAM MCS 20 L-best
+14,583 -> 14,288 us total RX (LLR 4,652 -> 4,484), 256QAM MCS 24 passes. Slightly
+FASTER, since a vector iteration replaces a scalar per-RE loop.
+
+Two implementation notes worth keeping:
+
+  - Zero-pad into staging, do NOT over-read the caller's buffers. For
+    NRLB_W == 512 the loads would run up to 31 REs past `length`, past the
+    ceil_mod(rb*12,16) padding callers provide.
+  - Keep exactly ONE call to nrlbw_store_llr. Its w512 variant must be unrolled
+    for its lane-extract immediates to stay compile-time constants; a first
+    version of the fix used a store_llr_partial() helper and thereby added two
+    more "last argument must be a 2-bit immediate" errors to the pre-existing
+    GCC 13 + simde w512 failure. Retargeting the single call at a temp avoids it.
+
+Also correcting §11 above: the `-32768` seen in the pre-fix golden is NOT proof
+of a leaked sentinel. 81 of them remain after the fix, so -32768 is a legitimate
+saturated LLR from the grid path. Only 4 of the 144 were sentinel-related. The
+evidence for the bug is the algorithm difference plus the self-consistency test,
+not that value.
+
+### Fix options as originally written (option 1 is what was done)
 
 1. **Masked final vector.** Run the grid body over one more vector and store only
    `length - re` REs, exactly as the HVX kernel does. Bit-exact with the body by
