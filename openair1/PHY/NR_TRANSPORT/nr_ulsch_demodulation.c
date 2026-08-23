@@ -597,25 +597,57 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
   const int nb_rx = pdu->param_v4.numSpatialStreamIndices;
   const int qm = pdu->qam_mod_order;
 
-  /* Only the ported configuration. Anything else falls through to native. */
-  if (group_size != 1 || nb_layer != 2 || (qm != 6 && qm != 8)
-      || (pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS)
-      || pdu->transform_precoding == transformPrecoder_enabled)
+  /* Only the ported configuration. Anything else falls through to native.
+   * One-shot diagnostic: a silent decline is indistinguishable from a backend
+   * that is not loaded at all, which costs far more debugging time than the
+   * single line costs to print. */
+  /* chest_time == 1 is REQUIRED, not merely preferred: the interface passes ONE
+   * symbol's worth of chFext. With chest_time == 0 each symbol uses a different
+   * DMRS symbol's estimates, the extraction below would overwrite the same
+   * chFext slot per symbol, and the DSP would silently apply the last symbol's
+   * channel to the whole slot. Refuse instead of computing a wrong answer;
+   * supporting it means an [nsym] chFext, which stage 2 can add if needed. */
+  const bool ok_cfg = group_size == 1 && nb_layer == 2 && (qm == 6 || qm == 8)
+                      && !(pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS)
+                      && pdu->transform_precoding != transformPrecoder_enabled
+                      && gNB->chest_time == 1;
+  static bool cfg_logged = false;
+  if (!cfg_logged) {
+    cfg_logged = true;
+    LOG_W(PHY,
+          "inner RX offload: %s (group_size=%d nb_layer=%d nb_rx=%d qm=%d ptrs=%d "
+          "transform_precoding=%d chest_time=%d)\n",
+          ok_cfg ? "config accepted" : "config REFUSED, using native", group_size, nb_layer, nb_rx,
+          qm, (pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) ? 1 : 0, pdu->transform_precoding,
+          gNB->chest_time);
+  }
+  if (!ok_cfg)
     return -1;
 
   const int end_symbol = pdu->start_symbol_index + pdu->nr_of_symbols;
   const uint32_t bl = ceil_mod(pdu->rb_size * NR_NB_SC_PER_RB, 16);
 
   /* Per-symbol data-RE counts are NOT uniform (DMRS symbols carry fewer), so the
-   * backend gets them explicitly along with each symbol's LLR offset. */
+   * backend gets them explicitly along with each symbol's LLR offset.
+   *
+   * These must be COMPUTED here, not read from pv: the native dispatch below is
+   * what normally fills ul_valid_re_per_slot[]/llr_offset[], so at this point
+   * they are zero on the first slot and stale afterwards. Reading them made the
+   * gate silently decline every slot (all counts zero => nothing to extract).
+   * Same recurrence as the native path, and we write it back so the offloaded
+   * branch's total_res and the scope copy see the same values. */
   uint16_t re_per_sym[14] = {0};
   uint32_t llr_off[14] = {0};
   uint16_t maxlen = 0;
   int nsym = 0;
   for (int sym = pdu->start_symbol_index; sym < end_symbol; sym++, nsym++) {
-    const uint16_t n = pv->ul_valid_re_per_slot[sym];
+    const uint16_t n = get_nb_re_pusch(frame_parms, pdu, sym);
+    pv->ul_valid_re_per_slot[sym] = n;
+    pv->llr_offset[sym] = (sym == pdu->start_symbol_index)
+                              ? 0
+                              : pv->llr_offset[sym - 1] + pv->ul_valid_re_per_slot[sym - 1] * qm;
     re_per_sym[nsym] = n;
-    llr_off[nsym] = pv->llr_offset[sym] * nb_layer;
+    llr_off[nsym] = (uint32_t)pv->llr_offset[sym] * nb_layer;
     if (n > maxlen)
       maxlen = n;
   }
@@ -627,8 +659,18 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
                             .qam_mod_order = (uint8_t)qm,
                             .nsym = (uint8_t)nsym};
   nr_innerrx_bufs_t bufs;
-  if (!nr_innerrx_itf.buffers || nr_innerrx_itf.buffers(&geom, &bufs) != 0)
+  if (!nr_innerrx_itf.buffers || nr_innerrx_itf.buffers(&geom, &bufs) != 0) {
+    static bool buf_logged = false;
+    if (!buf_logged) {
+      buf_logged = true;
+      LOG_W(PHY,
+            "inner RX offload: backend refused geometry (len=%d bl=%d rx=%d lay=%d qm=%d nsym=%d),"
+            " using native\n",
+            geom.length, geom.buffer_length, geom.nb_rx_ant, geom.nb_layer, geom.qam_mod_order,
+            geom.nsym);
+    }
     return -1;
+  }
 
   /* extract into the backend's buffers */
   const int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
@@ -663,8 +705,14 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
     }
     chest_done = 1;
   }
-  if (!chest_done)
+  if (!chest_done) {
+    static bool nore_logged = false;
+    if (!nore_logged) {
+      nore_logged = true;
+      LOG_W(PHY, "inner RX offload: no valid REs in the slot, using native\n");
+    }
     return -1;
+  }
 
   const uint32_t n_llr = llr_off[nsym - 1] + (uint32_t)re_per_sym[nsym - 1] * nb_layer * qm;
   if (scrambling_seq)
@@ -681,8 +729,23 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
                            .nvar = nvar,
                            .frame_slot = ((uint32_t)frame << 8) | (uint32_t)slot};
   nr_innerrx_stats_t st = {0};
-  if (nr_innerrx_itf.slot(&req, &st) != 0)
+  if (nr_innerrx_itf.slot(&req, &st) != 0) {
+    /* LATCH IT OFF. A failing backend can cost a full timeout per slot (the
+     * bounded wait is 2 s), so retrying every slot would be far worse than the
+     * native path it is meant to accelerate. One failure is enough: drop to
+     * native for the rest of the run and say so once. */
+    LOG_W(PHY, "inner RX offload: backend slot call failed -- disabling the offload,"
+               " native path for the rest of this run\n");
+    nr_innerrx_itf.slot = NULL;
     return -1;
+  }
+  static bool ok_logged = false;
+  if (!ok_logged) {
+    ok_logged = true;
+    LOG_W(PHY,
+          "inner RX offload ACTIVE: backend v%u, %u LLRs, phases inv=%u mrc=%u llr=%u demap=%u us\n",
+          st.backend_version, n_llr, st.phase_us[0], st.phase_us[1], st.phase_us[2], st.phase_us[3]);
+  }
 
   memcpy(pv->llr, bufs.llr, n_llr * sizeof(int16_t));
   return 0;
@@ -1018,6 +1081,19 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
    * hoist it relies on only exists at slot scope. A non-zero return means we run
    * the native path below, so a backend refusing an unsupported configuration
    * degrades rather than fails. */
+  /* Lazy one-shot backend selection. OAI_INNERRX names the library version
+   * suffix, e.g. OAI_INNERRX=_hexagon loads libinnerrx_hexagon.so. Unset means
+   * the compiled-in native path. Env rather than a config option so the phy
+   * simulators can select it too; a proper --loader.innerrx.shlibversion option
+   * should replace this once it is past bring-up. */
+  static int innerrx_loaded = 0;
+  if (!innerrx_loaded) {
+    innerrx_loaded = 1;
+    const char *v = getenv("OAI_INNERRX");
+    if (v && v[0])
+      load_nr_innerrx_lib(v, &nr_innerrx_itf);
+  }
+
   /* used by the scope copy after the gate, so it must outlive it */
   int total_res = 0;
   const bool offloaded = nr_innerrx_itf.slot

@@ -38,6 +38,8 @@
  *     running a path that would fault on the first scatter.
  */
 #include "HAP_compute_res.h"
+#include "HAP_power.h"
+#include "qurt.h"
 
 #include "inner_rx_hexagon.h"
 #include "../inc/inner_rx_hexagon_queue.h"
@@ -101,6 +103,8 @@ static irx_ctx_t g_ctx;
     cur = (uint8_t *)cur + (((bytes) + 127u) & ~127u); \
   } while (0)
 
+static uint32_t irx_dsp_clk_hz(void); /* defined next to the power votes, below */
+
 static int irx_vtcm_setup(irx_ctx_t *c)
 {
   const uint32_t bl = IRX_MAX_BL;
@@ -158,6 +162,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
                              const INNER_RX_C16 *chFext,
                              const int16_t *scramble,
                              int16_t *llr_out,
+                             int16_t *dg,
                              uint32_t phase_us[INNER_RX_NUM_PHASES])
 {
   const uint32_t maxlen = r->length, bl = r->buffer_length;
@@ -165,8 +170,19 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   const int hoist = (r->chest_time == 1);
   uint64_t t0, t1;
 
+  /* Progress markers in the uncached diag page; see INNER_RX_DIAG_BYTES. */
+  dg[0] = (int16_t)INNER_RX_DIAG_MAGIC;
+  dg[1] = IRX_PHASE_ENTER;
+  dg[2] = -1;
+  dg[3] = 0;
+  dg[4] = (int16_t)bl;
+  dg[5] = (int16_t)maxlen;
+  dg[6] = (int16_t)r->nsym;
+  dg[7] = (int16_t)r->nb_rx_ant;
+
   /* --- slot-invariant pass: rho, mag, swapconj(chFext). Only valid when the
    *     channel estimates are the same for every symbol (chest_time == 1). --- */
+  dg[1] = IRX_PHASE_SLOT_INV;
   t0 = HAP_perf_get_time_us();
   if (hoist)
     inner_rx_stage1_slot_inv_hvx(maxlen, bl, r->nb_rx_ant, chFext, r->mod_order, r->output_shift,
@@ -182,6 +198,9 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     const uint32_t len = r->re_per_sym[s];
     if (len == 0)
       continue;
+    dg[1] = IRX_PHASE_SYM_LOOP;
+    dg[2] = (int16_t)s;
+    dg[3] = (int16_t)len;
     const uint32_t per_sym_llr = len * r->nb_layer * r->mod_order;
     const INNER_RX_C16 *rxf = rxFext + (size_t)s * per_sym_rxf;
     int16_t *out = llr_out + r->llr_off_per_sym[s];
@@ -196,6 +215,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     t1 = HAP_perf_get_time_us();
     mrc += (uint32_t)(t1 - t0);
 
+    dg[1] = IRX_PHASE_LLR;
     t0 = t1;
     if (r->mod_order == 8) {
       inner_rx_llr256_lbest_hvx(c->rxC0, c->rxC1, c->mag0, c->mag1, c->tl0, c->rho01, len, r->pattern);
@@ -210,9 +230,12 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     /* demap scatters into VTCM (vscatter is VTCM-only), then the descramble is a
      * contiguous elementwise pass, then one linear copy out to the shared buffer. */
     t0 = t1;
+    dg[1] = IRX_PHASE_DEMAP;
     inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
-    if (r->has_scramble)
+    if (r->has_scramble) {
+      dg[1] = IRX_PHASE_DESCRAMBLE;
       inner_rx_descramble_hvx(per_sym_llr, c->cw, scramble + r->llr_off_per_sym[s]);
+    }
     memcpy(out, c->cw, per_sym_llr * sizeof(int16_t));
     t1 = HAP_perf_get_time_us();
     dem += (uint32_t)(t1 - t0);
@@ -222,6 +245,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   phase_us[1] = mrc;
   phase_us[2] = llr;
   phase_us[3] = dem;
+  dg[1] = IRX_PHASE_DONE;
   return written;
 }
 
@@ -229,27 +253,147 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
  * Blocking FastRPC call: import the queue, then spin. Terminated by an
  * INNER_RX_QMSG_STOP packet from ARM, not by worker_stop().
  */
+/*
+ * WHY THIS RUNS ON OUR OWN QuRT THREAD.
+ *
+ * Measured kernel frames (hexagon-clang -fstack-usage, -O3 -mv73 -mhvx):
+ *     inner_rx_llr64_lbest_hvx    15,616 B
+ *     inner_rx_llr256_lbest_hvx   27,264 B
+ * The FastRPC invocation thread gets 16 kB by default, so both overflow. The
+ * symptom is silent and misleading: the PD dies mid-kernel, no response packet
+ * is ever queued, and the blocking worker_start call comes back AEE_EBADSTATE --
+ * which reads as a dspqueue problem and is nothing of the kind. hexagon-sim
+ * never caught it because the simulator hands out a large stack.
+ *
+ * The obvious fix, remote_session_control(FASTRPC_THREAD_PARAMS) on the ARM
+ * side, is NOT usable here: with it the DSP stops receiving queue packets
+ * altogether (verified with domain=CDSP_DOMAIN_ID and domain=-1; without it the
+ * DSP receives packets and dies in the kernel as above). So instead the worker
+ * runs on a QuRT thread we create, whose stack we size ourselves, and the
+ * FastRPC thread does nothing but wait for it.
+ *
+ * Shrinking the frames is the better long-term answer -- the L-best kernels keep
+ * whole candidate sets live and spill heavily -- but that is an optimisation,
+ * not a prerequisite.
+ */
+#define IRX_WORKER_STACK_BYTES (256u * 1024u)
+
+typedef struct {
+  uint64 queue_id;
+  int result;
+} irx_worker_arg_t;
+
+/* Opt-in only; see inner_rx_hexagon_worker_start. The flag is set by ARM through
+ * the skel's environment, which on this target means a build-time default plus
+ * this weak override hook -- deliberately dumb, since it exists for bring-up. */
+static int g_own_thread_opt_in = 0;
+static inline int irx_use_own_thread(void)
+{
+  return g_own_thread_opt_in;
+}
+
+static void irx_worker_body(void *argp);
+
 AEEResult inner_rx_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
 {
+  /* DEFAULT: run the loop directly on the FastRPC invocation thread.
+   *
+   * That thread is the ONLY one observed to receive queue packets. Running the
+   * loop on a QuRT thread we create (below) does give us a stack we control, and
+   * the import and READY handshake both succeed on it -- but slot packets then
+   * never arrive, exactly as with remote_session_control(FASTRPC_THREAD_PARAMS).
+   * Priority was excluded: the thread inherits 192, the FastRPC default.
+   *
+   * So the deep-stack path is kept, gated, for whoever picks this up -- but it is
+   * NOT the default, because a worker that cannot see packets is worse than one
+   * with a small stack. */
+  if (!irx_use_own_thread()) {
+    irx_worker_arg_t direct;
+    direct.queue_id = queue_id;
+    direct.result = AEE_EFAILED;
+    irx_worker_body(&direct);
+    return (AEEResult)direct.result;
+  }
+
+  /* QuRT wants the stack from the heap; it must outlive the thread. */
+  void *stack = memalign(128, IRX_WORKER_STACK_BYTES);
+  if (!stack) {
+    FARF(ERROR, "inner_rx: worker stack alloc (%u B) failed", (unsigned)IRX_WORKER_STACK_BYTES);
+    return AEE_ENOMEMORY;
+  }
+
+  irx_worker_arg_t wa;
+  wa.queue_id = queue_id;
+  wa.result = AEE_EFAILED;
+
+  qurt_thread_attr_t attr;
+  qurt_thread_attr_init(&attr);
+  qurt_thread_attr_set_name(&attr, "inner_rx");
+  qurt_thread_attr_set_stack_addr(&attr, stack);
+  qurt_thread_attr_set_stack_size(&attr, IRX_WORKER_STACK_BYTES);
+  /* INHERIT the FastRPC thread's priority rather than picking one. A tight,
+   * non-yielding spin at the wrong priority can starve whatever services the
+   * queue transport, which looks exactly like "packets never arrive". */
+  const int inherited = qurt_thread_get_priority(qurt_thread_get_id());
+  const unsigned short prio = (inherited > 0 && inherited < 256) ? (unsigned short)inherited : 128;
+  qurt_thread_attr_set_priority(&attr, prio);
+  FARF(ALWAYS, "inner_rx: worker thread prio %u (inherited %d), stack %u B", (unsigned)prio,
+       inherited, (unsigned)IRX_WORKER_STACK_BYTES);
+
+  qurt_thread_t tid = 0;
+  const int cerr = qurt_thread_create(&tid, &attr, irx_worker_body, &wa);
+  if (cerr != QURT_EOK) {
+    FARF(ERROR, "inner_rx: qurt_thread_create failed %d", cerr);
+    free(stack);
+    return AEE_EFAILED;
+  }
+
+  int status = 0;
+  qurt_thread_join(tid, &status);
+  free(stack);
+  return (AEEResult)wa.result;
+}
+
+static void irx_worker_body(void *argp)
+{
+  irx_worker_arg_t *wa = (irx_worker_arg_t *)argp;
+  const uint64 queue_id = wa->queue_id;
   irx_ctx_t *c = &g_ctx;
   int err = dspqueue_import(queue_id, NULL, NULL, NULL, &c->dq);
   if (err) {
     FARF(ERROR, "inner_rx: dspqueue_import failed 0x%08x", (unsigned)err);
-    return err;
+    wa->result = err;
+    return;
   }
   if ((err = irx_vtcm_setup(c)) != AEE_SUCCESS) {
     dspqueue_close(c->dq);
-    return err;
+    wa->result = err;
+    return;
   }
   FARF(ALWAYS, "inner_rx: worker up, VTCM %u B, skel v%u", (unsigned)c->vtcm_size,
        (unsigned)INNER_RX_SKEL_VERSION);
 
-  struct dspqueue_buffer bufs[4];
+  /* Tell ARM we are actually listening before it submits anything. */
+  {
+    inner_rx_q_resp_t ready;
+    memset(&ready, 0, sizeof ready);
+    ready.msg_type = INNER_RX_QMSG_READY;
+    ready.skel_version = INNER_RX_SKEL_VERSION;
+    ready.dsp_clk_hz = irx_dsp_clk_hz();
+    ready.status = (uint32_t)qurt_thread_get_priority(qurt_thread_get_id());
+    const int werr =
+        dspqueue_write(c->dq, 0, 0, NULL, sizeof ready, (const uint8_t *)&ready, DSPQUEUE_TIMEOUT_NONE);
+    if (werr)
+      FARF(ERROR, "inner_rx: READY write failed 0x%08x", (unsigned)werr);
+  }
+
+  struct dspqueue_buffer bufs[INNER_RX_NUM_BUFS];
   uint32_t flags = 0, num_bufs = 0, msg_len = 0;
   uint8_t msg[sizeof(inner_rx_q_req_t)];
 
   while (1) {
-    err = dspqueue_read_noblock(c->dq, &flags, 4, &num_bufs, bufs, sizeof msg, &msg_len, msg);
+    err = dspqueue_read_noblock(c->dq, &flags, INNER_RX_NUM_BUFS, &num_bufs, bufs, sizeof msg,
+                                &msg_len, msg);
     if (err == AEE_EWOULDBLOCK)
       continue; /* spin: no syscall, no futex */
     if (err) {
@@ -265,14 +409,14 @@ AEEResult inner_rx_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
     resp.msg_type = INNER_RX_QMSG_DONE;
     resp.skel_version = INNER_RX_SKEL_VERSION;
 
-    if (r->msg_type != INNER_RX_QMSG_SLOT || num_bufs < 4 || r->buffer_length > IRX_MAX_BL
+    if (r->msg_type != INNER_RX_QMSG_SLOT || num_bufs < INNER_RX_NUM_BUFS || r->buffer_length > IRX_MAX_BL
         || r->nb_rx_ant > IRX_MAX_RX || r->nb_layer != IRX_MAX_LAYER) {
       resp.status = AEE_EBADPARM;
     } else {
       resp.n_llr = irx_run_slot(c, r, (const INNER_RX_C16 *)bufs[0].ptr,
                                 (const INNER_RX_C16 *)bufs[1].ptr,
                                 (const int16_t *)bufs[2].ptr, (int16_t *)bufs[3].ptr,
-                                resp.phase_us);
+                                (int16_t *)bufs[4].ptr, resp.phase_us);
     }
 
     struct dspqueue_buffer rb;
@@ -291,7 +435,7 @@ AEEResult inner_rx_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
     HAP_compute_res_release(c->vtcm_ctx);
   dspqueue_close(c->dq);
   memset(c, 0, sizeof *c);
-  return AEE_SUCCESS;
+  wa->result = AEE_SUCCESS;
 }
 
 AEEResult inner_rx_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
@@ -303,8 +447,71 @@ AEEResult inner_rx_hexagon_worker_stop(remote_handle64 handle, uint32 *status)
   return AEE_SUCCESS;
 }
 
+/*
+ * Power/clock setup, mirroring the LDPC skel. Three separate things, none
+ * optional:
+ *
+ *  1. apptype = COMPUTE_CLIENT_CLASS. Without it the PD is treated as a
+ *     default (audio/voice-shaped) client. This is done FIRST because it
+ *     changes how the framework provisions the session.
+ *  2. HVX power-up. Our kernels are pure HVX; running them on unpowered HVX
+ *     units is not a slow path, it is a fault.
+ *  3. DCVS pinned to TURBO with sleep disabled. Without a vote the CDSP sits at
+ *     the 19.2 MHz XO, which is ~76x slower than the 1459 MHz the kernels were
+ *     measured at -- enough to look like a hang rather than a slowdown.
+ *
+ * Done in open() rather than worker_start() so the session is fully provisioned
+ * before anything touches the queue.
+ */
+static uint32_t irx_dsp_clk_hz(void)
+{
+  HAP_power_response_t resp;
+  memset(&resp, 0, sizeof resp);
+  resp.type = HAP_power_get_clk_Freq;
+  if (HAP_power_get(NULL, &resp) != 0)
+    return 0;
+  return (uint32_t)resp.clkFreqHz;
+}
+
+static void irx_power_setup(void)
+{
+  HAP_power_request_t req;
+
+  memset(&req, 0, sizeof req);
+  req.type = HAP_power_set_apptype;
+  req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+  int rc = HAP_power_set(NULL, &req);
+  FARF(ALWAYS, "inner_rx: set_apptype(COMPUTE) rc=%d", rc);
+
+  memset(&req, 0, sizeof req);
+  req.type = HAP_power_set_HVX;
+  req.hvx.power_up = TRUE;
+  rc = HAP_power_set(NULL, &req);
+  FARF(ALWAYS, "inner_rx: set_HVX(power_up) rc=%d", rc);
+
+  memset(&req, 0, sizeof req);
+  req.type = HAP_power_set_DCVS_v3;
+  req.dcvs_v3.set_dcvs_enable = TRUE;
+  req.dcvs_v3.dcvs_enable = FALSE; /* pin the clock, no DCVS scaling */
+  req.dcvs_v3.set_latency = TRUE;
+  req.dcvs_v3.latency = 1;
+  req.dcvs_v3.set_core_params = TRUE;
+  req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_TURBO;
+  req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_TURBO;
+  req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_TURBO;
+  req.dcvs_v3.set_bus_params = TRUE;
+  req.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_TURBO;
+  req.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_TURBO;
+  req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_TURBO;
+  req.dcvs_v3.set_sleep_disable = TRUE;
+  req.dcvs_v3.sleep_disable = HAP_DCVS_LPM_LEVEL1;
+  rc = HAP_power_set(NULL, &req);
+  FARF(ALWAYS, "inner_rx: HAP_power_set(DCVS_v3/TURBO) rc=%d", rc);
+}
+
 AEEResult inner_rx_hexagon_open(const char *uri, remote_handle64 *h)
 {
+  irx_power_setup();
   *h = (remote_handle64)(void *)&g_ctx;
   return AEE_SUCCESS;
 }

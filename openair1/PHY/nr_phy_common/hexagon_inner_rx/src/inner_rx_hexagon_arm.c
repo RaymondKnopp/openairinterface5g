@@ -27,6 +27,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -44,10 +45,64 @@
 static remote_handle64 g_hdl = (remote_handle64)-1;
 static dspqueue_t g_queue = NULL;
 static pthread_t g_worker;
-static int g_worker_up = 0, g_rpcmem_up = 0;
+static int g_worker_up = 0, g_rpcmem_up = 0, g_mapped = 0;
+static volatile uint32_t g_dsp_error = 0;
+
+/* Generous against a ~500 us slot budget, but bounded. Sized for bring-up: the
+ * CDSP may be at the 19.2 MHz XO if clocks are not voted, which slows the
+ * kernels by ~76x. */
+#define IRX_SLOT_TIMEOUT_US 2000000u
+#define IRX_START_TIMEOUT_MS 3000u
+/* 256 kB: ~9x the deepest measured kernel frame (27,264 B), leaving room for the
+ * skel dispatch and worker frames above it. */
+#define IRX_DSP_STACK_BYTES (64u * 1024u)
+
+/* Without this the host passes NULL and a DSP-side fault is INVISIBLE -- the PD
+ * dies and the only symptom is a response that never arrives. */
+static void irx_error_cb(dspqueue_t q, AEEResult error, void *ctx)
+{
+  (void)q;
+  (void)ctx;
+  g_dsp_error = (uint32_t)error;
+  fprintf(stderr, "inner_rx_hexagon: dspqueue error callback 0x%x (DSP PD fault?)\n",
+          (unsigned)error);
+}
 static inner_rx_hex_bufs_t g_bufs;
-static int g_fd_rxf = -1, g_fd_chf = -1, g_fd_scr = -1, g_fd_llr = -1;
+static int g_fd_rxf = -1, g_fd_chf = -1, g_fd_scr = -1, g_fd_llr = -1, g_fd_dg = -1;
+static int16_t *g_diag;
 static uint32_t g_sz_rxf, g_sz_chf, g_sz_scr, g_sz_llr;
+
+/* Read back the DSP's progress markers. Valid even after the PD has died,
+ * because they live in the shared buffer rather than in the DSP's state. */
+static void irx_dump_diag(void)
+{
+  if (!g_diag)
+    return;
+  const volatile int16_t *dg = g_diag;
+  if ((uint16_t)dg[0] != INNER_RX_DIAG_MAGIC) {
+    fprintf(stderr, "inner_rx_hexagon: no DSP progress marker (magic 0x%04x) -- the DSP never"
+                    " entered the slot\n", (uint16_t)dg[0]);
+    return;
+  }
+  static const char *pn[] = {"?", "enter", "slot_inv", "sym_loop", "llr", "demap", "descramble", "done"};
+  const int ph = dg[1];
+  fprintf(stderr,
+          "inner_rx_hexagon: DSP reached phase %d (%s) at symbol %d, len=%d"
+          " [bl=%d maxlen=%d nsym=%d nrx=%d]\n",
+          ph, (ph >= 0 && ph <= 7) ? pn[ph] : "?", dg[2], dg[3], dg[4], dg[5], dg[6], dg[7]);
+}
+
+static void irx_unmap_all(void)
+{
+  if (!g_mapped)
+    return;
+  fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_rxf, NULL, 0);
+  fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_chf, NULL, 0);
+  fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_scr, NULL, 0);
+  fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_llr, NULL, 0);
+  fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_dg, NULL, 0);
+  g_mapped = 0;
+}
 
 static void *worker_thread_func(void *arg)
 {
@@ -69,13 +124,50 @@ int inner_rx_hex_init(const char *uri)
   if (g_worker_up)
     return 0;
 
+  /* DO NOT ENABLE THIS. Kept as a record of a fix that does not work.
+   *
+   * The LLR kernels need more than the 16 kB the FastRPC invocation thread gets
+   * (measured: llr64 15,616 B, llr256 27,264 B, hexagon-clang -fstack-usage), so
+   * raising the thread stack is the obvious answer. It is not usable: with this
+   * request the DSP still imports the queue and still completes the READY
+   * handshake, but slot packets NEVER ARRIVE. Verified with
+   * domain=CDSP_DOMAIN_ID and domain=-1, and separately with our own
+   * qurt_thread_create() at 256 kB, which fails the same way. Priority is not
+   * the cause -- the created thread inherits 192, the FastRPC default.
+   *
+   * The kernels have to fit 16 kB instead; see nr_inner_rx_hexagon.md §8.
+   *
+   * This is not tuning, it is a hard requirement. Measured frames (hexagon-clang
+   * -fstack-usage, -O3 -mv73 -mhvx):
+   *     inner_rx_llr64_lbest_hvx    15,616 B
+   *     inner_rx_llr256_lbest_hvx   27,264 B
+   * against a DEFAULT FastRPC thread stack of 16 KB. The 64QAM kernel overflows
+   * once caller frames are added and the 256QAM kernel overflows outright. The
+   * symptom is not a diagnostic: the PD dies, the queue response never arrives,
+   * and the blocking worker_start call returns AEE_EBADSTATE -- which reads like
+   * a queue problem and sent this hunt to entirely the wrong place. hexagon-sim
+   * never caught it because the simulator hands out a large stack.
+   *
+   * The kernels keep whole L-best candidate sets live in HVX registers and spill;
+   * shrinking the frames is a separate optimisation, so give the thread room. */
+  {
+    struct remote_rpc_thread_params tp;
+    tp.domain = CDSP_DOMAIN_ID;
+    tp.prio = -1;
+    tp.stack_size = IRX_DSP_STACK_BYTES;
+    (void)tp; /* NOT CALLED -- see the comment above */
+  }
+
   /* rpcmem_init opens /dev/dma_heap/system so libcdsprpc can DMA the fastrpc
    * shell during remote_handle64_open. Must precede the open. */
   rpcmem_init();
   g_rpcmem_up = 1;
 
-  int err = inner_rx_hexagon_open(uri ? uri : "file:///libinner_rx_hexagon_skel.so?inner_rx_hexagon_skel_handle_invoke&_modver=1.0",
-                                  &g_hdl);
+  /* "&_dom=cdsp" is REQUIRED: fastrpc >= 1.0.4 on Linux HLOS uses it to pick the
+   * target domain, and the qaic-generated URI does not carry it. Without it
+   * remote_handle64_open fails 0xe (AEE_ENOSUCH) even with a valid testsig --
+   * the same trap the LDPC stub documents. */
+  int err = inner_rx_hexagon_open(uri ? uri : inner_rx_hexagon_URI "&_dom=cdsp", &g_hdl);
   if (err) {
     fprintf(stderr, "inner_rx_hexagon: open failed 0x%x\n", err);
     goto fail_rpcmem;
@@ -94,14 +186,51 @@ int inner_rx_hex_init(const char *uri)
     fprintf(stderr, "inner_rx_hexagon: rpcmem_alloc failed\n");
     goto fail_bufs;
   }
+  /* UNCACHED: the diag page must be readable by ARM with no packet-driven cache
+   * maintenance, because its whole purpose is to be read when no response
+   * arrives. See INNER_RX_DIAG_BYTES. */
+  g_diag = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, INNER_RX_DIAG_BYTES);
+  if (!g_diag) {
+    fprintf(stderr, "inner_rx_hexagon: diag page alloc failed\n");
+    goto fail_bufs;
+  }
+  memset(g_diag, 0, INNER_RX_DIAG_BYTES);
+  g_fd_dg = rpcmem_to_fd(g_diag);
+
   g_fd_rxf = rpcmem_to_fd(g_bufs.rxFext);
   g_fd_chf = rpcmem_to_fd(g_bufs.chFext);
   g_fd_scr = rpcmem_to_fd(g_bufs.scramble);
   g_fd_llr = rpcmem_to_fd(g_bufs.llr);
 
+  /* Register every buffer with the DSP. rpcmem_alloc alone is NOT enough: a
+   * dspqueue packet may only reference buffers that have been fastrpc_mmap'd,
+   * and referencing an unmapped one fails the WRITE with AEE_ENOSUCHMAP (0x48)
+   * rather than failing here -- so the omission surfaces far from its cause. */
+  const struct {
+    int fd;
+    void *va;
+    uint32_t len;
+  } maps[5] = {{g_fd_rxf, g_bufs.rxFext, g_sz_rxf},
+               {g_fd_chf, g_bufs.chFext, g_sz_chf},
+               {g_fd_scr, g_bufs.scramble, g_sz_scr},
+               {g_fd_llr, g_bufs.llr, g_sz_llr},
+               {g_fd_dg, g_diag, INNER_RX_DIAG_BYTES}};
+  for (int i = 0; i < 5; i++) {
+    err = fastrpc_mmap(CDSP_DOMAIN_ID, maps[i].fd, maps[i].va, 0, maps[i].len, FASTRPC_MAP_FD);
+    if (err) {
+      fprintf(stderr, "inner_rx_hexagon: fastrpc_mmap buffer %d (%u bytes) failed 0x%x\n", i,
+              maps[i].len, err);
+      /* unwind only what mapped, so the unwind cannot unmap what never mapped */
+      for (int j = 0; j < i; j++)
+        fastrpc_munmap(CDSP_DOMAIN_ID, maps[j].fd, NULL, 0);
+      goto fail_bufs;
+    }
+  }
+  g_mapped = 1;
+
   /* No ARM-side packet callback: we busy-poll the response, matching the LDPC
    * stub. 0/0 for the queue sizes takes the defaults. */
-  err = dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &g_queue);
+  err = dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, irx_error_cb, NULL, &g_queue);
   if (err) {
     fprintf(stderr, "inner_rx_hexagon: dspqueue_create 0x%x\n", err);
     goto fail_bufs;
@@ -118,17 +247,63 @@ int inner_rx_hex_init(const char *uri)
     fprintf(stderr, "inner_rx_hexagon: pthread_create failed\n");
     goto fail_queue;
   }
+  /* Wait for the DSP's READY packet. Until it arrives the worker has not
+   * imported the queue, and submitting a slot would race the import. */
+  {
+    inner_rx_q_resp_t ready;
+    uint32_t rflags = 0, rnb = 0, rlen = 0;
+    struct timespec s0, snow;
+    clock_gettime(CLOCK_MONOTONIC, &s0);
+    for (;;) {
+      const int rerr = dspqueue_read_noblock(g_queue, &rflags, 0, &rnb, NULL, sizeof ready, &rlen,
+                                             (uint8_t *)&ready);
+      if (rerr == 0) {
+        if (ready.msg_type != INNER_RX_QMSG_READY) {
+          fprintf(stderr, "inner_rx_hexagon: unexpected startup packet type %u\n",
+                  (unsigned)ready.msg_type);
+          goto fail_worker;
+        }
+        fprintf(stderr,
+                "inner_rx_hexagon: DSP worker ready, skel v%u, clock %u Hz (%u MHz), worker prio %u\n",
+                (unsigned)ready.skel_version, (unsigned)ready.dsp_clk_hz,
+                (unsigned)(ready.dsp_clk_hz / 1000000u), (unsigned)ready.status);
+        break;
+      }
+      if (rerr != AEE_EWOULDBLOCK) {
+        fprintf(stderr, "inner_rx_hexagon: startup read failed 0x%x\n", (unsigned)rerr);
+        goto fail_worker;
+      }
+      if (g_dsp_error) {
+        fprintf(stderr, "inner_rx_hexagon: DSP error 0x%x during startup\n", g_dsp_error);
+        goto fail_worker;
+      }
+      clock_gettime(CLOCK_MONOTONIC, &snow);
+      const uint64_t ms = (uint64_t)(snow.tv_sec - s0.tv_sec) * 1000u
+                          + (snow.tv_nsec - s0.tv_nsec) / 1000000u;
+      if (ms > IRX_START_TIMEOUT_MS) {
+        fprintf(stderr, "inner_rx_hexagon: DSP worker did not become ready in %u ms\n",
+                (unsigned)IRX_START_TIMEOUT_MS);
+        goto fail_worker;
+      }
+    }
+  }
+
   g_worker_up = 1;
   return 0;
+
+fail_worker:
+  pthread_join(g_worker, NULL);
 
 fail_queue:
   dspqueue_close(g_queue);
   g_queue = NULL;
 fail_bufs:
+  irx_unmap_all();
   if (g_bufs.rxFext) rpcmem_free(g_bufs.rxFext);
   if (g_bufs.chFext) rpcmem_free(g_bufs.chFext);
   if (g_bufs.scramble) rpcmem_free(g_bufs.scramble);
   if (g_bufs.llr) rpcmem_free(g_bufs.llr);
+  if (g_diag) { rpcmem_free(g_diag); g_diag = NULL; }
   memset(&g_bufs, 0, sizeof g_bufs);
   inner_rx_hexagon_close(g_hdl);
   g_hdl = (remote_handle64)-1;
@@ -173,7 +348,7 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
       nll = end;
   }
 
-  struct dspqueue_buffer bufs[4];
+  struct dspqueue_buffer bufs[INNER_RX_NUM_BUFS];
   memset(bufs, 0, sizeof bufs);
   /* inputs: flush our writes so the DSP sees them; it does not write them back */
   bufs[0].fd = g_fd_rxf; bufs[0].ptr = g_bufs.rxFext; bufs[0].size = rxf;
@@ -184,10 +359,16 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   bufs[2].size = pp->has_scramble ? nll * sizeof(int16_t) : 0;
   bufs[2].flags = DSPQUEUE_BUFFER_FLAG_REF | DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
   /* output: no flush needed on the way in, the DSP overwrites it */
-  bufs[3].fd = g_fd_llr; bufs[3].ptr = g_bufs.llr; bufs[3].size = nll * sizeof(int16_t);
+  /* Declare the FULL allocation, not just nll: the DSP stamps progress markers
+   * into the tail (see inner_rx_diag) and referencing memory outside the
+   * declared range would fault on the DSP instead of reporting anything. */
+  bufs[3].fd = g_fd_llr; bufs[3].ptr = g_bufs.llr; bufs[3].size = g_sz_llr;
   bufs[3].flags = DSPQUEUE_BUFFER_FLAG_REF;
+  bufs[4].fd = g_fd_dg; bufs[4].ptr = g_diag; bufs[4].size = INNER_RX_DIAG_BYTES;
+  bufs[4].flags = DSPQUEUE_BUFFER_FLAG_REF; /* uncached: needs no flush/invalidate */
 
-  int err = dspqueue_write_noblock(g_queue, 0, 4, bufs, sizeof req, (const uint8_t *)&req);
+  int err = dspqueue_write_noblock(g_queue, 0, INNER_RX_NUM_BUFS, bufs, sizeof req,
+                                   (const uint8_t *)&req);
   if (err) {
     fprintf(stderr, "inner_rx_hexagon: write_noblock 0x%x\n", err);
     return -1;
@@ -199,15 +380,34 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   inner_rx_q_resp_t resp;
   uint32_t flags = 0, nb = 0, mlen = 0;
   struct dspqueue_buffer rb[1];
+  /* BOUNDED wait. An unbounded spin here is not acceptable: if the DSP faults
+   * inside a kernel the PD dies silently, no response is ever queued, and the
+   * caller -- a real-time DU thread -- spins forever. A deadline turns that into
+   * a fallback to the native path, which is merely slow instead of fatal. */
+  struct timespec t0, now;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
   for (;;) {
     err = dspqueue_read_noblock(g_queue, &flags, 1, &nb, rb, sizeof resp, &mlen, (uint8_t *)&resp);
-    if (err == AEE_EWOULDBLOCK)
-      continue;
-    if (err) {
+    if (err == 0)
+      break;
+    if (err != AEE_EWOULDBLOCK) {
       fprintf(stderr, "inner_rx_hexagon: read_noblock 0x%x\n", err);
       return -1;
     }
-    break;
+    if (g_dsp_error) {
+      fprintf(stderr, "inner_rx_hexagon: DSP reported error 0x%x, abandoning slot\n", g_dsp_error);
+      irx_dump_diag();
+      return -1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const uint64_t us = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000u
+                        + (now.tv_nsec - t0.tv_nsec) / 1000;
+    if (us > IRX_SLOT_TIMEOUT_US) {
+      fprintf(stderr, "inner_rx_hexagon: no response in %u us (DSP wedged or faulted)\n",
+              (unsigned)IRX_SLOT_TIMEOUT_US);
+      irx_dump_diag();
+      return -1;
+    }
   }
   if (resp.msg_type != INNER_RX_QMSG_DONE || resp.status != 0) {
     fprintf(stderr, "inner_rx_hexagon: slot failed, status 0x%x\n", resp.status);
@@ -235,10 +435,13 @@ void inner_rx_hex_shutdown(void)
 
   dspqueue_close(g_queue);
   g_queue = NULL;
+  /* unmap before free: the DSP mapping must go before the ION buffer does */
+  irx_unmap_all();
   rpcmem_free(g_bufs.rxFext);
   rpcmem_free(g_bufs.chFext);
   rpcmem_free(g_bufs.scramble);
   rpcmem_free(g_bufs.llr);
+  if (g_diag) { rpcmem_free(g_diag); g_diag = NULL; }
   memset(&g_bufs, 0, sizeof g_bufs);
   inner_rx_hexagon_close(g_hdl);
   g_hdl = (remote_handle64)-1;

@@ -39,6 +39,39 @@
 #define INNER_RX_QMSG_SLOT 1u /* ARM -> DSP: process one slot */
 #define INNER_RX_QMSG_DONE 2u /* DSP -> ARM: LLRs ready */
 #define INNER_RX_QMSG_STOP 3u /* ARM -> DSP: terminate the spinning worker */
+/* DSP -> ARM, once, after the queue is imported and VTCM acquired. Without it
+ * inner_rx_hex_init() returns as soon as pthread_create() succeeds, which only
+ * means "we asked the DSP to start" -- the first slot can then race the DSP's
+ * dspqueue_import(). The handshake also carries the granted clock, which is the
+ * only way ARM can tell TURBO from the 19.2 MHz XO. */
+#define INNER_RX_QMSG_READY 4u
+#define INNER_RX_NUM_BUFS 5u /* rxFext, chFext, scramble, llr_out, diag */
+
+/* Crash-surviving progress markers -- bufs[4], a dedicated UNCACHED page.
+ *
+ * A DSP exception kills the PD: the response packet never arrives, FARF is not
+ * readable on this target, and the kernel log says nothing. The only channel
+ * that outlives the fault is shared memory.
+ *
+ * It must be UNCACHED. Cache maintenance on a dspqueue buffer is driven by the
+ * packet flags, so with no response packet there is no invalidate and ARM reads
+ * a stale cached line -- reporting "the DSP never started" for a slot that in
+ * fact ran. An uncached page removes that failure mode, and is free because it
+ * is one line written a handful of times per slot. */
+#define INNER_RX_DIAG_INT16 16u
+#define INNER_RX_DIAG_BYTES 128u
+#define INNER_RX_DIAG_MAGIC 0x5A17u
+enum {
+  IRX_PHASE_ENTER = 1,
+  IRX_PHASE_SLOT_INV = 2,
+  IRX_PHASE_SYM_LOOP = 3,
+  IRX_PHASE_LLR = 4,
+  IRX_PHASE_DEMAP = 5,
+  IRX_PHASE_DESCRAMBLE = 6,
+  IRX_PHASE_DONE = 7,
+};
+/* diag[0]=magic diag[1]=phase diag[2]=symbol index diag[3]=re count
+ * diag[4]=bl diag[5]=maxlen diag[6]=nsym diag[7]=nb_rx_ant */
 
 #define INNER_RX_SKEL_VERSION 2u
 #define INNER_RX_NUM_PHASES 4 /* invariant, MRC, LLR, demap */

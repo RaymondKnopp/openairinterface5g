@@ -1119,3 +1119,112 @@ on the shipped `-dirty` kernel meanwhile.
   than this does (§1).
 - **`nvar`/`log2_maxh` handling** — currently computed on ARM in `rx_pusch_init` per symbol
   group. Cheap, but it is an ARM→DSP dependency per slot that the interface must carry.
+
+---
+
+## §8 First hardware bring-up on the CDSP (2026-08-23)
+
+Run on the SHIPPED vendor kernel (`6.18.21-g7368c42b9cca-dirty`, UKI
+`/efi/EFI/Linux/linux-iq-9075-evk.efi`), because CDSP FastRPC does not work on
+our own builds — see the separate CDSP writeup. Confirmed working there:
+`/dev/fastrpc-cdsp` exists and the two compute domains announce 12 and 10
+`compute-cb` channels, against zero on our kernel.
+
+Control experiment first, and it is worth always doing: the known-good LDPC
+offload still runs on this board (BLER 0/5, 559 us DSP compute, **1459 MHz**).
+That proved the environment — signed PD, VTCM, dspqueue, TURBO — before any
+inner-RX debugging, so every failure below was ours.
+
+### Five real defects, in the order they surfaced
+
+1. **URI missing `&_dom=cdsp`** -> `remote_handle64_open` fails `0xe`.
+   fastrpc >= 1.0.4 on Linux HLOS needs the domain in the URI and qaic does not
+   emit it. The LDPC stub documents this; the inner-RX stub had not copied it.
+
+2. **Buffers never registered with the DSP** -> `dspqueue_write_noblock` fails
+   `0x48` = `AEE_ENOSUCHMAP`. `rpcmem_alloc` + `rpcmem_to_fd` is not enough; a
+   packet may only reference buffers that have been `fastrpc_mmap`'d. The
+   omission surfaces at the WRITE, far from its cause.
+
+3. **Unbounded response spin.** `for(;;)` with `continue` on `AEE_EWOULDBLOCK`
+   and no deadline. When the DSP died, a real-time DU thread span forever.
+   Now bounded, with a host-side dspqueue error callback — previously NULL, which
+   made a DSP PD fault completely invisible.
+
+4. **Per-symbol RE counts read before they exist.** The gate read
+   `pv->ul_valid_re_per_slot[]` / `llr_offset[]`, but those are filled by the
+   native dispatch it replaces — so they were zero on the first slot and stale
+   after. Every slot declined silently (no valid REs => nothing to extract). The
+   gate now computes them with the same recurrence and writes them back.
+
+5. **`chest_time == 0` was accepted and would have been wrong.** The interface
+   carries ONE symbol's worth of chFext; with `chest_time == 0` each symbol uses
+   a different DMRS symbol, the extraction overwrites the same slot per symbol,
+   and the DSP would apply the last symbol's channel to the whole slot. Now
+   refused. `nr_ulsim -i 0,1` selects `chest_time = 1`.
+
+### The remaining blocker: kernel stack vs the FastRPC thread
+
+Measured frames (`hexagon-clang -fstack-usage`, `-O3 -mv73 -mhvx`):
+
+| kernel | stack |
+|---|---|
+| `inner_rx_llr64_lbest_hvx` | **15,616 B** |
+| `inner_rx_llr256_lbest_hvx` | **27,264 B** |
+| `inner_rx_demap_hvx` | 256 B |
+| stage-1 kernels | <= 64 B |
+
+The FastRPC invocation thread gets **16 kB**. The 64QAM kernel overflows once
+caller frames are added; 256QAM overflows outright. `hexagon-sim` never caught
+this because the simulator hands out a large stack — a whole class of bug the
+harness structurally cannot see.
+
+The symptom is maximally misleading: the PD dies mid-kernel, no response is
+queued, and the blocking `worker_start` returns `AEE_EBADSTATE`, which reads as a
+dspqueue problem. It cost most of a session. What finally localised it was a
+**progress marker in an UNCACHED shared page** (`bufs[4]`), stamped per phase by
+the DSP and read by ARM after the failure — the only channel that survives a PD
+fault, since FARF is not readable here and the kernel log stays silent. It
+reported `phase 4 (llr) at symbol 0, len=1638` immediately. The page must be
+uncached: cache maintenance is driven by packet flags, so with no response packet
+ARM reads a stale line and the marker falsely reads as "never started".
+
+**Both standard ways to get a bigger stack break queue delivery**, verified
+separately — the DSP imports the queue and the READY handshake succeeds, but slot
+packets never arrive:
+
+| approach | import + READY | slot packets |
+|---|---|---|
+| default FastRPC thread, 16 kB | ok | **delivered** (then dies in kernel) |
+| `remote_session_control(FASTRPC_THREAD_PARAMS)`, `domain=CDSP_DOMAIN_ID` | ok | never arrive |
+| same, `domain=-1` | ok | never arrive |
+| own `qurt_thread_create`, 256 kB stack | ok | never arrive |
+
+Priority is excluded: the created thread inherits **192**, the FastRPC default,
+and reporting it back through READY confirmed that. The own-thread path is kept
+but gated OFF by default, since a worker that cannot see packets is worse than
+one with a small stack.
+
+So the fix is to **fit the kernels into 16 kB**, not to enlarge the stack. The
+frame is dominated by declared vector arrays — `max0[6]`/`max1[6]` 1536 B,
+`met[3][3]` 1152 B, `pz1..pr` 1280 B, `tmpout` 1024 B, `r[8]` in `store_t8`
+1024 B — plus vshuff spills. Moving the scratch arrays into VTCM (which is
+L1-fast, so this is close to free) should recover ~5-6 kB; the rest needs the
+L-best candidate set restructured to keep fewer vectors live. Every change must
+be re-validated bit-exact against the ARM kernels in the harness.
+
+Until then the offload latches itself off after one failed slot rather than
+paying the bounded timeout every slot, and `nr_ulsim` still reports `PUSCH test
+OK` with the native path unchanged (25205 us / 15966 symbol / 13295 LLR).
+
+### Also needed, and NOT yet ported
+
+Only the **2-layer 64QAM and 256QAM** L-best detectors exist. The gate refuses
+everything else, so these fall back to native rather than computing a wrong
+answer, but they are real gaps:
+
+- **single-layer** (all modulation orders) — the 1-layer path is where LDPC
+  decode dominates and inner RX is ~1% of RX, so this matters least for
+  throughput but is needed for coverage
+- **2-layer QPSK (Qm=2)** and **2-layer 16QAM (Qm=4)** — needed for low-MCS and
+  for any BLER sweep that walks MCS from 0
