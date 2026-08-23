@@ -22,7 +22,13 @@
 #include <hexagon_sim_timer.h>
 
 #define N_WARMUP    2       // un-timed warm-up iterations (prime caches)
+#ifndef N_ITER
 #define N_ITER      8       // timed iterations — matches device numMaxIter at SNR=3dB
+#endif
+#ifndef SIM_R
+#define SIM_R       13      // rate code: 13=1/3, 23=2/3, 89=8/9 (BG1)
+#endif
+#define SIM_R_STR (SIM_R == 13 ? "1/3" : SIM_R == 23 ? "2/3" : SIM_R == 89 ? "8/9" : "?")
 #define CLK_MHZ     1459.0  // TURBO clock on IQ-9075 (signed-PD)
 
 // Device reference (IQ-9075, signed-PD TURBO, BG1 Z=384, 8 iters, SNR=3dB, QTIMER)
@@ -45,7 +51,7 @@ int main(void)
 {
     t_nrLDPC_dec_params dp;
     memset(&dp, 0, sizeof(dp));
-    dp.BG = 1; dp.Z = 384; dp.R = 13; dp.numMaxIter = N_WARMUP + N_ITER + 4;
+    dp.BG = 1; dp.Z = 384; dp.R = SIM_R; dp.numMaxIter = N_WARMUP + N_ITER + 4;
 
     t_nrLDPC_lut lut;
     memset(&lut, 0, sizeof(lut));
@@ -133,7 +139,8 @@ int main(void)
 #define US(c)  ((double)(c) / CLK_MHZ)
 #define PCT(c) (100.0 * (double)(c) / (double)cyc_total)
 
-    printf("\n=== LDPC phase profile: BG1 Z=384 R=1/3, %d BP iters, -O3, sim @%.0f MHz ===\n",
+    printf("\n=== LDPC phase profile: BG1 Z=384 R=%s, %d BP iters, -O3, sim @%.0f MHz ===\n",
+           SIM_R_STR,
            N_ITER, CLK_MHZ);
     printf("  %-32s  %8s  %6s  %10s  %10s\n",
            "phase", "cycles", "%", "sim µs", "dev µs");
