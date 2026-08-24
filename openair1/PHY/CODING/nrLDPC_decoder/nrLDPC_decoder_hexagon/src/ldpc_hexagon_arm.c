@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -379,7 +380,47 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
     rpc_params->diag       = 2;
     rpc_params->Z          = p_decParams->Z;
     rpc_params->pad1       = 0;
-    memcpy(rpc_llr, p_llr, numLLR);
+    /* LLR conditioning probe.
+     *
+     * ldpctest quantises its own LLRs (quantize(sigma/16, ..., qbits)), so its
+     * dynamic range is modest. The real receiver's LLRs arrive as int16 and are
+     * saturated to int8 by the caller's packs_epi16, which can leave a large
+     * fraction pinned at +-127 -- a distribution ldpctest never produces. A
+     * min-sum decoder whose internal messages also saturate at int8 degrades on
+     * that input in a way the synthetic test cannot show.
+     *
+     * OAI_LDPC_LLR_SHIFT=n scales the input down by n bits before the DSP sees
+     * it; OAI_LDPC_LLR_STATS=1 reports how much of the input is clipped. */
+    {
+        static int shift = -1, stats = -1;
+        if (shift < 0) {
+            const char *e = getenv("OAI_LDPC_LLR_SHIFT");
+            shift = e ? atoi(e) : 0;
+            stats = getenv("OAI_LDPC_LLR_STATS") ? 1 : 0;
+        }
+        if (stats) {
+            static int s_logged = 0;
+            if (!s_logged) {
+                s_logged = 1;
+                unsigned sat = 0, zero = 0;
+                long asum = 0;
+                for (uint32_t i = 0; i < numLLR; i++) {
+                    const int v = p_llr[i];
+                    if (v == 127 || v == -128) sat++;
+                    if (v == 0) zero++;
+                    asum += v < 0 ? -v : v;
+                }
+                fprintf(stderr, "ldpc_hexagon: LLR stats numLLR=%u saturated=%u (%.1f%%)"
+                                " zero=%u mean|llr|=%.1f shift=%d\n",
+                        numLLR, sat, 100.0 * sat / numLLR, zero, (double)asum / numLLR, shift);
+            }
+        }
+        if (shift > 0)
+            for (uint32_t i = 0; i < numLLR; i++)
+                rpc_llr[i] = (int8_t)(p_llr[i] >> shift);
+        else
+            memcpy(rpc_llr, p_llr, numLLR);
+    }
 
     // On first call only: run diag=0 (passthrough) and diag=1 (scatter/gather)
     // to isolate phase costs from the ARM side using wall-clock time.
@@ -612,8 +653,13 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
                 (int)rpc_llrout[4], (int)rpc_llrout[5], (int)rpc_llrout[6], (int)rpc_llrout[7]);
     }
 
-    if (ret >= (int32_t)p_decParams->numMaxIter)
-        set_abort(ab, true);
+    /* NOTE: the abort decision used to be made HERE, on the raw DSP iteration
+     * count and before p_out even exists. set_abort() sets ab->failed, which is
+     * TB-WIDE -- OAI checks it to abandon the remaining code blocks of the
+     * transport block. So a DSP that merely used its last iteration poisoned
+     * every other segment, which is why all 30 segments could decode
+     * bit-identically to the reference and the TB still failed. It is decided
+     * below instead, from the CRC, once the output exists. */
 
     // Convert posterior LLRs to the requested output format.
     switch (p_decParams->outMode) {
@@ -627,6 +673,48 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
     default:
         memcpy(p_out, rpc_llrout, numLLR);
         break;
+    }
+
+    /* SHADOW COMPARISON (OAI_LDPC_SHADOW=1).
+     *
+     * The skel is a port of nrLDPC_decoder: same min-sum, same int8 messages,
+     * same LUTs. If the arithmetic really matches, the SAME int8 LLR input must
+     * give the SAME output bits. This runs the reference decoder from libldpc.so
+     * on the identical input and diffs it, using real receiver LLRs rather than
+     * ldpctest's synthetic ones -- which is the only place the 2.4 dB shows. */
+    if (getenv("OAI_LDPC_SHADOW")) {
+        typedef int32_t (*ref_dec_t)(t_nrLDPC_dec_params *, int8_t *, uint8_t *,
+                                     t_nrLDPC_time_stats *, decode_abort_t *);
+        static ref_dec_t ref = NULL;
+        static int tried = 0;
+        if (!tried) {
+            tried = 1;
+            void *h = dlopen("libldpc.so", RTLD_NOW | RTLD_LOCAL);
+            if (h) ref = (ref_dec_t)dlsym(h, "LDPCdecoder");
+            fprintf(stderr, "ldpc_hexagon: shadow reference %s\n", ref ? "loaded" : "NOT FOUND");
+        }
+        if (ref) {
+            static uint8_t ref_out[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(64)));
+            t_nrLDPC_time_stats ts;
+            memset(&ts, 0, sizeof ts);
+            decode_abort_t abort_ref;
+            memset(&abort_ref, 0, sizeof abort_ref);
+            const int ref_iter = ref(p_decParams, (int8_t *)p_llr, ref_out, &ts, &abort_ref);
+            /* Compare the FULL K>>3 bytes the caller copies, not just Kprime:
+             * memcpy(rdata->c, llrProcBuf, K >> 3) takes the filler region too. */
+            const uint32_t kbytes = (uint32_t)(22u * p_decParams->Z) / 8u;
+            const uint32_t nbytes = kbytes;
+            uint32_t bad = 0, first = 0;
+            for (uint32_t i = 0; i < nbytes; i++)
+                if (((const uint8_t *)p_out)[i] != ref_out[i]) { if (!bad) first = i; bad++; }
+            static unsigned n = 0, n_diff = 0;
+            n++;
+            if (bad) n_diff++;
+            if (n <= 6 || (n % 30) == 0)
+                fprintf(stderr, "ldpc_hexagon: shadow seg %u: %u/%u bytes differ (first %u),"
+                                " iters dsp=%d ref=%d; %u/%u segments differ so far\n",
+                        n, bad, nbytes, first, (int)numIter, ref_iter, n_diff, n);
+        }
     }
 
     /* Decide success by CRC, here on ARM.
@@ -667,7 +755,12 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
                 ret = (int32_t)p_decParams->numMaxIter - 1;
         } else {
             ret = (int32_t)p_decParams->numMaxIter;
+            set_abort(ab, true);
         }
+    } else if (ret >= (int32_t)p_decParams->numMaxIter) {
+        /* No CRC available (the legacy ldpctest path): fall back to the
+         * iteration-count criterion, as before. */
+        set_abort(ab, true);
     }
 
     return ret;

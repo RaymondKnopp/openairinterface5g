@@ -1893,3 +1893,66 @@ The likely reason is `rdata->abort_decode` -- once a segment fails, OAI aborts t
 remaining decodes for that TB, so failing segments may never reach the counter and
 the tally is biased toward successes. Do not read that line as "every segment
 decodes".
+
+### §15d There was no 2.4 dB coding loss. It was a TB-wide abort flag.
+
+§15c claimed a ~2.4 dB implementation loss in the Hexagon LDPC decoder. That was
+WRONG, and the question that broke it open was "isn't the arithmetic the same as
+the CPU?" -- it is.
+
+A shadow comparison settles it: dlopen libldpc.so, run the reference decoder on
+the SAME int8 LLR buffer, diff the outputs. On real receiver LLRs at SNR 13.0:
+
+    shadow seg 1..30: 0/1056 bytes differ, iters dsp=5 ref=3
+
+**Bit-identical**, over the full K>>3 bytes the caller copies, on every segment.
+Only the iteration counts differ (dsp 4-5 on parity, ref 2-3 on CRC).
+
+The real cause was one line in the ARM stub:
+
+    if (ret >= (int32_t)p_decParams->numMaxIter)
+        set_abort(ab, true);
+
+placed BEFORE the output conversion, so `ret` was still the raw DSP iteration
+count and the CRC had not been consulted -- p_out did not even exist yet.
+`set_abort()` sets `ab->failed`, which is TB-WIDE: OAI checks it to abandon the
+remaining code blocks of the transport block. So a DSP that merely used its last
+iteration poisoned all 30 segments. That is exactly how every segment could
+decode bit-identically to the reference, every segment CRC could pass, and the
+transport block still fail -- the contradiction flagged at the end of §15c.
+
+Fixed by deciding both the return value and the abort from the CRC, after the
+output exists (with the iteration-count fallback kept for the legacy ldpctest
+path, which passes check_crc = NULL). At SNR 13.0 that took the Hexagon path from
+BLER 1.00 / 0% throughput to BLER 0.067 / 96.7%.
+
+### What actually remains: ~0.3 dB from parity-vs-CRC termination
+
+| SNR | ARM r0 BLER / thr | Hexagon r0 BLER / thr |
+|---|---|---|
+| 12.6 | 0.400 / 80.0% | 0.467 / 76.7% |
+| 12.8 | 0.033 / 98.3% | 0.267 / 86.7% |
+| 13.0 | **0.000 / 100%** | 0.067 / 96.7% |
+| 13.4 | - | 0.033 / 98.3% |
+
+Roughly 0.3-0.4 dB, and there is a clean explanation. The reference stops as soon
+as the CRC passes; this decoder stops when the PARITY check is satisfied. Those
+are not equivalent: hard decisions can be correct at iteration 2 -- CRC passes,
+reference stops, success -- while parity is not yet fully satisfied, so this
+decoder keeps going and BP settles on a DIFFERENT valid codeword by iteration 5.
+A parity-satisfying codeword is a legitimate codeword; it just is not the
+transmitted one. Once parity is satisfied further iterations cannot help, so the
+loss is structural to the criterion, not to the arithmetic.
+
+That makes DSP-side CRC-24 the right next step, and now for a measured reason
+rather than a guessed one: it should recover the ~0.3 dB AND cut iterations
+(4-5 -> 2-3), i.e. correctness and speed from one change. Note this reverses the
+§11-era retraction: CRC termination does matter, just not for the reason first
+given.
+
+Also of note, since it was a red herring: 22.3% of the real LLR input is
+saturated at +-127 and 42.3% is zero (the punctured positions, 26112 - 15060 =
+11052). Scaling the input down (OAI_LDPC_LLR_SHIFT) changed throughput 0% -> 50%
+before the abort fix, which looked like evidence for a saturation problem. After
+the abort fix it is irrelevant. Probes left behind env vars: OAI_LDPC_SHADOW,
+OAI_LDPC_LLR_STATS, OAI_LDPC_LLR_SHIFT, OAI_LDPC_CRCSTATS.
