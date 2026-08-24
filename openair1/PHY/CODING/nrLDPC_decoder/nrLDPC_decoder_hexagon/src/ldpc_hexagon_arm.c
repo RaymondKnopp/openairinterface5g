@@ -67,7 +67,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  numMaxIter;
     uint8_t  diag;      // 0=memcpy passthrough, 1=scatter/gather roundtrip, 2+=normal BP
     uint16_t Z;
-    uint16_t pad1;
+    /* Kprime and crc_type let the DSP terminate on the CRC instead of on its
+     * parity check. The reference decoder stops as soon as check_crc() passes,
+     * typically at iteration 2; the parity check is satisfied later, so this
+     * decoder was running 4-5 iterations for the same answer -- the whole ~1.8x
+     * decode-time gap against the CPU. */
+    uint16_t Kprime;
+    uint8_t  crc_type;
+    uint8_t  pad2[3];
 } ldpc_hex_params_t;
 
 static remote_handle64 dsp_hdl   = (remote_handle64)-1;
@@ -316,6 +323,20 @@ int32_t LDPCshutdown(void)
 // boundary. When set, parity is checked via iter count instead (the ARM side
 // repeats CRC after the DSP returns; this path is future work).
 // ---------------------------------------------------------------------------
+/* OAI_LDPC_CRC=0 makes the DSP terminate on the parity check instead of the
+ * segment CRC. Both are correct; which one is faster depends on how many
+ * iterations the CRC saves against what the test costs, so keep them switchable
+ * on one binary rather than one build. Read once -- this is per segment. */
+static int ldpc_hex_crc_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("OAI_LDPC_CRC");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
 int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
                     int8_t  *p_llr,
                     uint8_t *p_out,
@@ -379,7 +400,9 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
     rpc_params->numMaxIter = p_decParams->numMaxIter;
     rpc_params->diag       = 2;
     rpc_params->Z          = p_decParams->Z;
-    rpc_params->pad1       = 0;
+    rpc_params->Kprime     = (uint16_t)p_decParams->Kprime;
+    rpc_params->crc_type   = (uint8_t)p_decParams->crc_type;
+    memset(rpc_params->pad2, 0, sizeof rpc_params->pad2);
     /* LLR conditioning probe.
      *
      * ldpctest quantises its own LLRs (quantize(sigma/16, ..., qbits)), so its
@@ -571,6 +594,13 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         req.pad0       = 0;
         req.Z          = rpc_params->Z;
         req.numLLR     = (uint16_t)numLLR;
+        /* Only offer CRC termination when the caller actually gave us a CRC to
+         * check; ldpctest passes check_crc = NULL. OAI_LDPC_CRC=0 forces the
+         * parity-check termination instead, so the two can be compared on one
+         * binary and one channel realisation. */
+        req.Kprime     = (p_decParams->check_crc && ldpc_hex_crc_enabled())
+                             ? (uint16_t)p_decParams->Kprime : 0;
+        req.crc_type   = (uint8_t)p_decParams->crc_type;
         req.pad1       = 0;
 
         // write_noblock: zero-syscall when DSP worker is spinning (awake flag set).

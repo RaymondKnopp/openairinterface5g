@@ -28,7 +28,13 @@ typedef struct __attribute__((packed)) {
     uint8_t  pad0;
     uint16_t Z;
     uint16_t numLLR;
-    uint32_t pad1;
+    /* Kprime > 0 and a valid crc_type switch the DSP to CRC termination, matching
+     * the reference decoder's criterion. Zero keeps the old parity-check
+     * behaviour, which is what the legacy ldpctest path wants (it passes
+     * check_crc = NULL and has no CRC to check against). */
+    uint16_t Kprime;
+    uint8_t  crc_type;
+    uint8_t  pad1;
 } ldpc_q_req_t;
 
 // Response message sent DSP→ARM when decoding is complete.

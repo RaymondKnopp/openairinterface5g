@@ -290,10 +290,101 @@ equivalent replaces the two scalar passes with 3–4 vector instructions per
 Compile the skel with `-mhvx -mhvx-length=128B` and replace the body of
 `cnProc_group` to unlock full cDSP throughput.
 
+## CRC termination on the DSP
+
+The decoder terminates on the **segment CRC**, not on the parity check. A
+`check_crc` function pointer cannot cross FastRPC, but it does not need to: the
+CRC is fully determined by `Kprime` and `crc_type`, so those two fields go over
+the wire in `ldpc_q_req_t` and the DSP builds its own CRC-24A/B tables
+(polynomials copied from `crc_byte.c`). Each iteration gathers, hard-decides,
+packs and checks; `cnProcPc` is then **not computed at all** — parity is only
+ever a termination test, and belief propagation does not need it.
+
+`OAI_LDPC_CRC=0` reverts to parity termination on the same binary, which is how
+the two were compared. `ldpctest` passes `check_crc = NULL`, so it keeps the
+parity path unconditionally and is unaffected (measured identical: BLER 0,
+162.99 us, 3.81 iterations at rate 2/3, K'=8448).
+
+273 PRB, mu=1, MCS 20, 2 layers, 4 Rx, `-C1`, SNR 13.2, 200 slots, one batch:
+
+| termination | segment decode us/slot | DSP us/codeword | mean iterations |
+|-------------|-----------------------|-----------------|-----------------|
+| segment CRC | **14,419**            | **416**         | **3.7**         |
+| parity      | 17,206                | 499             | 4.8             |
+
+**16% faster on segment decoding, 10% on total RX, and lower BLER.** The BLER
+gain is not a coincidence: parity is satisfied strictly later than the CRC, late
+enough that a correct codeword routinely used the last iteration and returned
+`numMaxIter`, which OAI reads as a failure. At SNR 13.0 over 300 slots the gap
+is BLER 0.090 against 0.170 (throughput 95.5% against 91.5%). Below the
+waterfall both report BLER 1.0 — CRC termination adds no false successes.
+
+Do not compare timings across batches: the DSP phase profile drifts ~20% with
+clock state, enough to invert a 12% conclusion. And `nr_ulsim` is not
+deterministic run to run, so single-run BLER at 50 slots is worth little — the
+parity path, which never calls the packer at all, moved between 0.06 and 0.08 on
+identical invocations. Use >= 200 slots and compare within one batch.
+
+Cost of the test, per codeword-iteration (hexagon-sim, converted at 1459 MHz):
+
+| bit-packing                                  | pack  | + CRC |
+|----------------------------------------------|-------|-------|
+| bit-at-a-time                                | 70.0  | 76.5  |
+| 64-bit multiply trick                        | 17.5  | 24.1  |
+| `vcmpb.gt` + `tfrpr` + `brev` + `swiz`       | 13.1  | 19.7  |
+| HVX `vcmp` + `vrmpy` + `vpacke` (tiered)     | 3.5   | 10.1  |
+
+The CRC table walk itself is only 6.6 us, so the packing dominated every scalar
+version — which is why `ldpc_llr2bits` is tiered: HVX for whole 1024-LLR blocks,
+the scalar byte-vector path for whole 32-LLR blocks, a bit loop for the last few.
+The middle tier is not redundant: K' is not a multiple of 1024 (8448 leaves 256),
+and finishing that remainder one bit at a time costs more than the vector part.
+On hardware this took the pack+CRC phase from 44 to 16 us/codeword.
+`LDPC_CRC_FIRST_ITER` additionally skips the test on iterations that never
+converge anyway.
+
+### This decoder is still slower than the A78 CPU decoder
+
+Same batch, same operating point, 200 slots — segment decoding per slot:
+
+| decoder                        | us/slot   |
+|--------------------------------|-----------|
+| native CPU (`ldpc_optim8seg`)  | **8,500** |
+| Hexagon, CRC termination       | 14,322    |
+
+So CRC termination is a large win *within* this decoder and the decoder is still
+**1.7x behind the CPU**. Enabling the LDPC offload costs throughput; its only
+current argument is moving work off the ARM cores, which pays only where the ARM
+is the bottleneck and the CDSP is otherwise idle. Treat the offload as
+not-for-production until that gap closes. The measurement is stable, at least:
+BLER held flat over 50/200/400 slots (0.000 / 0.045 / 0.013).
+
+### Verify Hexagon bit manipulation under hexagon-sim, not on hardware
+
+`vitpack` looks like the instruction for concatenating two byte-compare
+predicates. It is not — it takes the **even** bits of `Ps` and the **odd** bits
+of `Pt` into one byte. `Q6_R_equals_p` (`C2_tfrpr`) is the predicate-to-register
+move. Probe before trusting either:
+
+```
+$SDK/tools/HEXAGON_Tools/*/Tools/bin/hexagon-clang -mv73 -O2 -o probe probe.c \
+    -I$SDK/tools/HEXAGON_Tools/*/Tools/target/hexagon/include
+$SDK/tools/HEXAGON_Tools/*/Tools/bin/hexagon-sim -mv73 ./probe
+```
+
+This matters more here than it looks. A wrong bit order in the packer does not
+fail anything visibly: the CRC simply never matches, every segment runs to
+`numMaxIter`, the ARM-side CRC re-check still passes the correct output up to
+OAI, and the only symptom is a decode that is quietly 25% slower. It cost a full
+build/deploy/measure cycle to notice. The simulator settles the question in
+seconds, and single-bit response tables pin down a mapping exactly.
+
 ## Limitations / future work
 
-- `check_crc` (function pointer) cannot cross FastRPC. Convergence is currently
-  determined solely by the min-sum parity check on the DSP.
+- The decoder is 1.7x slower than the A78 CPU decoder (above). Closing that gap
+  is the only thing that makes this offload worth enabling for throughput.
+  `cnProc` (34%) and `bnProc` (30%) are where the time is; the termination test
+  is now down to 4%.
 - The scalar baseline has not yet been benchmarked on hardware; expected
   throughput on the cDSP scalar pipeline is comparable to A78 NEON before HVX
   vectorisation.

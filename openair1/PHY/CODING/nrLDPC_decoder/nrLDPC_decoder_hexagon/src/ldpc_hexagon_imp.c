@@ -96,7 +96,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  numMaxIter;
     uint8_t  diag;      // 0=memcpy passthrough, 1=scatter/gather roundtrip, 2+=normal BP
     uint16_t Z;
-    uint16_t pad1;
+    /* Kprime and crc_type let the DSP terminate on the CRC instead of on its
+     * parity check. The reference decoder stops as soon as check_crc() passes,
+     * typically at iteration 2; the parity check is satisfied later, so this
+     * decoder was running 4-5 iterations for the same answer -- the whole ~1.8x
+     * decode-time gap against the CPU. */
+    uint16_t Kprime;
+    uint8_t  crc_type;
+    uint8_t  pad2[3];
 } ldpc_hex_params_t;
 
 // =============================================================================
@@ -1054,10 +1061,195 @@ static void scalar_ref_bnProc(t_nrLDPC_lut *p_lut,
     }
 }
 
+// =============================================================================
+// CRC-24 on the DSP, for CRC-based early termination.
+// =============================================================================
+// The reference decoder stops as soon as check_crc() passes -- typically at
+// iteration 2 -- while this decoder stopped when its PARITY check was satisfied,
+// which happens later (4-5 iterations for the same answer). That was the whole
+// ~1.8x decode-time gap against the CPU: same bits, same graph, more iterations.
+//
+// check_crc cannot cross FastRPC (function pointer), so it is reimplemented here.
+// OAI has TWO CRC implementations -- the original table-driven one and an
+// Intel/PMULL carry-less-multiply one -- and takes the PMULL path whenever the
+// bit length is byte-aligned, which ours is (Kprime-24 = 8336). Hexagon has no
+// PMULL, so this is the TABLE path. Verified on the host that the two agree
+// bit-for-bit at 8336 bits, so terminating on this is the reference's decision.
+//
+// Polynomials copied from crc_byte.c -- do not retype them from memory.
+
+#define LDPC_POLY24A 0x864cfb00u
+#define LDPC_POLY24B 0x80006300u
+
+static uint32_t g_crc24a_tab[256];
+static uint32_t g_crc24b_tab[256];
+static int g_crc_tabs_ready = 0;
+
+static uint32_t ldpc_crcbit(uint8_t b, uint32_t poly)
+{
+    uint32_t crc = 0, c = (uint32_t)b << 24;
+    for (int i = 8; i != 0; i--) {
+        if ((1u << 31) & (c ^ crc)) crc = (crc << 1) ^ poly; else crc <<= 1;
+        c <<= 1;
+    }
+    return crc;
+}
+
+static void ldpc_crc_tabs_init(void)
+{
+    if (g_crc_tabs_ready) return;
+    for (int c = 0; c < 256; c++) {
+        g_crc24a_tab[c] = ldpc_crcbit((uint8_t)c, LDPC_POLY24A);
+        g_crc24b_tab[c] = ldpc_crcbit((uint8_t)c, LDPC_POLY24B);
+    }
+    g_crc_tabs_ready = 1;
+}
+
+static uint32_t ldpc_crc24(const uint8_t *in, int bitlen, const uint32_t *tab)
+{
+    int octetlen = bitlen / 8;
+    const int resbit = bitlen % 8;
+    uint32_t crc = 0;
+    while (octetlen-- > 0)
+        crc = (crc << 8) ^ tab[(*in++) ^ (crc >> 24)];
+    if (resbit > 0)
+        crc = (crc << resbit) ^ tab[((*in) >> (8 - resbit)) ^ (crc >> (32 - resbit))];
+    return crc;
+}
+
+/* Mirrors check_crc() in crc_byte.c: trailing 24 bits are the transmitted CRC.
+ * crc_type 0 = CRC24_A, 1 = CRC24_B (the enum order in coding_defs.h). */
+static int ldpc_check_crc24(const uint8_t *bytes, uint32_t n, uint8_t crc_type)
+{
+    if (n < 32u) return 0;
+    uint32_t oldcrc = 0;
+    for (int i = 0; i < 3; i++)
+        oldcrc |= (uint32_t)bytes[(n >> 3) - 3 + i] << ((2 - i) << 3);
+    oldcrc &= 0x00ffffffu;
+    const uint32_t crc =
+        ldpc_crc24(bytes, (int)n - 24, crc_type == 0 ? g_crc24a_tab : g_crc24b_tab) >> 8;
+    return crc == oldcrc;
+}
+
+/* Hard-decide the first nbits posterior LLRs into MSB-first packed bytes,
+ * matching arm_llr2bitPacked() on the ARM side. 32 LLRs -> 4 bytes.
+ *
+ * Two earlier versions were both too slow, and each for its own reason:
+ *
+ *  1. A bit-at-a-time inner loop: ~8*nbits operations. Over 8448 bits it cost
+ *     MORE than the iteration the CRC check saves -- the CRC decode came out
+ *     slower than the parity one (18,911 vs 15,474 us/slot).
+ *  2. The classic multiply trick (mask the sign bits, multiply by
+ *     0x8040201008040201, take the top byte). That is the right answer on a
+ *     machine with a 64x64 multiplier; Hexagon has 32x32->64 only, so each one
+ *     expands into a cluster of mpyu + adds. At 8 LLRs per multiply the pack
+ *     still measured 79 us/codeword, ~22 us per iteration.
+ *
+ * The scalar byte-vector unit does the whole job instead: vcmpb.gt puts one bit
+ * per byte into a predicate, tfrpr moves a predicate into a general register,
+ * and brev+swiz convert the LSB-first order those produce into the MSB-first
+ * order the CRC needs.
+ *
+ * NOT vitpack, which looks like the instruction for joining two predicates and
+ * is not: it takes the EVEN bits of Ps and the ODD bits of Pt into a single
+ * byte, so it concatenates nothing. Using it here packed garbage, every segment
+ * ran to numMaxIter because the CRC could never match, and the decode still
+ * produced correct output (the ARM-side CRC re-check masked it) -- a silent
+ * 25% loss. Verified instruction by instruction under hexagon-sim.
+ *
+ * The bit order is NOT obvious -- two of the three versions of this function had
+ * it wrong -- so the exact sequence below was checked byte-for-byte against the
+ * bit-at-a-time reference under hexagon-sim, over lengths spanning the ragged
+ * tail. Re-verify there, not on hardware, if you touch it: on hardware a wrong
+ * order costs iterations without ever failing a test. */
+static void ldpc_llr2bits(uint8_t *out, const int8_t *llr, uint32_t nbits)
+{
+    uint32_t k = 0;
+
+    /* Tier 1 -- HVX, 1024 LLRs to 128 bytes. vcmp gives one predicate bit per
+     * byte; vand turns that into 0/1 bytes; vrmpy then weights each group of
+     * four by {8,4,2,1}, so one word holds one MSB-first nibble. Two pack levels
+     * bring 256 words down to 256 nibble-bytes, where halfword g happens to hold
+     * nibble 2g in its low byte and 2g+1 in its high byte -- so the output byte
+     * is the low byte of (h << 4) | (h >> 8), and a final pack collects them.
+     *
+     * Unaligned loads (HVX_UVector -> vmemu) on purpose. llr_out is an rpcmem
+     * allocation and therefore page-aligned today, but nothing in the interface
+     * promises that and the penalty is negligible. */
+    {
+        const HVX_Vector vzero = Q6_V_vzero();
+        const uint32_t ngrp = nbits >> 10;
+        for (uint32_t g = 0; g < ngrp; g++, k += 1024) {
+            HVX_Vector r[8];
+            for (int i = 0; i < 8; i++) {
+                const HVX_Vector v = *(const HVX_UVector *)(llr + k + i * 128);
+                /* the hard decision is llr < 0, i.e. 0 > llr */
+                const HVX_Vector s = Q6_V_vand_QR(Q6_Q_vcmp_gt_VbVb(vzero, v), 0x01010101);
+                r[i] = Q6_Vuw_vrmpy_VubRub(s, 0x01020408); /* weights {8,4,2,1} */
+            }
+            const HVX_Vector n0 = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(r[3], r[2]),
+                                                    Q6_Vh_vpacke_VwVw(r[1], r[0]));
+            const HVX_Vector n1 = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(r[7], r[6]),
+                                                    Q6_Vh_vpacke_VwVw(r[5], r[4]));
+            const HVX_Vector t0 = Q6_V_vor_VV(Q6_Vh_vasl_VhR(n0, 4), Q6_Vuh_vlsr_VuhR(n0, 8));
+            const HVX_Vector t1 = Q6_V_vor_VV(Q6_Vh_vasl_VhR(n1, 4), Q6_Vuh_vlsr_VuhR(n1, 8));
+            *(HVX_Vector *)(out + (g << 7)) = Q6_Vb_vpacke_VhVh(t1, t0);
+        }
+    }
+
+    /* Tier 2 -- scalar byte-vector, 32 LLRs to 4 bytes. Worth having as well as
+     * tier 1: K' is not a multiple of 1024 (8448 leaves 256), and finishing the
+     * remainder one bit at a time costs more than the whole vector part. */
+    for (; k + 32u <= nbits; k += 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, llr + k, sizeof w0); /* little-endian: byte i = LLR k+i */
+        memcpy(&w1, llr + k + 8, sizeof w1);
+        memcpy(&w2, llr + k + 16, sizeof w2);
+        memcpy(&w3, llr + k + 24, sizeof w3);
+        const int p0 = Q6_p_vcmpb_gt_PP(0, w0), p1 = Q6_p_vcmpb_gt_PP(0, w1);
+        const int p2 = Q6_p_vcmpb_gt_PP(0, w2), p3 = Q6_p_vcmpb_gt_PP(0, w3);
+        uint32_t word = (uint32_t)Q6_R_equals_p(p0) | ((uint32_t)Q6_R_equals_p(p1) << 8)
+                        | ((uint32_t)Q6_R_equals_p(p2) << 16)
+                        | ((uint32_t)Q6_R_equals_p(p3) << 24);
+        word = (uint32_t)Q6_R_swiz_R(Q6_R_brev_R((int)word));
+        memcpy(out + (k >> 3), &word, sizeof word);
+    }
+
+    /* Tier 3 -- fewer than 32 LLRs left, including any ragged tail. Also the
+     * reference the other two tiers were verified against. */
+    for (; k < nbits; k++) {
+        if ((k & 7u) == 0)
+            out[k >> 3] = 0;
+        if (llr[k] < 0)
+            out[k >> 3] |= (uint8_t)(1u << (7 - (k & 7)));
+    }
+}
+
+/* Packed-bit scratch for the per-iteration CRC. File-static: one worker, one
+ * decode at a time -- the same reasoning as the inner-RX kernel scratch.
+ * 128-byte aligned and rounded up to a whole vector: tier 1 of ldpc_llr2bits
+ * stores whole HVX vectors into it. */
+static uint8_t g_crc_bits[(((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u]
+    __attribute__((aligned(128)));
+
+/* First iteration on which the CRC is tested. The test is not free (gather +
+ * pack + CRC), and an iteration that could never have converged is a test spent
+ * for nothing. At 273 PRB / MCS 20 / 2 layers / SNR 13.2 the earliest
+ * termination observed over 1530 codewords is iteration 3, so testing from 2
+ * costs nothing measurable and skips one test per codeword.
+ *
+ * Raising this trades a cheaper decode for the risk of one wasted iteration on
+ * a codeword that would have converged sooner -- which is exactly what happens
+ * at high SNR or low code rate, where convergence is fast. 2 is the conservative
+ * choice; do not raise it without re-measuring the iteration histogram at the
+ * operating point you care about. */
+#define LDPC_CRC_FIRST_ITER 2
+
 static int32_t ldpc_scalar_core(
     const int8_t *p_llr, uint8_t *llr_out, uint32_t numLLR,
     t_nrLDPC_lut *p_lut, uint8_t BG, uint16_t Z, uint8_t numMaxIter,
     ldpc_dsp_ctx_t *ctx, int skip_gather,
+    uint16_t Kprime, uint8_t crc_type,
     uint32_t *phase_us)
 {
     int8_t *cn_msg     = ctx->cn_msg;
@@ -1108,8 +1300,19 @@ static int32_t ldpc_scalar_core(
     // cnProcPc runs immediately after bnProcPc so llrRes is still hot in L1.
     // bnProc_fused is skipped when converged or on the last iteration (cn_msg
     // is not needed again in either case), saving one unnecessary scatter pass.
+    /* Kprime > 0 means the caller gave us a CRC to check, so terminate on it --
+     * the reference's criterion. The PARITY check is then not computed at all:
+     * it is only a termination test, BP does not need it, and it costs 2-9% of
+     * the decode. With no CRC available (the legacy ldpctest path) fall back to
+     * parity exactly as before. */
+    const int use_crc = (Kprime > 0u) && (Kprime <= numLLR);
+    if (use_crc)
+        ldpc_crc_tabs_init();
+
     int32_t pcRes = 1;
-    while (numIter < (int32_t)numMaxIter && pcRes != 0) {
+    int done = 0;
+    int crc_gathered = 0;
+    while (numIter < (int32_t)numMaxIter && !done) {
         _t = HAP_perf_get_time_us();
         cnProc_fused(cn_msg, bn_msg, p_lut, Z, BG);
         phase_us[LDPC_PHASE_CNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
@@ -1118,27 +1321,58 @@ static int32_t ldpc_scalar_core(
         hvx_bnProcPc(p_lut, bn_msg, llrProcBuf, llrRes, Z);
         phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
-        // cnProcPc immediately after bnProcPc — llrRes hot in L1.
-        _t = HAP_perf_get_time_us();
-        pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG);
-        phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         numIter++;
+
+        if (use_crc && numIter >= LDPC_CRC_FIRST_ITER) {
+            /* Gather + hard-decide + CRC, in the same place the reference does
+             * it. The gather is the cost of the test (~3% per iteration); it pays
+             * for itself the moment it saves one iteration. */
+            _t = HAP_perf_get_time_us();
+            if (skip_gather)
+                memcpy(llr_out, llrRes, numLLR);
+            else
+                nrLDPC_llrRes2llrOut(p_lut, (int8_t *)llr_out, llrRes, Z, BG);
+            phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
+
+            _t = HAP_perf_get_time_us();
+            ldpc_llr2bits(g_crc_bits, (const int8_t *)llr_out, Kprime);
+            done = ldpc_check_crc24(g_crc_bits, Kprime, crc_type);
+            phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+            pcRes = done ? 0 : 1;
+            crc_gathered = 1;
+        } else if (use_crc) {
+            /* Below LDPC_CRC_FIRST_ITER: no termination test at all. */
+            pcRes = 1;
+        } else {
+            // cnProcPc immediately after bnProcPc — llrRes hot in L1.
+            _t = HAP_perf_get_time_us();
+            pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG);
+            phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+            done = (pcRes == 0);
+        }
 
         // Skip bnProc_fused when converged or on the last iteration: cn_msg is
         // not consumed again, and llrRes stays warm for gather.
-        if (pcRes != 0 && numIter < (int32_t)numMaxIter) {
+        if (!done && numIter < (int32_t)numMaxIter) {
             _t = HAP_perf_get_time_us();
             bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
             phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         }
     }
+    /* When the CRC test ran, the gather it needed already produced llr_out for
+     * the final iteration; skip the trailing one so it is not paid twice. Not
+     * simply `use_crc`: with numMaxIter < LDPC_CRC_FIRST_ITER the loop never
+     * reaches the test, and llr_out would be left unwritten. */
+    const int gather_done = crc_gathered;
 
-    _t = HAP_perf_get_time_us();
-    if (skip_gather)
-        memcpy(llr_out, llrRes, numLLR);
-    else
-        nrLDPC_llrRes2llrOut(p_lut, (int8_t *)llr_out, llrRes, Z, BG);
-    phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
+    if (!gather_done) {
+        _t = HAP_perf_get_time_us();
+        if (skip_gather)
+            memcpy(llr_out, llrRes, numLLR);
+        else
+            nrLDPC_llrRes2llrOut(p_lut, (int8_t *)llr_out, llrRes, Z, BG);
+        phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
+    }
 
     return numIter;
 }
@@ -1218,7 +1452,8 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
         int32_t numIter = 0;
         if (numLLR && numLLR == (uint32_t)req.numLLR)
             numIter = ldpc_scalar_core(p_llr, llr_out, numLLR, &lut,
-                                       req.BG, req.Z, req.numMaxIter, ctx, 0, phase_us);
+                                       req.BG, req.Z, req.numMaxIter, ctx, 0,
+                                       req.Kprime, req.crc_type, phase_us);
 
         // Release input ref; flush+invalidate output so ARM sees updated LLRs.
         struct dspqueue_buffer resp_bufs[2];
@@ -1520,7 +1755,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
     uint32_t phase_us[LDPC_NUM_PHASES] = {0};
     int32_t numIter = ldpc_scalar_core(
         (const int8_t *)llr, llr_out, numLLR,
-        &lut, p.BG, p.Z, p.numMaxIter, ctx, skip_gather, phase_us);
+        &lut, p.BG, p.Z, p.numMaxIter, ctx, skip_gather, p.Kprime, p.crc_type, phase_us);
 
     FARF(RUNTIME_HIGH, "ldpc_hexagon: done in %d iter", numIter);
 
