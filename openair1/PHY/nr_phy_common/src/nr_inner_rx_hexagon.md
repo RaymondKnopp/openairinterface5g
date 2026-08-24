@@ -1956,3 +1956,58 @@ saturated at +-127 and 42.3% is zero (the punctured positions, 26112 - 15060 =
 before the abort fix, which looked like evidence for a saturation problem. After
 the abort fix it is irrelevant. Probes left behind env vars: OAI_LDPC_SHADOW,
 OAI_LDPC_LLR_STATS, OAI_LDPC_LLR_SHIFT, OAI_LDPC_CRCSTATS.
+
+### §15e Parity with the CPU decoder reached; the residual 0.3 dB was a STALE SKEL
+
+Two corrections to §15d. The ~0.3-0.4 dB it attributed to parity-vs-CRC
+termination was not that either: the skel on the device was ancient. It reported
+`skel v0` while the source was at v5, and `build-dsp/` no longer configured, so
+nobody could have rebuilt it.
+
+Rebuilt via a new hand-rolled `dsp/Makefile` (mirroring
+hexagon_inner_rx/dsp/Makefile, whose flag set is known to load on this device --
+-G0 with the G0/pic libs, -Bsymbolic, --wrap on the allocators, -lc, soname).
+The fresh skel reports v5, and the gap disappears.
+
+ARM vs Hexagon, 30 trials, 273 PRB / MCS 20 / 2 layers / 4 Rx:
+
+| SNR | ARM r0BLER / thr | Hexagon r0BLER / thr |
+|---|---|---|
+| 12.4 | 0.933 / 53.3% | 0.867 / 56.7% |
+| 12.6 | 0.667 / 66.7% | 0.633 / 68.3% |
+| 12.8 | 0.100 / 95.0% | 0.100 / 95.0% |
+| 13.0 | 0.100 / 95.0% | 0.133 / 93.3% |
+| 13.2 | **0.000 / 100%** | **0.000 / 100%** |
+
+Statistically indistinguishable (30 trials => +-3.3% per TB), and Hexagon is
+marginally ahead at 12.4/12.6. **There is no coding loss** -- which is what the
+bit-identical shadow comparison already implied, and what the arithmetic being a
+faithful port predicts.
+
+So the whole "2.4 dB then 0.3 dB loss" story was two separate integration faults,
+neither in the decoder: a TB-wide abort flag set from the raw iteration count
+(§15d), and a stale skel that could not be rebuilt.
+
+### The remaining gap is COST, and CRC termination is the fix
+
+SNR 13.2, 30 segments, single-threaded:
+
+    ARM       ULSCH decode  8,338 us    total RX 27,832 us
+    Hexagon   ULSCH decode 15,264 us    total RX 34,708 us
+
+~1.8x slower, and the ratio is exactly the ITERATION ratio: ARM converges in ~2
+(CRC), the DSP runs 4-5 (parity). Nothing else differs -- same bits, same graph.
+
+DSP-side CRC-24 therefore buys the whole 1.8x, and the parity check becomes
+unnecessary for termination, which also removes cnProcPc (2-9% of the decode).
+Projected: ~7.6-9.2 us per code block equivalent, i.e. per-core parity with ARM,
+and then 4 HVX contexts multiply from there.
+
+Implementation note: OAI's CRC uses the Intel/PMULL carry-less-multiply path on
+both x86 and aarch64. That does NOT port -- Hexagon has no PMULL. Options there
+are `Q6_P_pmpyw_RR` (Hexagon's polynomial multiply) or a plain byte-wise table.
+Either is ample: 1045 bytes per check, at most 5 checks per code block, against a
+~300 us decode. Do not try to reuse the host implementation.
+
+Requires Kprime and crc_type on the wire (ldpc_hex_params_t carries neither), so
+it needs the skel rebuild that `dsp/Makefile` now makes possible.
