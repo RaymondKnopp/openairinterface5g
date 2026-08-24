@@ -262,6 +262,17 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
         break;
       }
     }
+    {
+      static bool r_logged = false;
+      if (!r_logged) {
+        r_logged = true;
+        LOG_W(PHY, "ULSCH decode config: BG=%d Z=%d C=%d G=%d Qm=%d Nl=%d E=%d E2=%d"
+                   " first_rE2=%d -> decoder R=%d (13=1/3 23=2/3 89=8/9)\n",
+              TB_parameters->BG, TB_parameters->Z, TB_parameters->C, TB_parameters->G,
+              TB_parameters->Qm, TB_parameters->nb_layers, TB_parameters->E, TB_parameters->E2,
+              TB_parameters->first_rE2, TB_parameters->R);
+      }
+    }
   }
 
   int ret_decoder = phy_vars_gNB->nrLDPC_coding_interface.nrLDPC_coding_decoder(&slot_parameters);
