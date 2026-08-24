@@ -344,7 +344,18 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   req.mod_order = pp->mod_order;
   req.nsym = pp->nsym;
   req.output_shift = pp->output_shift;
-  req.chest_time = pp->chest_time;
+  /* OAI_INNERRX_NOHOIST=1 tells the DSP to recompute rho/mag/swapconj per symbol
+   * instead of hoisting them out of the symbol loop. Slower, same arithmetic --
+   * a bisection for the slot-2 nondeterminism: if determinism returns, the fault
+   * is in the shared hoisted invariants rather than the per-symbol path. */
+  {
+    static int nohoist = -1;
+    if (nohoist < 0) {
+      const char *e = getenv("OAI_INNERRX_NOHOIST");
+      nohoist = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    req.chest_time = nohoist ? 0 : pp->chest_time;
+  }
   req.pattern = pp->pattern;
   req.has_scramble = pp->has_scramble;
   req.dmrs_sym_mask = pp->dmrs_sym_mask;
@@ -368,16 +379,28 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   struct dspqueue_buffer bufs[INNER_RX_NUM_BUFS];
   memset(bufs, 0, sizeof bufs);
   /* inputs: flush our writes so the DSP sees them; it does not write them back */
+  /* FLUSH_SENDER *and* INVALIDATE_RECIPIENT. Flushing alone pushes our writes to
+   * DDR but leaves the DSP holding whatever it cached for these buffers on the
+   * previous slot, so it reads a MIX of stale cached lines and fresh DDR -- and
+   * which lines are stale depends on eviction, i.e. on timing. That was the
+   * offload's nondeterminism: the first slot after init was always reproducible
+   * (nothing cached yet) and every slot after it differed run to run, in all
+   * symbols at once, with magnitudes damaged more than signs. Zeroing these
+   * buffers on the ARM side did not help, because the DSP was not reading them.
+   * The LDPC skel, which is deterministic, has always passed both flags on its
+   * input -- that was the control that pointed here. */
   bufs[0].fd = g_fd_rxf; bufs[0].ptr = g_bufs.rxFext; bufs[0].size = rxf;
-  bufs[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
+  bufs[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
   bufs[1].fd = g_fd_chf; bufs[1].ptr = g_bufs.chFext; bufs[1].size = chf;
-  bufs[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
+  bufs[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
   bufs[2].fd = g_fd_scr; bufs[2].ptr = g_bufs.scramble;
   bufs[2].size = pp->has_scramble ? nll * sizeof(int16_t) : 0;
   /* Flush only when the caller actually rewrote the sequence. It is slot-
    * invariant, so in steady state this is a ~904 kB cache flush per slot that
    * buys nothing. */
-  bufs[2].flags = pp->scramble_refilled ? DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER : 0;
+  bufs[2].flags = pp->scramble_refilled ? (DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
+                                           | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT)
+                                        : 0;
   /* output: no flush needed on the way in, the DSP overwrites it */
   /* Declare the FULL allocation, not just nll: the DSP stamps progress markers
    * into the tail (see inner_rx_diag) and referencing memory outside the
