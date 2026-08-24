@@ -19,6 +19,7 @@
 
 #include "ldpc_hexagon.h"        // qaic-generated from ldpc_hexagon.idl
 #include "ldpc_hexagon_queue.h"  // dspqueue packet format
+#include "ldpc_hexagon_batch.h"  // TB-level batch API
 #include "remote.h"              // CDSP_DOMAIN_ID, fastrpc_mmap/munmap
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -121,6 +122,22 @@ static uint8_t           *g_rpc_meta   = NULL;
 static uint64_t g_phase_us_total[8];
 static uint32_t g_decode_count;
 
+/* ---- TB-level batch buffers -------------------------------------------------
+ *
+ * Sized for LDPC_HEX_BATCH_CB code blocks. 144 (NR_LDPC_MAX_NUM_CB) would need
+ * 3.8 MB of contiguous ION for the input alone; 96 covers every configuration we
+ * run (273 PRB, 2 layers, 256QAM tops out around 143 only at the very largest
+ * TBS) and a caller whose C exceeds the cap is told so by ldpc_hex_batch_caps()
+ * and falls back to the per-segment path rather than truncating. */
+#define LDPC_HEX_BATCH_CB      96u
+#define LDPC_HEX_BATCH_LLR_STR LDPC_HEX_MAX_LLR                 /* Kc*Z, BG1 worst case */
+#define LDPC_HEX_BATCH_OUT_STR 1152u                            /* (22*384)/8 = 1056, padded */
+static int8_t  *g_batch_llr  = NULL;
+static uint8_t *g_batch_out  = NULL;
+static uint8_t *g_batch_meta = NULL;
+static int      g_batch_llr_fd = -1, g_batch_out_fd = -1, g_batch_meta_fd = -1;
+static int      g_batch_mapped = 0;
+
 // ---------------------------------------------------------------------------
 // LDPCinit — open FastRPC session to cDSP and pre-allocate ION buffers.
 // ---------------------------------------------------------------------------
@@ -206,6 +223,35 @@ int32_t LDPCinit(void)
         goto fail_queue;
     }
     g_buffers_mapped = 1;
+
+    /* Batch buffers. Failure here is NOT fatal: ldpc_hex_batch_bufs() then
+     * reports unavailable and the coding layer keeps the per-segment path. */
+    {
+        const uint32_t llr_sz  = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_LLR_STR;
+        const uint32_t out_sz  = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_OUT_STR;
+        const uint32_t meta_sz = (uint32_t)sizeof(ldpc_q_batch_meta_t);
+        g_batch_llr  = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, llr_sz);
+        g_batch_out  = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, out_sz);
+        g_batch_meta = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, meta_sz);
+        if (g_batch_llr && g_batch_out && g_batch_meta) {
+            g_batch_llr_fd  = rpcmem_to_fd(g_batch_llr);
+            g_batch_out_fd  = rpcmem_to_fd(g_batch_out);
+            g_batch_meta_fd = rpcmem_to_fd(g_batch_meta);
+            if (g_batch_llr_fd >= 0 && g_batch_out_fd >= 0 && g_batch_meta_fd >= 0
+                && !fastrpc_mmap(CDSP_DOMAIN_ID, g_batch_llr_fd, g_batch_llr, 0, llr_sz, FASTRPC_MAP_FD)
+                && !fastrpc_mmap(CDSP_DOMAIN_ID, g_batch_out_fd, g_batch_out, 0, out_sz, FASTRPC_MAP_FD)
+                && !fastrpc_mmap(CDSP_DOMAIN_ID, g_batch_meta_fd, g_batch_meta, 0, meta_sz,
+                                 FASTRPC_MAP_FD)) {
+                g_batch_mapped = 1;
+                fprintf(stderr, "ldpc_hexagon: batch buffers ready (%u CB, %u kB in, %u kB out)\n",
+                        LDPC_HEX_BATCH_CB, llr_sz >> 10, out_sz >> 10);
+            } else {
+                fprintf(stderr, "ldpc_hexagon: batch buffer mapping failed -- per-segment path\n");
+            }
+        } else {
+            fprintf(stderr, "ldpc_hexagon: batch buffer alloc failed -- per-segment path\n");
+        }
+    }
 
     // Create dspqueue (ARM side) — no ARM-side packet callback; we busy-poll reads.
     {
@@ -611,15 +657,32 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
             return -1;
         }
 
-        // Busy-poll for response — avoids the ARM futex wait overhead
-        // (blocking dspqueue_read costs ~350 µs vs ~5 µs for polling).
+        /* Busy-poll for the response by default -- the note here was that blocking
+         * costs ~350 us against ~5 us polled, and at ~30 segments per slot that
+         * would be 10.5 ms of wake latency.
+         *
+         * The cost of polling is that the ARM core is occupied for the DSP's
+         * ENTIRE compute (11,250 us/slot measured), so the offload frees no ARM
+         * time at all -- which on a DU is the whole point, since those cores are
+         * wanted for TX. OAI_LDPC_SLEEP=1 blocks instead, to measure what the
+         * wake actually costs on this platform now that the DSP worker spins. */
         ldpc_q_resp_t resp;
         uint32_t resp_flags, resp_len, resp_nbufs;
         struct dspqueue_buffer resp_bufs[2];
-        for (;;) {
-            qerr = dspqueue_read_noblock(g_queue, &resp_flags, 2, &resp_nbufs, resp_bufs,
-                                         sizeof(resp), &resp_len, (uint8_t *)&resp);
-            if (qerr != AEE_EWOULDBLOCK) break;
+        static int sleep_wait = -1;
+        if (sleep_wait < 0) {
+            const char *e = getenv("OAI_LDPC_SLEEP");
+            sleep_wait = (e && e[0] && e[0] != '0') ? 1 : 0;
+        }
+        if (sleep_wait) {
+            qerr = dspqueue_read(g_queue, &resp_flags, 2, &resp_nbufs, resp_bufs, sizeof(resp),
+                                 &resp_len, (uint8_t *)&resp, 1000000 /* us */);
+        } else {
+            for (;;) {
+                qerr = dspqueue_read_noblock(g_queue, &resp_flags, 2, &resp_nbufs, resp_bufs,
+                                             sizeof(resp), &resp_len, (uint8_t *)&resp);
+                if (qerr != AEE_EWOULDBLOCK) break;
+            }
         }
         if (qerr || resp_len < sizeof(resp)) {
             fprintf(stderr, "ldpc_hexagon: dspqueue_read_noblock failed: 0x%08x\n", (unsigned)qerr);
@@ -794,4 +857,136 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
     }
 
     return ret;
+}
+
+// ---------------------------------------------------------------------------
+// TB-level batch decode — one dispatch, one wait, all code blocks.
+// See ldpc_hexagon_batch.h for why this exists.
+// ---------------------------------------------------------------------------
+
+void ldpc_hex_batch_caps(uint32_t *max_cb, uint32_t *max_llr_stride)
+{
+    if (max_cb)         *max_cb = g_batch_mapped ? LDPC_HEX_BATCH_CB : 0u;
+    if (max_llr_stride) *max_llr_stride = LDPC_HEX_BATCH_LLR_STR;
+}
+
+int ldpc_hex_batch_bufs(int8_t **llr, uint32_t *llr_stride, uint8_t **out, uint32_t *out_stride)
+{
+    if (!g_batch_mapped)
+        return -1;
+    if (llr)        *llr = g_batch_llr;
+    if (llr_stride) *llr_stride = LDPC_HEX_BATCH_LLR_STR;
+    if (out)        *out = g_batch_out;
+    if (out_stride) *out_stride = LDPC_HEX_BATCH_OUT_STR;
+    return 0;
+}
+
+int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
+{
+    if (!g_batch_mapped || !g_queue || !b || !iters)
+        return -1;
+    if (b->C == 0 || b->C > LDPC_HEX_BATCH_CB)
+        return -1;
+
+    /* The DSP writes C entries; clear only those, not all 144. */
+    memset(g_batch_meta, 0, b->C);
+
+    struct dspqueue_buffer bufs[3];
+    memset(bufs, 0, sizeof bufs);
+    /* Inputs: flush our writes, and INVALIDATE the DSP's stale lines from the
+     * previous TB. Leaving the invalidate off is exactly how the inner-RX
+     * offload came to read a mix of stale cache and fresh DDR, which cost days:
+     * the first dispatch after init was always right and every later one was
+     * subtly wrong, in a way that moved with timing. */
+    bufs[0].fd    = g_batch_llr_fd;
+    bufs[0].ptr   = g_batch_llr;
+    bufs[0].size  = (uint32_t)b->C * LDPC_HEX_BATCH_LLR_STR;
+    bufs[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
+                    | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+    /* Outputs: no maintenance on the way in, the DSP overwrites them and its
+     * response carries the flush/invalidate. */
+    bufs[1].fd    = g_batch_out_fd;
+    bufs[1].ptr   = g_batch_out;
+    bufs[1].size  = (uint32_t)b->C * LDPC_HEX_BATCH_OUT_STR;
+    bufs[1].flags = 0;
+    bufs[2].fd    = g_batch_meta_fd;
+    bufs[2].ptr   = g_batch_meta;
+    bufs[2].size  = (uint32_t)sizeof(ldpc_q_batch_meta_t);
+    bufs[2].flags = 0;
+
+    ldpc_q_batch_req_t req;
+    memset(&req, 0, sizeof req);
+    req.msg_type   = LDPC_QMSG_BATCH;
+    req.BG         = b->BG;
+    req.R          = b->R;
+    req.R2         = b->R2;
+    req.numMaxIter = b->numMaxIter;
+    req.Z          = b->Z;
+    req.C          = b->C;
+    req.first_rE2  = b->first_rE2;
+    req.Kprime     = b->Kprime;
+    req.K          = b->K;
+    req.crc_type   = b->crc_type;
+    req.llr_stride = LDPC_HEX_BATCH_LLR_STR;
+    req.out_stride = LDPC_HEX_BATCH_OUT_STR;
+
+    int qerr = dspqueue_write_noblock(g_queue, 0, 3, bufs, sizeof req, (const uint8_t *)&req);
+    if (qerr) {
+        fprintf(stderr, "ldpc_hexagon: batch write_noblock failed: 0x%08x\n", (unsigned)qerr);
+        return -1;
+    }
+
+    /* SLEEP, do not spin. This is the entire reason for batching: one wake of
+     * ~326 us against the DSP's whole compute (11,250 us/slot at 273 PRB), so
+     * the ARM core is released instead of held. Per segment the same wake cost
+     * 30x as much, which is why that path polls. */
+    /* Read with generous limits and validate afterwards: dspqueue_read returns
+     * AEE_EBADPARM ("packet too large to fit") without telling you what the real
+     * sizes were, so being tight here turns a size mismatch into a mystery. */
+    union {
+        ldpc_q_batch_resp_t r;
+        uint8_t raw[256];
+    } rmsg;
+    memset(&rmsg, 0, sizeof rmsg);
+    ldpc_q_batch_resp_t resp;
+    uint32_t rflags = 0, rlen = 0, rnbufs = 0;
+    struct dspqueue_buffer rbufs[8];
+    qerr = dspqueue_read(g_queue, &rflags, 8, &rnbufs, rbufs, sizeof rmsg, &rlen,
+                         (uint8_t *)&rmsg, 1000000 /* us; bounded so a dead PD is not fatal */);
+    static int shape_logged = 0;
+    if (!shape_logged) {
+        shape_logged = 1;
+        fprintf(stderr, "ldpc_hexagon: batch response shape err=0x%x nbufs=%u msg_len=%u"
+                        " (expected <=3 bufs, %u bytes)\n",
+                (unsigned)qerr, (unsigned)rnbufs, (unsigned)rlen,
+                (unsigned)sizeof(ldpc_q_batch_resp_t));
+    }
+    resp = rmsg.r;
+    if (qerr) {
+        fprintf(stderr, "ldpc_hexagon: batch dspqueue_read failed: 0x%08x\n", (unsigned)qerr);
+        return -1;
+    }
+    if (rlen < sizeof resp || resp.msg_type != LDPC_QMSG_BRESULT || resp.status != 0) {
+        fprintf(stderr, "ldpc_hexagon: batch response bad (len %u type %u status %u)\n",
+                (unsigned)rlen, (unsigned)resp.msg_type, (unsigned)resp.status);
+        return -1;
+    }
+    if (resp.C != b->C) {
+        fprintf(stderr, "ldpc_hexagon: batch decoded %u of %u segments\n",
+                (unsigned)resp.C, (unsigned)b->C);
+        return -1;
+    }
+
+    memcpy(iters, g_batch_meta, b->C);
+    for (int i = 0; i < 8; i++)
+        g_phase_us_total[i] += resp.phase_us[i];
+    g_decode_count += b->C;
+
+    static int clk_printed = 0;
+    if (!clk_printed) {
+        clk_printed = 1;
+        fprintf(stderr, "ldpc_hexagon: batch path active, DSP clock %u MHz, skel v%u\n",
+                resp.dsp_clk_hz / 1000000u, resp.skel_version);
+    }
+    return 0;
 }

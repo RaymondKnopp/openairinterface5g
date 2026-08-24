@@ -1,0 +1,271 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ *
+ * nrLDPC_coding_hexagon.c — TB-level coding interface for the Hexagon offload.
+ *
+ * Replaces nrLDPC_coding_segment's decoder inside libldpc_hexagon.so. The
+ * difference that matters is ONE DSP dispatch per transport block instead of one
+ * per code block.
+ *
+ * Why. The per-segment path had to busy-poll for each response: blocking costs
+ * ~326 us on this platform (measured -- 30 segments went from 12,780 to 22,550
+ * us/slot when sleeping per segment), so 30 sleeps is 9.8 ms of pure wake
+ * latency. But polling holds an ARM core for the DSP's ENTIRE compute, 11,250
+ * us/slot at 273 PRB, so the offload freed no ARM time whatsoever -- and on a DU
+ * that is the whole point, because those cores are wanted for TX. Measured
+ * four-way: offloading LDPC took ARM-busy time from 13,180 to 18,292 us/slot,
+ * i.e. it made the thing it was supposed to help strictly worse.
+ *
+ * One dispatch means one ~326 us wake against 11,250 us of compute, so the ARM
+ * sleeps through the decode. It is also the prerequisite for decoding segments
+ * concurrently across HVX contexts: per-segment, the ARM serialises on every
+ * wait, so the DSP can never hold more than one code block in flight.
+ *
+ * What still runs here on the ARM: deinterleaving, rate dematching (~970 us/slot
+ * combined) and the int16->int8 saturate. Those are the next thing to move
+ * across, at which point `d` -- the HARQ soft-combining buffer, which must
+ * survive between rounds -- has to become DSP-visible memory owned per HARQ
+ * process. That is an allocation-ownership change in OAI, not just moving code,
+ * which is why it is not in this commit.
+ *
+ * Falls back to one dispatch per code block (LDPCdecoder, the same entry point
+ * ldpctest uses) when the batch buffers are unavailable or the transport block
+ * has more code blocks than they were sized for. Correct but slower, and it
+ * holds an ARM core for the whole decode -- which is the thing the batch exists
+ * to avoid.
+ */
+
+#include "nr_rate_matching.h"
+#include "PHY/CODING/coding_extern.h"
+#include "PHY/CODING/coding_defs.h"
+#include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
+#include "PHY/CODING/nrLDPC_extern.h"
+#include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
+#include "common/utils/LOG/log.h"
+#include "ldpc_hexagon_batch.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <simde/x86/sse4.1.h>
+
+int32_t LDPCinit(void);
+int32_t LDPCshutdown(void);
+
+int32_t nrLDPC_coding_init(void)
+{
+  return LDPCinit();
+}
+
+int32_t nrLDPC_coding_shutdown(void)
+{
+  return LDPCshutdown();
+}
+
+/* Deinterleave + rate-dematch + saturate one code block, writing the decoder's
+ * int8 input DIRECTLY into the shared batch slot.
+ *
+ * The reference builds this on the stack and lets the decoder copy it into
+ * rpcmem, which at 273 PRB is 783 kB of memcpy per slot for nothing. Returns
+ * false if rate dematching fails, in which case the segment is left to be
+ * reported as a failure rather than decoded from garbage. */
+static bool prep_segment(const nrLDPC_TB_decoding_parameters_t *tb,
+                         int r,
+                         uint8_t Kc,
+                         int8_t *dst)
+{
+  const int K = tb->K;
+  const int Kprime = K - tb->F;
+  const int Z = tb->Z;
+
+  int E, llr_offset;
+  if (r < tb->first_rE2) {
+    E = tb->E;
+    llr_offset = r * tb->E;
+  } else {
+    E = tb->E2;
+    llr_offset = tb->first_rE2 * tb->E + (r - tb->first_rE2) * tb->E2;
+  }
+
+  int16_t harq_e[E];
+  nr_deinterleaving_ldpc(E, tb->Qm, harq_e, tb->llr + llr_offset);
+
+  int16_t *d = tb->d + r * Kc * Z;
+  if (nr_rate_matching_ldpc_rx(tb->tbslbrm, tb->BG, Z, d, harq_e, tb->C, tb->rv_index,
+                               tb->d_to_be_cleared, E, tb->F, K - tb->F - 2 * Z)
+      == -1) {
+    LOG_E(PHY, "hexagon batch: rate matching failed, BG %d Z %d C %d rv %d E %d F %d K %d\n",
+          tb->BG, Z, tb->C, tb->rv_index, E, tb->F, K);
+    return false;
+  }
+
+  /* Same assembly as the reference: zero the first 2Z, filler bits to 127, coded
+   * bits either side of the filler, then saturate int16 -> int8. */
+  int16_t z[68 * 384 + 16] __attribute__((aligned(16)));
+  memset(z, 0, 2 * Z * sizeof(*z));
+  memset(z + Kprime, 127, tb->F * sizeof(*z));
+  memcpy(z + 2 * Z, d, (Kprime - 2 * Z) * sizeof(*z));
+  memcpy(z + K, d + (K - 2 * Z), (Kc * Z - K) * sizeof(*z));
+
+  simde__m128i *pv = (simde__m128i *)&z;
+  simde__m128i *pl = (simde__m128i *)dst;
+  for (int i = 0, j = 0; j < ((Kc * Z) >> 4) + 1; i += 2, j++)
+    pl[j] = simde_mm_packs_epi16(pv[i], pv[i + 1]);
+  return true;
+}
+
+int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
+{
+  int8_t *batch_llr = NULL;
+  uint8_t *batch_out = NULL;
+  uint32_t llr_stride = 0, out_stride = 0, max_cb = 0, max_llr = 0;
+  const bool batch_ok = (ldpc_hex_batch_bufs(&batch_llr, &llr_stride, &batch_out, &out_stride) == 0);
+  ldpc_hex_batch_caps(&max_cb, &max_llr);
+
+  for (int tb_id = 0; tb_id < slot->nb_TBs; tb_id++) {
+    nrLDPC_TB_decoding_parameters_t *tb = &slot->TBs[tb_id];
+    const uint8_t Kc = (tb->BG == 2) ? 52 : 68;
+    const uint32_t need = (uint32_t)Kc * tb->Z;
+
+    *tb->processedSegments = 0;
+
+    if (!batch_ok || tb->C > max_cb || need > llr_stride) {
+      /* Fall back to one dispatch per code block. Slower, and it holds an ARM
+       * core for the whole decode (that is why the batch exists), but correct --
+       * far better than failing the TB, which is what a transport block larger
+       * than the batch buffers used to get. */
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        LOG_W(PHY,
+              "hexagon: batch unavailable (mapped %d, C %d vs max %u, need %u vs stride %u)"
+              " -- per-segment path for this and any similar TB\n",
+              (int)batch_ok, tb->C, max_cb, need, llr_stride);
+      }
+      int8_t *seg = malloc(need + 64);
+      uint8_t *bits = malloc((size_t)(tb->K >> 3) + 64);
+      if (!seg || !bits) {
+        free(seg);
+        free(bits);
+        LOG_E(PHY, "hexagon: fallback allocation failed, TB reported as failed\n");
+        for (int r = 0; r < tb->C; r++) {
+          tb->decodeSuccess[r] = false;
+          memset(tb->c + r * (tb->K >> 3), 0, tb->K >> 3);
+        }
+        continue;
+      }
+      for (int r = 0; r < tb->C; r++) {
+        bool ok = prep_segment(tb, r, Kc, seg);
+        if (ok) {
+          t_nrLDPC_dec_params dp = {.check_crc = check_crc};
+          dp.BG = tb->BG;
+          dp.Z = tb->Z;
+          dp.R = (r < tb->first_rE2) ? tb->R : tb->R2;
+          dp.numMaxIter = tb->max_ldpc_iterations;
+          dp.outMode = nrLDPC_outMode_BIT;
+          dp.Kprime = lenWithCrc(tb->C, tb->A);
+          dp.crc_type = crcType(tb->C, tb->A);
+          t_nrLDPC_time_stats ts = {0};
+          ok = LDPCdecoder(&dp, seg, bits, &ts, tb->abort_decode) < dp.numMaxIter;
+        }
+        tb->decodeSuccess[r] = ok;
+        if (ok) {
+          memcpy(tb->c + r * (tb->K >> 3), bits, tb->K >> 3);
+          *tb->processedSegments = *tb->processedSegments + 1;
+        } else {
+          memset(tb->c + r * (tb->K >> 3), 0, tb->K >> 3);
+        }
+      }
+      free(seg);
+      free(bits);
+      continue;
+    }
+
+    /* ---- prep every code block into the shared buffer ---- */
+    start_meas(&tb->ts_rate_unmatch);
+    bool prep_ok[NR_LDPC_MAX_NUM_CB];
+    for (int r = 0; r < tb->C; r++)
+      prep_ok[r] = prep_segment(tb, r, Kc, batch_llr + (size_t)r * llr_stride);
+    stop_meas(&tb->ts_rate_unmatch);
+
+    /* ---- one dispatch, one sleep ---- */
+    ldpc_hex_batch_t b = {
+        .BG = tb->BG,
+        .R = tb->R,
+        .R2 = tb->R2,
+        .numMaxIter = tb->max_ldpc_iterations,
+        .Z = (uint16_t)tb->Z,
+        .C = (uint16_t)tb->C,
+        .first_rE2 = (uint16_t)tb->first_rE2,
+        .Kprime = (uint16_t)lenWithCrc(tb->C, tb->A),
+        .K = (uint16_t)tb->K,
+        .crc_type = (uint8_t)crcType(tb->C, tb->A),
+    };
+    uint8_t iters[NR_LDPC_MAX_NUM_CB];
+    start_meas(&tb->ts_ldpc_decode);
+    const int rc = ldpc_hex_batch_run(&b, iters);
+    stop_meas(&tb->ts_ldpc_decode);
+
+    /* ---- OAI_LDPC_BATCH_SHADOW=1: check the batch against the per-segment path
+     * ----
+     * Both decode the SAME prepped buffer, so a mismatch localises the fault to
+     * the batch dispatch or the DSP's batch loop; agreement would put it in prep.
+     * The per-segment path is the validated one -- its BLER matches the CPU. */
+    {
+      static int shadow = -1;
+      if (shadow < 0) {
+        const char *e = getenv("OAI_LDPC_BATCH_SHADOW");
+        shadow = (e && e[0] && e[0] != '0') ? 1 : 0;
+      }
+      if (shadow && rc == 0) {
+        static unsigned long tb_seen = 0;
+        unsigned bad_seg = 0, first_bad = 0, first_byte = 0;
+        uint8_t ref[68 * 384 / 8 + 64];
+        for (int r = 0; r < tb->C; r++) {
+          t_nrLDPC_dec_params dp = {.check_crc = check_crc};
+          dp.BG = tb->BG;
+          dp.Z = tb->Z;
+          dp.R = (r < tb->first_rE2) ? tb->R : tb->R2;
+          dp.numMaxIter = tb->max_ldpc_iterations;
+          dp.outMode = nrLDPC_outMode_BIT;
+          dp.Kprime = lenWithCrc(tb->C, tb->A);
+          dp.crc_type = crcType(tb->C, tb->A);
+          t_nrLDPC_time_stats ts = {0};
+          decode_abort_t ab;
+          memset(&ab, 0, sizeof ab);
+          const int it = LDPCdecoder(&dp, batch_llr + (size_t)r * llr_stride, ref, &ts, &ab);
+          const int nb = tb->K >> 3;
+          if (memcmp(ref, batch_out + (size_t)r * out_stride, nb) != 0) {
+            if (!bad_seg) {
+              first_bad = (unsigned)r;
+              for (int q = 0; q < nb; q++)
+                if (ref[q] != batch_out[(size_t)r * out_stride + q]) { first_byte = (unsigned)q; break; }
+            }
+            bad_seg++;
+          }
+          (void)it;
+        }
+        if (tb_seen++ < 4 || bad_seg)
+          fprintf(stderr,
+                  "ldpc batch shadow: TB C=%d Z=%d BG=%d R=%d/%d first_rE2=%d K=%d Kprime=%d"
+                  " crc=%d -> %u/%d segments differ (first seg %u byte %u)\n",
+                  tb->C, tb->Z, tb->BG, tb->R, tb->R2, tb->first_rE2, tb->K,
+                  lenWithCrc(tb->C, tb->A), crcType(tb->C, tb->A), bad_seg, tb->C, first_bad,
+                  first_byte);
+      }
+    }
+
+    /* ---- results ---- */
+    for (int r = 0; r < tb->C; r++) {
+      const bool ok = (rc == 0) && prep_ok[r] && (iters[r] < tb->max_ldpc_iterations);
+      tb->decodeSuccess[r] = ok;
+      if (ok) {
+        memcpy(tb->c + r * (tb->K >> 3), batch_out + (size_t)r * out_stride, tb->K >> 3);
+        *tb->processedSegments = *tb->processedSegments + 1;
+      } else {
+        memset(tb->c + r * (tb->K >> 3), 0, tb->K >> 3);
+      }
+    }
+  }
+  return 0;
+}

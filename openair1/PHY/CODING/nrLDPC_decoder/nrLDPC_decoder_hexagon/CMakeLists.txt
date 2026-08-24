@@ -267,7 +267,14 @@ else()
     add_library(ldpc_hexagon SHARED
         "${CMAKE_CURRENT_BINARY_DIR}/ldpc_hexagon_stub.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/ldpc_hexagon_arm.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/nrLDPC_coding_hexagon.c"
         "${OAI_SRC_ROOT}/openair1/PHY/CODING/nrLDPC_encoder/ldpc_encoder_optim8segmulti.c"
+        # The batch decoder replaces ldpc_segment's nrLDPC_coding_decoder, so we
+        # cannot link the whole object library (duplicate symbol). Take the two
+        # pieces we still need: the rate-matching helpers our prep calls, and the
+        # segment encoder, which is unchanged -- only the decode is batched.
+        "${OAI_SRC_ROOT}/openair1/PHY/CODING/nrLDPC_coding/nrLDPC_coding_segment/nr_rate_matching.c"
+        "${OAI_SRC_ROOT}/openair1/PHY/CODING/nrLDPC_coding/nrLDPC_coding_segment/nrLDPC_coding_segment_encoder.c"
     )
     add_dependencies(ldpc_hexagon ldpc_hexagon_idl)
 
@@ -292,19 +299,19 @@ else()
 
     target_link_libraries(ldpc_hexagon PRIVATE "${CDSPRPC_LIB}")
 
-    # Link ldpc_segment so this library exports the TB-level nrLDPC_coding_*
-    # entry points the softmodem and the phy simulators load, not just the four
-    # legacy LDPC* symbols ldpctest uses.
+    # This library exports the TB-level nrLDPC_coding_* entry points the softmodem
+    # and the phy simulators load, as well as the four legacy LDPC* symbols
+    # ldpctest uses. The coding entry points now come from
+    # src/nrLDPC_coding_hexagon.c (one DSP dispatch per transport block) instead
+    # of ldpc_segment (one per code block), which is why ldpc_segment is compiled
+    # in piecewise above rather than linked whole -- linking it would collide on
+    # nrLDPC_coding_decoder.
     #
-    # This block used to omit it, on the grounds that ldpc_segment and
-    # ldpc_gen_HEADERS pulled in host-native generators (ldpc_generators,
-    # generate_T -> _check_vcd) that cannot run in a cross build. That reasoning
-    # is now stale: ldpc_generators and ldpc_gen_HEADERS no longer exist -- libldpc
-    # itself links only ldpc_segment -- and the T dependency is satisfied by the
-    # ordinary build (T_IDs.h is generated for every target in the tree). The
-    # omission was silently producing a library the production loader could not
-    # use: "undefined symbol: nrLDPC_coding_init".
-    target_link_libraries(ldpc_hexagon PRIVATE ldpc_segment)
+    # Do not simply drop the coding entry points: without them the production
+    # loader fails with "undefined symbol: nrLDPC_coding_init".
+    target_include_directories(ldpc_hexagon PRIVATE
+        "${OAI_SRC_ROOT}/openair1/PHY/CODING/nrLDPC_coding/nrLDPC_coding_segment")
+    target_link_libraries(ldpc_hexagon PRIVATE log_headers)
 
     set_target_properties(ldpc_hexagon PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

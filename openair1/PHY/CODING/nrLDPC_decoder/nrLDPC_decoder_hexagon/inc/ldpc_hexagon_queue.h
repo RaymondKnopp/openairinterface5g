@@ -17,6 +17,65 @@
 #define LDPC_QMSG_DECODE  1u
 #define LDPC_QMSG_RESULT  2u
 #define LDPC_QMSG_STOP    3u  // ARM sends to terminate DSP spinning worker
+#define LDPC_QMSG_BATCH   4u  // one dispatch for a whole transport block
+#define LDPC_QMSG_BRESULT 5u
+
+/* Batch request: ALL code blocks of one transport block in a single dispatch.
+ *
+ * Why this exists. Per-segment dispatch forced the ARM to BUSY-POLL for the
+ * response, because blocking costs ~326 us (measured: 30 segments went from
+ * 12,780 to 22,550 us/slot when sleeping per segment). Polling means the ARM core
+ * is held for the DSP's entire compute -- 11,250 us/slot -- so the offload freed
+ * no ARM time at all, which on a DU is the whole point: those cores are wanted
+ * for TX. One dispatch per TB replaces 30 waits with one, so the ARM can sleep
+ * through the decode. It is also the prerequisite for decoding segments
+ * concurrently across HVX contexts: with per-segment dispatch the ARM serialises
+ * on every wait, so the DSP can never have more than one segment in flight.
+ *
+ * Everything here is per-TB except the code rate, which takes one of two values:
+ * segments r < first_rE2 use R, the rest use R2 (38.212 5.4.2.1 gives the last
+ * C - first_rE2 segments one extra Qm*Nl bits each). The DSP derives each
+ * segment's numLLR from (BG, Z, R) itself, so the ARM does not send it.
+ *
+ * Buffers: bufs[0] = llr_in, C segments at llr_stride bytes each (int8, the
+ * saturated `l` the reference decoder takes); bufs[1] = out, C segments at
+ * out_stride bytes each (packed hard bits, K bits per segment, MSB-first);
+ * bufs[2] = meta, per-segment iteration counts written back by the DSP.
+ *
+ * Per-segment results do NOT ride in the response message: dspqueue caps
+ * messages well below the 144 bytes NR_LDPC_MAX_NUM_CB would need. */
+typedef struct __attribute__((packed)) {
+    uint32_t msg_type;   // LDPC_QMSG_BATCH
+    uint8_t  BG;
+    uint8_t  R;          // code rate index for segments r < first_rE2
+    uint8_t  R2;         // ... and for the rest
+    uint8_t  numMaxIter;
+    uint16_t Z;
+    uint16_t C;          // code blocks in this transport block
+    uint16_t first_rE2;
+    uint16_t Kprime;     // CRC-bearing length, same for every segment of a TB
+    uint16_t K;          // systematic bits to pack out, including filler
+    uint8_t  crc_type;   // 0 = CRC24_A, 1 = CRC24_B
+    uint8_t  pad0;
+    uint32_t llr_stride; // bytes between segments in bufs[0]
+    uint32_t out_stride; // bytes between segments in bufs[1]
+} ldpc_q_batch_req_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t msg_type;      // LDPC_QMSG_BRESULT
+    uint32_t C;             // segments actually decoded
+    uint32_t dsp_clk_hz;
+    uint32_t skel_version;
+    uint32_t status;        // 0 = ok
+    uint32_t phase_us[8];
+} ldpc_q_batch_resp_t;
+
+/* Per-segment iteration counts, in bufs[2]. numMaxIter means "did not converge",
+ * exactly as the per-segment return value did. */
+#define LDPC_HEX_BATCH_MAX_CB 144u   /* NR_LDPC_MAX_NUM_CB */
+typedef struct __attribute__((packed)) {
+    uint8_t numIter[LDPC_HEX_BATCH_MAX_CB];
+} ldpc_q_batch_meta_t;
 
 // Request message sent ARM→DSP for each codeword decode.
 // 16 bytes, two buffer references: bufs[0]=llr_in, bufs[1]=llr_out.

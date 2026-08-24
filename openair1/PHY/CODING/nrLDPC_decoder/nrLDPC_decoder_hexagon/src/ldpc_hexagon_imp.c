@@ -1232,6 +1232,14 @@ static void ldpc_llr2bits(uint8_t *out, const int8_t *llr, uint32_t nbits)
 static uint8_t g_crc_bits[(((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u]
     __attribute__((aligned(128)));
 
+/* Posterior-LLR scratch for the batch path. The batch returns PACKED BITS, not
+ * posterior LLRs -- with the CRC computed here there is no reason to ship
+ * numLLR bytes per segment back to the ARM when K/8 will do (26,112 against
+ * 1,056 at BG1 Z=384, a 24x cut on the return path) -- so the gather needs
+ * somewhere of its own to land. File-static for the same reason as the rest:
+ * the FastRPC thread stack is 16 kB and this is 27 kB. */
+static int8_t g_batch_llrout[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
+
 /* First iteration on which the CRC is tested. The test is not free (gather +
  * pack + CRC), and an iteration that could never have converged is a test spent
  * for nothing. At 273 PRB / MCS 20 / 2 layers / SNR 13.2 the earliest
@@ -1415,13 +1423,19 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
     // Tight spinning loop — never sleeps until STOP packet received.
     // dspqueue_read_noblock() returning AEE_EWOULDBLOCK means queue is empty;
     // we loop back immediately (no QuRT yield / no sleep).
-    struct dspqueue_buffer bufs[2];
+    struct dspqueue_buffer bufs[3];
+    /* Either request type arrives on this queue; msg_type is first in both. */
+    union {
+        ldpc_q_req_t       d;
+        ldpc_q_batch_req_t b;
+        uint8_t            raw[64];
+    } msg;
     ldpc_q_req_t req;
     uint32_t flags, msg_len, num_bufs;
 
     while (1) {
-        err = dspqueue_read_noblock(ctx->dq, &flags, 2, &num_bufs, bufs,
-                                    sizeof(req), &msg_len, (uint8_t *)&req);
+        err = dspqueue_read_noblock(ctx->dq, &flags, 3, &num_bufs, bufs,
+                                    sizeof(msg), &msg_len, (uint8_t *)&msg);
         if (err == AEE_EWOULDBLOCK) continue;
         if (err != 0) {
             FARF(ERROR, "ldpc_hexagon: dspqueue_read_noblock err 0x%08x", (unsigned)err);
@@ -1429,8 +1443,116 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
         }
         if (msg_len < 4) continue;
 
-        if (req.msg_type == LDPC_QMSG_STOP) break;
+        if (msg.d.msg_type == LDPC_QMSG_STOP) break;
 
+        /* ---- TB-level batch: every code block in one dispatch ----
+         * The ARM sleeps once instead of polling through the whole decode, which
+         * is what lets the offload actually free an ARM core. Segments are still
+         * decoded serially here; the point of the batch is that they no longer
+         * have to be, since the ARM is not waiting between them. */
+        if (msg.d.msg_type == LDPC_QMSG_BATCH) {
+            if (msg_len < sizeof(ldpc_q_batch_req_t) || num_bufs < 3) {
+                FARF(ERROR, "ldpc_hexagon: short batch packet len=%u bufs=%u",
+                     (unsigned)msg_len, (unsigned)num_bufs);
+                continue;
+            }
+            const ldpc_q_batch_req_t *br = &msg.b;
+            const int8_t *llr_base = (const int8_t *)bufs[0].ptr;
+            uint8_t      *out_base = (uint8_t *)bufs[1].ptr;
+            uint8_t      *meta     = (uint8_t *)bufs[2].ptr;
+            uint32_t phase_us[LDPC_NUM_PHASES] = {0};
+            const uint32_t out_bytes = ((uint32_t)br->K + 7u) >> 3;
+            uint32_t done = 0, status = 0;
+
+            if (br->C == 0 || out_bytes > br->out_stride) {
+                status = 1;
+            } else {
+                for (uint16_t r = 0; r < br->C; r++) {
+                    /* 38.212 5.4.2.1: the last C - first_rE2 code blocks carry one
+                     * extra Qm*Nl bits, so they can land on a different rate index
+                     * and therefore a different numLLR. Derive both here rather
+                     * than making the ARM send a per-segment table. */
+                    t_nrLDPC_dec_params dp;
+                    memset(&dp, 0, sizeof dp);
+                    dp.BG = br->BG;
+                    dp.Z = br->Z;
+                    dp.numMaxIter = br->numMaxIter;
+                    dp.R = (r < br->first_rE2) ? br->R : br->R2;
+
+                    t_nrLDPC_lut lut;
+                    memset(&lut, 0, sizeof lut);
+                    const uint32_t numLLR = nrLDPC_init(&dp, &lut);
+                    int32_t it = (int32_t)br->numMaxIter;
+                    if (numLLR && numLLR <= br->llr_stride) {
+                        it = ldpc_scalar_core(llr_base + (size_t)r * br->llr_stride,
+                                              (uint8_t *)g_batch_llrout, numLLR, &lut,
+                                              br->BG, br->Z, br->numMaxIter, ctx, 0,
+                                              br->Kprime, br->crc_type, phase_us);
+                        /* Hard-decide K bits straight into the caller's slot. */
+                        uint8_t *op = out_base + (size_t)r * br->out_stride;
+                        ldpc_llr2bits(op, g_batch_llrout, br->K);
+
+                        /* The iteration count ALONE is not a success signal when
+                         * terminating on the CRC: a codeword whose CRC first
+                         * passes on the last iteration returns numMaxIter, which
+                         * is indistinguishable from never converging, and OAI
+                         * then discards a CORRECT codeword. That cost a BLER of
+                         * 0.167 against the CPU's 0.000 while the decoded bits
+                         * were byte-identical to the per-segment path -- 0 of 30
+                         * segments differed. So decide it here, where the packed
+                         * bits already are, and report a count OAI can read:
+                         * below numMaxIter iff the CRC actually passes. */
+                        if (br->Kprime > 0u) {
+                            ldpc_crc_tabs_init();
+                            const int ok = ldpc_check_crc24(op, br->Kprime, br->crc_type);
+                            if (ok) {
+                                if (it >= (int32_t)br->numMaxIter)
+                                    it = (int32_t)br->numMaxIter - 1;
+                            } else {
+                                it = (int32_t)br->numMaxIter;
+                            }
+                        }
+                    } else {
+                        memset(out_base + (size_t)r * br->out_stride, 0, out_bytes);
+                    }
+                    meta[r] = (uint8_t)(it > 255 ? 255 : it);
+                    done++;
+                }
+            }
+
+            /* CACHE FLAGS ONLY -- no DEREF. These buffers are fastrpc_mmap'd for
+             * the session lifetime, so there is no reference count to maintain,
+             * and the batch request deliberately sends no REF. A DEREF with no
+             * matching REF is not merely redundant: dspqueue_read on the ARM
+             * rejects the whole packet with AEE_EBADPARM, which reads as "packet
+             * too large" and sends you looking at sizes. The input needs no
+             * response entry at all -- the DSP only read it. */
+            struct dspqueue_buffer rb[2];
+            memset(rb, 0, sizeof rb);
+            rb[0].fd = bufs[1].fd; rb[0].ptr = out_base;
+            rb[0].size = (uint32_t)br->C * br->out_stride;
+            rb[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
+                          | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+            rb[1].fd = bufs[2].fd; rb[1].ptr = meta; rb[1].size = br->C;
+            rb[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
+                          | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+
+            ldpc_q_batch_resp_t bresp;
+            memset(&bresp, 0, sizeof bresp);
+            bresp.msg_type = LDPC_QMSG_BRESULT;
+            bresp.C = done;
+            bresp.dsp_clk_hz = ctx->dsp_clk_hz;
+            bresp.skel_version = LDPC_SKEL_VERSION;
+            bresp.status = status;
+            memcpy(bresp.phase_us, phase_us, sizeof phase_us);
+            err = dspqueue_write(ctx->dq, 0, 2, rb, sizeof bresp, (const uint8_t *)&bresp,
+                                 DSPQUEUE_TIMEOUT_NONE);
+            if (err != 0)
+                FARF(ERROR, "ldpc_hexagon: batch response write err 0x%08x", (unsigned)err);
+            continue;
+        }
+
+        req = msg.d;
         if (req.msg_type != LDPC_QMSG_DECODE || msg_len < sizeof(req) || num_bufs < 2) {
             FARF(ERROR, "ldpc_hexagon: unexpected packet type=%u msg_len=%u bufs=%u",
                  (unsigned)req.msg_type, (unsigned)msg_len, (unsigned)num_bufs);
