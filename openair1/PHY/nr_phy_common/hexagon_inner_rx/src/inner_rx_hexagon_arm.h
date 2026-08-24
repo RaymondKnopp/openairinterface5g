@@ -22,8 +22,12 @@
 /* Shared (rpcmem/ION) buffers, mapped into both address spaces.
  *
  *   rxFext   [nsym][nb_rx_ant][buffer_length] complex int16
- *   chFext   [nb_layer][nb_rx_ant][buffer_length] complex int16 -- ONE symbol's
- *            worth; valid to reuse across the slot only when chest_time == 1
+ *   chFext   [2][nb_layer][nb_rx_ant][buffer_length] complex int16 -- TWO
+ *            layouts: [0] the data-symbol packing, [1] the DMRS-symbol packing.
+ *            A DMRS symbol carries data on a subset of the subcarriers, and
+ *            different ones, so its estimate is a different vector rather than a
+ *            prefix. dmrs_sym_mask says which layout each symbol uses. Within a
+ *            layout the estimate is reused across the slot when chest_time == 1.
  *   scramble [nsym][length*nb_layer*mod_order] int16, each +-1
  *   llr      [nsym][length*nb_layer*mod_order] int16, codeword order (output)
  */
@@ -51,6 +55,7 @@ typedef struct {
   uint8_t pattern; /* L-best candidate pattern: 64QAM 0, 256QAM 1 */
   uint8_t has_scramble;
   uint8_t scramble_refilled; /* 0 => buffer unchanged, skip its cache flush */
+  uint16_t dmrs_sym_mask; /* bit s set => symbol s uses the DMRS chFext layout */
   uint32_t nvar;
   uint32_t frame_slot; /* (frame << 8) | slot, tracing only */
 } inner_rx_hex_params_t;

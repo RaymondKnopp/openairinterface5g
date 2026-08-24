@@ -109,6 +109,16 @@ typedef struct __attribute__((packed)) {
   uint8_t chest_time; /* 1 => slot-invariant hoist is valid */
   uint8_t pattern; /* L-best candidate pattern (64QAM: 0; 256QAM: 1) */
   uint8_t has_scramble; /* 0 => skip the descramble pass */
+  /* Which symbols use the DMRS chFext layout: bit s set => symbol s.
+   *
+   * A DMRS symbol carries data on only a SUBSET of the subcarriers (6 of 12 per
+   * PRB for config type 1 with one CDM group), and on DIFFERENT subcarriers, so
+   * its extracted channel estimate is a different vector from a data symbol's --
+   * not a prefix of it. chFext therefore carries both layouts and this says
+   * which to use per symbol. Getting this wrong is not subtle: with one shared
+   * layout the DMRS symbol was decoded against a data symbol's subcarriers and
+   * ~48% of its LLRs were wrong, carrying every sign error in the slot. */
+  uint16_t dmrs_sym_mask;
   uint32_t nvar;
   uint32_t frame_slot; /* (frame << 8) | slot, for tracing only */
   /* Per-symbol shape. The count of data REs is NOT uniform across a slot -- a
@@ -139,9 +149,23 @@ static inline uint32_t inner_rx_rxf_bytes(uint32_t nsym, uint32_t nb_rx_ant, uin
 {
   return nsym * nb_rx_ant * buffer_length * 4u;
 }
+/* chFext holds IRX_CHF_LAYOUTS layouts: [layout][nb_layer][nb_rx_ant][bl], where
+ * layout 0 is the data-symbol packing and layout 1 the DMRS-symbol packing.
+ * These MUST match NR_INNERRX_CHF_* in nr_innerrx_if.h, which is what the caller
+ * indexes with; this header cannot include it (the DSP side must not acquire an
+ * OAI dependency), so the agreement is by convention. */
+#define IRX_CHF_LAYOUTS 2u
+#define IRX_CHF_DATA 0u
+#define IRX_CHF_DMRS 1u
 static inline uint32_t inner_rx_chf_bytes(uint32_t nb_layer, uint32_t nb_rx_ant, uint32_t buffer_length)
 {
-  return nb_layer * nb_rx_ant * buffer_length * 4u;
+  return IRX_CHF_LAYOUTS * nb_layer * nb_rx_ant * buffer_length * 4u;
+}
+/* int16 pairs per layout, i.e. the stride from layout 0 to layout 1 in c16 units */
+static inline uint32_t inner_rx_chf_layout_stride(uint32_t nb_layer, uint32_t nb_rx_ant,
+                                                 uint32_t buffer_length)
+{
+  return nb_layer * nb_rx_ant * buffer_length;
 }
 static inline uint32_t inner_rx_llr_count(uint32_t nsym, uint32_t length, uint32_t nb_layer, uint32_t mod_order)
 {

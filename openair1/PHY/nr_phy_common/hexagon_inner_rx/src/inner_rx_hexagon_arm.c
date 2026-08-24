@@ -347,6 +347,7 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   req.chest_time = pp->chest_time;
   req.pattern = pp->pattern;
   req.has_scramble = pp->has_scramble;
+  req.dmrs_sym_mask = pp->dmrs_sym_mask;
   req.nvar = pp->nvar;
   req.frame_slot = pp->frame_slot;
   if (pp->nsym > INNER_RX_MAX_SYM)

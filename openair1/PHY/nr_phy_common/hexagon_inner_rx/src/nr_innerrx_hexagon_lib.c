@@ -85,6 +85,7 @@ int nr_innerrx_slot(const nr_innerrx_slot_t *r, nr_innerrx_stats_t *st)
   p.chest_time = r->chest_time;
   p.pattern = r->lbest_pattern;
   p.has_scramble = r->has_scramble;
+  p.dmrs_sym_mask = r->dmrs_sym_mask;
   p.scramble_refilled = r->scramble_refilled;
   p.nvar = r->nvar;
   p.frame_slot = r->frame_slot;

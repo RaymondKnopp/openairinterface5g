@@ -833,6 +833,7 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
   const int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
   int chest_done = 0;
   int si = 0;
+  uint16_t dmrs_sym_mask = 0;
   for (int sym = pdu->start_symbol_index; sym < end_symbol; sym++, si++) {
     if (re_per_sym[si] == 0)
       continue;
@@ -843,12 +844,27 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
     else
       dmrs_symbol = get_next_dmrs_symbol_in_slot(pdu->ul_dmrs_symb_pos, pdu->start_symbol_index, end_symbol);
 
+    /* Two chFext layouts, selected per symbol. A DMRS symbol carries data on a
+     * SUBSET of the subcarriers -- 6 of 12 per PRB for config type 1 with one CDM
+     * group -- and on DIFFERENT subcarriers, so nr_ulsch_extract_rbs() packs a
+     * different vector for it, not a prefix of a data symbol's. Writing both
+     * layouts to one destination therefore does not merely waste work as the
+     * previous comment here claimed: whichever symbol ran last won, the DSP
+     * decoded the DMRS symbol against a data symbol's subcarriers, and ~48% of
+     * that symbol's LLRs came out wrong -- 9,513 of the slot's 9,534 LLR
+     * differences against the native path, and every one of its 521 sign errors.
+     * Sign errors are the expensive kind: they are large-magnitude and confident,
+     * and HARQ accumulates them into `d`, so no retransmission could recover.
+     *
+     * Within one layout the estimate really is slot-invariant when
+     * chest_time == 1, which is what keeps the DSP's hoist valid. */
+    const unsigned chf_layout = dmrs_flag ? NR_INNERRX_CHF_DMRS : NR_INNERRX_CHF_DATA;
+    dmrs_sym_mask |= dmrs_flag ? (uint16_t)(1u << si) : 0u;
     for (int aarx = 0; aarx < nb_rx; aarx++) {
       for (int aatx = 0; aatx < nb_layer; aatx++) {
         c16_t *rxdst = bufs.rxFext + ((size_t)si * nb_rx + aarx) * bl;
-        /* chFext is one symbol's worth when chest_time == 1; extracting it on
-         * every symbol would be correct but wasteful, so do it once. */
-        c16_t *chdst = bufs.chFext + ((size_t)aatx * nb_rx + aarx) * bl;
+        c16_t *chdst = bufs.chFext
+                       + ((size_t)chf_layout * nb_layer * nb_rx + (size_t)aatx * nb_rx + aarx) * bl;
         nr_ulsch_extract_rbs(gNB->common_vars.rxdataF[ant_port_start + aarx],
                              (c16_t *)pv->ul_ch_estimates[aatx * nb_rx + aarx],
                              rxdst,
@@ -907,6 +923,7 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
                            .scramble_tag = tag,
                            .scramble_refilled = scr_refilled,
                            .chest_time = (uint8_t)gNB->chest_time,
+                           .dmrs_sym_mask = dmrs_sym_mask,
                            .log2_maxh = (int8_t)pv->log2_maxh,
                            .lbest_pattern = (qm == 8) ? 1 : 0,
                            .nvar = nvar,

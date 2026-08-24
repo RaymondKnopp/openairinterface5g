@@ -72,6 +72,15 @@ typedef struct {
   uint8_t nsym;
 } nr_innerrx_geom_t;
 
+/* chFext carries two channel-estimate layouts, selected per symbol via
+ * nr_innerrx_slot_t::dmrs_sym_mask: [layout][nb_layer][nb_rx_ant][buffer_length].
+ * A DMRS symbol's data REs sit on a subset of the subcarriers, and different
+ * ones, so its extracted estimate is a different vector rather than a prefix of a
+ * data symbol's. Backends must use the same numbering. */
+#define NR_INNERRX_CHF_LAYOUTS 2u
+#define NR_INNERRX_CHF_DATA 0u
+#define NR_INNERRX_CHF_DMRS 1u
+
 typedef struct {
   nr_innerrx_geom_t geom;
   nr_innerrx_bufs_t bufs; /* as returned by `buffers` and filled by the caller */
@@ -98,6 +107,12 @@ typedef struct {
    * backend hoist rho/mag/swapconj out of the symbol loop (1.88x). With 0 the
    * backend must recompute per symbol. */
   uint8_t chest_time;
+  /* Which symbols use the DMRS chFext layout: bit s set => symbol s, counting
+   * from start_symbol_index. chFext carries two layouts because a DMRS symbol's
+   * data REs sit on a subset of the subcarriers, and different ones, so its
+   * extracted estimate is a different vector rather than a prefix of a data
+   * symbol's. */
+  uint16_t dmrs_sym_mask;
   int8_t log2_maxh;
   uint8_t lbest_pattern; /* candidate set; 64QAM 0, 256QAM 1 */
   uint32_t nvar;

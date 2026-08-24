@@ -93,7 +93,13 @@ typedef struct {
   uint32_t vtcm_ctx;
   uint32_t vtcm_size;
   /* carved out of vtcm */
-  INNER_RX_C16 *rho01, *rho10, *mag0, *mag1, *scF, *rxC0, *rxC1;
+  /* One set of hoisted invariants PER chFext LAYOUT (data, DMRS). A DMRS symbol's
+   * estimate is a different vector, so its rho/mag/swapconj are different too --
+   * sharing one set is what made the DMRS symbol decode against the wrong
+   * subcarriers. Costs ~158 kB more VTCM and one extra invariant pass. */
+  INNER_RX_C16 *rho01[IRX_CHF_LAYOUTS], *rho10[IRX_CHF_LAYOUTS];
+  INNER_RX_C16 *mag0[IRX_CHF_LAYOUTS], *mag1[IRX_CHF_LAYOUTS], *scF[IRX_CHF_LAYOUTS];
+  INNER_RX_C16 *rxC0, *rxC1;
   int16_t *tl0, *tl1, *cw;
 } irx_ctx_t;
 
@@ -111,8 +117,9 @@ static int irx_vtcm_setup(irx_ctx_t *c)
 {
   const uint32_t bl = IRX_MAX_BL;
   const uint32_t c16 = 4u;
-  const uint32_t need = ((4u * bl * c16) + (IRX_MAX_LAYER * IRX_MAX_RX * bl * c16) + (2u * bl * c16)
-                         + (2u * bl * 8u * 2u) + (bl * 2u * 8u * 2u) + 8u * 128u);
+  const uint32_t need = (IRX_CHF_LAYOUTS * ((4u * bl * c16) + (IRX_MAX_LAYER * IRX_MAX_RX * bl * c16))
+                         + (2u * bl * c16) + (2u * bl * 8u * 2u) + (bl * 2u * 8u * 2u)
+                         + (IRX_CHF_LAYOUTS + 1u) * 8u * 128u);
   compute_res_attr_t attr;
   HAP_compute_res_attr_init(&attr);
   HAP_compute_res_attr_set_vtcm_param(&attr, need, 1 /* single_page */);
@@ -136,11 +143,13 @@ static int irx_vtcm_setup(irx_ctx_t *c)
   }
   c->vtcm_size = need;
   void *cur = c->vtcm;
-  VTCM_TAKE(c->rho01, bl * c16);
-  VTCM_TAKE(c->rho10, bl * c16);
-  VTCM_TAKE(c->mag0, bl * c16);
-  VTCM_TAKE(c->mag1, bl * c16);
-  VTCM_TAKE(c->scF, IRX_MAX_LAYER * IRX_MAX_RX * bl * c16);
+  for (unsigned L = 0; L < IRX_CHF_LAYOUTS; L++) {
+    VTCM_TAKE(c->rho01[L], bl * c16);
+    VTCM_TAKE(c->rho10[L], bl * c16);
+    VTCM_TAKE(c->mag0[L], bl * c16);
+    VTCM_TAKE(c->mag1[L], bl * c16);
+    VTCM_TAKE(c->scF[L], IRX_MAX_LAYER * IRX_MAX_RX * bl * c16);
+  }
   VTCM_TAKE(c->rxC0, bl * c16);
   VTCM_TAKE(c->rxC1, bl * c16);
   VTCM_TAKE(c->tl0, bl * 8u * 2u);
@@ -207,14 +216,31 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   dg[6] = (int16_t)r->nsym;
   dg[7] = (int16_t)r->nb_rx_ant;
 
-  /* --- slot-invariant pass: rho, mag, swapconj(chFext). Only valid when the
-   *     channel estimates are the same for every symbol (chest_time == 1). --- */
+  /* --- slot-invariant pass: rho, mag, swapconj(chFext), ONCE PER LAYOUT. Within
+   *     a layout the estimate is the same for every symbol using it, which is
+   *     what chest_time == 1 buys; ACROSS layouts it is not, because a DMRS
+   *     symbol's estimate is packed from different subcarriers. Run only the
+   *     layouts this slot actually uses, so a slot with no DMRS data symbol pays
+   *     exactly what it did before. --- */
+  const uint32_t chf_stride = inner_rx_chf_layout_stride(r->nb_layer, r->nb_rx_ant, bl);
+  uint32_t layout_len[IRX_CHF_LAYOUTS] = {0};
+  for (uint32_t s = 0; s < r->nsym; s++) {
+    const unsigned L = (r->dmrs_sym_mask >> s) & 1u ? IRX_CHF_DMRS : IRX_CHF_DATA;
+    if (r->re_per_sym[s] > layout_len[L])
+      layout_len[L] = r->re_per_sym[s];
+  }
   dg[1] = IRX_PHASE_SLOT_INV;
   irx_progress(c, IRX_PHASE_SLOT_INV, -1);
   t0 = HAP_perf_get_time_us();
-  if (hoist)
-    inner_rx_stage1_slot_inv_hvx(maxlen, bl, r->nb_rx_ant, chFext, r->mod_order, r->output_shift,
-                                 c->mag0, c->mag1, c->rho01, c->rho10, c->scF);
+  if (hoist) {
+    for (unsigned L = 0; L < IRX_CHF_LAYOUTS; L++) {
+      if (!layout_len[L])
+        continue;
+      inner_rx_stage1_slot_inv_hvx(layout_len[L], bl, r->nb_rx_ant, chFext + (size_t)L * chf_stride,
+                                   r->mod_order, r->output_shift, c->mag0[L], c->mag1[L],
+                                   c->rho01[L], c->rho10[L], c->scF[L]);
+    }
+  }
   t1 = HAP_perf_get_time_us();
   phase_us[0] = (uint32_t)(t1 - t0);
 
@@ -234,13 +260,20 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     const INNER_RX_C16 *rxf = rxFext + (size_t)s * per_sym_rxf;
     int16_t *out = llr_out + r->llr_off_per_sym[s];
 
+    /* This symbol's chFext layout, and with it the matching hoisted invariants.
+     * A DMRS symbol's data REs come from different subcarriers, so it needs its
+     * own estimate -- using the data layout here cost ~48% of that symbol's
+     * LLRs. */
+    const unsigned L = ((r->dmrs_sym_mask >> s) & 1u) ? IRX_CHF_DMRS : IRX_CHF_DATA;
+    const INNER_RX_C16 *chf = chFext + (size_t)L * chf_stride;
+
     t0 = HAP_perf_get_time_us();
     if (hoist)
-      inner_rx_stage1_sym_hvx(len, bl, r->nb_rx_ant, rxf, chFext, c->scF, r->output_shift,
+      inner_rx_stage1_sym_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
                               c->rxC0, c->rxC1);
     else /* no invariance: recompute everything per symbol */
-      inner_rx_stage1_hvx(len, bl, r->nb_rx_ant, rxf, chFext, r->mod_order, r->output_shift,
-                          c->rxC0, c->rxC1, c->mag0, c->mag1, c->rho01, c->rho10);
+      inner_rx_stage1_hvx(len, bl, r->nb_rx_ant, rxf, chf, r->mod_order, r->output_shift,
+                          c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->rho01[L], c->rho10[L]);
     t1 = HAP_perf_get_time_us();
     mrc += (uint32_t)(t1 - t0);
 
@@ -248,11 +281,13 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     dg[1] = IRX_PHASE_LLR;
     t0 = t1;
     if (r->mod_order == 8) {
-      inner_rx_llr256_lbest_hvx(c->rxC0, c->rxC1, c->mag0, c->mag1, c->tl0, c->rho01, len, r->pattern);
-      inner_rx_llr256_lbest_hvx(c->rxC1, c->rxC0, c->mag1, c->mag0, c->tl1, c->rho10, len, r->pattern);
+      inner_rx_llr256_lbest_hvx(c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->tl0, c->rho01[L], len,
+                                r->pattern);
+      inner_rx_llr256_lbest_hvx(c->rxC1, c->rxC0, c->mag1[L], c->mag0[L], c->tl1, c->rho10[L], len,
+                                r->pattern);
     } else {
-      inner_rx_llr64_lbest_hvx(c->rxC0, c->rxC1, c->mag0, c->mag1, c->tl0, c->rho01, len);
-      inner_rx_llr64_lbest_hvx(c->rxC1, c->rxC0, c->mag1, c->mag0, c->tl1, c->rho10, len);
+      inner_rx_llr64_lbest_hvx(c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->tl0, c->rho01[L], len);
+      inner_rx_llr64_lbest_hvx(c->rxC1, c->rxC0, c->mag1[L], c->mag0[L], c->tl1, c->rho10[L], len);
     }
     t1 = HAP_perf_get_time_us();
     llr += (uint32_t)(t1 - t0);
