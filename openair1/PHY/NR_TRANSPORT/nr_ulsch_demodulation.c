@@ -582,6 +582,160 @@ static uint32_t average_u32(const uint32_t *x, uint16_t size)
  * itself stays here because nr_ulsch_extract_rbs() is static and takes the nfapi
  * PDU; keeping it on this side spares every backend an nfapi dependency.
  */
+/* ---- inner-RX shadow diff (OAI_INNERRX_SHADOW=1) ---------------------------
+ *
+ * Runs BOTH the offload and the native inner receiver on the same slot and diffs
+ * the codeword LLRs. The NATIVE result is the one that goes downstream, so a
+ * shadow run measures the offload without being affected by it -- BLER during a
+ * shadow run is the native BLER, by design.
+ *
+ * This exists because the offload is nondeterministic on byte-identical input:
+ * pin the channel with OAI_RNGSEED and the native path repeats bit-exactly while
+ * the offload never does (3058549 / 3048505 / 3037425 uncoded errors on three
+ * identical runs). Nothing observable from outside the LLRs localises that -- not
+ * the ARM wait policy, not caller threading (-C1 / none / -C3), not the tail-RE
+ * detector. Two things printed here cannot be got any other way:
+ *
+ *   - WHICH LLRs differ, decoded to (symbol, RE, layer, bit), so a tail or
+ *     symbol-boundary pattern shows up directly. In particular it counts how many
+ *     differences land in each symbol's final partial 64-RE block, since at 273
+ *     PRB every symbol is partial (3276 = 51*64 + 12).
+ *   - A hash of each slot's LLRs, so re-running the same seed shows whether the
+ *     differing set is stable (a fixed kernel difference) or moves (the race).
+ *
+ * Diffs are also split into sign flips and magnitude-only, because the offload
+ * has FEWER uncoded sign errors than native yet much worse BLER -- which points
+ * at damaged magnitudes rather than wrong hard decisions.
+ */
+/* OAI_INNERRX_SHADOW=1 -- full diff: run both paths and compare.
+ * OAI_INNERRX_SHADOW=2 -- hash only: print a per-slot hash of the offload's
+ *   codeword and let the offload's own result stand.
+ *
+ * Mode 2 exists because mode 1 is only trustworthy on the FIRST slot. Running
+ * the native path after the offload perturbs shared per-slot state, so from slot
+ * 2 the offload sees inputs the production path would never give it. That is not
+ * a hypothesis: mode 1 reported 2.8% of slot-2 LLR signs differing, which would
+ * move the uncoded error count by ~1.27M over 200 slots, where the real
+ * offload-vs-native difference is 8,793. Mode 2 touches nothing, so comparing
+ * its hashes between two same-seed runs isolates the nondeterminism: the first
+ * slot whose hash differs is where the race first shows. */
+static int innerrx_shadow_mode(void)
+{
+  static int mode = -1;
+  if (mode < 0) {
+    const char *e = getenv("OAI_INNERRX_SHADOW");
+    mode = (e && e[0]) ? atoi(e) : 0;
+    if (mode < 0)
+      mode = 0;
+  }
+  return mode;
+}
+
+static uint64_t innerrx_shadow_hash(const int16_t *v, uint32_t n)
+{
+  uint64_t h = 1469598103934665603ull; /* FNV-1a, only needs to be stable */
+  for (uint32_t i = 0; i < n; i++) {
+    h ^= (uint64_t)(uint16_t)v[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+static void innerrx_shadow_report(const int16_t *offl,
+                                  const int16_t *nat,
+                                  uint32_t n,
+                                  const NR_gNB_PUSCH *pv,
+                                  const nfapi_nr_pusch_pdu_t *pdu,
+                                  int nb_layer,
+                                  int qm,
+                                  int frame,
+                                  int slot)
+{
+  const int bits_per_re = nb_layer * qm;
+  const int start = pdu->start_symbol_index;
+  const int end = start + pdu->nr_of_symbols;
+
+  uint32_t ndiff = 0, nsign = 0, nmag = 0, ntail = 0;
+  int maxabs = 0;
+  uint32_t per_sym[14] = {0}, tail_per_sym[14] = {0};
+  uint32_t first_idx[8];
+  unsigned nfirst = 0;
+
+  for (uint32_t i = 0; i < n; i++) {
+    if (offl[i] == nat[i])
+      continue;
+    ndiff++;
+    const int d = (int)offl[i] - (int)nat[i];
+    const int ad = d < 0 ? -d : d;
+    if (ad > maxabs)
+      maxabs = ad;
+    /* a sign flip changes the hard decision; anything else only changes how
+     * strongly the decoder believes it */
+    if ((offl[i] < 0) != (nat[i] < 0))
+      nsign++;
+    else
+      nmag++;
+    if (nfirst < 8)
+      first_idx[nfirst++] = i;
+
+    /* locate the LLR: which symbol owns it, and where in that symbol */
+    for (int sym = start; sym < end; sym++) {
+      const uint32_t s0 = (uint32_t)pv->llr_offset[sym] * nb_layer;
+      const uint32_t len = (uint32_t)pv->ul_valid_re_per_slot[sym] * bits_per_re;
+      if (i < s0 || i >= s0 + len)
+        continue;
+      per_sym[sym]++;
+      /* is it inside this symbol's final partial 64-RE block? */
+      const uint32_t re = (i - s0) / (uint32_t)bits_per_re;
+      const uint32_t nre = pv->ul_valid_re_per_slot[sym];
+      const uint32_t whole = nre & ~63u;
+      if (nre != whole && re >= whole) {
+        ntail++;
+        tail_per_sym[sym]++;
+      }
+      break;
+    }
+  }
+
+  fprintf(stderr,
+          "innerrx shadow: %d.%d n_llr=%u diff=%u (%.4f%%) signflip=%u magonly=%u maxabs=%d"
+          " in-final-block=%u  offload_hash=%016llx native_hash=%016llx\n",
+          frame, slot, n, ndiff, n ? 100.0 * (double)ndiff / (double)n : 0.0, nsign, nmag, maxabs,
+          ntail, (unsigned long long)innerrx_shadow_hash(offl, n),
+          (unsigned long long)innerrx_shadow_hash(nat, n));
+
+  if (!ndiff)
+    return;
+
+  /* Per-symbol spread, with each symbol's tail geometry, so "every symbol's last
+   * 12 REs" is distinguishable from "one symbol is wrong" at a glance. */
+  fprintf(stderr, "innerrx shadow:   per-symbol diffs (sym: total/in-final-block, nre=REs):");
+  for (int sym = start; sym < end; sym++)
+    if (per_sym[sym])
+      fprintf(stderr, " %d:%u/%u(nre=%u,tail=%u)", sym, per_sym[sym], tail_per_sym[sym],
+              pv->ul_valid_re_per_slot[sym], pv->ul_valid_re_per_slot[sym] & 63u);
+  fprintf(stderr, "\n");
+
+  fprintf(stderr, "innerrx shadow:   first %u:", nfirst);
+  for (unsigned k = 0; k < nfirst; k++) {
+    const uint32_t i = first_idx[k];
+    int sym = -1;
+    uint32_t re = 0, bit = 0;
+    for (int s = start; s < end; s++) {
+      const uint32_t s0 = (uint32_t)pv->llr_offset[s] * nb_layer;
+      const uint32_t len = (uint32_t)pv->ul_valid_re_per_slot[s] * bits_per_re;
+      if (i >= s0 && i < s0 + len) {
+        sym = s;
+        re = (i - s0) / (uint32_t)bits_per_re;
+        bit = (i - s0) % (uint32_t)bits_per_re;
+        break;
+      }
+    }
+    fprintf(stderr, " [sym%d re%u b%u: %d vs %d]", sym, re, bit, offl[i], nat[i]);
+  }
+  fprintf(stderr, "\n");
+}
+
 static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
                                   NR_DL_FRAME_PARMS *frame_parms,
                                   const nfapi_nr_pusch_pdu_t *pdu,
@@ -1145,12 +1299,52 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
 
   /* used by the scope copy after the gate, so it must outlive it */
   int total_res = 0;
-  const bool offloaded = nr_innerrx_itf.slot
-                         && nr_innerrx_try_offload(gNB, frame_parms, &joint_pdu, joint_pv, nvar,
-                                                   ant_port_start, slot, frame,
-                                                   group_size == 1 ? scrambling_sequences_arr[0] : NULL,
-                                                   group_size)
-                                == 0;
+  bool offloaded = nr_innerrx_itf.slot
+                   && nr_innerrx_try_offload(gNB, frame_parms, &joint_pdu, joint_pv, nvar,
+                                             ant_port_start, slot, frame,
+                                             group_size == 1 ? scrambling_sequences_arr[0] : NULL,
+                                             group_size)
+                          == 0;
+
+  /* OAI_INNERRX_SHADOW=1: keep the offload's codeword, then let the native path
+   * run and overwrite it, and diff the two. Clearing `offloaded` is what makes
+   * the native path run; the native result is the one that goes downstream. */
+  int16_t *shadow_llr = NULL;
+  uint32_t shadow_n = 0;
+  if (offloaded && innerrx_shadow_mode() > 0) {
+    uint32_t re = 0;
+    for (uint8_t sym = rel15_ul_ref->start_symbol_index; sym < end_symbol; sym++)
+      re += joint_pv->ul_valid_re_per_slot[sym];
+    shadow_n = re * rel15_ul_ref->nrOfLayers * rel15_ul_ref->qam_mod_order;
+
+    if (innerrx_shadow_mode() == 2) {
+      /* Hash only -- do not disturb the run. Per symbol as well as whole-slot:
+       * comparing two same-seed runs then shows WHICH symbols diverge, which is
+       * what separates "one symbol reads stale state" from "the whole slot
+       * shifts". */
+      fprintf(stderr, "innerrx hash: %d.%d n_llr=%u offload_hash=%016llx  per-sym:", frame, slot,
+              shadow_n, (unsigned long long)innerrx_shadow_hash(joint_pv->llr, shadow_n));
+      for (uint8_t sym = rel15_ul_ref->start_symbol_index; sym < end_symbol; sym++) {
+        const uint32_t s0 = (uint32_t)joint_pv->llr_offset[sym] * rel15_ul_ref->nrOfLayers;
+        const uint32_t len = (uint32_t)joint_pv->ul_valid_re_per_slot[sym]
+                             * rel15_ul_ref->nrOfLayers * rel15_ul_ref->qam_mod_order;
+        if (!len)
+          continue;
+        fprintf(stderr, " %d:%08x", sym,
+                (unsigned)(innerrx_shadow_hash(joint_pv->llr + s0, len) & 0xffffffffu));
+      }
+      fprintf(stderr, "\n");
+    } else {
+      shadow_llr = malloc(shadow_n * sizeof(int16_t));
+      if (shadow_llr) {
+        memcpy(shadow_llr, joint_pv->llr, shadow_n * sizeof(int16_t));
+        offloaded = false;
+      } else {
+        LOG_W(PHY, "inner RX shadow: malloc of %u LLRs failed, skipping the diff\n", shadow_n);
+      }
+    }
+  }
+
   if (offloaded) {
     for (uint8_t sym = rel15_ul_ref->start_symbol_index; sym < end_symbol; sym++)
       total_res += joint_pv->ul_valid_re_per_slot[sym];
@@ -1276,6 +1470,14 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     merge_meas(&gNB->ulsch_unscrambling_stats, &rdata->ul_unscram);
   }
   } /* !offloaded */
+
+  if (shadow_llr) {
+    /* joint_pv->llr now holds the NATIVE codeword; shadow_llr holds the offload's */
+    innerrx_shadow_report(shadow_llr, joint_pv->llr, shadow_n, joint_pv, &joint_pdu,
+                          rel15_ul_ref->nrOfLayers, rel15_ul_ref->qam_mod_order, frame, slot);
+    free(shadow_llr);
+    shadow_llr = NULL;
+  }
 
   for (int u = 0; u < group_size; u++) {
     NR_gNB_PUSCH *pv = pusch_vars_group[u];
