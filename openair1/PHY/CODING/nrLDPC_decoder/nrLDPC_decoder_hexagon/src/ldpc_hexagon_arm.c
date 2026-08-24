@@ -629,5 +629,46 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         break;
     }
 
+    /* Decide success by CRC, here on ARM.
+     *
+     * OAI's segment decoder reads the RETURN VALUE as the success signal:
+     * "iterations == numMaxIter" means failure and it zeroes the transport block
+     * (nrLDPC_coding_segment_decoder.c). The reference decoder satisfies that by
+     * breaking out of its iteration loop as soon as check_crc() passes, so it
+     * returns a count below the maximum.
+     *
+     * This backend could not do that. check_crc is a function pointer and cannot
+     * cross FastRPC, so the DSP terminates on its own parity check instead, which
+     * is satisfied strictly later than the CRC -- late enough that it routinely
+     * used the last iteration and returned numMaxIter. OAI then threw away a
+     * CORRECT codeword: verified by forcing the return below the maximum, at
+     * which point nr_ulsim went from n_errors 3/3 to 0/5 with the same bits.
+     *
+     * So apply the reference's own criterion on this side of the boundary, where
+     * check_crc is callable. Costs one CRC over Kprime bits per segment, a few
+     * microseconds against a ~300 us decode, and it also restores real failure
+     * detection: a genuinely undecodable block now reports numMaxIter. */
+    if (p_decParams->check_crc) {
+        const int crc_ok = p_decParams->check_crc((uint8_t *)p_out, p_decParams->Kprime,
+                                                  p_decParams->crc_type);
+        /* OAI_LDPC_CRCSTATS=1 prints a running tally of segment CRC results and an
+         * iteration histogram -- how the convergence-signal bug was confirmed. */
+        if (getenv("OAI_LDPC_CRCSTATS")) {
+            static unsigned n_ok = 0, n_bad = 0, hist[16] = {0};
+            if (crc_ok) n_ok++; else n_bad++;
+            if (numIter < 16) hist[numIter]++;
+            if ((n_ok + n_bad) % 30 == 0)
+                fprintf(stderr, "ldpc_hexagon: %u segments: crc ok %u bad %u; iters 1..5 ="
+                                " %u %u %u %u %u\n", n_ok + n_bad, n_ok, n_bad, hist[1],
+                        hist[2], hist[3], hist[4], hist[5]);
+        }
+        if (crc_ok) {
+            if (ret >= (int32_t)p_decParams->numMaxIter)
+                ret = (int32_t)p_decParams->numMaxIter - 1;
+        } else {
+            ret = (int32_t)p_decParams->numMaxIter;
+        }
+    }
+
     return ret;
 }

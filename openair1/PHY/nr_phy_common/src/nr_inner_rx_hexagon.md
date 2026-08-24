@@ -1828,3 +1828,68 @@ output to Kprime. Nothing in the kernels changes.
 Worth noting how this hid: ldpctest is the only harness the backend had, and its
 parameter space happens to exclude the one field that was unimplemented. A
 backend can be "verified" at BLER 0/20 and still be unusable in the system.
+
+### §15c The ulsim failure was the CONVERGENCE SIGNAL, not filler bits -- and there is a real coding loss underneath
+
+§15b was wrong. Filler bits are handled by the CALLER, identically for both
+decoders (nrLDPC_coding_segment_decoder.c):
+
+    memset(z + Kprime, 127, rdata->F * sizeof(*z));   /* filler = known zero */
+
+so the Hexagon backend never sees them differently. `Kprime` reaches the
+reference decoder only inside `check_crc()`.
+
+The actual integration bug is the success signal. The same caller does:
+
+    int decodeIterations = LDPCdecoder(...);
+    if (decodeIterations < p_decoderParms->numMaxIter) { accept }
+    else { memset(rdata->c, 0, K >> 3); FAIL }
+
+The reference satisfies that by breaking its iteration loop as soon as
+`check_crc()` passes, returning a count below the maximum. This backend could
+not: `check_crc` is a function pointer and cannot cross FastRPC, so the DSP
+terminates on its own PARITY check, which is satisfied strictly later than the
+CRC -- late enough that it routinely used the final iteration and returned
+numMaxIter. OAI then discarded codewords whose bits were CORRECT.
+
+Proven, not inferred: forcing the return below numMaxIter took nr_ulsim from
+`n_errors 3/3` to `n_errors 0/5` on the same data, same bits.
+
+FIXED by applying the reference's own criterion on the ARM side of the boundary,
+where check_crc is callable: CRC pass -> return min(numIter, numMaxIter-1),
+CRC fail -> return numMaxIter. Costs one CRC over Kprime bits per segment (a few
+us against a ~300 us decode) and restores genuine failure detection. No wire
+change, so it works with the skel already deployed -- which matters, because that
+skel reports `skel v0` while the source is at v5 and the build-dsp tree no longer
+configures (stale ASM compiler path). Rebuilding the skel needs the SDK cmake
+path re-established.
+
+### The remaining problem is a ~2.4 dB implementation loss
+
+With the signal fixed, nr_ulsim still needs far more SNR through the Hexagon
+decoder (273 PRB, MCS 20, 2 layers, 4 Rx, 10 trials):
+
+| SNR | ARM r0 BLER / throughput | Hexagon r0 BLER / throughput |
+|---|---|---|
+| 13.0 | 0.00 / **100%** | 1.00 / 0% |
+| 13.8 | - | 1.00 / 20% |
+| 14.6 | - | 0.50 / 64% |
+| 15.4 | - | 0.40 / 72.5% |
+
+ARM is clean at 13.0 dB; Hexagon has not reached 100% by 15.4. That is a real
+coding loss of 2.4 dB or more, and it is consistent with the earlier hint at
+threshold (ldpctest BLER 0.15 vs ARM 0.05 at SNR 3, which 20 trials could not
+resolve). It dwarfs the speed question: a decoder 1.5x slower is worth having, a
+decoder 2.4 dB worse is not.
+
+Prime suspects, in order: the min-sum scaling/normalisation, int8 saturation in
+cnProc/bnProc, and the parity-check threshold. The harness to use is ldpctest
+BLER-vs-SNR with enough trials to resolve tenths of a dB (thousands, not 20),
+ARM against Hexagon at matched BG/Z/R/iterations.
+
+CAVEAT on one of my own measurements: an instrumented run reported "6720
+segments: crc ok 6720, bad 0", which cannot be reconciled with r0 BLER = 1.0.
+The likely reason is `rdata->abort_decode` -- once a segment fails, OAI aborts the
+remaining decodes for that TB, so failing segments may never reach the counter and
+the tally is biased toward successes. Do not read that line as "every segment
+decodes".
