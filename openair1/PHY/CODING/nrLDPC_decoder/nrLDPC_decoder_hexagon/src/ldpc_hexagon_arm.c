@@ -900,7 +900,10 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
      * subtly wrong, in a way that moved with timing. */
     bufs[0].fd    = g_batch_llr_fd;
     bufs[0].ptr   = g_batch_llr;
-    bufs[0].size  = (uint32_t)b->C * LDPC_HEX_BATCH_LLR_STR;
+    /* prep-on-DSP sends the TB codeword (int16) once; otherwise C prepped
+     * int8 blocks at llr_stride each. */
+    bufs[0].size  = b->prep_on_dsp ? (uint32_t)b->G * (uint32_t)sizeof(int16_t)
+                                   : (uint32_t)b->C * LDPC_HEX_BATCH_LLR_STR;
     bufs[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
                     | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
     /* Outputs: no maintenance on the way in, the DSP overwrites them and its
@@ -929,6 +932,16 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     req.crc_type   = b->crc_type;
     req.llr_stride = LDPC_HEX_BATCH_LLR_STR;
     req.out_stride = LDPC_HEX_BATCH_OUT_STR;
+    req.prep_on_dsp = b->prep_on_dsp;
+    req.Qm         = b->Qm;
+    req.rv_index   = b->rv_index;
+    req.d_clear    = b->d_clear;
+    req.E          = b->E;
+    req.E2         = b->E2;
+    req.F          = b->F;
+    req.tbslbrm    = b->tbslbrm;
+    req.harq_pid   = b->harq_pid;
+    req.G          = b->G;
 
     int qerr = dspqueue_write_noblock(g_queue, 0, 3, bufs, sizeof req, (const uint8_t *)&req);
     if (qerr) {
@@ -988,5 +1001,16 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
         fprintf(stderr, "ldpc_hexagon: batch path active, DSP clock %u MHz, skel v%u\n",
                 resp.dsp_clk_hz / 1000000u, resp.skel_version);
     }
+    return 0;
+}
+
+int ldpc_hex_batch_cw(int16_t **cw, uint32_t *max_g)
+{
+    if (!g_batch_mapped)
+        return -1;
+    /* The codeword shares the input allocation with the prepped-block layout;
+     * only one of the two is in use per dispatch. */
+    if (cw)    *cw = (int16_t *)g_batch_llr;
+    if (max_g) *max_g = (LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_LLR_STR) / (uint32_t)sizeof(int16_t);
     return 0;
 }

@@ -37,7 +37,26 @@ typedef struct {
   uint16_t Kprime; /* CRC-bearing length; same for every segment of a TB */
   uint16_t K; /* systematic bits to pack out, including filler */
   uint8_t crc_type; /* 0 = CRC24_A, 1 = CRC24_B */
+  /* prep_on_dsp: the shared input carries the TB's CODEWORD LLRs (int16, G of
+   * them, write them with ldpc_hex_batch_cw()) and the DSP does the
+   * deinterleave, rate dematch and saturate. `d` then lives on the DSP keyed on
+   * harq_pid and never crosses the boundary. Zero keeps the ARM-side prep, with
+   * C prepped int8 blocks in the input at the stride reported below. */
+  uint8_t prep_on_dsp;
+  uint8_t Qm;
+  uint8_t rv_index;
+  uint8_t d_clear; /* nrLDPC_TB_decoding_parameters_t::d_to_be_cleared */
+  uint32_t E; /* rate-matched length for segments r < first_rE2 */
+  uint32_t E2; /* ... and for the rest */
+  uint32_t F; /* filler bits */
+  uint32_t tbslbrm;
+  uint32_t harq_pid; /* harq_unique_pid, selects this TB's persistent `d` */
+  uint32_t G; /* codeword LLRs supplied when prep_on_dsp */
 } ldpc_hex_batch_t;
+
+/* Where to write the codeword LLRs when prep_on_dsp is set. Capacity in int16
+ * entries is returned in *max_g. */
+int ldpc_hex_batch_cw(int16_t **cw, uint32_t *max_g);
 
 /* Shared buffers, valid after a successful LDPCinit(). The input holds C
  * segments at *llr_stride bytes; the output C segments at *out_stride bytes of

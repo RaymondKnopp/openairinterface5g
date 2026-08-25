@@ -57,8 +57,28 @@ typedef struct __attribute__((packed)) {
     uint16_t K;          // systematic bits to pack out, including filler
     uint8_t  crc_type;   // 0 = CRC24_A, 1 = CRC24_B
     uint8_t  pad0;
-    uint32_t llr_stride; // bytes between segments in bufs[0]
+    uint32_t llr_stride; // bytes between segments in bufs[0] (prep_on_dsp = 0 only)
     uint32_t out_stride; // bytes between segments in bufs[1]
+    /* ---- prep-on-DSP ----
+     * With prep_on_dsp set, bufs[0] carries the TB's CODEWORD LLRs (int16, G of
+     * them) instead of C pre-prepared int8 blocks, and the DSP does the
+     * deinterleave, the rate dematch and the saturate itself. That removes
+     * ~1,050 us/slot of ARM work, and more importantly it is what lets the
+     * codeword be handed over on the DSP once inner-RX and LDPC are fused --
+     * today it makes a round trip through the ARM for no reason.
+     *
+     * `d`, which HARQ accumulates across rounds, then lives on the DSP keyed on
+     * harq_pid. It needs no ARM access at all, so it is DSP heap, not rpcmem. */
+    uint8_t  prep_on_dsp;
+    uint8_t  Qm;
+    uint8_t  rv_index;
+    uint8_t  d_clear;    // nrLDPC_TB_decoding_parameters_t::d_to_be_cleared
+    uint32_t E;          // rate-matched length for segments r < first_rE2
+    uint32_t E2;         // ... and for the rest
+    uint32_t F;          // filler bits
+    uint32_t tbslbrm;
+    uint32_t harq_pid;   // harq_unique_pid: selects this TB's persistent `d`
+    uint32_t G;          // codeword LLRs in bufs[0], for bounds checking
 } ldpc_q_batch_req_t;
 
 typedef struct __attribute__((packed)) {

@@ -181,13 +181,6 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
       continue;
     }
 
-    /* ---- prep every code block into the shared buffer ---- */
-    start_meas(&tb->ts_rate_unmatch);
-    bool prep_ok[NR_LDPC_MAX_NUM_CB];
-    for (int r = 0; r < tb->C; r++)
-      prep_ok[r] = prep_segment(tb, r, Kc, batch_llr + (size_t)r * llr_stride);
-    stop_meas(&tb->ts_rate_unmatch);
-
     /* ---- one dispatch, one sleep ---- */
     ldpc_hex_batch_t b = {
         .BG = tb->BG,
@@ -201,6 +194,57 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
         .K = (uint16_t)tb->K,
         .crc_type = (uint8_t)crcType(tb->C, tb->A),
     };
+    /* ---- prep: on the DSP if we can, else here ----
+     *
+     * OAI_LDPC_DSPPREP=1 hands the TB's codeword LLRs to the DSP, which then does
+     * deinterleave + rate-dematch + saturate itself and keeps `d` -- the HARQ
+     * accumulator -- resident, keyed on harq_unique_pid. That takes ARM prep from
+     * 1,055 to 63 us/slot (all that is left is one 904 kB copy).
+     *
+     * DEFAULT OFF, because the DSP side of it is still SCALAR and costs ~6,500 us
+     * of DSP time against the ~990 us of ARM time it saves: segment decoding goes
+     * 13,190 -> 19,723 us/slot. All three pieces are trivially vectorisable -- the
+     * dematch is a contiguous int16 accumulate between filler boundaries, the
+     * saturate a vector pack, the deinterleave a stride-Qm gather -- so this should
+     * land well under the ARM's 1,055 us. Until that is written, ARM prep is the
+     * better trade. */
+    static int dsp_prep = -1;
+    if (dsp_prep < 0) {
+      const char *e = getenv("OAI_LDPC_DSPPREP");
+      dsp_prep = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    bool prep_ok[NR_LDPC_MAX_NUM_CB];
+    bool prepped_on_dsp = false;
+
+    if (dsp_prep) {
+      int16_t *cw = NULL;
+      uint32_t max_g = 0;
+      if (ldpc_hex_batch_cw(&cw, &max_g) == 0 && tb->G <= max_g) {
+        start_meas(&tb->ts_rate_unmatch);
+        memcpy(cw, tb->llr, (size_t)tb->G * sizeof(int16_t));
+        stop_meas(&tb->ts_rate_unmatch);
+        b.prep_on_dsp = 1;
+        b.Qm = tb->Qm;
+        b.rv_index = tb->rv_index;
+        b.d_clear = tb->d_to_be_cleared ? 1 : 0;
+        b.E = tb->E;
+        b.E2 = tb->E2;
+        b.F = tb->F;
+        b.tbslbrm = tb->tbslbrm;
+        b.harq_pid = tb->harq_unique_pid;
+        b.G = tb->G;
+        for (int r = 0; r < tb->C; r++)
+          prep_ok[r] = true;
+        prepped_on_dsp = true;
+      }
+    }
+    if (!prepped_on_dsp) {
+      start_meas(&tb->ts_rate_unmatch);
+      for (int r = 0; r < tb->C; r++)
+        prep_ok[r] = prep_segment(tb, r, Kc, batch_llr + (size_t)r * llr_stride);
+      stop_meas(&tb->ts_rate_unmatch);
+    }
+
     uint8_t iters[NR_LDPC_MAX_NUM_CB];
     start_meas(&tb->ts_ldpc_decode);
     const int rc = ldpc_hex_batch_run(&b, iters);

@@ -1232,6 +1232,186 @@ static void ldpc_llr2bits(uint8_t *out, const int8_t *llr, uint32_t nbits)
 static uint8_t g_crc_bits[(((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u]
     __attribute__((aligned(128)));
 
+/* ---- DSP-side segment prep: deinterleave, rate-dematch, saturate ------------
+ *
+ * Ported from nr_rate_matching.c so the ARM does not have to do it. On the ARM
+ * this was ~1,050 us/slot; more importantly it is the last thing standing between
+ * the inner-RX offload and this one, because once prep is here the codeword can
+ * be handed over on the DSP and never cross the FastRPC boundary at all.
+ *
+ * `d` -- the rate-dematching output, which HARQ ACCUMULATES ACROSS ROUNDS -- now
+ * lives here, keyed on harq_unique_pid. It never needs ARM access, so it is plain
+ * DSP heap rather than rpcmem: no mapping, no transfer, nothing to keep in sync.
+ * Same shape as the GPU implementation in develop, which cudaMallocs d and keys
+ * it the same way; harq_unique_pid is already in
+ * nrLDPC_TB_decoding_parameters_t, so nothing in OAI has to change to allow it.
+ */
+
+static const uint8_t irx_index_k0[2][4] = {{0, 17, 33, 56}, {0, 13, 25, 43}};
+
+/* `d` per HARQ process, and WITHIN it one region PER CODE BLOCK -- OAI keeps
+ * `tb->d + r * Kc * Z`, C separate accumulators, not one shared buffer. Getting
+ * that wrong is invisible in the first round, because prep and decode are
+ * interleaved per segment so each segment reads back what it just wrote; it only
+ * shows on a RETRANSMISSION, where every segment's history has been overwritten
+ * by the segments after it. Measured as HARQ never recovering: n_errors
+ * (69/100, 69/69, 69/69, 69/69) against native's (62/100, 0/62, 0/0, 0/0).
+ *
+ * Sized on first use and grown if a bigger TB arrives. LDPC_HEX_MAX_HARQ covers
+ * the 16 processes NR allows per UE; a pid outside the table falls back to slot
+ * 0, which loses HARQ history but never corrupts memory. NOTE the footprint:
+ * C * N * 2 bytes per process, ~1.5 MB at C=30 BG1 Z=384, so a many-UE DU wants
+ * a real eviction policy here rather than a 16-entry table. */
+#define LDPC_HEX_MAX_HARQ 16u
+typedef struct {
+    uint32_t pid;
+    uint32_t words;   /* int16 entries allocated */
+    int16_t *d;
+    int      valid;
+} ldpc_harq_slot_t;
+static ldpc_harq_slot_t g_harq[LDPC_HEX_MAX_HARQ];
+
+/* words_needed is the TOTAL for the transport block: C * per-segment stride. */
+static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
+{
+    ldpc_harq_slot_t *sl = NULL;
+    for (unsigned i = 0; i < LDPC_HEX_MAX_HARQ; i++) {
+        if (g_harq[i].valid && g_harq[i].pid == pid) { sl = &g_harq[i]; break; }
+    }
+    if (!sl) {
+        for (unsigned i = 0; i < LDPC_HEX_MAX_HARQ; i++)
+            if (!g_harq[i].valid) { sl = &g_harq[i]; break; }
+        if (!sl) sl = &g_harq[0];   /* table full: reuse, see note above */
+        sl->pid = pid;
+        sl->valid = 1;
+    }
+    if (sl->words < words_needed) {
+        free(sl->d);
+        sl->d = (int16_t *)malloc((size_t)words_needed * sizeof(int16_t));
+        sl->words = sl->d ? words_needed : 0;
+        /* A grown buffer holds no usable history, so the caller must clear it;
+         * ldpc_batch_prep does that whenever d_to_be_cleared or a resize says so. */
+    }
+    return sl->d;
+}
+
+/* nr_deinterleaving_ldpc, verbatim in behaviour. Qm interleaved -> Qm contiguous
+ * runs of E/Qm. */
+static void ldpc_deinterleave(uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
+{
+    const uint32_t n = E / Qm;
+    for (uint32_t j = 0; j < Qm; j++) {
+        int16_t *dst = e + (size_t)j * n;
+        const int16_t *src = f + j;
+        for (uint32_t i = 0; i < n; i++)
+            dst[i] = src[(size_t)i * Qm];
+    }
+}
+
+/* nr_rate_matching_ldpc_rx, same bit selection and the same ACCUMULATION into d
+ * (+=, not =) that makes HARQ combining work. Returns 0 on success. */
+static int ldpc_rate_dematch(uint32_t Tbslbrm, uint8_t BG, uint16_t Z, int16_t *d,
+                             const int16_t *soft_input, uint8_t C, uint8_t rvidx,
+                             uint8_t clear, uint32_t E, uint32_t F, uint32_t Foffset,
+                             uint32_t d_used)
+{
+    if (C == 0) return -1;
+    const uint32_t N = (BG == 1) ? (66u * Z) : (50u * Z);
+    uint32_t Ncb = N;
+    if (Tbslbrm != 0) {
+        const uint32_t Nref = (3u * Tbslbrm / (2u * C)); /* R_LBRM = 2/3 */
+        Ncb = (N < Nref) ? N : Nref;
+    }
+    uint32_t ind = ((uint32_t)irx_index_k0[BG - 1][rvidx] * Ncb / N) * Z;
+    if (Foffset > E || Foffset > Ncb) return -1;
+
+    /* Only clear what is read; the rest is never touched again either. */
+    const uint32_t lim = (d_used && d_used < Ncb) ? d_used : Ncb;
+    if (clear)
+        memset(d, 0, (size_t)lim * sizeof(int16_t));
+
+    /* ACC advances k over the whole run but stores only inside `lim`. Skipping
+     * the run entirely is not an option: k must keep counting so the bits after
+     * the skipped stretch still land on the right indices. */
+#define LDPC_RM_ACC(from, to)                                    \
+    do {                                                         \
+        uint32_t _e = (to);                                      \
+        for (ind = (from); (ind < _e) && (k < E); ind++) {        \
+            if (ind < lim)                                       \
+                d[ind] += soft_input[k];                         \
+            k++;                                                 \
+        }                                                        \
+    } while (0)
+
+    uint32_t k = 0;
+    if (ind < Foffset) {
+        const uint32_t start = ind;
+        LDPC_RM_ACC(start, Foffset);
+    }
+    if (ind >= Foffset && ind < Foffset + F)
+        ind = Foffset + F;
+    {
+        const uint32_t start = ind;
+        LDPC_RM_ACC(start, Ncb);
+    }
+    while (k < E) {
+        LDPC_RM_ACC(0, Foffset);
+        LDPC_RM_ACC(Foffset + F, Ncb);
+    }
+#undef LDPC_RM_ACC
+    return 0;
+}
+
+/* Deinterleave scratch, and the int16 staging the saturate reads from. Both
+ * file-static for the usual reason: the FastRPC thread stack is 16 kB. */
+static int16_t g_prep_e[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
+static int16_t g_prep_z[68 * 384 + 16] __attribute__((aligned(128)));
+static int8_t  g_prep_out[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
+
+/* Build one code block's int8 decoder input from the TB's codeword LLRs. */
+static int ldpc_batch_prep(const ldpc_q_batch_req_t *br, const int16_t *cw_llr, uint16_t r,
+                           int16_t *d, int8_t *out, uint32_t numLLR)
+{
+    const uint32_t E = (r < br->first_rE2) ? br->E : br->E2;
+    const uint32_t llr_off = (r < br->first_rE2)
+                                 ? (uint32_t)r * br->E
+                                 : (uint32_t)br->first_rE2 * br->E
+                                       + ((uint32_t)r - br->first_rE2) * br->E2;
+    if (E > NR_LDPC_MAX_NUM_LLR) return -1;
+
+    ldpc_deinterleave(E, br->Qm, g_prep_e, cw_llr + llr_off);
+
+    const uint32_t Kprime_z = (uint32_t)br->K - br->F; /* the z layout's K', not the CRC one */
+    const uint32_t Kc_Z = numLLR;                      /* what the R-specific graph covers */
+
+    /* The decoder reads d[0 .. Kc_Z - 2Z) and nothing beyond it, and Kc_Z is set
+     * by (BG, R) which the TB geometry fixes -- rv_index does not change it. So
+     * the tail of the circular buffer is never read in ANY HARQ round, and both
+     * the accumulate and the saturate can stop there. At BG1 that is 66Z of
+     * dematch and 68Z of saturate cut to 66Z/68Z at R=1/3 (no change, the full
+     * graph), but to 33Z/35Z at R=2/3 and 25Z/27Z at R=8/9 -- roughly 2x and
+     * 2.4x off the prep for the high-rate cases. */
+    const uint32_t d_used = (Kc_Z > 2u * br->Z) ? (Kc_Z - 2u * br->Z) : 0u;
+    if (ldpc_rate_dematch(br->tbslbrm, br->BG, br->Z, d, g_prep_e, (uint8_t)br->C, br->rv_index,
+                          br->d_clear, E, br->F, Kprime_z - 2u * br->Z, d_used)
+        != 0)
+        return -1;
+
+    memset(g_prep_z, 0, 2u * br->Z * sizeof(int16_t));
+    memset(g_prep_z + Kprime_z, 127, (size_t)br->F * sizeof(int16_t));
+    memcpy(g_prep_z + 2u * br->Z, d, (Kprime_z - 2u * br->Z) * sizeof(int16_t));
+    memcpy(g_prep_z + br->K, d + (br->K - 2u * br->Z),
+           (Kc_Z - br->K) * sizeof(int16_t));
+
+    /* int16 -> int8 with saturation, over Kc_Z only -- the reference packed the
+     * full 68Z regardless of rate, which at R=2/3 is nearly twice the work. */
+    for (uint32_t i = 0; i < Kc_Z; i++) {
+        int16_t v = g_prep_z[i];
+        out[i] = (int8_t)(v > 127 ? 127 : (v < -128 ? -128 : v));
+    }
+    return 0;
+}
+
 /* Posterior-LLR scratch for the batch path. The batch returns PACKED BITS, not
  * posterior LLRs -- with the CRC computed here there is no reason to ship
  * numLLR bytes per segment back to the ARM when K/8 will do (26,112 against
@@ -1483,9 +1663,26 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
                     memset(&lut, 0, sizeof lut);
                     const uint32_t numLLR = nrLDPC_init(&dp, &lut);
                     int32_t it = (int32_t)br->numMaxIter;
-                    if (numLLR && numLLR <= br->llr_stride) {
-                        it = ldpc_scalar_core(llr_base + (size_t)r * br->llr_stride,
-                                              (uint8_t *)g_batch_llrout, numLLR, &lut,
+                    const int8_t *seg_in = NULL;
+                    if (numLLR) {
+                        if (br->prep_on_dsp) {
+                            /* bufs[0] is the TB codeword (int16); prep it here.
+                             * One `d` region per code block, stride N. */
+                            const uint32_t dstride = (br->BG == 1) ? (66u * br->Z) : (50u * br->Z);
+                            int16_t *dbase = ldpc_harq_d(br->harq_pid,
+                                                         (uint32_t)br->C * dstride);
+                            if (dbase
+                                && ldpc_batch_prep(br, (const int16_t *)llr_base, r,
+                                                   dbase + (size_t)r * dstride, g_prep_out,
+                                                   numLLR)
+                                       == 0)
+                                seg_in = g_prep_out;
+                        } else if (numLLR <= br->llr_stride) {
+                            seg_in = llr_base + (size_t)r * br->llr_stride;
+                        }
+                    }
+                    if (seg_in) {
+                        it = ldpc_scalar_core(seg_in, (uint8_t *)g_batch_llrout, numLLR, &lut,
                                               br->BG, br->Z, br->numMaxIter, ctx, 0,
                                               br->Kprime, br->crc_type, phase_us);
                         /* Hard-decide K bits straight into the caller's slot. */
