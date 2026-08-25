@@ -53,6 +53,15 @@
 #  endif
 #endif
 
+/* Gather-staging sizes, needed before the VTCM budget below can be computed. */
+#ifdef LDPC_HEX_GATHER
+#define LDPC_GV_F_HW 32768u /* halfwords staged for one segment's E */
+#define LDPC_GV_E_HW 32768u /* one deinterleaved row */
+#else
+#define LDPC_GV_F_HW 0u
+#define LDPC_GV_E_HW 0u
+#endif
+
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
 #include <hexagon_circ_brev_intrinsics.h>  // Q6_vmaskedstoreq_QAV
@@ -981,7 +990,17 @@ typedef struct {
 // cn_msg and bn_msg are accessed exclusively via HVX vector loads/stores
 // (1-cycle VTCM latency), so they benefit fully from VTCM placement.
 #define VTCM_MSGS_SIZE  (NR_LDPC_SIZE_CN_PROC_BUF + NR_LDPC_SIZE_BN_PROC_BUF)
-// = 2 × 121,344 = 242,688 B — fits easily in 8 MB VTCM per HTP.
+// = 2 x 121,344 = 242,688 B.
+//
+// Budget, measured on this device: 8 MB total, 7 MB available, largest single
+// page 4 MB. Against that: these buffers 237 kB, the gather staging 128 kB, and
+// the inner-RX offload ~554 kB when it runs alongside -- about 919 kB of 7 MB.
+// Even four-way segment-parallel decoding later is ~2 MB. There is room; the
+// constraint to watch is the 4 MB single-page limit, not capacity.
+//
+// ONE acquisition covers both this and the gather staging, rather than two
+// contexts in one PD.
+#define VTCM_TOTAL_SIZE (VTCM_MSGS_SIZE + (LDPC_GV_F_HW + LDPC_GV_E_HW) * 2u)
 #endif
 
 // =============================================================================
@@ -1313,13 +1332,13 @@ static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
  * to the scalar path if the acquire fails, so an unsigned-PD device still works.
  */
 #ifdef LDPC_HEX_GATHER
-#define LDPC_GV_F_HW 32768u /* halfwords staged for one segment's E */
-#define LDPC_GV_E_HW 32768u /* one deinterleaved row */
 static void        *g_gv_base;
 static unsigned int g_gv_ctx;
 static int16_t     *g_gv_f, *g_gv_e;
 static int          g_gv_tried;
 
+/* Only used when LDPC_HEX_VTCM is off; with it on, ldpc_hexagon_open carves the
+ * gather staging out of the one acquisition it already makes. */
 static int ldpc_gather_init(void)
 {
     if (g_gv_tried)
@@ -2012,15 +2031,29 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
     {
         compute_res_attr_t attr;
         HAP_compute_res_attr_init(&attr);
-        HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_MSGS_SIZE, 1 /* single_page */);
+        HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_TOTAL_SIZE, 1 /* single_page */);
         ctx->vtcm_ctx = HAP_compute_res_acquire(&attr, 0 /* no timeout */);
+        if (ctx->vtcm_ctx == 0) {
+            /* nothing here needs one page; retry fragmented before giving up */
+            HAP_compute_res_attr_init(&attr);
+            HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_TOTAL_SIZE, 0);
+            ctx->vtcm_ctx = HAP_compute_res_acquire(&attr, 0);
+        }
         if (ctx->vtcm_ctx != 0) {
             ctx->vtcm_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
             uint8_t *p = (uint8_t *)ctx->vtcm_base;
             ctx->cn_msg = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
-            ctx->bn_msg = (int8_t *)p;
-            FARF(ALWAYS, "ldpc_hexagon: VTCM %u bytes at 0x%x (ctx=%u)",
-                 VTCM_MSGS_SIZE, (uint32_t)(uintptr_t)ctx->vtcm_base, ctx->vtcm_ctx);
+            ctx->bn_msg = (int8_t *)p; p += NR_LDPC_SIZE_BN_PROC_BUF;
+#ifdef LDPC_HEX_GATHER
+            /* hand the gather its staging out of the same region, so it does not
+             * take a second compute-resource context */
+            g_gv_f = (int16_t *)p;
+            g_gv_e = g_gv_f + LDPC_GV_F_HW;
+            g_gv_base = p;
+            g_gv_tried = 1;
+#endif
+            FARF(ALWAYS, "ldpc_hexagon: VTCM %u bytes at 0x%lx (ctx=%u)",
+                 (unsigned)VTCM_TOTAL_SIZE, (unsigned long)ctx->vtcm_base, ctx->vtcm_ctx);
         } else {
             FARF(ALWAYS, "ldpc_hexagon: VTCM acquire returned 0, falling back to malloc");
         }
