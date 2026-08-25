@@ -48,7 +48,7 @@
 // skel's dynsym; the IQ-9075 RTLD rejects unresolvable weak symbols at
 // dlopen time in unsigned-PD.  Guard the include so unsigned-PD builds are
 // unaffected.  Enable at cmake configure time with -DLDPC_HEX_VTCM=ON.
-#  ifdef LDPC_HEX_VTCM
+#  if defined(LDPC_HEX_VTCM) || defined(LDPC_HEX_GATHER)
 #    include "HAP_compute_res.h"
 #  endif
 #endif
@@ -1295,6 +1295,114 @@ static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
     return sl->d;
 }
 
+/* ---- VTCM gather deinterleave -----------------------------------------------
+ *
+ * The deinterleave is a stride-Qm read, and Qm is 6 for 64QAM. There is no
+ * power-of-two shuffle for that: HVX vdeal, x86 unpack and NEON zip/uzp all stop
+ * at powers of two, which is why OAI's SIMD interleaver special-cases 2/4/8 and
+ * leaves 6 scalar. AVX-512 gets around it with permutex2var_epi8, an arbitrary
+ * two-source byte permute; the HVX equivalent for a MULTI-vector gather is
+ * vgather, whose source and destination must both be in VTCM.
+ *
+ * So stage the segment's codeword slice in VTCM and gather from it. Offsets are
+ * 16-bit, so they cannot span the whole segment: instead the offset pattern is
+ * fixed at 2*i*Qm (max 756 for Qm=6, i < 64) and the BASE advances by 2*64*Qm per
+ * block. Qm-agnostic -- 6 costs exactly what 8 does.
+ *
+ * This needs VTCM, which this skel did not previously acquire at all. Falls back
+ * to the scalar path if the acquire fails, so an unsigned-PD device still works.
+ */
+#ifdef LDPC_HEX_GATHER
+#define LDPC_GV_F_HW 32768u /* halfwords staged for one segment's E */
+#define LDPC_GV_E_HW 32768u /* one deinterleaved row */
+static void        *g_gv_base;
+static unsigned int g_gv_ctx;
+static int16_t     *g_gv_f, *g_gv_e;
+static int          g_gv_tried;
+
+static int ldpc_gather_init(void)
+{
+    if (g_gv_tried)
+        return g_gv_base != NULL;
+    g_gv_tried = 1;
+    const uint32_t need = (LDPC_GV_F_HW + LDPC_GV_E_HW) * (uint32_t)sizeof(int16_t);
+    compute_res_attr_t attr;
+    HAP_compute_res_attr_init(&attr);
+    HAP_compute_res_attr_set_vtcm_param(&attr, need, 1 /* single_page */);
+    g_gv_ctx = HAP_compute_res_acquire(&attr, 0);
+    if (g_gv_ctx == 0) {
+        /* fragmented VTCM is fine for this: nothing here needs one page */
+        HAP_compute_res_attr_init(&attr);
+        HAP_compute_res_attr_set_vtcm_param(&attr, need, 0);
+        g_gv_ctx = HAP_compute_res_acquire(&attr, 0);
+    }
+    if (g_gv_ctx == 0) {
+        FARF(ALWAYS, "ldpc_hexagon: no VTCM for the gather deinterleave (%u B) -- scalar path",
+             (unsigned)need);
+        return 0;
+    }
+    g_gv_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
+    if (!g_gv_base) {
+        HAP_compute_res_release(g_gv_ctx);
+        g_gv_ctx = 0;
+        return 0;
+    }
+    g_gv_f = (int16_t *)g_gv_base;
+    g_gv_e = g_gv_f + LDPC_GV_F_HW;
+    FARF(ALWAYS, "ldpc_hexagon: gather VTCM %u B at 0x%lx", (unsigned)need,
+         (unsigned long)g_gv_base);
+    return 1;
+}
+
+/* Vector copy. Never scalar-memcpy VTCM: scalar access bypasses L1/L2 and lands
+ * at SRAM latency -- that mistake once cost 66% of a slot in the inner-RX work. */
+static inline void ldpc_vcopy(void *dst, const void *src, uint32_t bytes)
+{
+    uint32_t i = 0;
+    for (; i + 128u <= bytes; i += 128u)
+        *(HVX_UVector *)((uint8_t *)dst + i) = *(const HVX_UVector *)((const uint8_t *)src + i);
+    if (i < bytes)
+        memcpy((uint8_t *)dst + i, (const uint8_t *)src + i, bytes - i);
+}
+
+/* Returns 1 if it did the work, 0 to fall back to the scalar path. */
+static int ldpc_deinterleave_gather(uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
+{
+    const uint32_t n = E / Qm;
+    if (E > LDPC_GV_F_HW || n > LDPC_GV_E_HW || Qm == 0)
+        return 0;
+    if (!ldpc_gather_init())
+        return 0;
+
+    ldpc_vcopy(g_gv_f, f, E * (uint32_t)sizeof(int16_t));
+
+    HVX_Vector voff;
+    {
+        uint16_t tmp[64];
+        for (int i = 0; i < 64; i++)
+            tmp[i] = (uint16_t)(2u * (uint32_t)i * Qm);
+        memcpy(&voff, tmp, sizeof voff);
+    }
+
+    const uint32_t nblk = n / 64u;
+    const uint32_t range = 2u * 64u * Qm; /* bytes one block's offsets span */
+    for (uint32_t j = 0; j < Qm; j++) {
+        for (uint32_t b = 0; b < nblk; b++) {
+            const int16_t *base = g_gv_f + (size_t)b * 64u * Qm + j;
+            /* the builtin takes the base as an integer address; uintptr_t/Word32
+             * are not available in this skel's include set */
+            Q6_vgather_ARMVh((HVX_Vector *)(g_gv_e + (size_t)b * 64u),
+                             (int)(long)base, (int)range, voff);
+        }
+        if (nblk)
+            ldpc_vcopy(e + (size_t)j * n, g_gv_e, nblk * 64u * (uint32_t)sizeof(int16_t));
+        for (uint32_t i = nblk * 64u; i < n; i++) /* < 64 left */
+            e[(size_t)j * n + i] = f[(size_t)i * Qm + j];
+    }
+    return 1;
+}
+#endif /* LDPC_HEX_GATHER */
+
 /* nr_deinterleaving_ldpc: Qm interleaved -> Qm contiguous runs of E/Qm.
  *
  * Structured the way the ARM reference is -- walk f ONCE, sequentially, with Qm
@@ -1308,6 +1416,10 @@ static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
 static void ldpc_deinterleave(uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
 {
     const uint32_t n = E / Qm;
+#ifdef LDPC_HEX_GATHER
+    if (ldpc_deinterleave_gather(E, Qm, e, f))
+        return;
+#endif
     switch (Qm) {
         case 2: {
             int16_t *p0 = e, *p1 = e + n;

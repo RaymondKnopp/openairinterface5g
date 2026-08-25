@@ -36,8 +36,14 @@ TARGET   := libldpc_hexagon_skel.so
 
 HEXLIB := $(HEXTOOLS)/target/hexagon/lib
 
+# LDPC_HEX_GATHER: acquire a little VTCM and use vgather for the deinterleave,
+# which is a stride-Qm read that no power-of-two shuffle can do for Qm = 6.
+# Requires signed PD (we have it via testsig-<serial>.so); the code falls back to
+# the scalar deinterleave if the VTCM acquire fails, so an unsigned-PD device
+# still works. Note this pulls in HAP_compute_res.h and therefore weak
+# compute_resource_* symbols -- see the LDPC_HEX_VTCM comment in the source.
 CFLAGS := -mv73 -G0 -O2 -Wall -fpic -fno-zero-initialized-in-bss -fdata-sections \
-          -mhvx -mhvx-length=128B
+          -mhvx -mhvx-length=128B -DLDPC_HEX_GATHER
 
 INCS := -I$(SDK)/rtos/qurt/computev73/include \
         -I$(SDK)/rtos/qurt/computev73/include/qurt \
