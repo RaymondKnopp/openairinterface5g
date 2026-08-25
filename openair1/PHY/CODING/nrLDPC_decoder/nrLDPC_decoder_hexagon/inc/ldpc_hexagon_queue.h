@@ -96,6 +96,7 @@ typedef struct __attribute__((packed)) {
     uint32_t batch_us;      // DSP-side wall for the whole batch: the only number
                             // that says whether the workers ran CONCURRENTLY
     uint32_t claims;        // blocks claimed per worker, one byte each
+    uint32_t vtcm_ok;       // 1 = VTCM acquired (needs signed PD), 0 = heap fallback
     uint32_t phase_us[8];
 } ldpc_q_batch_resp_t;
 

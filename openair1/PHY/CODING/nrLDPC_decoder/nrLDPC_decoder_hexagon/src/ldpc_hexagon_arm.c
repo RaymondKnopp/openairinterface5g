@@ -78,6 +78,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  pad2[3];
 } ldpc_hex_params_t;
 
+static int             g_domain  = CDSP_DOMAIN_ID;
 static remote_handle64 dsp_hdl   = (remote_handle64)-1;
 static int             rpcmem_up = 0;
 
@@ -164,10 +165,22 @@ int32_t LDPCinit(void)
     rpcmem_init();
     rpcmem_up = 1;
 
-    // fastrpc ≥ 1.0.4 on Linux HLOS requires "&_dom=cdsp" in the URI to identify
-    // the target domain.  The qaic-generated ldpc_hexagon_URI does not include it,
-    // so we append it here.
-    const char *uri = ldpc_hexagon_URI "&_dom=cdsp";
+    /* OAI_LDPC_DOMAIN=1 targets the SECOND compute DSP. SA8775P has two, and the
+     * device exposes /dev/fastrpc-cdsp1, so the decode could scale out across
+     * both -- but only if the skel is loadable there AND signed PD carries over,
+     * since VTCM and the TURBO clock vote both depend on it. This gate exists to
+     * answer those questions before any of the split-across-domains work.
+     *
+     * fastrpc >= 1.0.4 on Linux HLOS needs the domain in the URI; the
+     * qaic-generated ldpc_hexagon_URI does not include it. */
+    {
+        const char *e = getenv("OAI_LDPC_DOMAIN");
+        g_domain = (e && e[0] == '1') ? CDSP1_DOMAIN_ID : CDSP_DOMAIN_ID;
+    }
+    const char *uri = (g_domain == CDSP1_DOMAIN_ID) ? ldpc_hexagon_URI CDSP1_DOMAIN
+                                                    : ldpc_hexagon_URI CDSP_DOMAIN;
+    fprintf(stderr, "ldpc_hexagon: opening on domain %d (%s)\n", g_domain,
+            g_domain == CDSP1_DOMAIN_ID ? "cdsp1" : "cdsp");
 
     int err = ldpc_hexagon_open(uri, &dsp_hdl);
     if (err) {
@@ -213,12 +226,12 @@ int32_t LDPCinit(void)
                 g_llr_fd, g_llrout_fd);
         goto fail_queue;
     }
-    if (fastrpc_mmap(CDSP_DOMAIN_ID, g_llr_fd, g_rpc_llr, 0, LDPC_HEX_MAX_LLR, FASTRPC_MAP_FD)) {
+    if (fastrpc_mmap(g_domain, g_llr_fd, g_rpc_llr, 0, LDPC_HEX_MAX_LLR, FASTRPC_MAP_FD)) {
         fprintf(stderr, "ldpc_hexagon: fastrpc_mmap llr failed\n");
         goto fail_queue;
     }
-    if (fastrpc_mmap(CDSP_DOMAIN_ID, g_llrout_fd, g_rpc_llrout, 0, LDPC_HEX_MAX_LLR, FASTRPC_MAP_FD)) {
-        fastrpc_munmap(CDSP_DOMAIN_ID, g_llr_fd, NULL, 0);
+    if (fastrpc_mmap(g_domain, g_llrout_fd, g_rpc_llrout, 0, LDPC_HEX_MAX_LLR, FASTRPC_MAP_FD)) {
+        fastrpc_munmap(g_domain, g_llr_fd, NULL, 0);
         fprintf(stderr, "ldpc_hexagon: fastrpc_mmap llrout failed\n");
         goto fail_queue;
     }
@@ -238,9 +251,9 @@ int32_t LDPCinit(void)
             g_batch_out_fd  = rpcmem_to_fd(g_batch_out);
             g_batch_meta_fd = rpcmem_to_fd(g_batch_meta);
             if (g_batch_llr_fd >= 0 && g_batch_out_fd >= 0 && g_batch_meta_fd >= 0
-                && !fastrpc_mmap(CDSP_DOMAIN_ID, g_batch_llr_fd, g_batch_llr, 0, llr_sz, FASTRPC_MAP_FD)
-                && !fastrpc_mmap(CDSP_DOMAIN_ID, g_batch_out_fd, g_batch_out, 0, out_sz, FASTRPC_MAP_FD)
-                && !fastrpc_mmap(CDSP_DOMAIN_ID, g_batch_meta_fd, g_batch_meta, 0, meta_sz,
+                && !fastrpc_mmap(g_domain, g_batch_llr_fd, g_batch_llr, 0, llr_sz, FASTRPC_MAP_FD)
+                && !fastrpc_mmap(g_domain, g_batch_out_fd, g_batch_out, 0, out_sz, FASTRPC_MAP_FD)
+                && !fastrpc_mmap(g_domain, g_batch_meta_fd, g_batch_meta, 0, meta_sz,
                                  FASTRPC_MAP_FD)) {
                 g_batch_mapped = 1;
                 fprintf(stderr, "ldpc_hexagon: batch buffers ready (%u CB, %u kB in, %u kB out)\n",
@@ -255,7 +268,7 @@ int32_t LDPCinit(void)
 
     // Create dspqueue (ARM side) — no ARM-side packet callback; we busy-poll reads.
     {
-        int qerr = dspqueue_create(CDSP_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &g_queue);
+        int qerr = dspqueue_create(g_domain, 0, 0, 0, NULL, NULL, NULL, &g_queue);
         if (qerr) {
             fprintf(stderr, "ldpc_hexagon: dspqueue_create failed: 0x%08x\n", (unsigned)qerr);
             goto fail_queue;
@@ -341,8 +354,8 @@ int32_t LDPCshutdown(void)
         g_queue = NULL;
     }
     if (g_buffers_mapped) {
-        fastrpc_munmap(CDSP_DOMAIN_ID, g_llr_fd,    NULL, 0);
-        fastrpc_munmap(CDSP_DOMAIN_ID, g_llrout_fd, NULL, 0);
+        fastrpc_munmap(g_domain, g_llr_fd,    NULL, 0);
+        fastrpc_munmap(g_domain, g_llrout_fd, NULL, 0);
         g_buffers_mapped = 0;
     }
     g_llr_fd = g_llrout_fd = -1;
@@ -1014,6 +1027,9 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
         fprintf(stderr, "ldpc_hexagon: batch path active, DSP clock %u MHz, skel v%u,"
                         " decoding with %u worker(s), %u HVX units reported\n",
                 resp.dsp_clk_hz / 1000000u, resp.skel_version, resp.nworkers, resp.hvx_units);
+        fprintf(stderr, "ldpc_hexagon: VTCM %s (signed PD %s)\n",
+                resp.vtcm_ok ? "acquired" : "NOT acquired",
+                resp.vtcm_ok ? "ok" : "absent or refused");
         fprintf(stderr, "ldpc_hexagon: DSP batch wall %u us, blocks claimed %u/%u/%u/%u\n",
                 resp.batch_us, resp.claims & 0xff, (resp.claims >> 8) & 0xff,
                 (resp.claims >> 16) & 0xff, (resp.claims >> 24) & 0xff);

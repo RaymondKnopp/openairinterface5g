@@ -2058,6 +2058,7 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
             bresp.status = status;
             bresp.nworkers = (uint32_t)nw;
             bresp.hvx_units = (uint32_t)qurt_hvx_get_units();
+            bresp.vtcm_ok = g_workers[0].gv_f ? 1u : 0u;
             bresp.batch_us = (uint32_t)(HAP_perf_get_time_us() - batch_t0);
             bresp.claims = ((uint32_t)(g_job.claims[0] & 0xff))
                            | ((uint32_t)(g_job.claims[1] & 0xff) << 8)
