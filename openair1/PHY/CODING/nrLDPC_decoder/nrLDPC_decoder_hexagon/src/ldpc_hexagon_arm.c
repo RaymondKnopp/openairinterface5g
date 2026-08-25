@@ -122,6 +122,12 @@ static uint8_t           *g_rpc_meta   = NULL;
 // Per-phase profiling accumulators (reset each LDPCinit, printed at LDPCshutdown).
 static uint64_t g_phase_us_total[8];
 static uint32_t g_decode_count;
+/* DSP-side wall for the whole batch, ACCUMULATED. Printing only the first batch
+ * (which is what this used to do) reports a cold-cache, first-touch figure --
+ * with DSP-side prep that includes the initial allocation and clear of `d`, ~760
+ * kB at single layer -- and it disagreed with the ARM-observed average by 3x. */
+static uint64_t g_batch_wall_us_total;
+static uint32_t g_batch_count;
 
 /* ---- TB-level batch buffers -------------------------------------------------
  *
@@ -323,7 +329,16 @@ static void print_phase_profile(void)
     }
     fprintf(stderr, "  %-10s %5llu us  (DSP compute, excl. FastRPC overhead)\n",
             "total", (unsigned long long)(compute_us / g_decode_count));
-    g_decode_count = 0; // suppress duplicate print if both destructor and LDPCshutdown fire
+    if (g_batch_count)
+        fprintf(stderr, "  %-10s %5llu us  (DSP wall per batch, avg over %u batches)\n",
+                "batch", (unsigned long long)(g_batch_wall_us_total / g_batch_count),
+                g_batch_count);
+    /* Reset BOTH counters, not just the codeword one: leaving g_batch_count
+     * running made the second print a cumulative average over a different window
+     * than the first, so the same run reported two different batch walls. */
+    g_decode_count = 0;
+    g_batch_wall_us_total = 0;
+    g_batch_count = 0;
 }
 
 static void __attribute__((destructor)) ldpc_hexagon_profile_destructor(void)
@@ -1020,6 +1035,8 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     for (int i = 0; i < 8; i++)
         g_phase_us_total[i] += resp.phase_us[i];
     g_decode_count += b->C;
+    g_batch_wall_us_total += resp.batch_us;
+    g_batch_count++;
 
     static int clk_printed = 0;
     if (!clk_printed) {
@@ -1030,7 +1047,8 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
         fprintf(stderr, "ldpc_hexagon: VTCM %s (signed PD %s)\n",
                 resp.vtcm_ok ? "acquired" : "NOT acquired",
                 resp.vtcm_ok ? "ok" : "absent or refused");
-        fprintf(stderr, "ldpc_hexagon: DSP batch wall %u us, blocks claimed %u/%u/%u/%u\n",
+        fprintf(stderr, "ldpc_hexagon: first batch %u us, blocks claimed %u/%u/%u/%u"
+                        " (first batch only -- see the averaged figure at shutdown)\n",
                 resp.batch_us, resp.claims & 0xff, (resp.claims >> 8) & 0xff,
                 (resp.claims >> 16) & 0xff, (resp.claims >> 24) & 0xff);
     }
