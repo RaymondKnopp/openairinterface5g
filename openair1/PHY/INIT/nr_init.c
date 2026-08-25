@@ -7,6 +7,7 @@
 #include "common/utils/nr/nr_common.h"
 #include "common/ran_context.h"
 #include "PHY/defs_gNB.h"
+#include "SCHED_NR/sched_nr.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/INIT/nr_phy_init.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
@@ -187,9 +188,12 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
     }
     pusch->llr = (int16_t *)malloc16_clear((8 * ((3 * 8 * 6144) + 12))
                                            * sizeof(int16_t));
-    /* llr_alt is NOT allocated yet: it is only needed once the L1 RX back half is
-     * deferred onto its own thread, and that is not implemented. Allocating it
-     * unconditionally would cost ~1.5 MB per UE for nothing. */ // [hna] 6144 is LTE and (8*((3*8*6144)+12)) is not clear
+    /* Second LLR buffer, only when the back half is deferred: slot N's decode and
+     * slot N+1's inner receiver are then concurrent and must not share it.
+     * ~1.5 MB per UE, so not allocated otherwise -- and nr_pusch_llr_buf() keys
+     * off it being NULL to reproduce the non-deferred behaviour exactly. */
+    if (nr_l1_rx_defer_enabled())
+      pusch->llr_alt = (int16_t *)malloc16_clear((8 * ((3 * 8 * 6144) + 12)) * sizeof(int16_t)); // [hna] 6144 is LTE and (8*((3*8*6144)+12)) is not clear
     pusch->ul_valid_re_per_slot = (int16_t *)malloc16_clear(sizeof(int16_t) * fp->symbols_per_slot);
   } // ulsch_id
 }

@@ -640,15 +640,18 @@ static void nr_fill_indication(const PHY_VARS_gNB *gNB,
   }
 
   // estimate UL_CQI for MAC
-  int SNRtimes10 = dB_fixed_x10(pusch->ulsch_power_tot) - dB_fixed_x10(pusch->ulsch_noise_power_tot);
+  const uint32_t *pwr_arr, *noise_arr;
+  uint32_t pwr_tot, noise_tot;
+  nr_pusch_pwr(pusch, slot_rx, &pwr_arr, &noise_arr, &pwr_tot, &noise_tot);
+  int SNRtimes10 = dB_fixed_x10(pwr_tot) - dB_fixed_x10(noise_tot);
 
   LOG_D(PHY,
         "%d.%d: Estimated SNR for PUSCH is = %f dB (ulsch_power %f, noise %f) delay %d%s\n",
         frame,
         slot_rx,
         SNRtimes10 / 10.0,
-        dB_fixed_x10(pusch->ulsch_power_tot) / 10.0,
-        dB_fixed_x10(pusch->ulsch_noise_power_tot) / 10.0,
+        dB_fixed_x10(pwr_tot) / 10.0,
+        dB_fixed_x10(noise_tot) / 10.0,
         sync_pos,
         pusch->delay.valid ? "" : " (invalid)");
 
@@ -666,7 +669,7 @@ static void nr_fill_indication(const PHY_VARS_gNB *gNB,
   crc->timing_advance = timing_advance_update;
   // in terms of dBFS range -128 to 0 with 0.1 step
   int n_rx = pusch_pdu->param_v4.numSpatialStreamIndices;
-  uint16_t rssi = 1280 - (10 * dB_fixed(32767 * 32767) - dB_fixed_times10(pusch->ulsch_power_tot / n_rx));
+  uint16_t rssi = 1280 - (10 * dB_fixed(32767 * 32767) - dB_fixed_times10(pwr_tot / n_rx));
   crc->rssi = (dtx_flag == 0) ? rssi : 0;
 
   pdu->handle = pusch_pdu->handle;
@@ -1369,6 +1372,22 @@ static NR_MU_MIMO_job_groups_t group_pusch_jobs(PHY_VARS_gNB *gNB, NR_gNB_PUSCH_
     groups.jobs[g][groups.size[g]++] = ULSCH_id;
   }
   return groups;
+}
+
+/* OAI_L1_RX_DEFER=1 runs the PUSCH back half on its own thread, one slot behind,
+ * so slot N's LDPC decode overlaps slot N+1's front end. Read once.
+ *
+ * Off by default: it changes the L1 RX slot pipeline, and the failure modes if a
+ * buffer or ordering constraint is missed are intermittent (stale LLRs, corrupted
+ * HARQ feedback ordering) rather than obvious. */
+int nr_l1_rx_defer_enabled(void)
+{
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("OAI_L1_RX_DEFER");
+    on = (e && e[0] && e[0] != '0') ? 1 : 0;
+  }
+  return on;
 }
 
 /* The PUSCH "back half": everything after the per-symbol front end -- the LDPC

@@ -472,7 +472,7 @@ static void nr_pusch_symbol_processing(void *arg)
         && !(rel15_ul->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS)
         && rel15_ul->transform_precoding != transformPrecoder_enabled) {
       const int sym_bit_off = pusch_vars->llr_offset[symbol] * rel15_ul->nrOfLayers;
-      llr_cw = &pusch_vars->llr[sym_bit_off];
+      llr_cw = &nr_pusch_llr_buf(pusch_vars, slot)[sym_bit_off];
       scramble = &rdata->scrambling_sequences[0][sym_bit_off];
     }
 
@@ -511,7 +511,7 @@ static void nr_pusch_symbol_processing(void *arg)
       ue_pusch_vars->ul_valid_re_per_slot[symbol] = nb_re_pusch;
 
       const int sym_bit_offset = ue_pusch_vars->llr_offset[symbol] * ue_layers;
-      int16_t *llr_dest = &ue_pusch_vars->llr[sym_bit_offset];
+      int16_t *llr_dest = &nr_pusch_llr_buf(ue_pusch_vars, slot)[sym_bit_offset];
       int16_t *s_seq = &ue_scrambling_seq[sym_bit_offset];
 
       const int n = nb_re_pusch * ue_layers * qam;
@@ -950,7 +950,7 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
   }
 
   clock_gettime(CLOCK_MONOTONIC, &tc);
-  memcpy(pv->llr, bufs.llr, n_llr * sizeof(int16_t));
+  memcpy(nr_pusch_llr_buf(pv, slot), bufs.llr, n_llr * sizeof(int16_t));
   clock_gettime(CLOCK_MONOTONIC, &td);
 
   {
@@ -1406,7 +1406,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
       // Last task processes remainder symbols
       rdata->numSymbols = task_index == loop_iter - 1 ? rel15_ul_ref->nr_of_symbols - (loop_iter - 1) * numSymbols : numSymbols;
       rdata->pusch_vars = joint_pv;
-      rdata->llr = joint_pv->llr;
+      rdata->llr = nr_pusch_llr_buf(joint_pv, slot);
       rdata->nvar = nvar;
       rdata->ant_port_start = ant_port_start;
       rdata->rxFext_slot_mem = rxFext_slot_mem;
@@ -1508,6 +1508,19 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
       pv->ulsch_noise_power[aarx] = joint_pv->ulsch_noise_power[aarx];
       pv->ulsch_power_tot += pv->ulsch_power[aarx];
       pv->ulsch_noise_power_tot += pv->ulsch_noise_power[aarx];
+    }
+    /* Snapshot into this slot's parity slot as well. The back half turns these
+     * into ul_cqi and RSSI for the MAC, and with the back half deferred the next
+     * slot's front end would otherwise have overwritten them first. */
+    if (nr_l1_rx_defer_enabled()) {
+      const int par = slot & 1;
+      for (int aarx = 0; aarx < num_sp_streams; aarx++) {
+        pv->ulsch_power_d[par][aarx] = pv->ulsch_power[aarx];
+        pv->ulsch_noise_power_d[par][aarx] = pv->ulsch_noise_power[aarx];
+      }
+      pv->ulsch_power_tot_d[par] = pv->ulsch_power_tot;
+      pv->ulsch_noise_power_tot_d[par] = pv->ulsch_noise_power_tot;
+      pv->pwr_d_valid = true;
     }
   }
   stop_meas(&gNB->rx_pusch_symbol_processing_stats);
