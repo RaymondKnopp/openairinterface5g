@@ -1295,16 +1295,86 @@ static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
     return sl->d;
 }
 
-/* nr_deinterleaving_ldpc, verbatim in behaviour. Qm interleaved -> Qm contiguous
- * runs of E/Qm. */
+/* nr_deinterleaving_ldpc: Qm interleaved -> Qm contiguous runs of E/Qm.
+ *
+ * Structured the way the ARM reference is -- walk f ONCE, sequentially, with Qm
+ * rotating write pointers -- and NOT as "for each j, read f with stride Qm".
+ * Both do E loads and E stores, but the strided-read version was measured at
+ * roughly 5 cycles per element on this core: a stride-Qm int16 read defeats the
+ * prefetcher and every access is a separate cache line's worth of latency, while
+ * the sequential version streams. This is the one prep stage that does NOT
+ * vectorise cleanly, because Qm = 6 for 64QAM and a 6-way deal is not an HVX
+ * primitive (vdeal is power-of-2 only, and vgather needs VTCM). */
 static void ldpc_deinterleave(uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
 {
     const uint32_t n = E / Qm;
-    for (uint32_t j = 0; j < Qm; j++) {
-        int16_t *dst = e + (size_t)j * n;
-        const int16_t *src = f + j;
-        for (uint32_t i = 0; i < n; i++)
-            dst[i] = src[(size_t)i * Qm];
+    switch (Qm) {
+        case 2: {
+            int16_t *p0 = e, *p1 = e + n;
+            for (uint32_t i = 0; i < n; i++) { *p0++ = *f++; *p1++ = *f++; }
+        } break;
+        case 4: {
+            int16_t *p0 = e, *p1 = p0 + n, *p2 = p1 + n, *p3 = p2 + n;
+            for (uint32_t i = 0; i < n; i++) {
+                *p0++ = *f++; *p1++ = *f++; *p2++ = *f++; *p3++ = *f++;
+            }
+        } break;
+        case 6: {
+            int16_t *p0 = e, *p1 = p0 + n, *p2 = p1 + n, *p3 = p2 + n, *p4 = p3 + n,
+                    *p5 = p4 + n;
+            for (uint32_t i = 0; i < n; i++) {
+                *p0++ = *f++; *p1++ = *f++; *p2++ = *f++;
+                *p3++ = *f++; *p4++ = *f++; *p5++ = *f++;
+            }
+        } break;
+        case 8: {
+            int16_t *p0 = e, *p1 = p0 + n, *p2 = p1 + n, *p3 = p2 + n, *p4 = p3 + n,
+                    *p5 = p4 + n, *p6 = p5 + n, *p7 = p6 + n;
+            for (uint32_t i = 0; i < n; i++) {
+                *p0++ = *f++; *p1++ = *f++; *p2++ = *f++; *p3++ = *f++;
+                *p4++ = *f++; *p5++ = *f++; *p6++ = *f++; *p7++ = *f++;
+            }
+        } break;
+        default:
+            for (uint32_t j = 0; j < Qm; j++) {
+                int16_t *dst = e + (size_t)j * n;
+                for (uint32_t i = 0; i < n; i++)
+                    dst[i] = f[(size_t)i * Qm + j];
+            }
+            break;
+    }
+}
+
+/* d[0..n) += si[0..n), int16, WRAPPING on overflow exactly as the reference's
+ * `d[ind] += soft_input[k]` does -- Q6_Vh_vadd_VhVh is the non-saturating add
+ * (verified: 32752 + 32 gives -32752). Unaligned on both sides: the runs start
+ * wherever the RV offset and the filler boundaries put them. */
+static inline void ldpc_rm_acc(int16_t *d, const int16_t *si, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + 64u <= n; i += 64u) {
+        const HVX_Vector vd = *(const HVX_UVector *)(d + i);
+        const HVX_Vector vs = *(const HVX_UVector *)(si + i);
+        *(HVX_UVector *)(d + i) = Q6_Vh_vadd_VhVh(vd, vs);
+    }
+    for (; i < n; i++)
+        d[i] += si[i];
+}
+
+/* int16 -> int8 saturating pack. Q6_Vb_vpack_VhVh_sat takes the LOW half from its
+ * SECOND operand (verified under hexagon-sim; guessing this wrong is the same
+ * class of bug that cost a day on the CRC bit-packer). */
+static void ldpc_prep_saturate(int8_t *out, const int16_t *in, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + 128u <= n; i += 128u) {
+        const HVX_Vector lo = *(const HVX_UVector *)(in + i);
+        const HVX_Vector hi = *(const HVX_UVector *)(in + i + 64u);
+        *(HVX_UVector *)(out + i) = Q6_Vb_vpack_VhVh_sat(hi, lo);
+    }
+    for (; i < n; i++) {
+        const int16_t v = in[i];
+        out[i] = (int8_t)(v > 127 ? 127 : (v < -128 ? -128 : v));
     }
 }
 
@@ -1330,35 +1400,40 @@ static int ldpc_rate_dematch(uint32_t Tbslbrm, uint8_t BG, uint16_t Z, int16_t *
     if (clear)
         memset(d, 0, (size_t)lim * sizeof(int16_t));
 
-    /* ACC advances k over the whole run but stores only inside `lim`. Skipping
-     * the run entirely is not an option: k must keep counting so the bits after
-     * the skipped stretch still land on the right indices. */
-#define LDPC_RM_ACC(from, to)                                    \
-    do {                                                         \
-        uint32_t _e = (to);                                      \
-        for (ind = (from); (ind < _e) && (k < E); ind++) {        \
-            if (ind < lim)                                       \
-                d[ind] += soft_input[k];                         \
-            k++;                                                 \
-        }                                                        \
+    /* Whole runs at a time. k must still advance across positions whose stores
+     * are skipped (outside `lim`), or every later bit lands on the wrong index. */
+#define LDPC_RM_RUN(from, to)                                             \
+    do {                                                                  \
+        const uint32_t _a = (from), _b = (to);                            \
+        if (_b > _a && k < E) {                                           \
+            uint32_t _n = _b - _a;                                        \
+            if (_n > E - k)                                               \
+                _n = E - k;                                               \
+            const uint32_t _ns = (_a >= lim) ? 0u                         \
+                                 : ((_a + _n > lim) ? (lim - _a) : _n);   \
+            if (_ns)                                                      \
+                ldpc_rm_acc(d + _a, soft_input + k, _ns);                 \
+            k += _n;                                                      \
+            ind = _a + _n;                                                \
+        } else {                                                          \
+            ind = _b;                                                     \
+        }                                                                 \
     } while (0)
 
     uint32_t k = 0;
-    if (ind < Foffset) {
-        const uint32_t start = ind;
-        LDPC_RM_ACC(start, Foffset);
-    }
+    if (ind < Foffset)
+        LDPC_RM_RUN(ind, Foffset);
     if (ind >= Foffset && ind < Foffset + F)
         ind = Foffset + F;
-    {
-        const uint32_t start = ind;
-        LDPC_RM_ACC(start, Ncb);
-    }
+    LDPC_RM_RUN(ind, Ncb);
     while (k < E) {
-        LDPC_RM_ACC(0, Foffset);
-        LDPC_RM_ACC(Foffset + F, Ncb);
+        const uint32_t k_before = k;
+        LDPC_RM_RUN(0, Foffset);
+        LDPC_RM_RUN(Foffset + F, Ncb);
+        if (k == k_before)
+            break; /* no progress possible; refuse to spin */
     }
-#undef LDPC_RM_ACC
+#undef LDPC_RM_RUN
     return 0;
 }
 
@@ -1403,12 +1478,9 @@ static int ldpc_batch_prep(const ldpc_q_batch_req_t *br, const int16_t *cw_llr, 
     memcpy(g_prep_z + br->K, d + (br->K - 2u * br->Z),
            (Kc_Z - br->K) * sizeof(int16_t));
 
-    /* int16 -> int8 with saturation, over Kc_Z only -- the reference packed the
-     * full 68Z regardless of rate, which at R=2/3 is nearly twice the work. */
-    for (uint32_t i = 0; i < Kc_Z; i++) {
-        int16_t v = g_prep_z[i];
-        out[i] = (int8_t)(v > 127 ? 127 : (v < -128 ? -128 : v));
-    }
+    /* int16 -> int8 saturating, over Kc_Z only -- the reference packed the full
+     * 68Z regardless of rate, which at R=2/3 is nearly twice the work. */
+    ldpc_prep_saturate(out, g_prep_z, Kc_Z);
     return 0;
 }
 
