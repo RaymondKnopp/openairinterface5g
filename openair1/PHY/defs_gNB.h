@@ -249,6 +249,11 @@ typedef struct {
   /// \brief llr values.
   /// - first index: ? [0..1179743] (hard coded)
   int16_t *llr;
+  /* Second LLR buffer, used only when the L1 RX back half is deferred
+   * (OAI_L1_RX_DEFER). Slot N+1's inner receiver must not overwrite the LLRs that
+   * slot N's decode has not read yet, so the two slots alternate between these
+   * and rx_func swaps them. Unused, and not allocated, when deferral is off. */
+  int16_t *llr_alt;
   // PTRS symbol index, to be updated every PTRS symbol within a slot.
   uint8_t ptrs_symbol_index;
   /// bit mask of PT-RS ofdm symbol indicies

@@ -201,17 +201,18 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
      * accumulator -- resident, keyed on harq_unique_pid. That takes ARM prep from
      * 1,055 to 63 us/slot (all that is left is one 904 kB copy).
      *
-     * DEFAULT OFF, because the DSP side of it is still SCALAR and costs ~6,500 us
-     * of DSP time against the ~990 us of ARM time it saves: segment decoding goes
-     * 13,190 -> 19,723 us/slot. All three pieces are trivially vectorisable -- the
-     * dematch is a contiguous int16 accumulate between filler boundaries, the
-     * saturate a vector pack, the deinterleave a stride-Qm gather -- so this should
-     * land well under the ARM's 1,055 us. Until that is written, ARM prep is the
-     * better trade. */
+     * DEFAULT ON. Averaged over 200 slots the DSP side costs 250-360 us of DSP
+     * wall against 500-1,000 us of ARM prep saved, and measured total RX is lower
+     * with it on at both one and two layers.
+     *
+     * It looked like a large regression at first -- "~6,500 us of DSP time" -- but
+     * that came from a batch-wall counter that reported only the FIRST batch: cold
+     * caches plus the first-touch allocation and clear of `d`. The averaged figure
+     * is what the numbers above come from. OAI_LDPC_DSPPREP=0 reverts to ARM prep. */
     static int dsp_prep = -1;
     if (dsp_prep < 0) {
       const char *e = getenv("OAI_LDPC_DSPPREP");
-      dsp_prep = (e && e[0] && e[0] != '0') ? 1 : 0;
+      dsp_prep = (e && e[0] == '0') ? 0 : 1;
     }
     bool prep_ok[NR_LDPC_MAX_NUM_CB];
     bool prepped_on_dsp = false;
