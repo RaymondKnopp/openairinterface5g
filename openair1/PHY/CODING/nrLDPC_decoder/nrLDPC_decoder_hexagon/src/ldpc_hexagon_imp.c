@@ -95,6 +95,7 @@
 // qaic-generated dispatch header (not present in standalone sim build)
 #include "ldpc_hexagon.h"
 #include "dspqueue.h"
+#include "qurt.h"
 #include "ldpc_hexagon_queue.h"
 #endif
 
@@ -966,11 +967,30 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
 //   cn_msg:    BN→CN extrinsic messages, CN-indexed  (was cnProcBuf)
 //   bn_msg:    CN→BN extrinsic messages, BN-indexed  (was bnProcBuf)
 //   cnProcBufRes and bnProcBufRes eliminated — scatter is done inline.
+/* Everything one concurrent decode needs. Was a single set of session-wide
+ * buffers plus file-static scratch, which is exactly what stopped segments being
+ * decoded concurrently: two decodes in flight would have shared cn_msg, bn_msg,
+ * the CRC bit buffer and the prep staging. One of these per worker instead.
+ *
+ * The file-static scratch was not laziness -- the FastRPC thread stack is 16 kB
+ * and these buffers are tens of kB, so they cannot be locals. Per-worker heap
+ * (and VTCM for the HVX-only ones) is the shape that satisfies both. */
+#define LDPC_MAX_WORKERS 4
 typedef struct {
-    int8_t *cn_msg;      // BN→CN extrinsics, CN-indexed (121 KB)
-    int8_t *bn_msg;      // CN→BN extrinsics, BN-indexed (121 KB)
-    int8_t *llrRes;      // posterior LLRs in BN layout   (27 KB)
-    int8_t *llrProcBuf;  // channel LLRs in BN layout     (27 KB)
+    int8_t  *cn_msg;     // BN->CN extrinsics, CN-indexed (121 KB, VTCM)
+    int8_t  *bn_msg;     // CN->BN extrinsics, BN-indexed (121 KB, VTCM)
+    int8_t  *llrRes;     // posterior LLRs in BN layout   (27 KB, heap: scalar-read)
+    int8_t  *llrProcBuf; // channel LLRs in BN layout     (27 KB, heap: scalar-read)
+    int8_t  *llrout;     // gather target for the batch path
+    uint8_t *crc_bits;   // packed hard bits for the per-iteration CRC
+    int16_t *prep_e;     // deinterleave output
+    int16_t *prep_z;     // int16 staging before the saturate
+    int8_t  *prep_out;   // saturated decoder input
+    int16_t *gv_f;       // VTCM gather staging: source
+    int16_t *gv_e;       // VTCM gather staging: one deinterleaved row
+} ldpc_worker_t;
+
+typedef struct {
     uint32_t     dsp_clk_hz;
 #ifndef LDPC_SIM_STANDALONE
     dspqueue_t   dq;     // async packet queue (NULL until worker_start)
@@ -980,6 +1000,13 @@ typedef struct {
     unsigned int vtcm_ctx;
 #endif
 } ldpc_dsp_ctx_t;
+
+/* One working set per concurrent decode. g_nworkers is how many are actually in
+ * use; 1 reproduces the previous single-threaded behaviour exactly. */
+static ldpc_worker_t g_workers[LDPC_MAX_WORKERS];
+static int           g_nworkers = 1;
+
+
 
 #ifdef LDPC_HEX_VTCM
 // VTCM holds only the HVX-accessed message buffers (cn_msg, bn_msg).
@@ -1000,7 +1027,8 @@ typedef struct {
 //
 // ONE acquisition covers both this and the gather staging, rather than two
 // contexts in one PD.
-#define VTCM_TOTAL_SIZE (VTCM_MSGS_SIZE + (LDPC_GV_F_HW + LDPC_GV_E_HW) * 2u)
+#define VTCM_PER_WORKER (VTCM_MSGS_SIZE + (LDPC_GV_F_HW + LDPC_GV_E_HW) * 2u)
+#define VTCM_TOTAL_SIZE (VTCM_PER_WORKER * LDPC_MAX_WORKERS)
 #endif
 
 // =============================================================================
@@ -1244,12 +1272,7 @@ static void ldpc_llr2bits(uint8_t *out, const int8_t *llr, uint32_t nbits)
     }
 }
 
-/* Packed-bit scratch for the per-iteration CRC. File-static: one worker, one
- * decode at a time -- the same reasoning as the inner-RX kernel scratch.
- * 128-byte aligned and rounded up to a whole vector: tier 1 of ldpc_llr2bits
- * stores whole HVX vectors into it. */
-static uint8_t g_crc_bits[(((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u]
-    __attribute__((aligned(128)));
+
 
 /* ---- DSP-side segment prep: deinterleave, rate-dematch, saturate ------------
  *
@@ -1332,46 +1355,6 @@ static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
  * to the scalar path if the acquire fails, so an unsigned-PD device still works.
  */
 #ifdef LDPC_HEX_GATHER
-static void        *g_gv_base;
-static unsigned int g_gv_ctx;
-static int16_t     *g_gv_f, *g_gv_e;
-static int          g_gv_tried;
-
-/* Only used when LDPC_HEX_VTCM is off; with it on, ldpc_hexagon_open carves the
- * gather staging out of the one acquisition it already makes. */
-static int ldpc_gather_init(void)
-{
-    if (g_gv_tried)
-        return g_gv_base != NULL;
-    g_gv_tried = 1;
-    const uint32_t need = (LDPC_GV_F_HW + LDPC_GV_E_HW) * (uint32_t)sizeof(int16_t);
-    compute_res_attr_t attr;
-    HAP_compute_res_attr_init(&attr);
-    HAP_compute_res_attr_set_vtcm_param(&attr, need, 1 /* single_page */);
-    g_gv_ctx = HAP_compute_res_acquire(&attr, 0);
-    if (g_gv_ctx == 0) {
-        /* fragmented VTCM is fine for this: nothing here needs one page */
-        HAP_compute_res_attr_init(&attr);
-        HAP_compute_res_attr_set_vtcm_param(&attr, need, 0);
-        g_gv_ctx = HAP_compute_res_acquire(&attr, 0);
-    }
-    if (g_gv_ctx == 0) {
-        FARF(ALWAYS, "ldpc_hexagon: no VTCM for the gather deinterleave (%u B) -- scalar path",
-             (unsigned)need);
-        return 0;
-    }
-    g_gv_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
-    if (!g_gv_base) {
-        HAP_compute_res_release(g_gv_ctx);
-        g_gv_ctx = 0;
-        return 0;
-    }
-    g_gv_f = (int16_t *)g_gv_base;
-    g_gv_e = g_gv_f + LDPC_GV_F_HW;
-    FARF(ALWAYS, "ldpc_hexagon: gather VTCM %u B at 0x%lx", (unsigned)need,
-         (unsigned long)g_gv_base);
-    return 1;
-}
 
 /* Vector copy. Never scalar-memcpy VTCM: scalar access bypasses L1/L2 and lands
  * at SRAM latency -- that mistake once cost 66% of a slot in the inner-RX work. */
@@ -1385,15 +1368,16 @@ static inline void ldpc_vcopy(void *dst, const void *src, uint32_t bytes)
 }
 
 /* Returns 1 if it did the work, 0 to fall back to the scalar path. */
-static int ldpc_deinterleave_gather(uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
+static int ldpc_deinterleave_gather(ldpc_worker_t *w, uint32_t E, uint8_t Qm, int16_t *e,
+                                    const int16_t *f)
 {
     const uint32_t n = E / Qm;
     if (E > LDPC_GV_F_HW || n > LDPC_GV_E_HW || Qm == 0)
         return 0;
-    if (!ldpc_gather_init())
+    if (!w->gv_f || !w->gv_e) /* no VTCM: caller falls back to the scalar path */
         return 0;
 
-    ldpc_vcopy(g_gv_f, f, E * (uint32_t)sizeof(int16_t));
+    ldpc_vcopy(w->gv_f, f, E * (uint32_t)sizeof(int16_t));
 
     HVX_Vector voff;
     {
@@ -1407,14 +1391,14 @@ static int ldpc_deinterleave_gather(uint32_t E, uint8_t Qm, int16_t *e, const in
     const uint32_t range = 2u * 64u * Qm; /* bytes one block's offsets span */
     for (uint32_t j = 0; j < Qm; j++) {
         for (uint32_t b = 0; b < nblk; b++) {
-            const int16_t *base = g_gv_f + (size_t)b * 64u * Qm + j;
+            const int16_t *base = w->gv_f + (size_t)b * 64u * Qm + j;
             /* the builtin takes the base as an integer address; uintptr_t/Word32
              * are not available in this skel's include set */
-            Q6_vgather_ARMVh((HVX_Vector *)(g_gv_e + (size_t)b * 64u),
+            Q6_vgather_ARMVh((HVX_Vector *)(w->gv_e + (size_t)b * 64u),
                              (int)(long)base, (int)range, voff);
         }
         if (nblk)
-            ldpc_vcopy(e + (size_t)j * n, g_gv_e, nblk * 64u * (uint32_t)sizeof(int16_t));
+            ldpc_vcopy(e + (size_t)j * n, w->gv_e, nblk * 64u * (uint32_t)sizeof(int16_t));
         for (uint32_t i = nblk * 64u; i < n; i++) /* < 64 left */
             e[(size_t)j * n + i] = f[(size_t)i * Qm + j];
     }
@@ -1432,11 +1416,12 @@ static int ldpc_deinterleave_gather(uint32_t E, uint8_t Qm, int16_t *e, const in
  * the sequential version streams. This is the one prep stage that does NOT
  * vectorise cleanly, because Qm = 6 for 64QAM and a 6-way deal is not an HVX
  * primitive (vdeal is power-of-2 only, and vgather needs VTCM). */
-static void ldpc_deinterleave(uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
+static void ldpc_deinterleave(ldpc_worker_t *w, uint32_t E, uint8_t Qm, int16_t *e,
+                              const int16_t *f)
 {
     const uint32_t n = E / Qm;
 #ifdef LDPC_HEX_GATHER
-    if (ldpc_deinterleave_gather(E, Qm, e, f))
+    if (ldpc_deinterleave_gather(w, E, Qm, e, f))
         return;
 #endif
     switch (Qm) {
@@ -1568,15 +1553,12 @@ static int ldpc_rate_dematch(uint32_t Tbslbrm, uint8_t BG, uint16_t Z, int16_t *
     return 0;
 }
 
-/* Deinterleave scratch, and the int16 staging the saturate reads from. Both
- * file-static for the usual reason: the FastRPC thread stack is 16 kB. */
-static int16_t g_prep_e[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
-static int16_t g_prep_z[68 * 384 + 16] __attribute__((aligned(128)));
-static int8_t  g_prep_out[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
+
 
 /* Build one code block's int8 decoder input from the TB's codeword LLRs. */
-static int ldpc_batch_prep(const ldpc_q_batch_req_t *br, const int16_t *cw_llr, uint16_t r,
-                           int16_t *d, int8_t *out, uint32_t numLLR)
+static int ldpc_batch_prep(ldpc_worker_t *w, const ldpc_q_batch_req_t *br,
+                           const int16_t *cw_llr, uint16_t r, int16_t *d, int8_t *out,
+                           uint32_t numLLR)
 {
     const uint32_t E = (r < br->first_rE2) ? br->E : br->E2;
     const uint32_t llr_off = (r < br->first_rE2)
@@ -1585,7 +1567,7 @@ static int ldpc_batch_prep(const ldpc_q_batch_req_t *br, const int16_t *cw_llr, 
                                        + ((uint32_t)r - br->first_rE2) * br->E2;
     if (E > NR_LDPC_MAX_NUM_LLR) return -1;
 
-    ldpc_deinterleave(E, br->Qm, g_prep_e, cw_llr + llr_off);
+    ldpc_deinterleave(w, E, br->Qm, w->prep_e, cw_llr + llr_off);
 
     const uint32_t Kprime_z = (uint32_t)br->K - br->F; /* the z layout's K', not the CRC one */
     const uint32_t Kc_Z = numLLR;                      /* what the R-specific graph covers */
@@ -1598,30 +1580,24 @@ static int ldpc_batch_prep(const ldpc_q_batch_req_t *br, const int16_t *cw_llr, 
      * graph), but to 33Z/35Z at R=2/3 and 25Z/27Z at R=8/9 -- roughly 2x and
      * 2.4x off the prep for the high-rate cases. */
     const uint32_t d_used = (Kc_Z > 2u * br->Z) ? (Kc_Z - 2u * br->Z) : 0u;
-    if (ldpc_rate_dematch(br->tbslbrm, br->BG, br->Z, d, g_prep_e, (uint8_t)br->C, br->rv_index,
+    if (ldpc_rate_dematch(br->tbslbrm, br->BG, br->Z, d, w->prep_e, (uint8_t)br->C, br->rv_index,
                           br->d_clear, E, br->F, Kprime_z - 2u * br->Z, d_used)
         != 0)
         return -1;
 
-    memset(g_prep_z, 0, 2u * br->Z * sizeof(int16_t));
-    memset(g_prep_z + Kprime_z, 127, (size_t)br->F * sizeof(int16_t));
-    memcpy(g_prep_z + 2u * br->Z, d, (Kprime_z - 2u * br->Z) * sizeof(int16_t));
-    memcpy(g_prep_z + br->K, d + (br->K - 2u * br->Z),
+    memset(w->prep_z, 0, 2u * br->Z * sizeof(int16_t));
+    memset(w->prep_z + Kprime_z, 127, (size_t)br->F * sizeof(int16_t));
+    memcpy(w->prep_z + 2u * br->Z, d, (Kprime_z - 2u * br->Z) * sizeof(int16_t));
+    memcpy(w->prep_z + br->K, d + (br->K - 2u * br->Z),
            (Kc_Z - br->K) * sizeof(int16_t));
 
     /* int16 -> int8 saturating, over Kc_Z only -- the reference packed the full
      * 68Z regardless of rate, which at R=2/3 is nearly twice the work. */
-    ldpc_prep_saturate(out, g_prep_z, Kc_Z);
+    ldpc_prep_saturate(out, w->prep_z, Kc_Z);
     return 0;
 }
 
-/* Posterior-LLR scratch for the batch path. The batch returns PACKED BITS, not
- * posterior LLRs -- with the CRC computed here there is no reason to ship
- * numLLR bytes per segment back to the ARM when K/8 will do (26,112 against
- * 1,056 at BG1 Z=384, a 24x cut on the return path) -- so the gather needs
- * somewhere of its own to land. File-static for the same reason as the rest:
- * the FastRPC thread stack is 16 kB and this is 27 kB. */
-static int8_t g_batch_llrout[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
+
 
 /* First iteration on which the CRC is tested. The test is not free (gather +
  * pack + CRC), and an iteration that could never have converged is a test spent
@@ -1639,14 +1615,14 @@ static int8_t g_batch_llrout[NR_LDPC_MAX_NUM_LLR] __attribute__((aligned(128)));
 static int32_t ldpc_scalar_core(
     const int8_t *p_llr, uint8_t *llr_out, uint32_t numLLR,
     t_nrLDPC_lut *p_lut, uint8_t BG, uint16_t Z, uint8_t numMaxIter,
-    ldpc_dsp_ctx_t *ctx, int skip_gather,
+    ldpc_worker_t *w, int skip_gather,
     uint16_t Kprime, uint8_t crc_type,
     uint32_t *phase_us)
 {
-    int8_t *cn_msg     = ctx->cn_msg;
-    int8_t *bn_msg     = ctx->bn_msg;
-    int8_t *llrRes     = ctx->llrRes;
-    int8_t *llrProcBuf = ctx->llrProcBuf;
+    int8_t *cn_msg     = w->cn_msg;
+    int8_t *bn_msg     = w->bn_msg;
+    int8_t *llrRes     = w->llrRes;
+    int8_t *llrProcBuf = w->llrProcBuf;
     int32_t numIter = 0;
     uint64_t _t;
 
@@ -1726,8 +1702,8 @@ static int32_t ldpc_scalar_core(
             phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
             _t = HAP_perf_get_time_us();
-            ldpc_llr2bits(g_crc_bits, (const int8_t *)llr_out, Kprime);
-            done = ldpc_check_crc24(g_crc_bits, Kprime, crc_type);
+            ldpc_llr2bits(w->crc_bits, (const int8_t *)llr_out, Kprime);
+            done = ldpc_check_crc24(w->crc_bits, Kprime, crc_type);
             phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
             pcRes = done ? 0 : 1;
             crc_gathered = 1;
@@ -1766,6 +1742,178 @@ static int32_t ldpc_scalar_core(
     }
 
     return numIter;
+}
+
+/* ---- segment-parallel decoding across HVX contexts -------------------------
+ *
+ * The decode is 309 us/codeword of DSP compute and ~30 code blocks per transport
+ * block, so it is ~9 ms/slot of work that is entirely independent per block --
+ * separate LUTs are read-only, and every mutable buffer is now per worker. What
+ * previously prevented it was not the data but the DISPATCH: one FastRPC packet
+ * per code block meant the ARM waited between blocks, so the DSP never had more
+ * than one in flight. Batching removed that, and this uses it.
+ *
+ * Work is pulled, not pushed: each thread takes the next unclaimed block with an
+ * atomic increment. Code blocks do not all take the same number of iterations --
+ * the CRC terminates early and by different amounts -- so a static split would
+ * leave threads idle waiting for the unlucky one. */
+typedef struct {
+    const ldpc_q_batch_req_t *br;
+    const int8_t  *llr_base;
+    uint8_t       *out_base;
+    uint8_t       *meta;
+    uint32_t       out_bytes;
+    volatile int   next_seg;   /* claimed with __sync_fetch_and_add */
+    volatile int   done_count;
+    volatile int   claims[LDPC_MAX_WORKERS];
+} ldpc_batch_job_t;
+
+static ldpc_batch_job_t g_job;
+static volatile uint32_t g_phase_accum[LDPC_NUM_PHASES];
+static qurt_sem_t       g_go[LDPC_MAX_WORKERS];
+static qurt_sem_t       g_done;
+static qurt_thread_t    g_tid[LDPC_MAX_WORKERS];
+static void            *g_stack[LDPC_MAX_WORKERS];
+static int              g_pool_started;
+#define LDPC_WORKER_STACK 32768u
+
+/* Decode one code block. Everything mutable is in `w`, everything shared is
+ * read-only (the request, the LUTs, the input buffer), which is what makes this
+ * safe to run on several HVX contexts at once. */
+static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
+{
+    const ldpc_q_batch_req_t *br = g_job.br;
+    const uint16_t r = (uint16_t)r_in;
+    const uint32_t out_bytes = ((uint32_t)br->K + 7u) >> 3;
+                    /* 38.212 5.4.2.1: the last C - first_rE2 code blocks carry one
+                     * extra Qm*Nl bits, so they can land on a different rate index
+                     * and therefore a different numLLR. Derive both here rather
+                     * than making the ARM send a per-segment table. */
+                    t_nrLDPC_dec_params dp;
+                    memset(&dp, 0, sizeof dp);
+                    dp.BG = br->BG;
+                    dp.Z = br->Z;
+                    dp.numMaxIter = br->numMaxIter;
+                    dp.R = (r < br->first_rE2) ? br->R : br->R2;
+
+                    t_nrLDPC_lut lut;
+                    memset(&lut, 0, sizeof lut);
+                    const uint32_t numLLR = nrLDPC_init(&dp, &lut);
+                    int32_t it = (int32_t)br->numMaxIter;
+                    const int8_t *seg_in = NULL;
+                    if (numLLR) {
+                        if (br->prep_on_dsp) {
+                            /* bufs[0] is the TB codeword (int16); prep it here.
+                             * One `d` region per code block, stride N. */
+                            const uint32_t dstride = (br->BG == 1) ? (66u * br->Z) : (50u * br->Z);
+                            int16_t *dbase = ldpc_harq_d(br->harq_pid,
+                                                         (uint32_t)br->C * dstride);
+                            if (dbase
+                                && ldpc_batch_prep(w, br, (const int16_t *)g_job.llr_base, r,
+                                                   dbase + (size_t)r * dstride, w->prep_out,
+                                                   numLLR)
+                                       == 0)
+                                seg_in = w->prep_out;
+                        } else if (numLLR <= br->llr_stride) {
+                            seg_in = g_job.llr_base + (size_t)r * br->llr_stride;
+                        }
+                    }
+                    if (seg_in) {
+                        it = ldpc_scalar_core(seg_in, (uint8_t *)w->llrout, numLLR, &lut,
+                                              br->BG, br->Z, br->numMaxIter, w, 0,
+                                              br->Kprime, br->crc_type, phase_us);
+                        /* Hard-decide K bits straight into the caller's slot. */
+                        uint8_t *op = g_job.out_base + (size_t)r * br->out_stride;
+                        ldpc_llr2bits(op, w->llrout, br->K);
+
+                        /* The iteration count ALONE is not a success signal when
+                         * terminating on the CRC: a codeword whose CRC first
+                         * passes on the last iteration returns numMaxIter, which
+                         * is indistinguishable from never converging, and OAI
+                         * then discards a CORRECT codeword. That cost a BLER of
+                         * 0.167 against the CPU's 0.000 while the decoded bits
+                         * were byte-identical to the per-segment path -- 0 of 30
+                         * segments differed. So decide it here, where the packed
+                         * bits already are, and report a count OAI can read:
+                         * below numMaxIter iff the CRC actually passes. */
+                        if (br->Kprime > 0u) {
+                            ldpc_crc_tabs_init();
+                            const int ok = ldpc_check_crc24(op, br->Kprime, br->crc_type);
+                            if (ok) {
+                                if (it >= (int32_t)br->numMaxIter)
+                                    it = (int32_t)br->numMaxIter - 1;
+                            } else {
+                                it = (int32_t)br->numMaxIter;
+                            }
+                        }
+                    } else {
+                        memset(g_job.out_base + (size_t)r * br->out_stride, 0, out_bytes);
+                    }
+                    g_job.meta[r] = (uint8_t)(it > 255 ? 255 : it);
+}
+
+static void ldpc_pool_body(void *arg)
+{
+    const int wi = (int)(long)arg;
+    ldpc_worker_t *w = &g_workers[wi];
+    /* Lock an HVX context up front. On v65+ the OS context-switches HVX anyway,
+     * so this is about avoiding the switch cost, not correctness. */
+    const int lk = qurt_hvx_lock(QURT_HVX_MODE_128B);
+    if (lk != 0)
+        FARF(ALWAYS, "ldpc_hexagon: worker %d could not lock HVX (%d)", wi, lk);
+    for (;;) {
+        qurt_sem_down(&g_go[wi]);
+        if (!g_job.br) /* shutdown */
+            break;
+        uint32_t local_phase[LDPC_NUM_PHASES] = {0};
+        for (;;) {
+            const int r = __sync_fetch_and_add((int *)&g_job.next_seg, 1);
+            if (r >= (int)g_job.br->C)
+                break;
+            ldpc_decode_one(w, r, local_phase);
+            g_job.claims[wi]++;
+        }
+        /* phase totals are diagnostics; accumulate under the same atomic */
+        for (int i = 0; i < LDPC_NUM_PHASES; i++)
+            __sync_fetch_and_add((int *)&g_phase_accum[i], (int)local_phase[i]);
+        __sync_fetch_and_add((int *)&g_job.done_count, 1);
+        qurt_sem_up(&g_done);
+    }
+    qurt_hvx_unlock();
+}
+
+static int ldpc_pool_start(int n)
+{
+    if (g_pool_started)
+        return g_nworkers;
+    qurt_sem_init_val(&g_done, 0);
+    int started = 0;
+    for (int wi = 0; wi < n && wi < LDPC_MAX_WORKERS; wi++) {
+        qurt_sem_init_val(&g_go[wi], 0);
+        g_stack[wi] = malloc(LDPC_WORKER_STACK);
+        if (!g_stack[wi])
+            break;
+        qurt_thread_attr_t attr;
+        qurt_thread_attr_init(&attr);
+        qurt_thread_attr_set_name(&attr, "ldpc_seg");
+        qurt_thread_attr_set_stack_addr(&attr, g_stack[wi]);
+        qurt_thread_attr_set_stack_size(&attr, LDPC_WORKER_STACK);
+        const int inherited = qurt_thread_get_priority(qurt_thread_get_id());
+        const unsigned short prio =
+            (inherited > 0 && inherited < 256) ? (unsigned short)inherited : 128;
+        qurt_thread_attr_set_priority(&attr, prio);
+        if (qurt_thread_create(&g_tid[wi], &attr, ldpc_pool_body, (void *)(long)wi) != QURT_EOK) {
+            free(g_stack[wi]);
+            g_stack[wi] = NULL;
+            break;
+        }
+        started++;
+    }
+    g_pool_started = 1;
+    g_nworkers = started > 0 ? started : 1;
+    FARF(ALWAYS, "ldpc_hexagon: segment pool %d thread(s), %d HVX units reported", started,
+         qurt_hvx_get_units());
+    return g_nworkers;
 }
 
 // =============================================================================
@@ -1840,6 +1988,7 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
                 continue;
             }
             const ldpc_q_batch_req_t *br = &msg.b;
+            ldpc_worker_t *w = &g_workers[0];
             const int8_t *llr_base = (const int8_t *)bufs[0].ptr;
             uint8_t      *out_base = (uint8_t *)bufs[1].ptr;
             uint8_t      *meta     = (uint8_t *)bufs[2].ptr;
@@ -1847,76 +1996,39 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
             const uint32_t out_bytes = ((uint32_t)br->K + 7u) >> 3;
             uint32_t done = 0, status = 0;
 
+            const int nw = ldpc_pool_start(br->nworkers ? br->nworkers : 1);
+            const uint64_t batch_t0 = HAP_perf_get_time_us();
             if (br->C == 0 || out_bytes > br->out_stride) {
                 status = 1;
             } else {
-                for (uint16_t r = 0; r < br->C; r++) {
-                    /* 38.212 5.4.2.1: the last C - first_rE2 code blocks carry one
-                     * extra Qm*Nl bits, so they can land on a different rate index
-                     * and therefore a different numLLR. Derive both here rather
-                     * than making the ARM send a per-segment table. */
-                    t_nrLDPC_dec_params dp;
-                    memset(&dp, 0, sizeof dp);
-                    dp.BG = br->BG;
-                    dp.Z = br->Z;
-                    dp.numMaxIter = br->numMaxIter;
-                    dp.R = (r < br->first_rE2) ? br->R : br->R2;
-
-                    t_nrLDPC_lut lut;
-                    memset(&lut, 0, sizeof lut);
-                    const uint32_t numLLR = nrLDPC_init(&dp, &lut);
-                    int32_t it = (int32_t)br->numMaxIter;
-                    const int8_t *seg_in = NULL;
-                    if (numLLR) {
-                        if (br->prep_on_dsp) {
-                            /* bufs[0] is the TB codeword (int16); prep it here.
-                             * One `d` region per code block, stride N. */
-                            const uint32_t dstride = (br->BG == 1) ? (66u * br->Z) : (50u * br->Z);
-                            int16_t *dbase = ldpc_harq_d(br->harq_pid,
-                                                         (uint32_t)br->C * dstride);
-                            if (dbase
-                                && ldpc_batch_prep(br, (const int16_t *)llr_base, r,
-                                                   dbase + (size_t)r * dstride, g_prep_out,
-                                                   numLLR)
-                                       == 0)
-                                seg_in = g_prep_out;
-                        } else if (numLLR <= br->llr_stride) {
-                            seg_in = llr_base + (size_t)r * br->llr_stride;
-                        }
+                if (nw > 1) {
+                    /* fan out: workers claim blocks with an atomic increment */
+                    g_job.br = br;
+                    g_job.llr_base = llr_base;
+                    g_job.out_base = out_base;
+                    g_job.meta = meta;
+                    g_job.out_bytes = out_bytes;
+                    g_job.next_seg = 0;
+                    g_job.done_count = 0;
+                    memset((void *)g_job.claims, 0, sizeof g_job.claims);
+                    memset((void *)g_phase_accum, 0, sizeof g_phase_accum);
+                    for (int wi = 0; wi < nw; wi++)
+                        qurt_sem_up(&g_go[wi]);
+                    for (int wi = 0; wi < nw; wi++)
+                        qurt_sem_down(&g_done);
+                    for (int i = 0; i < LDPC_NUM_PHASES; i++)
+                        phase_us[i] += g_phase_accum[i];
+                    done = br->C;
+                } else {
+                    g_job.br = br;
+                    g_job.llr_base = llr_base;
+                    g_job.out_base = out_base;
+                    g_job.meta = meta;
+                    g_job.out_bytes = out_bytes;
+                    for (uint16_t r = 0; r < br->C; r++) {
+                        ldpc_decode_one(w, (int)r, phase_us);
+                        done++;
                     }
-                    if (seg_in) {
-                        it = ldpc_scalar_core(seg_in, (uint8_t *)g_batch_llrout, numLLR, &lut,
-                                              br->BG, br->Z, br->numMaxIter, ctx, 0,
-                                              br->Kprime, br->crc_type, phase_us);
-                        /* Hard-decide K bits straight into the caller's slot. */
-                        uint8_t *op = out_base + (size_t)r * br->out_stride;
-                        ldpc_llr2bits(op, g_batch_llrout, br->K);
-
-                        /* The iteration count ALONE is not a success signal when
-                         * terminating on the CRC: a codeword whose CRC first
-                         * passes on the last iteration returns numMaxIter, which
-                         * is indistinguishable from never converging, and OAI
-                         * then discards a CORRECT codeword. That cost a BLER of
-                         * 0.167 against the CPU's 0.000 while the decoded bits
-                         * were byte-identical to the per-segment path -- 0 of 30
-                         * segments differed. So decide it here, where the packed
-                         * bits already are, and report a count OAI can read:
-                         * below numMaxIter iff the CRC actually passes. */
-                        if (br->Kprime > 0u) {
-                            ldpc_crc_tabs_init();
-                            const int ok = ldpc_check_crc24(op, br->Kprime, br->crc_type);
-                            if (ok) {
-                                if (it >= (int32_t)br->numMaxIter)
-                                    it = (int32_t)br->numMaxIter - 1;
-                            } else {
-                                it = (int32_t)br->numMaxIter;
-                            }
-                        }
-                    } else {
-                        memset(out_base + (size_t)r * br->out_stride, 0, out_bytes);
-                    }
-                    meta[r] = (uint8_t)(it > 255 ? 255 : it);
-                    done++;
                 }
             }
 
@@ -1944,6 +2056,13 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
             bresp.dsp_clk_hz = ctx->dsp_clk_hz;
             bresp.skel_version = LDPC_SKEL_VERSION;
             bresp.status = status;
+            bresp.nworkers = (uint32_t)nw;
+            bresp.hvx_units = (uint32_t)qurt_hvx_get_units();
+            bresp.batch_us = (uint32_t)(HAP_perf_get_time_us() - batch_t0);
+            bresp.claims = ((uint32_t)(g_job.claims[0] & 0xff))
+                           | ((uint32_t)(g_job.claims[1] & 0xff) << 8)
+                           | ((uint32_t)(g_job.claims[2] & 0xff) << 16)
+                           | ((uint32_t)(g_job.claims[3] & 0xff) << 24);
             memcpy(bresp.phase_us, phase_us, sizeof phase_us);
             err = dspqueue_write(ctx->dq, 0, 2, rb, sizeof bresp, (const uint8_t *)&bresp,
                                  DSPQUEUE_TIMEOUT_NONE);
@@ -1973,8 +2092,10 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
         uint32_t phase_us[LDPC_NUM_PHASES] = {0};
         int32_t numIter = 0;
         if (numLLR && numLLR == (uint32_t)req.numLLR)
+            /* legacy per-segment path: always worker 0, it is serialised by
+             * construction (one dispatch, one response, one decode). */
             numIter = ldpc_scalar_core(p_llr, llr_out, numLLR, &lut,
-                                       req.BG, req.Z, req.numMaxIter, ctx, 0,
+                                       req.BG, req.Z, req.numMaxIter, &g_workers[0], 0,
                                        req.Kprime, req.crc_type, phase_us);
 
         // Release input ref; flush+invalidate output so ARM sees updated LLRs.
@@ -2023,11 +2144,14 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
     ldpc_dsp_ctx_t *ctx = calloc(1, sizeof(ldpc_dsp_ctx_t));
     if (!ctx) return -1;
 
+    /* ---- per-worker working sets ----
+     * cn_msg/bn_msg go in VTCM: HVX-only access, and measured worth 19% of the
+     * decode. llrRes/llrProcBuf deliberately do NOT: the gather
+     * (nrLDPC_llrRes2llrOut) reads them with SCALAR accesses, and scalar reads
+     * bypass L1/L2 to hit VTCM SRAM at ~20 cycles. Same distinction as before,
+     * now replicated per worker. */
+    g_nworkers = 1;
 #ifdef LDPC_HEX_VTCM
-    // Place cn_msg and bn_msg in VTCM — accessed exclusively via HVX vector
-    // loads/stores (1-cycle VTCM latency).  llrRes and llrProcBuf stay in heap
-    // so that the scalar gather (nrLDPC_llrRes2llrOut) reads from L2 cache
-    // rather than VTCM SRAM (scalar VTCM reads bypass L1/L2 → ~20 cy/access).
     {
         compute_res_attr_t attr;
         HAP_compute_res_attr_init(&attr);
@@ -2039,45 +2163,42 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
             HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_TOTAL_SIZE, 0);
             ctx->vtcm_ctx = HAP_compute_res_acquire(&attr, 0);
         }
-        if (ctx->vtcm_ctx != 0) {
+        if (ctx->vtcm_ctx != 0)
             ctx->vtcm_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
-            uint8_t *p = (uint8_t *)ctx->vtcm_base;
-            ctx->cn_msg = (int8_t *)p; p += NR_LDPC_SIZE_CN_PROC_BUF;
-            ctx->bn_msg = (int8_t *)p; p += NR_LDPC_SIZE_BN_PROC_BUF;
+        FARF(ALWAYS, "ldpc_hexagon: VTCM %u B for %d workers -> %s", (unsigned)VTCM_TOTAL_SIZE,
+             LDPC_MAX_WORKERS, ctx->vtcm_base ? "ok" : "FAILED, heap fallback");
+    }
+#endif
+    for (int wi = 0; wi < LDPC_MAX_WORKERS; wi++) {
+        ldpc_worker_t *w = &g_workers[wi];
+#ifdef LDPC_HEX_VTCM
+        if (ctx->vtcm_base) {
+            uint8_t *p = (uint8_t *)ctx->vtcm_base + (size_t)wi * VTCM_PER_WORKER;
+            w->cn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_CN_PROC_BUF;
+            w->bn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_BN_PROC_BUF;
 #ifdef LDPC_HEX_GATHER
-            /* hand the gather its staging out of the same region, so it does not
-             * take a second compute-resource context */
-            g_gv_f = (int16_t *)p;
-            g_gv_e = g_gv_f + LDPC_GV_F_HW;
-            g_gv_base = p;
-            g_gv_tried = 1;
+            w->gv_f = (int16_t *)p;
+            w->gv_e = w->gv_f + LDPC_GV_F_HW;
 #endif
-            FARF(ALWAYS, "ldpc_hexagon: VTCM %u bytes at 0x%lx (ctx=%u)",
-                 (unsigned)VTCM_TOTAL_SIZE, (unsigned long)ctx->vtcm_base, ctx->vtcm_ctx);
-        } else {
-            FARF(ALWAYS, "ldpc_hexagon: VTCM acquire returned 0, falling back to malloc");
         }
-    }
-    if (!ctx->vtcm_base) {
-        ctx->cn_msg = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
-        ctx->bn_msg = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
-    }
-    ctx->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
-    ctx->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
-#else
-    {
-        ctx->cn_msg     = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
-        ctx->bn_msg     = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
-        ctx->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
-        ctx->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
-    }
 #endif
-    if (!ctx->cn_msg || !ctx->bn_msg || !ctx->llrRes || !ctx->llrProcBuf) {
-        FARF(ERROR, "ldpc_hexagon: working buffer allocation failed");
-        free(ctx->cn_msg);   free(ctx->bn_msg);
-        free(ctx->llrRes);   free(ctx->llrProcBuf);
-        free(ctx);
-        return -1;
+        if (!w->cn_msg) {
+            w->cn_msg = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
+            w->bn_msg = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
+        }
+        w->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
+        w->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
+        w->llrout     = memalign(128, NR_LDPC_MAX_NUM_LLR);
+        w->crc_bits   = memalign(128, (((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u);
+        w->prep_e     = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t));
+        w->prep_z     = memalign(128, (68 * 384 + 16) * sizeof(int16_t));
+        w->prep_out   = memalign(128, NR_LDPC_MAX_NUM_LLR);
+        if (!w->cn_msg || !w->bn_msg || !w->llrRes || !w->llrProcBuf || !w->llrout
+            || !w->crc_bits || !w->prep_e || !w->prep_z || !w->prep_out) {
+            FARF(ERROR, "ldpc_hexagon: worker %d allocation failed", wi);
+            free(ctx);
+            return -1;
+        }
     }
 
     // Step 1: declare this a compute-class client so the system knows we need
@@ -2156,18 +2277,24 @@ int ldpc_hexagon_close(remote_handle64 handle)
             dspqueue_close(ctx->dq);
             ctx->dq = NULL;
         }
+        for (int wi = 0; wi < LDPC_MAX_WORKERS; wi++) {
+            ldpc_worker_t *w = &g_workers[wi];
+            if (ctx->vtcm_ctx == 0) { /* heap fallback: these are ours to free */
+                free(w->cn_msg);
+                free(w->bn_msg);
+            }
+            free(w->llrRes);
+            free(w->llrProcBuf);
+            free(w->llrout);
+            free(w->crc_bits);
+            free(w->prep_e);
+            free(w->prep_z);
+            free(w->prep_out);
+            memset(w, 0, sizeof *w);
+        }
 #ifdef LDPC_HEX_VTCM
         if (ctx->vtcm_ctx != 0)
             HAP_compute_res_release(ctx->vtcm_ctx);
-        else {
-            free(ctx->cn_msg);
-            free(ctx->bn_msg);
-        }
-        free(ctx->llrRes);
-        free(ctx->llrProcBuf);
-#else
-        free(ctx->cn_msg);   free(ctx->bn_msg);
-        free(ctx->llrRes);   free(ctx->llrProcBuf);
 #endif
         free(ctx);
     }
@@ -2250,8 +2377,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
         //   [7] startAddrBnGroups[0]
         //   [8..11] cnProcBuf[0..3] before scatter (should be 0)
         //   [12..15] cnProcBuf[0..3] after scatter (should be non-zero)
-        ldpc_dsp_ctx_t *ctx4 = (ldpc_dsp_ctx_t *)(uintptr_t)handle;
-        int8_t *cnProcBuf4 = ctx4->cn_msg;
+        int8_t *cnProcBuf4 = g_workers[0].cn_msg;
         memset(cnProcBuf4, 0, NR_LDPC_SIZE_CN_PROC_BUF);
 
         uint32_t hdr[16];
@@ -2291,7 +2417,8 @@ int ldpc_hexagon_decode(remote_handle64 handle,
     uint32_t phase_us[LDPC_NUM_PHASES] = {0};
     int32_t numIter = ldpc_scalar_core(
         (const int8_t *)llr, llr_out, numLLR,
-        &lut, p.BG, p.Z, p.numMaxIter, ctx, skip_gather, p.Kprime, p.crc_type, phase_us);
+        &lut, p.BG, p.Z, p.numMaxIter, &g_workers[0], skip_gather, p.Kprime, p.crc_type,
+        phase_us);
 
     FARF(RUNTIME_HIGH, "ldpc_hexagon: done in %d iter", numIter);
 

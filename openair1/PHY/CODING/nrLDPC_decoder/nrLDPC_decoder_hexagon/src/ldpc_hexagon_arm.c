@@ -930,6 +930,19 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     req.Kprime     = b->Kprime;
     req.K          = b->K;
     req.crc_type   = b->crc_type;
+    /* OAI_LDPC_WORKERS: code blocks decoded concurrently on the DSP. Batching is
+     * what made this possible at all -- per-segment dispatch serialised on the
+     * ARM's wait, so the DSP could never hold more than one block in flight. */
+    {
+        static int nw = -1;
+        if (nw < 0) {
+            const char *e = getenv("OAI_LDPC_WORKERS");
+            nw = e ? atoi(e) : 1;
+            if (nw < 1) nw = 1;
+            if (nw > 4) nw = 4;
+        }
+        req.nworkers = (uint8_t)nw;
+    }
     req.llr_stride = LDPC_HEX_BATCH_LLR_STR;
     req.out_stride = LDPC_HEX_BATCH_OUT_STR;
     req.prep_on_dsp = b->prep_on_dsp;
@@ -998,8 +1011,12 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     static int clk_printed = 0;
     if (!clk_printed) {
         clk_printed = 1;
-        fprintf(stderr, "ldpc_hexagon: batch path active, DSP clock %u MHz, skel v%u\n",
-                resp.dsp_clk_hz / 1000000u, resp.skel_version);
+        fprintf(stderr, "ldpc_hexagon: batch path active, DSP clock %u MHz, skel v%u,"
+                        " decoding with %u worker(s), %u HVX units reported\n",
+                resp.dsp_clk_hz / 1000000u, resp.skel_version, resp.nworkers, resp.hvx_units);
+        fprintf(stderr, "ldpc_hexagon: DSP batch wall %u us, blocks claimed %u/%u/%u/%u\n",
+                resp.batch_us, resp.claims & 0xff, (resp.claims >> 8) & 0xff,
+                (resp.claims >> 16) & 0xff, (resp.claims >> 24) & 0xff);
     }
     return 0;
 }

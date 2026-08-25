@@ -56,7 +56,11 @@ typedef struct __attribute__((packed)) {
     uint16_t Kprime;     // CRC-bearing length, same for every segment of a TB
     uint16_t K;          // systematic bits to pack out, including filler
     uint8_t  crc_type;   // 0 = CRC24_A, 1 = CRC24_B
-    uint8_t  pad0;
+    /* Code blocks to decode concurrently, across HVX contexts. 1 reproduces the
+     * serial behaviour exactly. Driven from the ARM (OAI_LDPC_WORKERS) so the two
+     * can be compared on one binary; the DSP clamps it to the threads it actually
+     * managed to start and to the HVX contexts it could lock. */
+    uint8_t  nworkers;
     uint32_t llr_stride; // bytes between segments in bufs[0] (prep_on_dsp = 0 only)
     uint32_t out_stride; // bytes between segments in bufs[1]
     /* ---- prep-on-DSP ----
@@ -87,6 +91,11 @@ typedef struct __attribute__((packed)) {
     uint32_t dsp_clk_hz;
     uint32_t skel_version;
     uint32_t status;        // 0 = ok
+    uint32_t nworkers;      // threads the DSP actually decoded with
+    uint32_t hvx_units;     // qurt_hvx_get_units(), for sizing sanity
+    uint32_t batch_us;      // DSP-side wall for the whole batch: the only number
+                            // that says whether the workers ran CONCURRENTLY
+    uint32_t claims;        // blocks claimed per worker, one byte each
     uint32_t phase_us[8];
 } ldpc_q_batch_resp_t;
 
