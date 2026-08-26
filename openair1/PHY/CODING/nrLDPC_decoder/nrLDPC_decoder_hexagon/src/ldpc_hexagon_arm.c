@@ -1004,14 +1004,21 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     req.crc_type   = b->crc_type;
     /* OAI_LDPC_WORKERS: code blocks decoded concurrently on the DSP. Batching is
      * what made this possible at all -- per-segment dispatch serialised on the
-     * ARM's wait, so the DSP could never hold more than one block in flight. */
+     * ARM's wait, so the DSP could never hold more than one block in flight.
+     *
+     * Defaults to LDPC_MAX_WORKERS, not 1. One worker is not a conservative choice, it is
+     * the worst one: at 273 PRB / 1 layer / MCS 22 it decodes in 5685 us against the A78
+     * CPU's 4000, so an unset environment made the offload look like a regression. Four
+     * gives 3051 us, and 2.88x on the DSP wall (18 CB x 286 us serial in ~1840 us). The
+     * cap is the DSP's g_workers[]/VTCM/claims sizing, so raising it means changing
+     * LDPC_MAX_WORKERS on both sides, not just here. */
     {
         static int nw = -1;
         if (nw < 0) {
             const char *e = getenv("OAI_LDPC_WORKERS");
-            nw = e ? atoi(e) : 1;
+            nw = e ? atoi(e) : LDPC_HEX_MAX_WORKERS;
             if (nw < 1) nw = 1;
-            if (nw > 4) nw = 4;
+            if (nw > LDPC_HEX_MAX_WORKERS) nw = LDPC_HEX_MAX_WORKERS;
         }
         req.nworkers = (uint8_t)nw;
     }

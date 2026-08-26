@@ -975,7 +975,7 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
  * The file-static scratch was not laziness -- the FastRPC thread stack is 16 kB
  * and these buffers are tens of kB, so they cannot be locals. Per-worker heap
  * (and VTCM for the HVX-only ones) is the shape that satisfies both. */
-#define LDPC_MAX_WORKERS 4
+#define LDPC_MAX_WORKERS LDPC_HEX_MAX_WORKERS /* shared: see ldpc_hexagon_queue.h */
 typedef struct {
     int8_t  *cn_msg;     // BN->CN extrinsics, CN-indexed (121 KB, VTCM)
     int8_t  *bn_msg;     // CN->BN extrinsics, BN-indexed (121 KB, VTCM)

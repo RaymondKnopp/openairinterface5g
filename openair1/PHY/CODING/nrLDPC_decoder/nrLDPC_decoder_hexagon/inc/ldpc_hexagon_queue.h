@@ -12,6 +12,14 @@
 #ifndef LDPC_HEXAGON_QUEUE_H
 #define LDPC_HEXAGON_QUEUE_H
 
+/* Concurrent decode contexts on the DSP.  Shared because it sizes BOTH sides: the ARM
+ * clamp on OAI_LDPC_WORKERS here, and on the DSP g_workers[], g_go[], claims[] and
+ * VTCM_TOTAL_SIZE = VTCM_PER_WORKER * this.  It also bounds the claims field below,
+ * which packs one byte per worker into a uint32 -- raising this past 4 needs that
+ * widened too, and needs the VTCM budget rechecked, since the acquire is for the
+ * total and will simply fail if the PD cannot back it. */
+#define LDPC_HEX_MAX_WORKERS 4
+
 #include <stdint.h>
 
 #define LDPC_QMSG_DECODE  1u
