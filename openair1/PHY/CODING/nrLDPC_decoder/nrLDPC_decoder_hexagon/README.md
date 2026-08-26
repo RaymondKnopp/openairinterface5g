@@ -273,6 +273,41 @@ skel is not found (`AEE_EUNABLETOLOAD`), verify that
 `libldpc_hexagon_skel.so` is in `/vendor/lib/rfsa/adsp/` and that the skel
 ABI matches (v73 for IQ-9075, soc_id 0x60D).
 
+## Deep idle wrecks the measurement (check this FIRST)
+
+The ARM thread sleeps waiting for the DSP, so every batch pays one wake. On this platform
+that wake is dominated by cpuidle exit latency, not by the queue:
+
+| cpuidle state | exit latency |
+|---|---|
+| `WFI` | 1 us |
+| `cpu-sleep-0` | **1450 us** |
+| `cpu-sleep-1` | 1763 us |
+
+Measured at 273 PRB / 1 layer / MCS 22, `OAI_LDPC_WORKERS=4`, batch of 18 code blocks:
+
+| | wait | DSP wall | wake | segments decoding | Total PHY proc rx |
+|---|---|---|---|---|---|
+| stock idle | 3000 us | 1837 us | **1163 us** | 3008 us | 5627 us |
+| `state[1-9]` disabled | 2050 us | 1845 us | **205 us** | 2057 us | **3146 us** |
+| polling (`OAI_LDPC_SLEEP=0`) | 1951 us | 1884 us | 67 us | 1958 us | 3803 us |
+
+Disabling deep idle cuts the wake 5.7x and costs nothing. It also speeds up the ARM inner
+receiver (1300 -> 1039 us), which pays the same exit latency. Note the last row: with deep
+idle off, SLEEPING is within 100 us of POLLING while still releasing the ARM core, so the
+usual "poll for latency, sleep for CPU" trade-off mostly disappears -- do not switch the
+default to polling on the strength of a stock-idle measurement.
+
+    for c in /sys/devices/system/cpu/cpu[0-9]*/cpuidle; do
+      for s in $c/state[1-9]; do [ -d "$s" ] && echo 1 > "$s"/disable; done
+    done
+
+This is a sysfs write and does NOT survive a reboot. `setup-sriov.sh` applies it, but that
+script is for the fronthaul, and the CDSP work runs on a kernel where the fronthaul does
+not -- so on a CDSP-only boot nothing applies it and every timing is ~1000 us pessimistic.
+Check `cpu-sleep-0`'s `disable` before trusting any number here; a partially-applied state
+(only `cpu-sleep-1` disabled) has been observed.
+
 ## HVX upgrade path
 
 The `cnProc_group` inner loops are the compute bottleneck. Each iteration

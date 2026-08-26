@@ -136,6 +136,12 @@ static uint32_t g_batch_count;
  * wall matters too: for a real-time budget the worst batch is the number that has to fit,
  * not the mean. */
 static uint64_t g_claims_total[4];
+/* Where ldpc_hex_batch_run() actually spends its time.  ts_ldpc_decode reports ~3000 us
+ * against a DSP wall of ~1790, and with prep on the DSP the ~1200 us difference must be
+ * inside this call.  But "dispatch overhead" is three things with three different fixes --
+ * the write and its cache maintenance on the shared buffers, the wake, and response
+ * handling -- and only the wait is time the RX deferral can hide. */
+static uint64_t g_disp_write_us, g_disp_wait_us, g_disp_post_us;
 static uint32_t g_batch_wall_min_us = 0xffffffffu;
 static uint32_t g_batch_wall_max_us;
 
@@ -346,6 +352,12 @@ static void print_phase_profile(void)
     if (g_batch_count) {
         const uint64_t cl = g_claims_total[0] + g_claims_total[1]
                           + g_claims_total[2] + g_claims_total[3];
+        fprintf(stderr,
+                "  %-10s write %llu + wait %llu + post %llu us per batch (wait contains the DSP)\n",
+                "dispatch",
+                (unsigned long long)(g_disp_write_us / g_batch_count),
+                (unsigned long long)(g_disp_wait_us / g_batch_count),
+                (unsigned long long)(g_disp_post_us / g_batch_count));
         fprintf(stderr, "  %-10s %5u..%u us (min..max batch wall)\n",
                 "spread", g_batch_wall_min_us, g_batch_wall_max_us);
         if (cl)
@@ -370,6 +382,7 @@ static void print_phase_profile(void)
         g_claims_total[i] = 0;
     g_batch_wall_min_us = 0xffffffffu;
     g_batch_wall_max_us = 0;
+    g_disp_write_us = g_disp_wait_us = g_disp_post_us = 0;
 }
 
 static void __attribute__((destructor)) ldpc_hexagon_profile_destructor(void)
@@ -1015,7 +1028,10 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     req.harq_pid   = b->harq_pid;
     req.G          = b->G;
 
+    struct timespec t_w0, t_w1, t_r1, t_p1;
+    clock_gettime(CLOCK_MONOTONIC, &t_w0);
     int qerr = dspqueue_write_noblock(g_queue, 0, 3, bufs, sizeof req, (const uint8_t *)&req);
+    clock_gettime(CLOCK_MONOTONIC, &t_w1);
     if (qerr) {
         fprintf(stderr, "ldpc_hexagon: batch write_noblock failed: 0x%08x\n", (unsigned)qerr);
         return -1;
@@ -1036,8 +1052,28 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     ldpc_q_batch_resp_t resp;
     uint32_t rflags = 0, rlen = 0, rnbufs = 0;
     struct dspqueue_buffer rbufs[8];
-    qerr = dspqueue_read(g_queue, &rflags, 8, &rnbufs, rbufs, sizeof rmsg, &rlen,
-                         (uint8_t *)&rmsg, 1000000 /* us; bounded so a dead PD is not fatal */);
+    /* OAI_LDPC_SLEEP=0 polls instead of blocking, to separate wake latency from real DSP
+     * time: the instrumented wait is ~2980 us against a DSP wall of ~1835, so ~1150 us is
+     * turnaround rather than compute, and only measuring both tells us how much of that a
+     * wake costs.  Sleeping stays the DEFAULT -- polling holds the ARM core for the DSP's
+     * entire compute, which defeats the point of offloading on a DU. */
+    static int batch_sleep = -1;
+    if (batch_sleep < 0) {
+        const char *e = getenv("OAI_LDPC_SLEEP");
+        batch_sleep = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (batch_sleep) {
+        qerr = dspqueue_read(g_queue, &rflags, 8, &rnbufs, rbufs, sizeof rmsg, &rlen,
+                             (uint8_t *)&rmsg, 1000000 /* us; bounded so a dead PD is not fatal */);
+    } else {
+        for (;;) {
+            qerr = dspqueue_read_noblock(g_queue, &rflags, 8, &rnbufs, rbufs, sizeof rmsg,
+                                         &rlen, (uint8_t *)&rmsg);
+            if (qerr != AEE_EWOULDBLOCK)
+                break;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t_r1);
     static int shape_logged = 0;
     if (!shape_logged) {
         shape_logged = 1;
@@ -1083,6 +1119,12 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
                 resp.batch_us, resp.claims & 0xff, (resp.claims >> 8) & 0xff,
                 (resp.claims >> 16) & 0xff, (resp.claims >> 24) & 0xff);
     }
+    clock_gettime(CLOCK_MONOTONIC, &t_p1);
+#define DISP_US(a, b) ((uint64_t)((b).tv_sec - (a).tv_sec) * 1000000u + ((b).tv_nsec - (a).tv_nsec) / 1000)
+    g_disp_write_us += DISP_US(t_w0, t_w1);
+    g_disp_wait_us  += DISP_US(t_w1, t_r1);
+    g_disp_post_us  += DISP_US(t_r1, t_p1);
+#undef DISP_US
     for (int i = 0; i < 4; i++)
         g_claims_total[i] += (resp.claims >> (8 * i)) & 0xff;
     if (resp.batch_us < g_batch_wall_min_us)
