@@ -160,6 +160,55 @@ void inner_rx_llr_16qam_1layer_hvx(uint32_t length,
   }
 }
 
+/* Single-layer 64QAM LLR: 6 int16 per RE, i.e. THREE words. Not a power of two, so unlike
+ * 16/256QAM it is not reachable by chaining 2-way shuffles -- a word-granularity 3-way
+ * interleave is not a radix-2 permutation. Same situation inner_rx_demap_hvx faced, and the
+ * same answer: Q6_vscatter with the index map as a parameter.
+ *
+ * The three planes share ONE offset vector. For source lane j (RE j/2, component j%2) of
+ * plane m the destination halfword is 6*(b + j/2) + 2*m + (j%2), so m only displaces the
+ * BASE by 2*2*m bytes -- the offsets themselves are independent of m. Three scatters, one
+ * offset vector, no per-plane index arithmetic.
+ *
+ * VTCM: Q6_vscatter* only works on VTCM, so `llr` MUST point into it or the stores are
+ * silently dropped. This matches how the codeword is already staged for the 2-layer path.
+ *
+ * The tail is masked rather than run scalar, because length % 32 != 0 on EVERY PUSCH symbol
+ * (3276 REs -> 12 left over). Scattering a full vector there would write up to 20 REs past
+ * the codeword -- the exact VTCM overrun documented in inner_rx_demap_hvx. */
+void inner_rx_llr_64qam_1layer_hvx(uint32_t length,
+                                   const INNER_RX_C16 *rxC0,
+                                   const INNER_RX_C16 *maga,
+                                   const INNER_RX_C16 *magb,
+                                   int16_t *llr)
+{
+  union {
+    HVX_Vector v;
+    int16_t h[64];
+  } off, rei;
+  for (int j = 0; j < 64; j++) {
+    off.h[j] = (int16_t)(2 * (6 * (j / 2) + (j % 2))); /* byte offset, plane 0 */
+    rei.h[j] = (int16_t)(j / 2); /* RE index within the vector, for the tail mask */
+  }
+  const uint32_t range = length * 6u * 2u - 1u; /* byte bound for the scatter */
+  const HVX_Vector VZ = Q6_V_vzero();
+  const HVX_VectorPred QALL = Q6_Q_vcmp_eq_VhVh(VZ, VZ);
+
+  for (uint32_t b = 0; b < length; b += RE_PER_VEC) {
+    const uint32_t rem = length - b;
+    const HVX_Vector t0 = vldu(&rxC0[b]);
+    const HVX_Vector t1 = llr_next(t0, vldu(&maga[b]));
+    const HVX_Vector t2 = llr_next(t1, vldu(&magb[b]));
+    const HVX_Vector src[3] = {t0, t1, t2};
+    HVX_VectorPred Q = QALL;
+    if (rem < RE_PER_VEC)
+      Q = Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R((int)rem), rei.v);
+    const uint32_t base = (uint32_t)(uintptr_t)llr + b * 12u;
+    for (int m = 0; m < 3; m++)
+      Q6_vscatter_QRMVhV(Q, base + (uint32_t)m * 4u, range, off.v, src[m]);
+  }
+}
+
 void inner_rx_llr_256qam_1layer_hvx(uint32_t length,
                                     const INNER_RX_C16 *rxC0,
                                     const INNER_RX_C16 *maga,

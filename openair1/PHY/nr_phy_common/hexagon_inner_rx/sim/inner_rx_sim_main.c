@@ -97,6 +97,9 @@ void inner_rx_llr_16qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
 void inner_rx_llr_256qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
                                     const INNER_RX_C16 *maga, const INNER_RX_C16 *magb,
                                     const INNER_RX_C16 *magc, int16_t *llr);
+void inner_rx_llr_64qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
+                                   const INNER_RX_C16 *maga, const INNER_RX_C16 *magb,
+                                   int16_t *llr);
 #define HAVE_1LAYER 1
 #define KERNEL inner_rx_stage1_hvx
 #define KERNEL_NAME "hvx"
@@ -272,17 +275,22 @@ int main(int argc, char **argv)
     printf("  per-symbol MRC  %9.0f cyc  %7.1f us   (x%d)\n", sym_c, sym_c / CLK_MHZ, NSYM1);
     printf("  => stage1/slot  %9.0f cyc  %7.1f us\n", slot_c, slot_c / CLK_MHZ);
 
-    /* 64QAM has no kernel yet: 3 words per RE is not reachable by chained 2-way shuffles. */
-    if (h.mod_order != 6u) {
+    {
       /* The kernels emit un-descrambled LLRs; the golden is descrambled. */
       static const char *qnm[9] = {0, 0, "qpsk", 0, "16qam", 0, "64qam", 0, "256qam"};
-      int16_t *llr = xalloc((size_t)n_llr * sizeof(int16_t));
+      /* 64QAM scatters, and Q6_vscatter only lands in VTCM -- anywhere else the stores
+       * are silently dropped and the compare would fail on an untouched buffer. */
+      int16_t *llr = (h.mod_order == 6u) ? (int16_t *)vtcm_base() : xalloc((size_t)n_llr * sizeof(int16_t));
       if (llr) {
+        for (uint32_t i = 0; i < n_llr; i++)
+          llr[i] = 0;
         for (int it = 0; it < N_WARMUP; it++) {
           if (h.mod_order == 2u)
             inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
           else if (h.mod_order == 4u)
             inner_rx_llr_16qam_1layer_hvx(h.length, o[0], o[1], llr);
+          else if (h.mod_order == 6u)
+            inner_rx_llr_64qam_1layer_hvx(h.length, o[0], o[1], o[2], llr);
           else
             inner_rx_llr_256qam_1layer_hvx(h.length, o[0], o[1], o[2], o[3], llr);
         }
@@ -292,6 +300,8 @@ int main(int argc, char **argv)
             inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
           else if (h.mod_order == 4u)
             inner_rx_llr_16qam_1layer_hvx(h.length, o[0], o[1], llr);
+          else if (h.mod_order == 6u)
+            inner_rx_llr_64qam_1layer_hvx(h.length, o[0], o[1], o[2], llr);
           else
             inner_rx_llr_256qam_1layer_hvx(h.length, o[0], o[1], o[2], o[3], llr);
         }
