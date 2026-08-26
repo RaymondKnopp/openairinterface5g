@@ -108,6 +108,15 @@ void inner_rx_llr_64qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
 void inner_rx_descramble_out_hvx(uint32_t n, const int16_t *cw, const int16_t *scramble, int16_t *out);
 void inner_rx_copy_out_hvx(uint32_t n, const int16_t *cw, int16_t *out);
 void inner_rx_demap_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw);
+void inner_rx_llr_qpsk_2layer_hvx(uint32_t length, const INNER_RX_C16 *stream0,
+                                  const INNER_RX_C16 *stream1, const INNER_RX_C16 *rho01,
+                                  int16_t *llr, int shift);
+void inner_rx_demap2_qm2_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw);
+void inner_rx_demap2_qm4_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw);
+void inner_rx_llr_16qam_2layer_hvx(uint32_t length, const INNER_RX_C16 *stream0,
+                                   const INNER_RX_C16 *stream1, const INNER_RX_C16 *mag,
+                                   const INNER_RX_C16 *mag_i, const INNER_RX_C16 *rho01,
+                                   int16_t *llr);
 void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1in, const INNER_RX_C16 *z2in,
                                const INNER_RX_C16 *cm0in, const INNER_RX_C16 *cm1in,
                                int16_t *out, const INNER_RX_C16 *rho01, uint32_t length, int pattern);
@@ -455,6 +464,111 @@ int main(int argc, char **argv)
       }
       printf("  %9.0f cyc/symbol (both layers) -> %.1f us; x12 = %.1f us/slot\n",
              cc, cc / CLK_MHZ, 12.0 * cc / CLK_MHZ);
+      bad += nb;
+    }
+  }
+
+  if (h.mod_order == 2 && h.nb_layer == 2) {
+    /* 2-layer QPSK is FULL ML, not L-best: exact max-log over the interferer's 4 points.
+     * Chain is llr(layer0) + llr(layer1) -> word interleave -> descramble, and the demap
+     * here is a plain shuffle rather than the QM=6 scatter, so no VTCM is needed. */
+    const uint32_t nre = h.length;
+    int16_t *tl0 = xalloc(((size_t)nre + 64) * 2 * sizeof(int16_t));
+    int16_t *tl1 = xalloc(((size_t)nre + 64) * 2 * sizeof(int16_t));
+    int16_t *cw = xalloc(((size_t)n_llr + 256) * sizeof(int16_t));
+    int16_t *out = xalloc(((size_t)n_llr + 256) * sizeof(int16_t));
+    if (tl0 && tl1 && cw && out) {
+      const INNER_RX_C16 *g_rxC0 = g1 + 0 * h.buffer_length, *g_rxC1 = g1 + 1 * h.buffer_length;
+      const INNER_RX_C16 *g_rho01 = g1 + 4 * h.buffer_length, *g_rho10 = g1 + 5 * h.buffer_length;
+      /* shift 4 = nr_ml_llr_shift(), which nr_compute_ML_llr applies for QPSK only */
+      for (int it = 0; it < N_WARMUP; it++) {
+        inner_rx_llr_qpsk_2layer_hvx(nre, g_rxC0, g_rxC1, g_rho01, tl0, 4);
+        inner_rx_llr_qpsk_2layer_hvx(nre, g_rxC1, g_rxC0, g_rho10, tl1, 4);
+      }
+      const unsigned long long q0 = READ_PCYCLES();
+      for (int it = 0; it < N_ITER; it++) {
+        inner_rx_llr_qpsk_2layer_hvx(nre, g_rxC0, g_rxC1, g_rho01, tl0, 4);
+        inner_rx_llr_qpsk_2layer_hvx(nre, g_rxC1, g_rxC0, g_rho10, tl1, 4);
+      }
+      const unsigned long long q1 = READ_PCYCLES();
+      const unsigned long long d0 = READ_PCYCLES();
+      for (int it = 0; it < N_ITER; it++)
+        inner_rx_demap2_qm2_hvx(nre, tl0, tl1, cw);
+      const unsigned long long d1 = READ_PCYCLES();
+      inner_rx_descramble_out_hvx(n_llr, cw, scramble, out);
+
+      uint32_t nb = 0, first = 0;
+      long amax = 0;
+      for (uint32_t k = 0; k < n_llr; k++) {
+        const long d = (long)out[k] - (long)golden[k];
+        if (d) { if (!nb) first = k; nb++; const long a = d < 0 ? -d : d; if (a > amax) amax = a; }
+      }
+      const double qc = (double)(q1 - q0) / N_ITER, dc = (double)(d1 - d0) / N_ITER;
+      printf("\n2-layer QPSK full-ML (both layers):\n");
+      if (!nb)
+        printf("  BIT-EXACT vs codeword golden over %u LLRs\n", n_llr);
+      else
+        printf("  %u/%u differ (%.4f%%), first at %u: got %d want %d; max|d| %ld\n",
+               nb, n_llr, 100.0 * nb / n_llr, first, out[first], golden[first], amax);
+      printf("  LLR   %9.0f cyc/symbol -> %6.1f us; x12 = %6.1f us/slot\n",
+             qc, qc / CLK_MHZ, 12.0 * qc / CLK_MHZ);
+      printf("  demap %9.0f cyc/symbol -> %6.1f us; x12 = %6.1f us/slot\n",
+             dc, dc / CLK_MHZ, 12.0 * dc / CLK_MHZ);
+      bad += nb;
+    }
+  }
+
+  if (h.mod_order == 4 && h.nb_layer == 2) {
+    /* 2-layer 16QAM is FULL ML: exact max-log over the interferer's 16 points. Unlike QPSK
+     * there is no post-shift (nr_compute_ML_llr applies nr_ml_llr_shift for qm=2 only). */
+    const uint32_t nre = h.length;
+    int16_t *tl0 = xalloc(((size_t)nre + 64) * 4 * sizeof(int16_t));
+    int16_t *tl1 = xalloc(((size_t)nre + 64) * 4 * sizeof(int16_t));
+    int16_t *cw = xalloc(((size_t)n_llr + 256) * sizeof(int16_t));
+    int16_t *out = xalloc(((size_t)n_llr + 256) * sizeof(int16_t));
+    if (tl0 && tl1 && cw && out) {
+      const INNER_RX_C16 *g_rxC0 = g1 + 0 * h.buffer_length, *g_rxC1 = g1 + 1 * h.buffer_length;
+      const INNER_RX_C16 *g_mag0 = g1 + 2 * h.buffer_length, *g_mag1 = g1 + 3 * h.buffer_length;
+      const INNER_RX_C16 *g_rho01 = g1 + 4 * h.buffer_length, *g_rho10 = g1 + 5 * h.buffer_length;
+      for (int it = 0; it < N_WARMUP; it++) {
+        inner_rx_llr_16qam_2layer_hvx(nre, g_rxC0, g_rxC1, g_mag0, g_mag1, g_rho01, tl0);
+        inner_rx_llr_16qam_2layer_hvx(nre, g_rxC1, g_rxC0, g_mag1, g_mag0, g_rho10, tl1);
+      }
+      const unsigned long long q0 = READ_PCYCLES();
+      for (int it = 0; it < N_ITER; it++) {
+        inner_rx_llr_16qam_2layer_hvx(nre, g_rxC0, g_rxC1, g_mag0, g_mag1, g_rho01, tl0);
+        inner_rx_llr_16qam_2layer_hvx(nre, g_rxC1, g_rxC0, g_mag1, g_mag0, g_rho10, tl1);
+      }
+      const unsigned long long q1 = READ_PCYCLES();
+      const unsigned long long d0 = READ_PCYCLES();
+      for (int it = 0; it < N_ITER; it++)
+        inner_rx_demap2_qm4_hvx(nre, tl0, tl1, cw);
+      const unsigned long long d1 = READ_PCYCLES();
+      inner_rx_descramble_out_hvx(n_llr, cw, scramble, out);
+
+      uint32_t nb = 0, first = 0;
+      long amax = 0;
+      unsigned perbit[8] = {0};
+      for (uint32_t k = 0; k < n_llr; k++) {
+        const long d = (long)out[k] - (long)golden[k];
+        if (d) { if (!nb) first = k; nb++; const long a = d < 0 ? -d : d; if (a > amax) amax = a;
+                 perbit[k & 7]++; }
+      }
+      const double qc = (double)(q1 - q0) / N_ITER, dc = (double)(d1 - d0) / N_ITER;
+      printf("\n2-layer 16QAM full-ML (both layers):\n");
+      if (!nb)
+        printf("  BIT-EXACT vs codeword golden over %u LLRs\n", n_llr);
+      else {
+        printf("  %u/%u differ (%.4f%%), first at %u: got %d want %d; max|d| %ld\n",
+               nb, n_llr, 100.0 * nb / n_llr, first, out[first], golden[first], amax);
+        printf("  per-bit {L0b0..L0b3 L1b0..L1b3} =");
+        for (int q = 0; q < 8; q++) printf(" %u", perbit[q]);
+        printf("\n");
+      }
+      printf("  LLR   %9.0f cyc/symbol -> %6.1f us; x12 = %6.1f us/slot\n",
+             qc, qc / CLK_MHZ, 12.0 * qc / CLK_MHZ);
+      printf("  demap %9.0f cyc/symbol -> %6.1f us; x12 = %6.1f us/slot\n",
+             dc, dc / CLK_MHZ, 12.0 * dc / CLK_MHZ);
       bad += nb;
     }
   }

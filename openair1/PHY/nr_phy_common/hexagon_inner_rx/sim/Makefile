@@ -19,7 +19,7 @@ INCS   := -I..
 SRCS := inner_rx_sim_main.c
 ifeq ($(HVX),1)
 CFLAGS += -DINNER_RX_KERNEL_HVX
-SRCS   += ../src/inner_rx_stage1_hvx.c ../src/inner_rx_llr64_hvx.c ../src/inner_rx_demap_hvx.c ../src/inner_rx_llr256_hvx.c
+SRCS   += ../src/inner_rx_stage1_hvx.c ../src/inner_rx_llr64_hvx.c ../src/inner_rx_demap_hvx.c ../src/inner_rx_llr256_hvx.c ../src/inner_rx_ml2_hvx.c
 TARGET := inner_rx_sim_hvx
 else
 TARGET := inner_rx_sim_scalar
