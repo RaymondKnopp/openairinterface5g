@@ -103,6 +103,10 @@ void inner_rx_copy_out_hvx(uint32_t n, const int16_t *cw, int16_t *out);
 #define IRX_MAX_BL 3280u
 #define IRX_MAX_RX 4u
 #define IRX_MAX_LAYER 2u
+/* HVX contexts the per-symbol loop spreads over. 4 is what the hardware gives in 128B
+ * mode and what the LDPC pool already uses; raising it costs VTCM linearly (see
+ * irx_vtcm_setup) and buys nothing beyond the context count. */
+#define IRX_MAX_WORKERS 4u
 
 typedef struct {
   dspqueue_t dq;
@@ -116,8 +120,11 @@ typedef struct {
    * subcarriers. Costs ~158 kB more VTCM and one extra invariant pass. */
   INNER_RX_C16 *rho01[IRX_CHF_LAYOUTS], *rho10[IRX_CHF_LAYOUTS];
   INNER_RX_C16 *mag0[IRX_CHF_LAYOUTS], *mag1[IRX_CHF_LAYOUTS], *scF[IRX_CHF_LAYOUTS];
-  INNER_RX_C16 *rxC0, *rxC1;
-  int16_t *tl0, *tl1, *cw;
+  /* Per-symbol scratch is PER WORKER: the symbol loop runs on IRX_MAX_WORKERS HVX
+   * contexts and each needs its own rxC0/rxC1/tl0/tl1/cw. The hoisted invariants above
+   * stay shared -- they are read-only once the invariant pass has finished. */
+  INNER_RX_C16 *rxC0[IRX_MAX_WORKERS], *rxC1[IRX_MAX_WORKERS];
+  int16_t *tl0[IRX_MAX_WORKERS], *tl1[IRX_MAX_WORKERS], *cw[IRX_MAX_WORKERS];
 } irx_ctx_t;
 
 static irx_ctx_t g_ctx;
@@ -134,9 +141,15 @@ static int irx_vtcm_setup(irx_ctx_t *c)
 {
   const uint32_t bl = IRX_MAX_BL;
   const uint32_t c16 = 4u;
+  /* shared invariants + IRX_MAX_WORKERS copies of the per-symbol scratch.
+   * Per worker: rxC0+rxC1 26 kB, tl0+tl1 105 kB, cw 105 kB = ~231 kB; four of them
+   * ~944 kB, against ~308 kB of shared invariants. ~1.23 MB total, and the LDPC batch
+   * alongside is ~2 MB of the 7 MB available. Capacity is not the constraint here; the
+   * 4 MB single-page limit is, which is why the acquire below falls back to fragmented. */
+  const uint32_t per_worker = (2u * bl * c16) + (2u * bl * 8u * 2u) + (bl * 2u * 8u * 2u);
   const uint32_t need = (IRX_CHF_LAYOUTS * ((4u * bl * c16) + (IRX_MAX_LAYER * IRX_MAX_RX * bl * c16))
-                         + (2u * bl * c16) + (2u * bl * 8u * 2u) + (bl * 2u * 8u * 2u)
-                         + (IRX_CHF_LAYOUTS + 1u) * 8u * 128u);
+                         + IRX_MAX_WORKERS * per_worker
+                         + (IRX_CHF_LAYOUTS + IRX_MAX_WORKERS * 5u) * 128u);
   compute_res_attr_t attr;
   HAP_compute_res_attr_init(&attr);
   HAP_compute_res_attr_set_vtcm_param(&attr, need, 1 /* single_page */);
@@ -167,12 +180,248 @@ static int irx_vtcm_setup(irx_ctx_t *c)
     VTCM_TAKE(c->mag1[L], bl * c16);
     VTCM_TAKE(c->scF[L], IRX_MAX_LAYER * IRX_MAX_RX * bl * c16);
   }
-  VTCM_TAKE(c->rxC0, bl * c16);
-  VTCM_TAKE(c->rxC1, bl * c16);
-  VTCM_TAKE(c->tl0, bl * 8u * 2u);
-  VTCM_TAKE(c->tl1, bl * 8u * 2u);
-  VTCM_TAKE(c->cw, bl * 2u * 8u * 2u);
+  for (unsigned w = 0; w < IRX_MAX_WORKERS; w++) {
+    VTCM_TAKE(c->rxC0[w], bl * c16);
+    VTCM_TAKE(c->rxC1[w], bl * c16);
+    VTCM_TAKE(c->tl0[w], bl * 8u * 2u);
+    VTCM_TAKE(c->tl1[w], bl * 8u * 2u);
+    VTCM_TAKE(c->cw[w], bl * 2u * 8u * 2u);
+  }
   return AEE_SUCCESS;
+}
+
+#define IRX_EARLY_WAKEUP_SYMS 3u /* symbols of work left when the hint is sent */
+#define IRX_EARLY_WAKEUP_US (190u * IRX_EARLY_WAKEUP_SYMS)
+#define IRX_WORKER_STACK_BYTES (256u * 1024u)
+static void irx_progress(irx_ctx_t *c, int phase, int sym);
+
+/* ---- per-symbol work, spread over HVX contexts -----------------------------------
+ *
+ * The symbol loop is the parallel part of inner-RX: with chest_time == 1 the invariants
+ * are hoisted out of it, so what remains is 12 independent equal-cost symbols. The
+ * invariant pass itself does NOT parallelise (one pass per chFext layout, ~94 us) and runs
+ * on the dispatching thread before this starts.
+ *
+ * This is a prerequisite rather than an optimisation: serial inner-RX (~940 us) plus the
+ * LDPC batch (~1845 us) is ~2785 us against a 2500 us DDDSU budget. See the "Fusing
+ * inner-RX with LDPC" section of the README.
+ *
+ * Scratch is per worker (c->rxC0[wi] and friends); the hoisted invariants are shared and
+ * read-only by the time any worker runs.
+ */
+typedef struct {
+  irx_ctx_t *c;
+  const inner_rx_q_req_t *r;
+  const INNER_RX_C16 *rxFext, *chFext;
+  const int16_t *scramble;
+  int16_t *llr_out;
+  int16_t *dg;
+  uint32_t chf_stride, per_sym_rxf, bl;
+  int hoist;
+  volatile int next_sym;
+  volatile uint32_t mrc, llr, dem, descr, written;
+} irx_sym_job_t;
+
+static irx_sym_job_t g_symjob;
+static qurt_sem_t g_sym_go[IRX_MAX_WORKERS];
+static qurt_sem_t g_sym_done;
+static qurt_thread_t g_sym_tid[IRX_MAX_WORKERS];
+static void *g_sym_stack[IRX_MAX_WORKERS];
+static int g_sym_pool_up;
+
+static void irx_symbol_work(unsigned wi)
+{
+  irx_sym_job_t *j = &g_symjob;
+  irx_ctx_t *c = j->c;
+  const inner_rx_q_req_t *r = j->r;
+  const INNER_RX_C16 *rxFext = j->rxFext, *chFext = j->chFext;
+  const int16_t *scramble = j->scramble;
+  int16_t *llr_out = j->llr_out;
+  int16_t *dg = j->dg;
+  const uint32_t chf_stride = j->chf_stride, per_sym_rxf = j->per_sym_rxf, bl = j->bl;
+  const int hoist = j->hoist;
+  uint32_t mrc = 0, llr = 0, dem = 0, descr = 0, cpy = 0, written = 0;
+  uint64_t t0, t1;
+  (void)hoist;
+  (void)cpy;
+
+  for (;;) {
+    /* Pull, do not push: symbols are equal-cost so a static split would also work, but
+     * pulling costs one atomic per symbol (~12 of them a slot, measured negligible against
+     * the batch) and degrades gracefully if a worker is descheduled. */
+    const int si = __sync_fetch_and_add((int *)&j->next_sym, 1);
+    if (si >= (int)r->nsym)
+      break;
+    const uint32_t s = (uint32_t)si;
+    /* Data REs per symbol are NOT uniform: a DMRS symbol carries fewer. Using
+     * r->length here instead of re_per_sym[] would write past each symbol's slice
+     * and corrupt the codeword. */
+    const uint32_t len = r->re_per_sym[s];
+    if (len == 0)
+      continue;
+    if (wi == 0) irx_progress(c, IRX_PHASE_SYM_LOOP, (int)s);
+    if (wi == 0) dg[1] = IRX_PHASE_SYM_LOOP;
+    if (wi == 0) dg[2] = (int16_t)s;
+    if (wi == 0) dg[3] = (int16_t)len;
+    const uint32_t per_sym_llr = len * r->nb_layer * r->mod_order;
+    const INNER_RX_C16 *rxf = rxFext + (size_t)s * per_sym_rxf;
+    int16_t *out = llr_out + r->llr_off_per_sym[s];
+
+    /* This symbol's chFext layout, and with it the matching hoisted invariants.
+     * A DMRS symbol's data REs come from different subcarriers, so it needs its
+     * own estimate -- using the data layout here cost ~48% of that symbol's
+     * LLRs. */
+    const unsigned L = ((r->dmrs_sym_mask >> s) & 1u) ? IRX_CHF_DMRS : IRX_CHF_DATA;
+    const INNER_RX_C16 *chf = chFext + (size_t)L * chf_stride;
+
+    t0 = HAP_perf_get_time_us();
+    if (r->nb_layer == 1u)
+      /* Not guarded by `hoist`: one layer has no monolithic fallback kernel, so the
+       * param check above refuses chest_time != 1 outright and hoist is necessarily
+       * true here. Reading c->scF[L] unconditionally is safe only because of that. */
+      inner_rx_stage1_sym_1layer_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
+                                     c->rxC0[wi]);
+    else if (hoist)
+      inner_rx_stage1_sym_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
+                              c->rxC0[wi], c->rxC1[wi]);
+    else /* no invariance: recompute everything per symbol */
+      inner_rx_stage1_hvx(len, bl, r->nb_rx_ant, rxf, chf, r->mod_order, r->output_shift,
+                          c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->rho01[L], c->rho10[L]);
+    t1 = HAP_perf_get_time_us();
+    mrc += (uint32_t)(t1 - t0);
+
+    if (wi == 0) irx_progress(c, IRX_PHASE_LLR, (int)s);
+    if (wi == 0) dg[1] = IRX_PHASE_LLR;
+    t0 = t1;
+    if (r->nb_layer == 1u) {
+      /* One layer: the LLR is the classic threshold demap, and with no second
+       * layer to interleave with, its natural output order IS codeword order.
+       * The whole demap stage disappears -- nothing to permute -- so this writes
+       * c->cw directly and only the descramble follows.
+       *
+       * c->cw is VTCM, which 64QAM REQUIRES (it scatters, and Q6_vscatter is
+       * VTCM-only); the other three write vectors, for which VTCM is simply fast.
+       * Sizing is safe: cw is dimensioned for 2 layers, and one layer needs half. */
+      switch (r->mod_order) {
+        case 2: inner_rx_llr_qpsk_1layer_hvx(len, c->rxC0[wi], c->cw[wi]); break;
+        case 4: inner_rx_llr_16qam_1layer_hvx(len, c->rxC0[wi], c->mag0[L], c->cw[wi]); break;
+        case 6: inner_rx_llr_64qam_1layer_hvx(len, c->rxC0[wi], c->mag0[L], c->mag1[L], c->cw[wi]); break;
+        default: inner_rx_llr_256qam_1layer_hvx(len, c->rxC0[wi], c->mag0[L], c->mag1[L], c->rho01[L],
+                                                c->cw[wi]); break;
+      }
+    } else if (r->mod_order == 8) {
+      inner_rx_llr256_lbest_hvx(c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->tl0[wi], c->rho01[L], len,
+                                r->pattern);
+      inner_rx_llr256_lbest_hvx(c->rxC1[wi], c->rxC0[wi], c->mag1[L], c->mag0[L], c->tl1[wi], c->rho10[L], len,
+                                r->pattern);
+    } else {
+      inner_rx_llr64_lbest_hvx(c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->tl0[wi], c->rho01[L], len);
+      inner_rx_llr64_lbest_hvx(c->rxC1[wi], c->rxC0[wi], c->mag1[L], c->mag0[L], c->tl1[wi], c->rho10[L], len);
+    }
+    t1 = HAP_perf_get_time_us();
+    llr += (uint32_t)(t1 - t0);
+
+    /* demap scatters into VTCM (vscatter is VTCM-only), then the descramble is a
+     * contiguous elementwise pass, then one linear copy out to the shared buffer. */
+    t0 = t1;
+    if (wi == 0) irx_progress(c, IRX_PHASE_DEMAP, (int)s);
+    /* Early wakeup: tell ARM we are nearly done so it can come out of its wait
+     * before the real packet lands, instead of paying the wake latency after it.
+     * Fired once, entering the LAST symbol, with wakeup_delay set to roughly the
+     * work left. Tune with DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME (want ~0) and
+     * DSPQUEUE_STAT_EARLY_WAKEUP_MISSES (>0 means fired too early). */
+    if (s + IRX_EARLY_WAKEUP_SYMS == r->nsym)
+      dspqueue_write_early_wakeup_noblock(c->dq, IRX_EARLY_WAKEUP_US, 0);
+
+    if (wi == 0) dg[1] = IRX_PHASE_DEMAP;
+    if (r->nb_layer != 1u) /* one layer produced codeword order directly */
+      inner_rx_demap_hvx(len, c->tl0[wi], c->tl1[wi], c->cw[wi]);
+    uint64_t t2 = HAP_perf_get_time_us();
+    dem += (uint32_t)(t2 - t0);
+
+    /* Descramble VTCM -> shared DDR in ONE vector pass. This used to be an
+     * in-place VTCM descramble followed by memcpy(out, cw): the memcpy alone was
+     * 4486 us/slot (904 kB at ~200 MB/s) because scalar reads of VTCM are
+     * pathologically slow, against 399 us for the vector descramble over the same
+     * data. Fusing removes the scalar traffic and one whole pass. */
+    if (wi == 0) irx_progress(c, IRX_PHASE_DESCRAMBLE, (int)s);
+    if (wi == 0) dg[1] = IRX_PHASE_DESCRAMBLE;
+    if (r->has_scramble)
+      inner_rx_descramble_out_hvx(per_sym_llr, c->cw[wi], scramble + r->llr_off_per_sym[s], out);
+    else
+      inner_rx_copy_out_hvx(per_sym_llr, c->cw[wi], out);
+    t1 = HAP_perf_get_time_us();
+    descr += (uint32_t)(t1 - t2);
+    cpy = 0; /* the separate copy is gone */
+
+    written += per_sym_llr;
+  }
+
+  __sync_fetch_and_add((int *)&j->mrc, (int)mrc);
+  __sync_fetch_and_add((int *)&j->llr, (int)llr);
+  __sync_fetch_and_add((int *)&j->dem, (int)dem);
+  __sync_fetch_and_add((int *)&j->descr, (int)descr);
+  __sync_fetch_and_add((int *)&j->written, (int)written);
+}
+
+static void irx_sym_pool_body(void *arg)
+{
+  const unsigned wi = (unsigned)(long)arg;
+  /* Lock a context up front: v65+ context-switches HVX anyway, so this is about the
+   * switch cost, not correctness. Same reasoning as the LDPC pool. */
+  (void)qurt_hvx_lock(QURT_HVX_MODE_128B);
+  for (;;) {
+    qurt_sem_down(&g_sym_go[wi]);
+    if (!g_symjob.r) /* shutdown */
+      break;
+    irx_symbol_work(wi);
+    qurt_sem_up(&g_sym_done);
+  }
+  qurt_hvx_unlock();
+}
+
+static void irx_sym_pool_start(void)
+{
+  if (g_sym_pool_up)
+    return;
+  qurt_sem_init_val(&g_sym_done, 0);
+  for (unsigned w = 0; w < IRX_MAX_WORKERS; w++) {
+    qurt_sem_init_val(&g_sym_go[w], 0);
+    if (w == 0)
+      continue; /* worker 0 is the dispatching thread itself -- see irx_run_symbols */
+    qurt_thread_attr_t attr;
+    qurt_thread_attr_init(&attr);
+    g_sym_stack[w] = malloc(IRX_WORKER_STACK_BYTES);
+    if (!g_sym_stack[w]) {
+      FARF(ERROR, "inner_rx: worker %u stack alloc failed", w);
+      return;
+    }
+    qurt_thread_attr_set_stack_addr(&attr, g_sym_stack[w]);
+    qurt_thread_attr_set_stack_size(&attr, IRX_WORKER_STACK_BYTES);
+    /* inherit the caller's priority, same rule as the queue thread */
+    const int inh = qurt_thread_get_priority(qurt_thread_get_id());
+    qurt_thread_attr_set_priority(&attr, (inh > 0 && inh < 256) ? (unsigned short)inh : 128);
+    if (qurt_thread_create(&g_sym_tid[w], &attr, irx_sym_pool_body, (void *)(long)w) != QURT_EOK) {
+      FARF(ERROR, "inner_rx: worker %u create failed", w);
+      return;
+    }
+  }
+  g_sym_pool_up = 1;
+}
+
+/* Runs the symbol loop across the pool and returns when every symbol is done.
+ *
+ * The DISPATCHING thread participates as worker 0 rather than blocking: it already holds
+ * an HVX context and there are only four, so parking it would waste a quarter of the
+ * machine. It therefore posts to workers 1..N-1, does a share itself, then collects. */
+static void irx_run_symbols(void)
+{
+  const unsigned n = g_sym_pool_up ? IRX_MAX_WORKERS : 1u;
+  for (unsigned w = 1; w < n; w++)
+    qurt_sem_up(&g_sym_go[w]);
+  irx_symbol_work(0);
+  for (unsigned w = 1; w < n; w++)
+    qurt_sem_down(&g_sym_done);
 }
 
 /*
@@ -192,8 +441,6 @@ static int irx_vtcm_setup(irx_ctx_t *c)
 
 /* Work remaining when the early wakeup fires: one symbol of LLR + demap +
  * descramble, ~190 us at 1171 MHz for a 273-PRB 2-layer 64QAM slot. */
-#define IRX_EARLY_WAKEUP_SYMS 3u /* symbols of work left when the hint is sent */
-#define IRX_EARLY_WAKEUP_US (190u * IRX_EARLY_WAKEUP_SYMS)
 static void irx_progress(irx_ctx_t *c, int phase, int sym)
 {
 #if IRX_PROGRESS_PACKETS
@@ -271,111 +518,21 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   t1 = HAP_perf_get_time_us();
   phase_us[0] = (uint32_t)(t1 - t0);
 
-  uint32_t mrc = 0, llr = 0, dem = 0, descr = 0, cpy = 0, written = 0;
-  for (uint32_t s = 0; s < r->nsym; s++) {
-    /* Data REs per symbol are NOT uniform: a DMRS symbol carries fewer. Using
-     * r->length here instead of re_per_sym[] would write past each symbol's slice
-     * and corrupt the codeword. */
-    const uint32_t len = r->re_per_sym[s];
-    if (len == 0)
-      continue;
-    irx_progress(c, IRX_PHASE_SYM_LOOP, (int)s);
-    dg[1] = IRX_PHASE_SYM_LOOP;
-    dg[2] = (int16_t)s;
-    dg[3] = (int16_t)len;
-    const uint32_t per_sym_llr = len * r->nb_layer * r->mod_order;
-    const INNER_RX_C16 *rxf = rxFext + (size_t)s * per_sym_rxf;
-    int16_t *out = llr_out + r->llr_off_per_sym[s];
-
-    /* This symbol's chFext layout, and with it the matching hoisted invariants.
-     * A DMRS symbol's data REs come from different subcarriers, so it needs its
-     * own estimate -- using the data layout here cost ~48% of that symbol's
-     * LLRs. */
-    const unsigned L = ((r->dmrs_sym_mask >> s) & 1u) ? IRX_CHF_DMRS : IRX_CHF_DATA;
-    const INNER_RX_C16 *chf = chFext + (size_t)L * chf_stride;
-
-    t0 = HAP_perf_get_time_us();
-    if (r->nb_layer == 1u)
-      /* Not guarded by `hoist`: one layer has no monolithic fallback kernel, so the
-       * param check above refuses chest_time != 1 outright and hoist is necessarily
-       * true here. Reading c->scF[L] unconditionally is safe only because of that. */
-      inner_rx_stage1_sym_1layer_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
-                                     c->rxC0);
-    else if (hoist)
-      inner_rx_stage1_sym_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
-                              c->rxC0, c->rxC1);
-    else /* no invariance: recompute everything per symbol */
-      inner_rx_stage1_hvx(len, bl, r->nb_rx_ant, rxf, chf, r->mod_order, r->output_shift,
-                          c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->rho01[L], c->rho10[L]);
-    t1 = HAP_perf_get_time_us();
-    mrc += (uint32_t)(t1 - t0);
-
-    irx_progress(c, IRX_PHASE_LLR, (int)s);
-    dg[1] = IRX_PHASE_LLR;
-    t0 = t1;
-    if (r->nb_layer == 1u) {
-      /* One layer: the LLR is the classic threshold demap, and with no second
-       * layer to interleave with, its natural output order IS codeword order.
-       * The whole demap stage disappears -- nothing to permute -- so this writes
-       * c->cw directly and only the descramble follows.
-       *
-       * c->cw is VTCM, which 64QAM REQUIRES (it scatters, and Q6_vscatter is
-       * VTCM-only); the other three write vectors, for which VTCM is simply fast.
-       * Sizing is safe: cw is dimensioned for 2 layers, and one layer needs half. */
-      switch (r->mod_order) {
-        case 2: inner_rx_llr_qpsk_1layer_hvx(len, c->rxC0, c->cw); break;
-        case 4: inner_rx_llr_16qam_1layer_hvx(len, c->rxC0, c->mag0[L], c->cw); break;
-        case 6: inner_rx_llr_64qam_1layer_hvx(len, c->rxC0, c->mag0[L], c->mag1[L], c->cw); break;
-        default: inner_rx_llr_256qam_1layer_hvx(len, c->rxC0, c->mag0[L], c->mag1[L], c->rho01[L],
-                                                c->cw); break;
-      }
-    } else if (r->mod_order == 8) {
-      inner_rx_llr256_lbest_hvx(c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->tl0, c->rho01[L], len,
-                                r->pattern);
-      inner_rx_llr256_lbest_hvx(c->rxC1, c->rxC0, c->mag1[L], c->mag0[L], c->tl1, c->rho10[L], len,
-                                r->pattern);
-    } else {
-      inner_rx_llr64_lbest_hvx(c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->tl0, c->rho01[L], len);
-      inner_rx_llr64_lbest_hvx(c->rxC1, c->rxC0, c->mag1[L], c->mag0[L], c->tl1, c->rho10[L], len);
-    }
-    t1 = HAP_perf_get_time_us();
-    llr += (uint32_t)(t1 - t0);
-
-    /* demap scatters into VTCM (vscatter is VTCM-only), then the descramble is a
-     * contiguous elementwise pass, then one linear copy out to the shared buffer. */
-    t0 = t1;
-    irx_progress(c, IRX_PHASE_DEMAP, (int)s);
-    /* Early wakeup: tell ARM we are nearly done so it can come out of its wait
-     * before the real packet lands, instead of paying the wake latency after it.
-     * Fired once, entering the LAST symbol, with wakeup_delay set to roughly the
-     * work left. Tune with DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME (want ~0) and
-     * DSPQUEUE_STAT_EARLY_WAKEUP_MISSES (>0 means fired too early). */
-    if (s + IRX_EARLY_WAKEUP_SYMS == r->nsym)
-      dspqueue_write_early_wakeup_noblock(c->dq, IRX_EARLY_WAKEUP_US, 0);
-
-    dg[1] = IRX_PHASE_DEMAP;
-    if (r->nb_layer != 1u) /* one layer produced codeword order directly */
-      inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
-    uint64_t t2 = HAP_perf_get_time_us();
-    dem += (uint32_t)(t2 - t0);
-
-    /* Descramble VTCM -> shared DDR in ONE vector pass. This used to be an
-     * in-place VTCM descramble followed by memcpy(out, cw): the memcpy alone was
-     * 4486 us/slot (904 kB at ~200 MB/s) because scalar reads of VTCM are
-     * pathologically slow, against 399 us for the vector descramble over the same
-     * data. Fusing removes the scalar traffic and one whole pass. */
-    irx_progress(c, IRX_PHASE_DESCRAMBLE, (int)s);
-    dg[1] = IRX_PHASE_DESCRAMBLE;
-    if (r->has_scramble)
-      inner_rx_descramble_out_hvx(per_sym_llr, c->cw, scramble + r->llr_off_per_sym[s], out);
-    else
-      inner_rx_copy_out_hvx(per_sym_llr, c->cw, out);
-    t1 = HAP_perf_get_time_us();
-    descr += (uint32_t)(t1 - t2);
-    cpy = 0; /* the separate copy is gone */
-
-    written += per_sym_llr;
-  }
+  g_symjob = (irx_sym_job_t){.c = c,
+                             .r = r,
+                             .rxFext = rxFext,
+                             .chFext = chFext,
+                             .scramble = scramble,
+                             .llr_out = llr_out,
+                             .dg = dg,
+                             .chf_stride = chf_stride,
+                             .per_sym_rxf = per_sym_rxf,
+                             .bl = bl,
+                             .hoist = hoist,
+                             .next_sym = 0};
+  irx_run_symbols();
+  const uint32_t mrc = g_symjob.mrc, llr = g_symjob.llr, dem = g_symjob.dem;
+  const uint32_t descr = g_symjob.descr, cpy = 0, written = g_symjob.written;
   phase_us[1] = mrc;
   phase_us[2] = llr;
   phase_us[3] = dem;
@@ -413,7 +570,6 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
  * whole candidate sets live and spill heavily -- but that is an optimisation,
  * not a prerequisite.
  */
-#define IRX_WORKER_STACK_BYTES (256u * 1024u)
 
 typedef struct {
   uint64 queue_id;
@@ -507,8 +663,14 @@ static void irx_worker_body(void *argp)
     wa->result = err;
     return;
   }
-  FARF(ALWAYS, "inner_rx: worker up, VTCM %u B, skel v%u", (unsigned)c->vtcm_size,
-       (unsigned)INNER_RX_SKEL_VERSION);
+  /* After VTCM, because each worker's scratch is carved from it. If this fails the pool
+   * stays down and irx_run_symbols() falls back to running every symbol on this thread --
+   * slower, but correct, which is the right way for it to degrade. */
+  irx_sym_pool_start();
+  FARF(ALWAYS, "inner_rx: worker up, VTCM %u B, skel v%u, symbol pool %s (%u contexts)",
+       (unsigned)c->vtcm_size, (unsigned)INNER_RX_SKEL_VERSION,
+       g_sym_pool_up ? "up" : "DOWN (serial fallback)",
+       g_sym_pool_up ? (unsigned)IRX_MAX_WORKERS : 1u);
 
   /* Tell ARM we are actually listening before it submits anything. */
   {
