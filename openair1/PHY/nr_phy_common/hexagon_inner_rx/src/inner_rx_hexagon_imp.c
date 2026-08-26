@@ -327,11 +327,21 @@ static void irx_symbol_work(unsigned wi)
     if (wi == 0) irx_progress(c, IRX_PHASE_DEMAP, (int)s);
     /* Early wakeup: tell ARM we are nearly done so it can come out of its wait
      * before the real packet lands, instead of paying the wake latency after it.
-     * Fired once, entering the LAST symbol, with wakeup_delay set to roughly the
-     * work left. Tune with DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME (want ~0) and
+     * Fired once, when the CLAIM that leaves IRX_EARLY_WAKEUP_SYMS symbols is taken --
+     * claims are monotonic so exactly one worker sees it.
+     *
+     * The hint MUST be divided by the worker count. IRX_EARLY_WAKEUP_US was tuned when
+     * the symbol loop was serial, so it describes serial wall time; with the loop spread
+     * over the pool the remaining symbols finish in roughly a quarter of that, and
+     * over-stating the delay makes ARM wait longer than it needs to -- which shows up as
+     * FastRPC overhead, exactly what the hint exists to remove.
+     *
+     * Tune with DSPQUEUE_STAT_EARLY_WAKEUP_WAIT_TIME (want ~0) and
      * DSPQUEUE_STAT_EARLY_WAKEUP_MISSES (>0 means fired too early). */
-    if (s + IRX_EARLY_WAKEUP_SYMS == r->nsym)
-      dspqueue_write_early_wakeup_noblock(c->dq, IRX_EARLY_WAKEUP_US, 0);
+    if (si + (int)IRX_EARLY_WAKEUP_SYMS == (int)r->nsym) {
+      const unsigned nw = g_sym_pool_up ? IRX_MAX_WORKERS : 1u;
+      dspqueue_write_early_wakeup_noblock(c->dq, IRX_EARLY_WAKEUP_US / nw, 0);
+    }
 
     if (wi == 0) dg[1] = IRX_PHASE_DEMAP;
     if (r->nb_layer != 1u) /* one layer produced codeword order directly */
