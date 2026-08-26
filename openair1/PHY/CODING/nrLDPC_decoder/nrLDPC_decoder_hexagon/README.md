@@ -423,3 +423,17 @@ seconds, and single-bit response tables pin down a mapping exactly.
 - The scalar baseline has not yet been benchmarked on hardware; expected
   throughput on the cDSP scalar pipeline is comparable to A78 NEON before HVX
   vectorisation.
+
+## Pairing with the inner-RX offload
+
+When inner-RX and LDPC both run on the CDSP the stages are kept SEPARATE, in one FastRPC
+dispatch, with the descrambled LLRs left in VTCM as int8 (this batch path's input is already
+`const int8_t *`). Fusing inner-RX and decode per segment was considered and rejected; the
+reasoning and the on-target measurement that settled it are in
+`openair1/PHY/nr_phy_common/hexagon_inner_rx/README.md`, section "Fusing inner-RX with LDPC".
+
+The number that matters here: the batch leaves **28% of worker-time idle** while it drains
+(steady wall 1505 us against a 1080 us balanced ideal, gap ~1.5 codewords). That gap is
+decode-time variance and the ragged tail, NOT pooling overhead -- there are only 15 claims
+per batch, so per-claim cost is ~1% at most. Do not try to fix it by making work units
+coarser; the fix is finer granularity and filling the tail with the next stage's work.

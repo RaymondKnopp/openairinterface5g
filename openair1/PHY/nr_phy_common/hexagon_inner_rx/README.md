@@ -168,3 +168,75 @@ Until it is fixed, 2-layer 256QAM should not be offloaded -- the gate currently 
 
 By contrast 2-layer 64QAM is healthy: BLER 0, 100% throughput, and only ~20 LLRs of 452088
 differ (magnitude-only, maxabs 16), which is the same before and after the single-layer work.
+
+## Fusing inner-RX with LDPC: decided AGAINST (2026-08-26)
+
+Both were on the table: one HVX context doing inner-RX *and* deinterleave/rate-dematch/
+decode for a single segment (fused), versus all 14 symbols of inner-RX as one stage, its
+descrambled LLRs left in VTCM, then the parallel LDPC batch (separated). Decision:
+**separated stages, in ONE FastRPC dispatch, LLRs resident in VTCM.**
+
+The fused design's real attraction -- LLRs never touching DDR -- does not require fusion.
+It requires both stages in one PD sharing a VTCM buffer, which stage separation inside a
+single dispatch already gives.
+
+Reasons:
+
+  * Fusion forecloses two things we want: handing LDPC to a PCIe accelerator for the heavy
+    jobs, and splitting inner-RX and LDPC across CDSP0/1. Neither is possible once a
+    context owns a segment's whole chain.
+  * There are only 4 HVX contexts. Sequential stages each get all four; concurrent stages
+    split them 2+2 and halve both.
+  * Granularity mismatches. inner-RX is per-symbol and its largest win, the slot-invariant
+    hoist, is per chFext LAYOUT (94 us once against 591 us of per-symbol MRC). LDPC is
+    per-segment, and at 273 PRB segment boundaries fall mid-symbol, so fusing forces
+    partial-symbol RE ranges and duplicated boundary work.
+  * inner-RX is fixed cost per RE; LDPC varies with CRC early termination. Fusing puts the
+    fixed work behind the variable queue.
+
+### The pooling-overhead objection, measured and rejected
+
+The counter-argument was that one large job per context amortises pool overhead better than
+many short inner-RX jobs. Measured on target (single layer, 273 PRB, MCS 20, 30 batches,
+450 codewords):
+
+    DSP compute        288 us/codeword
+    codewords/batch     15        -> sum(busy) 4320 us/batch
+    balanced ideal    1080 us
+    steady batch wall 1505 us     (min; avg 1569 incl. first-batch outlier 3024)
+    gap                425 us     -- 28% of worker-time idle
+    claims             117/105/107/121
+
+There are only **15 claims per batch**, ~3.75 per worker. For the 425 us gap to be pooling
+overhead each atomic claim would have to cost 28 us, which is absurd for a
+__sync_fetch_and_add. Even at a generous 1 us/claim the whole pooling cost is ~15 us: 3% of
+the gap, ~1% of the batch. Splitting inner-RX into 12 more claims therefore costs ~12 us.
+
+Where the 425 us actually goes: claim imbalance (105 vs 121) explains only ~82 us. The rest
+is per-codeword decode variance and the ragged tail -- the gap is about 1.5 codewords, which
+is what a ragged finish looks like when one worker draws a long codeword last.
+
+That INVERTS the objection. The dominant cost is tail granularity, and fusion makes work
+units coarser, so its tail is longer. It also points at the real optimisation, which only
+separation permits: 28% of worker-time is idle while the batch drains, so **fill the tail
+with the next stage's work**. inner-RX is fixed-cost and perfectly splittable, making it
+ideal filler. A fused kernel cannot do this -- each context is locked into its own segment.
+
+### Consequences for implementation
+
+  * **inner-RX must parallelise across HVX contexts. This is a prerequisite, not an
+    optimisation.** Serial DSP work today is ~940 (inner-RX, 1 context) + ~1845 (LDPC, 4
+    contexts) = ~2785 us against a 2500 us DDDSU budget. With inner-RX on 4 contexts the
+    invariant pass does not parallelise but the 12 per-symbol MRCs do, so expect roughly
+    94 + 591/4 = ~240 us and a total near 2100 us.
+  * **Emit the LLRs as int8, not int16.** LDPC's batch input is already `const int8_t *`
+    (see ldpc_batch_job_t), and inner_rx_demap_descramble_s8 exists in the scalar header.
+    Writing int8 straight into VTCM removes a conversion pass and halves the buffer: a
+    full slot worst case (273 PRB, 12 sym, 2 layers, 256QAM) is 629 kB as int8 against
+    1.26 MB as int16.
+  * VTCM has room: 8 MB total, 7 MB usable, 4 MB largest single page. Current use is ~919 kB
+    and 4-way LDPC is ~2 MB, so 629 kB more is comfortable. The single-page limit is the
+    constraint to watch, not capacity.
+  * Expect to save one wake latency (~205 us) by keeping it to a single dispatch, plus the
+    DDR round trip: today the descramble writes VTCM -> shared DDR (216 us/slot) and LDPC
+    reads it back through the RPC.
