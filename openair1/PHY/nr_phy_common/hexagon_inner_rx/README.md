@@ -96,3 +96,65 @@ The tracer already records exactly these buffers — `T_GNB_PHY_UL_FD_PUSCH_IQ` 
 `T_GNB_PHY_UL_FD_CHAN_EST_DMRS_INTERPL` (`chFext`) — so a captured slot can be replayed through
 the same harness instead of PRNG input. Note those tracer paths are 1-layer / 1-antenna only
 today, so extending them is a prerequisite for 2-layer real-signal replay.
+
+## On-target shadow validation (2026-08-26)
+
+`OAI_INNERRX_SHADOW=1` runs both paths and diffs the codeword. The native result is what goes
+downstream during a shadow run, so BLER during one is the native BLER by design.
+
+Recipe, on the board over adb (no network needed on the CDSP kernel):
+
+    cd /data/oai && export LD_LIBRARY_PATH=/data/oai:/data/oai/lib
+    export OAI_INNERRX=_hexagon OAI_INNERRX_SHADOW=1
+    ./nr_ulsim -n10 -s35 -R 273 -r 273 -u 1 -W 1 -y 1 -z 4 -m 20 -i 0,1
+
+Three arguments are load-bearing and each cost time to rediscover:
+
+  * `-i 0,1` sets `chest_time=1`. Without it the gate REFUSES (ulsim defaults to 0) and the
+    run silently measures the native path.
+  * `-R 273` as well as `-r 273`. Passing only `-r` segfaults (carrier stays at the default
+    2048-pt FFT and nr_est_delay/idft overrun).
+  * `-z` is gNB RX antennas, `-y` is UE TX. `-W` is layers.
+
+### Single layer: clean at all four modulation orders
+
+10 slots each, 273 PRB, 4 Rx, chest_time 1. `diff` counts codeword LLRs differing from native:
+
+    MCS  4  qm=2   75348 LLRs/slot   diff 0   (10/10 slots)
+    MCS 13  qm=4  150696            diff 0
+    MCS 20  qm=6  226044            diff 0
+    MCS 20 -q1 qm=8  301392         diff 0
+
+Bit-exact, hashes equal. Per-slot cost the DSP reports (inv/mrc/llr/scatter/descr us):
+
+    qm=2   56/585/20/12/95     DSP compute  768 us, ARM submit+wait  938 us
+    qm=4   90/580/37/14/175                 896            1113
+    qm=6   94/591/21/18/216                 940            1079
+    qm=8   94/587/79/18/297                1075            1246
+
+ARM pays extract ~103 us and copyout 11-46 us; the rest of submit+wait is DSP time it can
+overlap. Note `mrc` (~585 us) dominates and is essentially flat across modulation order --
+it is the per-symbol MRC, not the LLR.
+
+### 2-layer 256QAM is BROKEN, and it is pre-existing
+
+Not caused by the single-layer work. Verified by A/B: the skel built from 2718e34b78 (before
+any of it) gives the same failure.
+
+    2-layer 256QAM offload:  BLER 1.0, BER 0.62, throughput 0    <-- random output
+    2-layer 256QAM native:   BLER 0,   BER 7.8e-4, throughput 100%
+    shadow diff: 98.78% of LLRs differ, ~50% of them sign flips
+
+It is NOT a detector-pattern mismatch, which was the first hypothesis. The ARM hardcodes
+`.lbest_pattern = (qm == 8) ? 1 : 0` (nr_ulsch_demodulation.c) and ignores the environment,
+while the native side selects its 256QAM kernel through a DIFFERENT pair of variables --
+`OAI_LBEST_Q15_256=1` enables the q15 reduced kernel and `OAI_LBEST_PAT256` picks its pattern
+(0=5x5/25cand, 1=3x3/9cand, 2=5-plus/5cand, other=full256); plain `OAI_LBEST_PAT` is 64QAM
+only. Without those, native runs `nr_qam256_llr_2layer`, which is the full 16x16 ML. But
+forcing native to the matching reduced search (`OAI_LBEST_Q15_256=1 OAI_LBEST_PAT256=1`)
+still leaves 98.77% differing, so the disagreement is real and not a configuration artefact.
+
+Until it is fixed, 2-layer 256QAM should not be offloaded -- the gate currently accepts it.
+
+By contrast 2-layer 64QAM is healthy: BLER 0, 100% throughput, and only ~20 LLRs of 452088
+differ (magnitude-only, maxabs 16), which is the same before and after the single-layer work.
