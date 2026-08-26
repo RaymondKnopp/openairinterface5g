@@ -65,6 +65,23 @@ void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1, const INNER_RX_C16 *z2,
 void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1, const INNER_RX_C16 *z2,
                                const INNER_RX_C16 *cm0, const INNER_RX_C16 *cm1,
                                int16_t *out, const INNER_RX_C16 *rho, uint32_t length, int pattern);
+void inner_rx_stage1_slot_1layer_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
+                                     const INNER_RX_C16 *chFext, int mod_order, int output_shift,
+                                     INNER_RX_C16 *maga, INNER_RX_C16 *magb, INNER_RX_C16 *magc,
+                                     INNER_RX_C16 *scFext);
+void inner_rx_stage1_sym_1layer_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
+                                    const INNER_RX_C16 *rxFext, const INNER_RX_C16 *chFext,
+                                    const INNER_RX_C16 *scFext, int output_shift,
+                                    INNER_RX_C16 *rxC0);
+void inner_rx_llr_qpsk_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0, int16_t *llr);
+void inner_rx_llr_16qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
+                                   const INNER_RX_C16 *maga, int16_t *llr);
+void inner_rx_llr_64qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
+                                   const INNER_RX_C16 *maga, const INNER_RX_C16 *magb,
+                                   int16_t *llr);
+void inner_rx_llr_256qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
+                                    const INNER_RX_C16 *maga, const INNER_RX_C16 *magb,
+                                    const INNER_RX_C16 *magc, int16_t *llr);
 void inner_rx_demap_hvx(uint32_t length, const int16_t *tl0, const int16_t *tl1, int16_t *cw);
 void inner_rx_descramble_hvx(uint32_t n, int16_t *cw, const int16_t *scramble);
 void inner_rx_descramble_out_hvx(uint32_t n, const int16_t *cw, const int16_t *scramble, int16_t *out);
@@ -236,9 +253,19 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     for (unsigned L = 0; L < IRX_CHF_LAYOUTS; L++) {
       if (!layout_len[L])
         continue;
-      inner_rx_stage1_slot_inv_hvx(layout_len[L], bl, r->nb_rx_ant, chFext + (size_t)L * chf_stride,
-                                   r->mod_order, r->output_shift, c->mag0[L], c->mag1[L],
-                                   c->rho01[L], c->rho10[L], c->scF[L]);
+      if (r->nb_layer == 1u)
+        /* No interferer, so no rho at all: the invariants are just the n1-scaled
+         * magnitudes. mag0/mag1/rho01 carry maga/magb/magc -- same VTCM, one
+         * fewer array, and rho10 goes unused. */
+        inner_rx_stage1_slot_1layer_hvx(layout_len[L], bl, r->nb_rx_ant,
+                                        chFext + (size_t)L * chf_stride, r->mod_order,
+                                        r->output_shift, c->mag0[L], c->mag1[L], c->rho01[L],
+                                        c->scF[L]);
+      else
+        inner_rx_stage1_slot_inv_hvx(layout_len[L], bl, r->nb_rx_ant,
+                                     chFext + (size_t)L * chf_stride, r->mod_order,
+                                     r->output_shift, c->mag0[L], c->mag1[L], c->rho01[L],
+                                     c->rho10[L], c->scF[L]);
     }
   }
   t1 = HAP_perf_get_time_us();
@@ -268,7 +295,13 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     const INNER_RX_C16 *chf = chFext + (size_t)L * chf_stride;
 
     t0 = HAP_perf_get_time_us();
-    if (hoist)
+    if (r->nb_layer == 1u)
+      /* Not guarded by `hoist`: one layer has no monolithic fallback kernel, so the
+       * param check above refuses chest_time != 1 outright and hoist is necessarily
+       * true here. Reading c->scF[L] unconditionally is safe only because of that. */
+      inner_rx_stage1_sym_1layer_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
+                                     c->rxC0);
+    else if (hoist)
       inner_rx_stage1_sym_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
                               c->rxC0, c->rxC1);
     else /* no invariance: recompute everything per symbol */
@@ -280,7 +313,23 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
     irx_progress(c, IRX_PHASE_LLR, (int)s);
     dg[1] = IRX_PHASE_LLR;
     t0 = t1;
-    if (r->mod_order == 8) {
+    if (r->nb_layer == 1u) {
+      /* One layer: the LLR is the classic threshold demap, and with no second
+       * layer to interleave with, its natural output order IS codeword order.
+       * The whole demap stage disappears -- nothing to permute -- so this writes
+       * c->cw directly and only the descramble follows.
+       *
+       * c->cw is VTCM, which 64QAM REQUIRES (it scatters, and Q6_vscatter is
+       * VTCM-only); the other three write vectors, for which VTCM is simply fast.
+       * Sizing is safe: cw is dimensioned for 2 layers, and one layer needs half. */
+      switch (r->mod_order) {
+        case 2: inner_rx_llr_qpsk_1layer_hvx(len, c->rxC0, c->cw); break;
+        case 4: inner_rx_llr_16qam_1layer_hvx(len, c->rxC0, c->mag0[L], c->cw); break;
+        case 6: inner_rx_llr_64qam_1layer_hvx(len, c->rxC0, c->mag0[L], c->mag1[L], c->cw); break;
+        default: inner_rx_llr_256qam_1layer_hvx(len, c->rxC0, c->mag0[L], c->mag1[L], c->rho01[L],
+                                                c->cw); break;
+      }
+    } else if (r->mod_order == 8) {
       inner_rx_llr256_lbest_hvx(c->rxC0, c->rxC1, c->mag0[L], c->mag1[L], c->tl0, c->rho01[L], len,
                                 r->pattern);
       inner_rx_llr256_lbest_hvx(c->rxC1, c->rxC0, c->mag1[L], c->mag0[L], c->tl1, c->rho10[L], len,
@@ -305,7 +354,8 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
       dspqueue_write_early_wakeup_noblock(c->dq, IRX_EARLY_WAKEUP_US, 0);
 
     dg[1] = IRX_PHASE_DEMAP;
-    inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
+    if (r->nb_layer != 1u) /* one layer produced codeword order directly */
+      inner_rx_demap_hvx(len, c->tl0, c->tl1, c->cw);
     uint64_t t2 = HAP_perf_get_time_us();
     dem += (uint32_t)(t2 - t0);
 
@@ -514,7 +564,12 @@ static void irx_worker_body(void *argp)
     resp.skel_version = INNER_RX_SKEL_VERSION;
 
     if (r->msg_type != INNER_RX_QMSG_SLOT || num_bufs < INNER_RX_NUM_BUFS || r->buffer_length > IRX_MAX_BL
-        || r->nb_rx_ant > IRX_MAX_RX || r->nb_layer != IRX_MAX_LAYER) {
+        || r->nb_rx_ant > IRX_MAX_RX || r->nb_layer < 1u || r->nb_layer > IRX_MAX_LAYER
+        /* One layer has only the hoisted split kernels -- there is no monolithic
+         * 1-layer stage-1 to fall back on when the estimate is not slot-invariant.
+         * The ARM gate already demands chest_time == 1; refuse rather than apply
+         * one symbol's channel to the whole slot. */
+        || (r->nb_layer == 1u && r->chest_time != 1)) {
       resp.status = AEE_EBADPARM;
     } else {
       resp.n_llr = irx_run_slot(c, r, (const INNER_RX_C16 *)bufs[0].ptr,

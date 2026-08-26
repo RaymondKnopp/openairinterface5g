@@ -761,7 +761,17 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
    * chFext slot per symbol, and the DSP would silently apply the last symbol's
    * channel to the whole slot. Refuse instead of computing a wrong answer;
    * supporting it means an [nsym] chFext, which stage 2 can add if needed. */
-  const bool ok_cfg = group_size == 1 && nb_layer == 2 && (qm == 6 || qm == 8)
+  /* Which (layer, qm) pairs actually have kernels, and they differ by layer:
+   *   1 layer  -- all four orders. Per-layer MRC then the classic threshold
+   *               demap, ported from the CPU single-layer path.
+   *   2 layers -- 64/256QAM only. These are the reduced-complexity L-best
+   *               detectors; 2-layer QPSK/16QAM are FULL ML on the CPU and have
+   *               no Hexagon counterpart yet, so they must keep falling through
+   *               to native. Do not collapse this into one qm test.
+   */
+  const bool ok_layer_qm = (nb_layer == 1 && (qm == 2 || qm == 4 || qm == 6 || qm == 8))
+                           || (nb_layer == 2 && (qm == 6 || qm == 8));
+  const bool ok_cfg = group_size == 1 && ok_layer_qm
                       && !(pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS)
                       && pdu->transform_precoding != transformPrecoder_enabled
                       && gNB->chest_time == 1;

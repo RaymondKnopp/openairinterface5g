@@ -55,8 +55,14 @@ int nr_innerrx_buffers(const nr_innerrx_geom_t *g, nr_innerrx_bufs_t *out)
             LIB_MAX_RX, LIB_MAX_LAYER, LIB_MAX_QM, LIB_MAX_NSYM);
     return -1;
   }
-  /* Only the 2-layer near-ML detector is ported. */
-  if (g->nb_layer != 2 || (g->qam_mod_order != 6 && g->qam_mod_order != 8))
+  /* What is ported, and it differs by layer count -- keep the two cases apart:
+   *   1 layer  all four orders (per-layer MRC + threshold demap)
+   *   2 layers 64/256QAM only; 2-layer QPSK/16QAM are full-ML on the CPU and
+   *            have no Hexagon kernel, so they must fall through to native. */
+  const int qm = g->qam_mod_order;
+  const int ok = (g->nb_layer == 1 && (qm == 2 || qm == 4 || qm == 6 || qm == 8))
+                 || (g->nb_layer == 2 && (qm == 6 || qm == 8));
+  if (!ok)
     return -1;
 
   out->rxFext = (c16_t *)b->rxFext;
