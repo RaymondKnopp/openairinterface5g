@@ -39,7 +39,7 @@ typedef struct __attribute__((packed)) {
   uint32_t length;        /* valid REs this symbol (e.g. 3276 for 273 PRB) */
   uint32_t buffer_length; /* padded stride, ceil_mod(rb*12,16) (e.g. 3280)  */
   uint32_t nb_rx_ant;
-  uint32_t nb_layer;      /* 2 for the near-ML path this harness targets */
+  uint32_t nb_layer;      /* 1 (per-layer MRC) or 2 (near-ML); sets the stage-1 array count */
   uint32_t mod_order;     /* 2 / 4 / 6 / 8 */
   int32_t output_shift;
   uint32_t has_scramble;
@@ -59,10 +59,20 @@ static inline uint32_t inner_rx_vec_llr_count(const inner_rx_vec_hdr_t *h)
 {
   return h->length * h->nb_layer * h->mod_order;
 }
-#define INNER_RX_VEC_N_STAGE1 6u /* rxC0, rxC1, mag0, mag1, rho01, rho10 */
+/* Stage-1 output arrays, in file order.  The count depends on nb_layer:
+ *   2 layers: rxC0, rxC1, mag0, mag1, rho01, rho10   (near-ML needs the Gram off-diagonals)
+ *   1 layer:  rxC0, maga, magb, magc                 (no cross terms; magb/magc used by 64/256QAM)
+ * nb_layer has been in the header since version 2, so this stays backward compatible with
+ * the 2-layer files already on disk -- do NOT bump INNER_RX_VEC_VERSION for this.
+ */
+#define INNER_RX_VEC_N_STAGE1_MAX 6u
+static inline uint32_t inner_rx_vec_n_stage1(const inner_rx_vec_hdr_t *h)
+{
+  return h->nb_layer == 1u ? 4u : 6u;
+}
 static inline uint32_t inner_rx_vec_stage1_bytes(const inner_rx_vec_hdr_t *h)
 {
-  return INNER_RX_VEC_N_STAGE1 * h->buffer_length * 4u;
+  return inner_rx_vec_n_stage1(h) * h->buffer_length * 4u;
 }
 
 #endif /* INNER_RX_VEC_H */

@@ -81,6 +81,18 @@ void inner_rx_stage1_sym_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_
 void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in, const INNER_RX_C16 *z2in,
                               const INNER_RX_C16 *cm0in, const INNER_RX_C16 *cm1in,
                               int16_t *out, const INNER_RX_C16 *rho01, uint32_t length);
+/* Single-layer split kernels (nb_layer == 1): no cross terms, so the invariant pass
+ * emits maga/magb/magc only and the per-symbol pass emits rxC0 only. */
+void inner_rx_stage1_slot_1layer_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
+                                     const INNER_RX_C16 *chFext, int mod_order, int output_shift,
+                                     INNER_RX_C16 *maga, INNER_RX_C16 *magb, INNER_RX_C16 *magc,
+                                     INNER_RX_C16 *scFext);
+void inner_rx_stage1_sym_1layer_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
+                                    const INNER_RX_C16 *rxFext, const INNER_RX_C16 *chFext,
+                                    const INNER_RX_C16 *scFext, int output_shift,
+                                    INNER_RX_C16 *rxC0);
+void inner_rx_llr_qpsk_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0, int16_t *llr);
+#define HAVE_1LAYER 1
 #define KERNEL inner_rx_stage1_hvx
 #define KERNEL_NAME "hvx"
 #define HAVE_SPLIT 1
@@ -177,8 +189,8 @@ int main(int argc, char **argv)
   int16_t *golden = xalloc(n_llr * sizeof(int16_t));
   INNER_RX_C16 *g1 = xalloc(inner_rx_vec_stage1_bytes(&h));
   /* candidate outputs */
-  INNER_RX_C16 *o[INNER_RX_VEC_N_STAGE1];
-  for (unsigned k = 0; k < INNER_RX_VEC_N_STAGE1; k++)
+  INNER_RX_C16 *o[INNER_RX_VEC_N_STAGE1_MAX];
+  for (unsigned k = 0; k < INNER_RX_VEC_N_STAGE1_MAX; k++)
     o[k] = xalloc(h.buffer_length * sizeof(INNER_RX_C16));
 
   if (!rxFext || !chFext || !scramble || !golden || !g1) {
@@ -195,6 +207,103 @@ int main(int argc, char **argv)
   }
   fclose(f);
 
+  if (h.nb_layer == 1u) {
+    /* ---- single layer: stage-1 is MRC + the n1-scaled magnitudes, no Gram off-diagonals ---- */
+    const unsigned n1 = inner_rx_vec_n_stage1(&h); /* rxC0, maga, magb, magc */
+    static const char *nm1[4] = {"rxC0", "maga", "magb", "magc"};
+    uint32_t bad1 = 0;
+#if defined(HAVE_1LAYER)
+    INNER_RX_C16 *scF1 = xalloc(inner_rx_vec_chf_bytes(&h));
+    if (!scF1) {
+      fprintf(stderr, "allocation failed\n");
+      return 2;
+    }
+    const int NSYM1 = 12;
+    for (int it = 0; it < N_WARMUP; it++) {
+      inner_rx_stage1_slot_1layer_hvx(h.length, h.buffer_length, (int)h.nb_rx_ant, chFext,
+                                      (int)h.mod_order, (int)h.output_shift, o[1], o[2], o[3], scF1);
+      inner_rx_stage1_sym_1layer_hvx(h.length, h.buffer_length, (int)h.nb_rx_ant, rxFext, chFext,
+                                     scF1, (int)h.output_shift, o[0]);
+    }
+    const unsigned long long a0 = READ_PCYCLES();
+    for (int it = 0; it < N_ITER; it++)
+      inner_rx_stage1_slot_1layer_hvx(h.length, h.buffer_length, (int)h.nb_rx_ant, chFext,
+                                      (int)h.mod_order, (int)h.output_shift, o[1], o[2], o[3], scF1);
+    const unsigned long long a1 = READ_PCYCLES();
+    const unsigned long long b0 = READ_PCYCLES();
+    for (int it = 0; it < N_ITER; it++)
+      inner_rx_stage1_sym_1layer_hvx(h.length, h.buffer_length, (int)h.nb_rx_ant, rxFext, chFext,
+                                     scF1, (int)h.output_shift, o[0]);
+    const unsigned long long b1 = READ_PCYCLES();
+#else
+    for (int it = 0; it < N_WARMUP + 1; it++)
+      inner_rx_stage1_1layer_scalar(h.length, h.buffer_length, (int)h.nb_rx_ant, rxFext, chFext,
+                                    (int)h.mod_order, (int)h.output_shift, o[0], o[1], o[2], o[3]);
+    const unsigned long long a0 = READ_PCYCLES();
+    for (int it = 0; it < N_ITER; it++)
+      inner_rx_stage1_1layer_scalar(h.length, h.buffer_length, (int)h.nb_rx_ant, rxFext, chFext,
+                                    (int)h.mod_order, (int)h.output_shift, o[0], o[1], o[2], o[3]);
+    const unsigned long long a1 = READ_PCYCLES(), b0 = 0, b1 = 0;
+    const int NSYM1 = 12;
+#endif
+    printf("stage-1 (1 layer, qm=%u) vs golden:\n", h.mod_order);
+    /* maga/magb/magc are only produced for qm > 2 / >= 6 / == 8.  Both the kernel and the
+     * model leave the others untouched, so comparing them would pass on zeros and prove
+     * nothing -- say so rather than printing a green line. */
+    const unsigned used1[4] = {1u, h.mod_order > 2u, h.mod_order >= 6u, h.mod_order == 8u};
+    for (unsigned k = 0; k < n1; k++) {
+      if (used1[k])
+        cmp_c16(nm1[k], o[k], g1 + (size_t)k * h.buffer_length, h.length, &bad1);
+      else
+        printf("  %-6s -- not used at qm=%u (not checked)\n", nm1[k], h.mod_order);
+    }
+
+#if defined(HAVE_1LAYER)
+    const double inv_c = (double)(a1 - a0) / N_ITER;
+    const double sym_c = (double)(b1 - b0) / N_ITER;
+    const double slot_c = inv_c + NSYM1 * sym_c;
+    printf("\nslot model (1 layer, chest_time==1):\n");
+    printf("  invariant pass  %9.0f cyc  %7.1f us   (x1 per slot)\n", inv_c, inv_c / CLK_MHZ);
+    printf("  per-symbol MRC  %9.0f cyc  %7.1f us   (x%d)\n", sym_c, sym_c / CLK_MHZ, NSYM1);
+    printf("  => stage1/slot  %9.0f cyc  %7.1f us\n", slot_c, slot_c / CLK_MHZ);
+
+    if (h.mod_order == 2u) {
+      /* QPSK LLR: the kernel emits un-descrambled LLRs, the golden is descrambled. */
+      int16_t *llr = xalloc((size_t)n_llr * sizeof(int16_t));
+      if (llr) {
+        for (int it = 0; it < N_WARMUP; it++)
+          inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
+        const unsigned long long l0 = READ_PCYCLES();
+        for (int it = 0; it < N_ITER; it++)
+          inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
+        const unsigned long long l1 = READ_PCYCLES();
+        uint32_t lbad = 0, lfirst = 0;
+        for (uint32_t i = 0; i < n_llr; i++) {
+          const int16_t got = (int16_t)(llr[i] * scramble[i]);
+          if (got != golden[i]) {
+            if (!lbad)
+              lfirst = i;
+            lbad++;
+          }
+        }
+        const double llr_c = (double)(l1 - l0) / N_ITER;
+        if (lbad)
+          printf("  LLR qpsk MISMATCH %u/%u, first %u: got %d want %d\n",
+                 lbad, n_llr, lfirst, (int16_t)(llr[lfirst] * scramble[lfirst]), golden[lfirst]);
+        else
+          printf("  LLR qpsk OK (%u LLRs)  %.0f cyc  %.1f us x%d = %.1f us/slot\n",
+                 n_llr, llr_c, llr_c / CLK_MHZ, NSYM1, NSYM1 * llr_c / CLK_MHZ);
+        bad1 += lbad;
+      }
+    }
+#else
+    printf("\nscalar 1-layer stage1: %.0f cyc/symbol\n", (double)(a1 - a0) / N_ITER);
+    (void)b0; (void)b1;
+#endif
+    printf("\n%s: 1-layer qm=%u %s\n", KERNEL_NAME, h.mod_order, bad1 ? "FAILED" : "PASSED");
+    return bad1 ? 1 : 0;
+  }
+
   /* warm-up (prime caches / VTCM), then timed */
   for (int it = 0; it < N_WARMUP; it++)
     KERNEL(h.length, h.buffer_length, (int)h.nb_rx_ant, rxFext, chFext, (int)h.mod_order, (int)h.output_shift,
@@ -207,10 +316,13 @@ int main(int argc, char **argv)
   const unsigned long long t1 = READ_PCYCLES();
 
   /* correctness against the stage-1 golden block */
-  static const char *nm[INNER_RX_VEC_N_STAGE1] = {"rxC0", "rxC1", "mag0", "mag1", "rho01", "rho10"};
+  static const char *nm2[6] = {"rxC0", "rxC1", "mag0", "mag1", "rho01", "rho10"};
+  static const char *nm1[4] = {"rxC0", "maga", "magb", "magc"};
+  const char **nm = (h.nb_layer == 1u) ? nm1 : nm2;
+  const unsigned n_stage1 = inner_rx_vec_n_stage1(&h);
   uint32_t bad = 0;
   printf("stage-1 vs golden:\n");
-  for (unsigned k = 0; k < INNER_RX_VEC_N_STAGE1; k++)
+  for (unsigned k = 0; k < n_stage1; k++)
     cmp_c16(nm[k], o[k], g1 + (size_t)k * h.buffer_length, h.length, &bad);
 
   const unsigned long long cyc = (t1 - t0) / (unsigned long long)N_ITER;

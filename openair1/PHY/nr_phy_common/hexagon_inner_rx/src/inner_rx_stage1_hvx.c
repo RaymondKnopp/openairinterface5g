@@ -187,7 +187,8 @@ void inner_rx_stage1_slot_1layer_hvx(uint32_t length,
 
   /* scalar tail */
   for (uint32_t i = nvec * RE_PER_VEC; i < length; i++) {
-    int32_t aa = 0, bb = 0, cc = 0;
+    /* int16 wrapping accumulation, to match Q6_Vh_vadd_VhVh in the body above */
+    int16_t aa = 0, bb = 0, cc = 0;
     for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
       const INNER_RX_C16 c0 = chFext[(size_t)aarx * buffer_length + i];
       if (scFext) {
@@ -199,20 +200,20 @@ void inner_rx_stage1_slot_1layer_hvx(uint32_t length,
       if (!do_a)
         continue;
       const int16_t sq = inner_rx_sat16(((int32_t)c0.r * c0.r + (int32_t)c0.i * c0.i) >> output_shift);
-      aa += inner_rx_mulhrs(sq, inner_rx_qam_ampa(mod_order));
+      aa = inner_rx_addw(aa, inner_rx_mulhrs(sq, inner_rx_qam_ampa(mod_order)));
       if (do_b)
-        bb += inner_rx_mulhrs(sq, inner_rx_qam_ampb(mod_order));
+        bb = inner_rx_addw(bb, inner_rx_mulhrs(sq, inner_rx_qam_ampb(mod_order)));
       if (do_c)
-        cc += inner_rx_mulhrs(sq, inner_rx_qam_ampc(mod_order));
+        cc = inner_rx_addw(cc, inner_rx_mulhrs(sq, inner_rx_qam_ampc(mod_order)));
     }
     if (do_a) {
-      maga[i].r = maga[i].i = (int16_t)aa;
+      maga[i].r = maga[i].i = aa;
     }
     if (do_b) {
-      magb[i].r = magb[i].i = (int16_t)bb;
+      magb[i].r = magb[i].i = bb;
     }
     if (do_c) {
-      magc[i].r = magc[i].i = (int16_t)cc;
+      magc[i].r = magc[i].i = cc;
     }
   }
 }

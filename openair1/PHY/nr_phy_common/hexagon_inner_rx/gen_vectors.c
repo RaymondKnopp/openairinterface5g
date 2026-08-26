@@ -24,7 +24,12 @@
  * Build (from the OAI build dir, after a normal ran_build):
  *   see hexagon_inner_rx/README.md
  *
- * Usage: gen_vectors [out.bin] [length] [nb_rx_ant] [mod_order] [output_shift] [seed]
+ * Usage: gen_vectors [out.bin] [length] [nb_rx_ant] [mod_order] [output_shift] [seed] [nb_layer]
+ *
+ * nb_layer 1 takes golden from nr_inner_rx_1layer() instead, and the stage-1 payload
+ * becomes rxC0/maga/magb/magc rather than the 2-layer rxC0/rxC1/mag0/mag1/rho01/rho10 --
+ * one layer has no interferer, so there is no rho, and the classic threshold LLR needs
+ * three magnitude scales where the near-ML kernel needed one.
  */
 
 #include <stdio.h>
@@ -35,6 +40,7 @@
 #include "common/platform_types.h"
 #include "nr_channel_compensation.h"
 #include "nr_compute_llr.h"
+#include "nr_phy_common.h"   /* nr_{qpsk,16qam,64qam,256qam}_llr for the 1-layer oracle */
 
 #define INNER_RX_HAVE_C16 1
 #include "inner_rx_stage1_scalar.h"
@@ -84,7 +90,7 @@ int main(int argc, char **argv)
   const int mod_order = argc > 4 ? atoi(argv[4]) : 6; /* 64QAM */
   const int output_shift = argc > 5 ? atoi(argv[5]) : 6;
   const uint32_t seed = argc > 6 ? (uint32_t)strtoul(argv[6], NULL, 0) : 1u;
-  const int nb_layer = 2;
+  const int nb_layer = argc > 7 ? atoi(argv[7]) : 2;
   const uint32_t buffer_length = (uint32_t)CEIL_MOD(length, 16);
 
   printf("length=%u buffer_length=%u nb_rx_ant=%d nb_layer=%d mod_order=%d shift=%d seed=%u\n",
@@ -131,6 +137,40 @@ int main(int argc, char **argv)
     scramble[k] = (rng_next() & 1u) ? 1 : -1;
 
   /* ---- 1. golden: the production kernel, codeword-output mode ---- */
+  if (nb_layer == 1) {
+    /* Single layer: the fused production kernel emits codeword-order LLRs directly and
+     * folds the descramble into the store -- no demap, because with one layer the per-layer
+     * LLR order already IS the codeword bit order. */
+    nr_inner_rx_1layer(length,
+                       buffer_length,
+                       nb_rx_ant,
+                       (c16_t(*)[buffer_length])rxFext,
+                       (c16_t(*)[buffer_length])chFext,
+                       mod_order,
+                       output_shift,
+                       golden,
+                       scramble);
+
+    /* reference: scalar stage 1, then the same classic LLR the gNB uses, then descramble */
+    inner_rx_stage1_1layer_scalar(length, buffer_length, nb_rx_ant, rxFext, chFext, mod_order,
+                                  output_shift, rxC0, mag0, mag1, rho01);
+    switch (mod_order) {
+      case 2:
+        nr_qpsk_llr(rxC0, ref, length);
+        break;
+      case 4:
+        nr_16qam_llr(rxC0, mag0, ref, length);
+        break;
+      case 6:
+        nr_64qam_llr(rxC0, mag0, mag1, ref, length);
+        break;
+      default:
+        nr_256qam_llr(rxC0, mag0, mag1, rho01, ref, length);
+        break;
+    }
+    for (uint32_t k = 0; k < n_llr; k++)
+      ref[k] = (int16_t)(ref[k] * scramble[k]);
+  } else
   nr_inner_rx_2layer_ml(length,
                         buffer_length,
                         nb_rx_ant,
@@ -144,6 +184,7 @@ int main(int argc, char **argv)
                         scramble);
 
   /* ---- 2. reference: scalar stage 1, untiled, then the same ML LLR ---- */
+  if (nb_layer == 2) {
   inner_rx_stage1_scalar(length,
                          buffer_length,
                          nb_rx_ant,
@@ -159,6 +200,7 @@ int main(int argc, char **argv)
                          rho10);
   nr_compute_ML_llr(rxC0, rxC1, mag0, mag1, tl0, tl1, rho01, rho10, length, (uint8_t)mod_order);
   inner_rx_demap_descramble_scalar(length, mod_order, tl0, tl1, scramble, ref);
+  }
 
   /* ---- 3. compare ---- */
   uint32_t bad = 0, first_bad = 0;
@@ -171,7 +213,8 @@ int main(int argc, char **argv)
   }
   if (bad) {
     fprintf(stderr,
-            "MISMATCH scalar-ref vs production kernel: %u/%u LLRs differ, first at %u (ref %d, golden %d)\n",
+            "MISMATCH scalar-ref vs %s: %u/%u LLRs differ, first at %u (ref %d, golden %d)\n",
+            nb_layer == 1 ? "nr_inner_rx_1layer" : "nr_inner_rx_2layer_ml",
             bad,
             n_llr,
             first_bad,
@@ -179,7 +222,8 @@ int main(int argc, char **argv)
             golden[first_bad]);
     fprintf(stderr, "the scalar stage-1 model is NOT bit-exact -- fix it before porting to HVX\n");
   } else {
-    printf("OK: scalar reference is bit-exact vs nr_inner_rx_2layer_ml over %u LLRs\n", n_llr);
+    printf("OK: scalar reference is bit-exact vs %s over %u LLRs\n",
+           nb_layer == 1 ? "nr_inner_rx_1layer" : "nr_inner_rx_2layer_ml", n_llr);
   }
 
   /* ---- 4. emit the vector file regardless, so a mismatch can be debugged on-DSP ---- */
@@ -203,13 +247,21 @@ int main(int argc, char **argv)
   fwrite(chFext, 1, inner_rx_vec_chf_bytes(&h), f);
   fwrite(scramble, sizeof(int16_t), n_llr, f);
   fwrite(golden, sizeof(int16_t), n_llr, f);
-  /* stage-1 golden, same order as documented in inner_rx_vec.h */
+  /* stage-1 golden, same order as documented in inner_rx_vec.h.  One layer has no cross
+   * terms, so it emits 4 arrays; the single-layer path above computed maga/magb/magc into
+   * the mag0/mag1/rho01 buffers. */
   fwrite(rxC0, sizeof(c16_t), buffer_length, f);
-  fwrite(rxC1, sizeof(c16_t), buffer_length, f);
-  fwrite(mag0, sizeof(c16_t), buffer_length, f);
-  fwrite(mag1, sizeof(c16_t), buffer_length, f);
-  fwrite(rho01, sizeof(c16_t), buffer_length, f);
-  fwrite(rho10, sizeof(c16_t), buffer_length, f);
+  if (nb_layer == 1) {
+    fwrite(mag0, sizeof(c16_t), buffer_length, f);  /* maga */
+    fwrite(mag1, sizeof(c16_t), buffer_length, f);  /* magb */
+    fwrite(rho01, sizeof(c16_t), buffer_length, f); /* magc */
+  } else {
+    fwrite(rxC1, sizeof(c16_t), buffer_length, f);
+    fwrite(mag0, sizeof(c16_t), buffer_length, f);
+    fwrite(mag1, sizeof(c16_t), buffer_length, f);
+    fwrite(rho01, sizeof(c16_t), buffer_length, f);
+    fwrite(rho10, sizeof(c16_t), buffer_length, f);
+  }
   fclose(f);
   printf("wrote %s (%zu bytes payload + %zu header)\n",
          out,

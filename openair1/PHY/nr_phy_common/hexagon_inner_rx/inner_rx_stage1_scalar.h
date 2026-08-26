@@ -140,6 +140,61 @@ static inline int16_t inner_rx_qam_ampa(int mod_order)
  * The production kernel is tiled (TILE=96) but its LLR stage is documented as
  * RE-sub-range composable with RE-exact stores, so untiled must agree exactly.
  */
+/* Scalar single-layer stage 1, the oracle the HVX kernels are diffed against. Mirrors
+ * inner_rx_stage1_{slot,sym}_1layer_hvx exactly, including the wrapping accumulations --
+ * mag and rxC wrap, they do not saturate. Pass NULL for magnitudes the mod_order does not
+ * use (QPSK uses none, 16QAM only maga). */
+static inline void inner_rx_stage1_1layer_scalar(uint32_t length,
+                                                 uint32_t buffer_length,
+                                                 int nb_rx_ant,
+                                                 const INNER_RX_C16 *rxFext,
+                                                 const INNER_RX_C16 *chFext,
+                                                 int mod_order,
+                                                 int output_shift,
+                                                 INNER_RX_C16 *rxC0,
+                                                 INNER_RX_C16 *maga,
+                                                 INNER_RX_C16 *magb,
+                                                 INNER_RX_C16 *magc)
+{
+  const int do_a = (mod_order > 2) && maga;
+  const int do_b = (mod_order >= 6) && magb;
+  const int do_c = (mod_order == 8) && magc;
+  const int16_t ampa = inner_rx_qam_ampa(mod_order);
+  const int16_t ampb = inner_rx_qam_ampb(mod_order);
+  const int16_t ampc = inner_rx_qam_ampc(mod_order);
+
+  for (uint32_t i = 0; i < length; i++) {
+    INNER_RX_C16 acc = {0, 0};
+    int16_t aa = 0, bb = 0, cc = 0;
+    for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
+      const INNER_RX_C16 y = rxFext[(size_t)aarx * buffer_length + i];
+      const INNER_RX_C16 c0 = chFext[(size_t)aarx * buffer_length + i];
+      const INNER_RX_C16 t0 = inner_rx_cmc(c0, y, output_shift);
+      if (aarx == 0) {
+        acc = t0;
+      } else {
+        acc.r = inner_rx_addw(acc.r, t0.r);
+        acc.i = inner_rx_addw(acc.i, t0.i);
+      }
+      if (do_a) {
+        const int16_t sq = inner_rx_sat16(((int32_t)c0.r * c0.r + (int32_t)c0.i * c0.i) >> output_shift);
+        aa = inner_rx_addw(aa, inner_rx_mulhrs(sq, ampa));
+        if (do_b)
+          bb = inner_rx_addw(bb, inner_rx_mulhrs(sq, ampb));
+        if (do_c)
+          cc = inner_rx_addw(cc, inner_rx_mulhrs(sq, ampc));
+      }
+    }
+    rxC0[i] = acc;
+    if (do_a)
+      maga[i].r = maga[i].i = aa;
+    if (do_b)
+      magb[i].r = magb[i].i = bb;
+    if (do_c)
+      magc[i].r = magc[i].i = cc;
+  }
+}
+
 static inline void inner_rx_stage1_scalar(uint32_t length,
                                           uint32_t buffer_length,
                                           int nb_rx_ant,
