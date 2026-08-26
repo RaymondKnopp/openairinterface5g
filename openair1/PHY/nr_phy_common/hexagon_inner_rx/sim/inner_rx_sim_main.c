@@ -92,6 +92,11 @@ void inner_rx_stage1_sym_1layer_hvx(uint32_t length, uint32_t buffer_length, int
                                     const INNER_RX_C16 *scFext, int output_shift,
                                     INNER_RX_C16 *rxC0);
 void inner_rx_llr_qpsk_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0, int16_t *llr);
+void inner_rx_llr_16qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
+                                   const INNER_RX_C16 *maga, int16_t *llr);
+void inner_rx_llr_256qam_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0,
+                                    const INNER_RX_C16 *maga, const INNER_RX_C16 *magb,
+                                    const INNER_RX_C16 *magc, int16_t *llr);
 #define HAVE_1LAYER 1
 #define KERNEL inner_rx_stage1_hvx
 #define KERNEL_NAME "hvx"
@@ -267,15 +272,29 @@ int main(int argc, char **argv)
     printf("  per-symbol MRC  %9.0f cyc  %7.1f us   (x%d)\n", sym_c, sym_c / CLK_MHZ, NSYM1);
     printf("  => stage1/slot  %9.0f cyc  %7.1f us\n", slot_c, slot_c / CLK_MHZ);
 
-    if (h.mod_order == 2u) {
-      /* QPSK LLR: the kernel emits un-descrambled LLRs, the golden is descrambled. */
+    /* 64QAM has no kernel yet: 3 words per RE is not reachable by chained 2-way shuffles. */
+    if (h.mod_order != 6u) {
+      /* The kernels emit un-descrambled LLRs; the golden is descrambled. */
+      static const char *qnm[9] = {0, 0, "qpsk", 0, "16qam", 0, "64qam", 0, "256qam"};
       int16_t *llr = xalloc((size_t)n_llr * sizeof(int16_t));
       if (llr) {
-        for (int it = 0; it < N_WARMUP; it++)
-          inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
+        for (int it = 0; it < N_WARMUP; it++) {
+          if (h.mod_order == 2u)
+            inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
+          else if (h.mod_order == 4u)
+            inner_rx_llr_16qam_1layer_hvx(h.length, o[0], o[1], llr);
+          else
+            inner_rx_llr_256qam_1layer_hvx(h.length, o[0], o[1], o[2], o[3], llr);
+        }
         const unsigned long long l0 = READ_PCYCLES();
-        for (int it = 0; it < N_ITER; it++)
-          inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
+        for (int it = 0; it < N_ITER; it++) {
+          if (h.mod_order == 2u)
+            inner_rx_llr_qpsk_1layer_hvx(h.length, o[0], llr);
+          else if (h.mod_order == 4u)
+            inner_rx_llr_16qam_1layer_hvx(h.length, o[0], o[1], llr);
+          else
+            inner_rx_llr_256qam_1layer_hvx(h.length, o[0], o[1], o[2], o[3], llr);
+        }
         const unsigned long long l1 = READ_PCYCLES();
         uint32_t lbad = 0, lfirst = 0;
         for (uint32_t i = 0; i < n_llr; i++) {
@@ -288,11 +307,12 @@ int main(int argc, char **argv)
         }
         const double llr_c = (double)(l1 - l0) / N_ITER;
         if (lbad)
-          printf("  LLR qpsk MISMATCH %u/%u, first %u: got %d want %d\n",
-                 lbad, n_llr, lfirst, (int16_t)(llr[lfirst] * scramble[lfirst]), golden[lfirst]);
+          printf("  LLR %-6s MISMATCH %u/%u, first %u: got %d want %d\n",
+                 qnm[h.mod_order], lbad, n_llr, lfirst,
+                 (int16_t)(llr[lfirst] * scramble[lfirst]), golden[lfirst]);
         else
-          printf("  LLR qpsk OK (%u LLRs)  %.0f cyc  %.1f us x%d = %.1f us/slot\n",
-                 n_llr, llr_c, llr_c / CLK_MHZ, NSYM1, NSYM1 * llr_c / CLK_MHZ);
+          printf("  LLR %-6s OK (%u LLRs)  %.0f cyc  %.1f us x%d = %.1f us/slot\n",
+                 qnm[h.mod_order], n_llr, llr_c, llr_c / CLK_MHZ, NSYM1, NSYM1 * llr_c / CLK_MHZ);
         bad1 += lbad;
       }
     }

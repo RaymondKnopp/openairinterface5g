@@ -79,6 +79,20 @@ static inline int16_t inner_rx_adds(int16_t a, int16_t b)
   return inner_rx_sat16((int32_t)a + (int32_t)b);
 }
 
+/* subs_epi16: saturating 16-bit subtract */
+static inline int16_t inner_rx_subs16(int16_t a, int16_t b)
+{
+  return inner_rx_sat16((int32_t)a - (int32_t)b);
+}
+
+/* protected_abs (tools_defs.h): clamps -32768 to -32767 first, so abs(-32768) is +32767
+ * rather than wrapping back to -32768 the way a bare abs_epi16 would. Matches the
+ * saturating Q6_Vh_vabs_Vh_sat used by the vector bodies. */
+static inline int16_t inner_rx_abs16(int16_t a)
+{
+  return a < 0 ? inner_rx_sat16(-(int32_t)a) : a;
+}
+
 /* mulhrs_epi16 */
 static inline int16_t inner_rx_mulhrs(int16_t a, int16_t b)
 {

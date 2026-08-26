@@ -110,6 +110,98 @@ void inner_rx_llr_qpsk_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0, int
   }
 }
 
+/* Single-layer 16QAM / 256QAM LLR.
+ *
+ * All three higher orders are the same recursion on the compensated symbol:
+ *   t0 = rxC0
+ *   t1 = maga - |t0|      (saturating sub; |.| is the x86 "protected" abs)
+ *   t2 = magb - |t1|
+ *   t3 = magc - |t2|
+ * and emit the first qm/2 of them as words (one word = one RE's r,i pair), interleaved
+ * per RE. 16QAM emits t0,t1; 64QAM t0,t1,t2; 256QAM t0,t1,t2,t3.
+ *
+ * protected_abs256() in tools_defs.h clamps -32768 to -32767 before abs, so its result for
+ * -32768 is +32767 -- which is precisely what Q6_Vh_vabs_Vh_sat() returns, and it agrees on
+ * every other input too. No open-coded helper is needed; the saturating Q6 abs IS the x86
+ * protected abs. (Plain Q6_Vh_vabs_Vh would differ only at -32768.)
+ *
+ * The interleave is a word-granularity shuffle. Q6_W_vshuff_VVR(Vu, Vv, -4) interleaves at
+ * 4-byte granularity with Vv supplying the even output lane; chaining a second shuffle at
+ * -8 (doubleword) merges two such pairs into the 4-way pattern 256QAM needs. Both operand
+ * orders were checked under hexagon-sim against the CPU golden rather than reasoned about.
+ *
+ * 64QAM is NOT here: 3 words per RE is not a power of two, so it is not reachable by
+ * chained 2-way shuffles and needs its own treatment. */
+static inline HVX_Vector llr_next(HVX_Vector prev, HVX_Vector mag)
+{
+  return Q6_Vh_vsub_VhVh_sat(mag, Q6_Vh_vabs_Vh_sat(prev));
+}
+
+void inner_rx_llr_16qam_1layer_hvx(uint32_t length,
+                                   const INNER_RX_C16 *rxC0,
+                                   const INNER_RX_C16 *maga,
+                                   int16_t *llr)
+{
+  const uint32_t nvec = length / RE_PER_VEC;
+  for (uint32_t v = 0; v < nvec; v++) {
+    const uint32_t base = v * RE_PER_VEC;
+    const HVX_Vector t0 = vldu(&rxC0[base]);
+    const HVX_Vector t1 = llr_next(t0, vldu(&maga[base]));
+    const HVX_VectorPair p = Q6_W_vshuff_VVR(t1, t0, -4);
+    vstu(&llr[4u * base + 0], Q6_V_lo_W(p));
+    vstu(&llr[4u * base + 64], Q6_V_hi_W(p));
+  }
+  for (uint32_t i = nvec * RE_PER_VEC; i < length; i++) {
+    const int16_t r = rxC0[i].r, im = rxC0[i].i;
+    llr[4u * i + 0] = r;
+    llr[4u * i + 1] = im;
+    llr[4u * i + 2] = inner_rx_subs16(maga[i].r, inner_rx_abs16(r));
+    llr[4u * i + 3] = inner_rx_subs16(maga[i].i, inner_rx_abs16(im));
+  }
+}
+
+void inner_rx_llr_256qam_1layer_hvx(uint32_t length,
+                                    const INNER_RX_C16 *rxC0,
+                                    const INNER_RX_C16 *maga,
+                                    const INNER_RX_C16 *magb,
+                                    const INNER_RX_C16 *magc,
+                                    int16_t *llr)
+{
+  const uint32_t nvec = length / RE_PER_VEC;
+  for (uint32_t v = 0; v < nvec; v++) {
+    const uint32_t base = v * RE_PER_VEC;
+    const HVX_Vector t0 = vldu(&rxC0[base]);
+    const HVX_Vector t1 = llr_next(t0, vldu(&maga[base]));
+    const HVX_Vector t2 = llr_next(t1, vldu(&magb[base]));
+    const HVX_Vector t3 = llr_next(t2, vldu(&magc[base]));
+    /* (t0,t1) and (t2,t3) interleaved by word, then those two merged by doubleword:
+     * t0[k],t1[k],t2[k],t3[k] consecutive for each RE k. */
+    const HVX_VectorPair A = Q6_W_vshuff_VVR(t1, t0, -4);
+    const HVX_VectorPair B = Q6_W_vshuff_VVR(t3, t2, -4);
+    const HVX_VectorPair C = Q6_W_vshuff_VVR(Q6_V_lo_W(B), Q6_V_lo_W(A), -8);
+    const HVX_VectorPair D = Q6_W_vshuff_VVR(Q6_V_hi_W(B), Q6_V_hi_W(A), -8);
+    vstu(&llr[8u * base + 0], Q6_V_lo_W(C));
+    vstu(&llr[8u * base + 64], Q6_V_hi_W(C));
+    vstu(&llr[8u * base + 128], Q6_V_lo_W(D));
+    vstu(&llr[8u * base + 192], Q6_V_hi_W(D));
+  }
+  for (uint32_t i = nvec * RE_PER_VEC; i < length; i++) {
+    const int16_t v0[2] = {rxC0[i].r, rxC0[i].i};
+    const int16_t ma[2] = {maga[i].r, maga[i].i};
+    const int16_t mb[2] = {magb[i].r, magb[i].i};
+    const int16_t mc[2] = {magc[i].r, magc[i].i};
+    for (int c = 0; c < 2; c++) {
+      const int16_t a1 = inner_rx_subs16(ma[c], inner_rx_abs16(v0[c]));
+      const int16_t a2 = inner_rx_subs16(mb[c], inner_rx_abs16(a1));
+      const int16_t a3 = inner_rx_subs16(mc[c], inner_rx_abs16(a2));
+      llr[8u * i + 0 + c] = v0[c];
+      llr[8u * i + 2 + c] = a1;
+      llr[8u * i + 4 + c] = a2;
+      llr[8u * i + 6 + c] = a3;
+    }
+  }
+}
+
 /* ---- single layer -------------------------------------------------------------------
  *
  * Same arithmetic as the 2-layer pair, with layer 1 and every cross term deleted: with one
