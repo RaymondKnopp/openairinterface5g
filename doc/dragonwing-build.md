@@ -2,6 +2,10 @@
 
 # Building OAI for Qualcomm DragonWing IQ-9/X (ARM)
 
+> Configuration only. For the DL TX datapath on this platform — how precoding and the 7.2
+> BFP compression are parallelised, and which plausible optimisations measured *worse* —
+> see [dragonwing-tx-path.md](dragonwing-tx-path.md).
+
 This document covers cross-compiling OAI for the ARM cores of the Qualcomm
 DragonWing IQ-9/X platform (SA9000P SoC, Kryo 780 / Cortex-A78).
 The Hexagon DSP component is not covered here.
