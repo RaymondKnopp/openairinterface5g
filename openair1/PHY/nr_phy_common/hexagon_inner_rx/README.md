@@ -145,14 +145,24 @@ any of it) gives the same failure.
     2-layer 256QAM native:   BLER 0,   BER 7.8e-4, throughput 100%
     shadow diff: 98.78% of LLRs differ, ~50% of them sign flips
 
-It is NOT a detector-pattern mismatch, which was the first hypothesis. The ARM hardcodes
-`.lbest_pattern = (qm == 8) ? 1 : 0` (nr_ulsch_demodulation.c) and ignores the environment,
-while the native side selects its 256QAM kernel through a DIFFERENT pair of variables --
-`OAI_LBEST_Q15_256=1` enables the q15 reduced kernel and `OAI_LBEST_PAT256` picks its pattern
-(0=5x5/25cand, 1=3x3/9cand, 2=5-plus/5cand, other=full256); plain `OAI_LBEST_PAT` is 64QAM
-only. Without those, native runs `nr_qam256_llr_2layer`, which is the full 16x16 ML. But
-forcing native to the matching reduced search (`OAI_LBEST_Q15_256=1 OAI_LBEST_PAT256=1`)
-still leaves 98.77% differing, so the disagreement is real and not a configuration artefact.
+It is NOT a detector-pattern mismatch. That was the first hypothesis and it is wrong, so do
+not spend time re-deriving it:
+
+  * The ARM hardcodes `.lbest_pattern = (qm == 8) ? 1 : 0` (nr_ulsch_demodulation.c) and
+    ignores the environment -- but pattern 1 (3x3, 9 candidates) is exactly what
+    inner_rx_llr256_hvx.c documents as supported AND what nr_compute_ML_llr uses as its
+    default when OAI_LBEST_PAT256 is unset. The hardcode is correct.
+  * The native side selects its 256QAM kernel through a DIFFERENT pair of variables:
+    `OAI_LBEST_Q15_256=1` enables the q15 reduced kernel and `OAI_LBEST_PAT256` picks its
+    pattern (0=5x5/25cand, 1=3x3/9cand, 2=5-plus/5cand, other=full256). Plain
+    `OAI_LBEST_PAT` is 64QAM only and does nothing here.
+  * Forcing native to the matching reduced search (`OAI_LBEST_Q15_256=1 OAI_LBEST_PAT256=1`)
+    still leaves 98.77% differing, as does PAT256=0.
+
+So both sides are asking for the same detector and still disagree: the fault is in the HVX
+256QAM 2-layer kernel or its integration, not in configuration. Note the sim harness passes
+this kernel against golden, so whatever is wrong is not exercised by the current vectors --
+suspect the seed/reciprocal path or a slot-scale input the harness holds constant.
 
 Until it is fixed, 2-layer 256QAM should not be offloaded -- the gate currently accepts it.
 
