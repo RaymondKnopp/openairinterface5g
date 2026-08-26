@@ -49,6 +49,14 @@ typedef struct inner_rx_c16 {
 #define INNER_RX_QAM16_N1  20724
 #define INNER_RX_QAM64_N1  20225
 #define INNER_RX_QAM256_N1 20106
+/* n2/n3 exist only for the SINGLE-layer path.  The 2-layer kernels are near-ML/L-best:
+ * their magnitude feeds a candidate metric, not a threshold, so they never needed these.
+ * The 1-layer LLR is the classic threshold demap (cf. nr_64qam_llr), which compares against
+ * |h|^2 scaled by n1, n2 and n3.  Values must match impl_defs_top.h exactly -- they are not
+ * simply n1>>1 and n1>>2, the rounding differs. */
+#define INNER_RX_QAM64_N2  10112
+#define INNER_RX_QAM256_N2 10053
+#define INNER_RX_QAM256_N3 5026
 
 static inline int16_t inner_rx_sat16(int32_t v)
 {
@@ -87,6 +95,25 @@ static inline INNER_RX_C16 inner_rx_cmc(INNER_RX_C16 a, INNER_RX_C16 b, int shif
   o.r = inner_rx_sat16(re);
   o.i = inner_rx_sat16(im);
   return o;
+}
+
+/* Second and third magnitude scales; 0 where the modulation has no such threshold
+ * (QPSK needs none at all, 16QAM only ampa). */
+static inline int16_t inner_rx_qam_ampb(int mod_order)
+{
+  switch (mod_order) {
+    case 6:
+      return (int16_t)INNER_RX_QAM64_N2;
+    case 8:
+      return (int16_t)INNER_RX_QAM256_N2;
+    default:
+      return 0;
+  }
+}
+
+static inline int16_t inner_rx_qam_ampc(int mod_order)
+{
+  return (mod_order == 8) ? (int16_t)INNER_RX_QAM256_N3 : (int16_t)0;
 }
 
 static inline int16_t inner_rx_qam_ampa(int mod_order)

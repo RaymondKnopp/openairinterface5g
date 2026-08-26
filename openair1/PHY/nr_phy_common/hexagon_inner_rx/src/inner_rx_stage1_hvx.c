@@ -89,6 +89,162 @@ static inline HVX_Vector packc(HVX_Vector re, HVX_Vector im, HVX_Vector mx, HVX_
 
 /* Once per slot. scFext (optional, [2][nb_rx_ant][buffer_length]) receives
  * swapconj(chFext) for the per-symbol pass; pass NULL to skip. */
+/* ---- single layer -------------------------------------------------------------------
+ *
+ * Same arithmetic as the 2-layer pair, with layer 1 and every cross term deleted: with one
+ * layer there is no interferer, so no rho at all, and the LLR downstream is the classic
+ * threshold demap rather than a candidate search.
+ *
+ * Kept split slot/symbol like the 2-layer path, and NOT fused the way the ARM reference
+ * (nr_inner_rx_1layer) is.  ARM recomputes |h|^2 per tile per symbol because it must; this
+ * interface requires chest_time == 1 and is handed ONE symbol's worth of chFext for the
+ * whole slot, so the magnitudes are genuinely slot-invariant and are computed once for all
+ * nsym symbols.  Roughly half of ARM's compensation cost is that smadd, so hoisting 11 of
+ * 12 symbols out of the inner loop is a saving the ARM version cannot take.
+ *
+ * maga/magb/magc follow the modulation: QPSK needs none, 16QAM only maga, 64QAM maga+magb,
+ * 256QAM all three.  Pass NULL for the ones the mod_order does not use.  Scaling is applied
+ * PER ANTENNA before accumulation, matching the 2-layer kernel, so the saturation behaviour
+ * is identical -- mag wraps, it does not saturate. */
+void inner_rx_stage1_slot_1layer_hvx(uint32_t length,
+                                     uint32_t buffer_length,
+                                     int nb_rx_ant,
+                                     const INNER_RX_C16 *chFext,
+                                     int mod_order,
+                                     int output_shift,
+                                     INNER_RX_C16 *maga,
+                                     INNER_RX_C16 *magb,
+                                     INNER_RX_C16 *magc,
+                                     INNER_RX_C16 *scFext)
+{
+  const HVX_Vector VMX = Q6_V_vsplat_R(32767);
+  const HVX_Vector VMN = Q6_V_vsplat_R((uint32_t)(-32768));
+  const HVX_Vector VZERO = Q6_V_vzero();
+  const HVX_Vector VAMPA = Q6_Vh_vsplat_R((uint32_t)(uint16_t)inner_rx_qam_ampa(mod_order));
+  const HVX_Vector VAMPB = Q6_Vh_vsplat_R((uint32_t)(uint16_t)inner_rx_qam_ampb(mod_order));
+  const HVX_Vector VAMPC = Q6_Vh_vsplat_R((uint32_t)(uint16_t)inner_rx_qam_ampc(mod_order));
+  const int do_a = (mod_order > 2) && maga;
+  const int do_b = (mod_order >= 6) && magb;
+  const int do_c = (mod_order == 8) && magc;
+  const uint32_t nvec = length / RE_PER_VEC;
+
+  for (uint32_t v = 0; v < nvec; v++) {
+    const uint32_t base = v * RE_PER_VEC;
+    HVX_Vector a_a = VZERO, a_b = VZERO, a_c = VZERO;
+
+    for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
+      const size_t o0 = (size_t)aarx * buffer_length + base; /* nb_layer == 1 */
+      const HVX_Vector Vc0 = vldu(&chFext[o0]);
+      if (scFext)
+        vstu(&scFext[o0], swapconj(Vc0));
+      if (!do_a)
+        continue; /* QPSK: no magnitude term at all */
+
+      /* |h|^2 per RE, duplicated across the c16 pair, then scaled per threshold */
+      const HVX_Vector s0 = sat16w(Q6_Vw_vasr_VwR(Q6_Vw_vdmpy_VhVh_sat(Vc0, Vc0), output_shift), VMX, VMN);
+      const HVX_Vector sq = Q6_Vh_vshuffe_VhVh(s0, s0);
+      const HVX_Vector ma = Q6_Vh_vmpy_VhVh_s1_rnd_sat(sq, VAMPA);
+      const HVX_Vector mb = do_b ? Q6_Vh_vmpy_VhVh_s1_rnd_sat(sq, VAMPB) : VZERO;
+      const HVX_Vector mc = do_c ? Q6_Vh_vmpy_VhVh_s1_rnd_sat(sq, VAMPC) : VZERO;
+      if (aarx == 0) {
+        a_a = ma;
+        a_b = mb;
+        a_c = mc;
+      } else { /* mag WRAPS, as in the 2-layer kernel */
+        a_a = Q6_Vh_vadd_VhVh(a_a, ma);
+        a_b = Q6_Vh_vadd_VhVh(a_b, mb);
+        a_c = Q6_Vh_vadd_VhVh(a_c, mc);
+      }
+    }
+    if (do_a)
+      vstu(&maga[base], a_a);
+    if (do_b)
+      vstu(&magb[base], a_b);
+    if (do_c)
+      vstu(&magc[base], a_c);
+  }
+
+  /* scalar tail */
+  for (uint32_t i = nvec * RE_PER_VEC; i < length; i++) {
+    int32_t aa = 0, bb = 0, cc = 0;
+    for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
+      const INNER_RX_C16 c0 = chFext[(size_t)aarx * buffer_length + i];
+      if (scFext) {
+        INNER_RX_C16 sc;
+        sc.r = c0.i;
+        sc.i = (int16_t)-c0.r;
+        scFext[(size_t)aarx * buffer_length + i] = sc;
+      }
+      if (!do_a)
+        continue;
+      const int16_t sq = inner_rx_sat16(((int32_t)c0.r * c0.r + (int32_t)c0.i * c0.i) >> output_shift);
+      aa += inner_rx_mulhrs(sq, inner_rx_qam_ampa(mod_order));
+      if (do_b)
+        bb += inner_rx_mulhrs(sq, inner_rx_qam_ampb(mod_order));
+      if (do_c)
+        cc += inner_rx_mulhrs(sq, inner_rx_qam_ampc(mod_order));
+    }
+    if (do_a) {
+      maga[i].r = maga[i].i = (int16_t)aa;
+    }
+    if (do_b) {
+      magb[i].r = magb[i].i = (int16_t)bb;
+    }
+    if (do_c) {
+      magc[i].r = magc[i].i = (int16_t)cc;
+    }
+  }
+}
+
+/* Per-symbol MRC for one layer: rxC0 = sum_aarx conj(h_aarx) * y_aarx, accumulated with a
+ * WRAPPING add exactly as the 2-layer kernel does. scFext, when supplied, is the swapconj
+ * the slot pass already stored, so the per-symbol pass does not rebuild it. */
+void inner_rx_stage1_sym_1layer_hvx(uint32_t length,
+                                    uint32_t buffer_length,
+                                    int nb_rx_ant,
+                                    const INNER_RX_C16 *rxFext,
+                                    const INNER_RX_C16 *chFext,
+                                    const INNER_RX_C16 *scFext,
+                                    int output_shift,
+                                    INNER_RX_C16 *rxC0)
+{
+  const HVX_Vector VMX = Q6_V_vsplat_R(32767);
+  const HVX_Vector VMN = Q6_V_vsplat_R((uint32_t)(-32768));
+  const HVX_Vector VZERO = Q6_V_vzero();
+  const uint32_t nvec = length / RE_PER_VEC;
+
+  for (uint32_t v = 0; v < nvec; v++) {
+    const uint32_t base = v * RE_PER_VEC;
+    HVX_Vector a_rxC0 = VZERO;
+
+    for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
+      const size_t o0 = (size_t)aarx * buffer_length + base; /* nb_layer == 1 */
+      const HVX_Vector Vy = vldu(&rxFext[(size_t)aarx * buffer_length + base]);
+      const HVX_Vector Vc0 = vldu(&chFext[o0]);
+      const HVX_Vector sc0 = scFext ? vldu(&scFext[o0]) : swapconj(Vc0);
+      const HVX_Vector t0 = packc(Q6_Vw_vasr_VwR(Q6_Vw_vdmpy_VhVh_sat(Vc0, Vy), output_shift),
+                                  Q6_Vw_vasr_VwR(Q6_Vw_vdmpy_VhVh_sat(sc0, Vy), output_shift),
+                                  VMX, VMN);
+      a_rxC0 = (aarx == 0) ? t0 : Q6_Vh_vadd_VhVh(a_rxC0, t0); /* rxC WRAPS */
+    }
+    vstu(&rxC0[base], a_rxC0);
+  }
+
+  for (uint32_t i = nvec * RE_PER_VEC; i < length; i++) {
+    for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
+      const INNER_RX_C16 y = rxFext[(size_t)aarx * buffer_length + i];
+      const INNER_RX_C16 c0 = chFext[(size_t)aarx * buffer_length + i];
+      const INNER_RX_C16 t0 = inner_rx_cmc(c0, y, output_shift);
+      if (aarx == 0) {
+        rxC0[i] = t0;
+      } else {
+        rxC0[i].r = inner_rx_addw(rxC0[i].r, t0.r);
+        rxC0[i].i = inner_rx_addw(rxC0[i].i, t0.i);
+      }
+    }
+  }
+}
+
 void inner_rx_stage1_slot_inv_hvx(uint32_t length,
                                   uint32_t buffer_length,
                                   int nb_rx_ant,
