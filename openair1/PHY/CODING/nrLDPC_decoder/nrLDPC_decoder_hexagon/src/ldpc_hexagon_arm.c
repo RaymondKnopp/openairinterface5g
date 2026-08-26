@@ -128,6 +128,16 @@ static uint32_t g_decode_count;
  * kB at single layer -- and it disagreed with the ARM-observed average by 3x. */
 static uint64_t g_batch_wall_us_total;
 static uint32_t g_batch_count;
+/* Per-worker claim totals and the batch-wall spread.  The DSP returns claims on EVERY
+ * batch but only the first was ever printed, and the first is the one batch whose
+ * distribution means nothing: ldpc_pool_start() spawns the workers during it, so they
+ * join staggered and it always looks lopsided (3/1/1/13 seen).  Without the steady-state
+ * figure there is no way to tell a real imbalance from that startup artefact.  Min/max
+ * wall matters too: for a real-time budget the worst batch is the number that has to fit,
+ * not the mean. */
+static uint64_t g_claims_total[4];
+static uint32_t g_batch_wall_min_us = 0xffffffffu;
+static uint32_t g_batch_wall_max_us;
 
 /* ---- TB-level batch buffers -------------------------------------------------
  *
@@ -333,12 +343,33 @@ static void print_phase_profile(void)
         fprintf(stderr, "  %-10s %5llu us  (DSP wall per batch, avg over %u batches)\n",
                 "batch", (unsigned long long)(g_batch_wall_us_total / g_batch_count),
                 g_batch_count);
+    if (g_batch_count) {
+        const uint64_t cl = g_claims_total[0] + g_claims_total[1]
+                          + g_claims_total[2] + g_claims_total[3];
+        fprintf(stderr, "  %-10s %5u..%u us (min..max batch wall)\n",
+                "spread", g_batch_wall_min_us, g_batch_wall_max_us);
+        if (cl)
+            fprintf(stderr,
+                    "  %-10s %llu/%llu/%llu/%llu blocks (%.0f/%.0f/%.0f/%.0f%% of %llu, steady state)\n",
+                    "claims",
+                    (unsigned long long)g_claims_total[0], (unsigned long long)g_claims_total[1],
+                    (unsigned long long)g_claims_total[2], (unsigned long long)g_claims_total[3],
+                    100.0 * (double)g_claims_total[0] / (double)cl,
+                    100.0 * (double)g_claims_total[1] / (double)cl,
+                    100.0 * (double)g_claims_total[2] / (double)cl,
+                    100.0 * (double)g_claims_total[3] / (double)cl,
+                    (unsigned long long)cl);
+    }
     /* Reset BOTH counters, not just the codeword one: leaving g_batch_count
      * running made the second print a cumulative average over a different window
      * than the first, so the same run reported two different batch walls. */
     g_decode_count = 0;
     g_batch_wall_us_total = 0;
     g_batch_count = 0;
+    for (int i = 0; i < 4; i++)
+        g_claims_total[i] = 0;
+    g_batch_wall_min_us = 0xffffffffu;
+    g_batch_wall_max_us = 0;
 }
 
 static void __attribute__((destructor)) ldpc_hexagon_profile_destructor(void)
@@ -1052,6 +1083,12 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
                 resp.batch_us, resp.claims & 0xff, (resp.claims >> 8) & 0xff,
                 (resp.claims >> 16) & 0xff, (resp.claims >> 24) & 0xff);
     }
+    for (int i = 0; i < 4; i++)
+        g_claims_total[i] += (resp.claims >> (8 * i)) & 0xff;
+    if (resp.batch_us < g_batch_wall_min_us)
+        g_batch_wall_min_us = resp.batch_us;
+    if (resp.batch_us > g_batch_wall_max_us)
+        g_batch_wall_max_us = resp.batch_us;
     return 0;
 }
 
