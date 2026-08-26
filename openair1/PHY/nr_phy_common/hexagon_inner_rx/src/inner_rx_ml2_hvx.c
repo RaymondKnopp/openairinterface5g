@@ -343,6 +343,7 @@ static void ml2_qam16_block(const INNER_RX_C16 *s0, const INNER_RX_C16 *s1,
    * more than the 16 live vectors it was meant to save. Bit-exact either way.
    */
   HVX_Vector bm[16];
+#pragma clang loop unroll(full)
   for (int j = 0; j < 16; j++) {
     /* psi_rs: j<8 subtracts y1r from rho_rs[j]; j>=8 adds to rho_rs[(j-4)&7] */
     const HVX_Vector pr = (j < 8) ? VABS(SUBS(rr[j], y1r)) : VABS(ADDS(rr[(j - 4) & 7], y1r));
