@@ -89,6 +89,27 @@ static inline HVX_Vector packc(HVX_Vector re, HVX_Vector im, HVX_Vector mx, HVX_
 
 /* Once per slot. scFext (optional, [2][nb_rx_ant][buffer_length]) receives
  * swapconj(chFext) for the per-symbol pass; pass NULL to skip. */
+/* Single-layer QPSK LLR: the LLR is just the compensated symbol scaled down, so this is a
+ * shift and a store with no repacking -- the output is two int16 per RE, exactly the input
+ * layout. Reference: nr_qpsk_llr() in nr_phy_common.c, llr = rxF >> 4.
+ *
+ * Deliberately first: it is the one modulation whose kernel cannot be wrong, so it exercises
+ * the dispatch, the buffers and the descramble fold without also testing a shuffle. 16/64/
+ * 256QAM emit 4/6/8 int16 per RE and need a word-granularity interleave, which per this
+ * project's own README must be checked under hexagon-sim rather than argued about. */
+void inner_rx_llr_qpsk_1layer_hvx(uint32_t length, const INNER_RX_C16 *rxC0, int16_t *llr)
+{
+  const uint32_t nvec = length / RE_PER_VEC;
+  for (uint32_t v = 0; v < nvec; v++) {
+    const uint32_t base = v * RE_PER_VEC;
+    vstu(&llr[2u * base], Q6_Vh_vasr_VhR(vldu(&rxC0[base]), 4));
+  }
+  for (uint32_t i = nvec * RE_PER_VEC; i < length; i++) {
+    llr[2u * i + 0] = (int16_t)(rxC0[i].r >> 4);
+    llr[2u * i + 1] = (int16_t)(rxC0[i].i >> 4);
+  }
+}
+
 /* ---- single layer -------------------------------------------------------------------
  *
  * Same arithmetic as the 2-layer pair, with layer 1 and every cross term deleted: with one
