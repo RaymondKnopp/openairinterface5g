@@ -161,6 +161,40 @@ static uint8_t *g_batch_meta = NULL;
 static int      g_batch_llr_fd = -1, g_batch_out_fd = -1, g_batch_meta_fd = -1;
 static int      g_batch_mapped = 0;
 
+/* ---- second CDSP (dual-device data split) ---------------------------------------
+ *
+ * SA8775P has two compute DSPs. inner-RX is nowhere near LDPC in cost (1:6.8 at one
+ * layer, 1:7.7 at two), so a FUNCTIONAL split would leave one device ~87% idle; the
+ * second device takes LDPC SEGMENTS instead, which the existing pull queue already
+ * suits -- it keeps balancing dynamically WITHIN each device.
+ *
+ * The llr and out buffers are SHARED: one rpcmem allocation mapped into both domains,
+ * with each device addressing segments by absolute index. out_stride is 1152 = 9 x 128,
+ * so the two devices' output ranges never share a cache line.
+ *
+ * `meta` is PER DEVICE, and that is not an optimisation. It is one byte per segment, so
+ * a shared buffer would put both devices' entries in the same 128-byte line; each would
+ * hold it dirty with only its own bytes valid, and the later flush would clobber the
+ * other's iteration counts.
+ *
+ * Off by default (OAI_LDPC_DUAL=1). If anything about the second device fails -- open,
+ * mapping, queue, worker -- g_ndev stays 1 and every segment goes to CDSP0, which is
+ * exactly the previous behaviour. */
+#define LDPC_NDEV_MAX 2
+static int             g_ndev = 1;
+static remote_handle64 g_hdl2 = (remote_handle64)-1;
+static dspqueue_t      g_queue2 = NULL;
+static uint64_t        g_queue_id2 = 0;
+static pthread_t       g_worker_thread2;
+static int             g_worker_running2 = 0;
+static worker_args_t   g_worker_args2;
+static uint8_t        *g_batch_meta2 = NULL;
+static int             g_batch_meta2_fd = -1;
+
+static dspqueue_t dev_queue(int i) { return i ? g_queue2 : g_queue; }
+static uint8_t   *dev_meta(int i)  { return i ? g_batch_meta2 : g_batch_meta; }
+static int        dev_meta_fd(int i) { return i ? g_batch_meta2_fd : g_batch_meta_fd; }
+
 // ---------------------------------------------------------------------------
 // LDPCinit — open FastRPC session to cDSP and pre-allocate ION buffers.
 // ---------------------------------------------------------------------------
@@ -316,6 +350,63 @@ int32_t LDPCinit(void)
         fprintf(stderr, "ldpc_hexagon: dspqueue spinning worker spawned (queue_id=%llu)\n",
                 (unsigned long long)g_queue_id);
     }
+
+    /* Bring up the SECOND CDSP, if asked and if the batch buffers exist. Every failure
+     * path here leaves g_ndev == 1, so the caller silently keeps the single-device
+     * behaviour rather than half-configuring the split. */
+    if (g_batch_mapped && getenv("OAI_LDPC_DUAL") && getenv("OAI_LDPC_DUAL")[0] == '1') {
+        const uint32_t llr_sz  = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_LLR_STR;
+        const uint32_t out_sz  = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_OUT_STR;
+        const uint32_t meta_sz = (uint32_t)sizeof(ldpc_q_batch_meta_t);
+        int ok = 0;
+        do {
+            int e2 = ldpc_hexagon_open(ldpc_hexagon_URI CDSP1_DOMAIN, &g_hdl2);
+            if (e2) {
+                fprintf(stderr, "ldpc_hexagon: cdsp1 open failed %d -- single device\n", e2);
+                break;
+            }
+            /* The SAME llr/out fds mapped into the second domain. If ION refuses a second
+             * mapping this is where it shows up, and it is the one assumption of the whole
+             * split. meta is a separate allocation -- see the note on false sharing. */
+            if (fastrpc_mmap(CDSP1_DOMAIN_ID, g_batch_llr_fd, g_batch_llr, 0, llr_sz,
+                             FASTRPC_MAP_FD)
+                || fastrpc_mmap(CDSP1_DOMAIN_ID, g_batch_out_fd, g_batch_out, 0, out_sz,
+                                FASTRPC_MAP_FD)) {
+                fprintf(stderr, "ldpc_hexagon: cdsp1 shared-buffer mmap failed -- single device\n");
+                break;
+            }
+            g_batch_meta2 = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, meta_sz);
+            if (!g_batch_meta2) {
+                fprintf(stderr, "ldpc_hexagon: cdsp1 meta alloc failed -- single device\n");
+                break;
+            }
+            g_batch_meta2_fd = rpcmem_to_fd(g_batch_meta2);
+            if (g_batch_meta2_fd < 0
+                || fastrpc_mmap(CDSP1_DOMAIN_ID, g_batch_meta2_fd, g_batch_meta2, 0, meta_sz,
+                                FASTRPC_MAP_FD)) {
+                fprintf(stderr, "ldpc_hexagon: cdsp1 meta mmap failed -- single device\n");
+                break;
+            }
+            if (dspqueue_create(CDSP1_DOMAIN_ID, 0, 0, 0, NULL, NULL, NULL, &g_queue2)
+                || dspqueue_export(g_queue2, &g_queue_id2)) {
+                fprintf(stderr, "ldpc_hexagon: cdsp1 queue create/export failed -- single device\n");
+                break;
+            }
+            g_worker_args2.hdl = g_hdl2;
+            g_worker_args2.queue_id = g_queue_id2;
+            if (pthread_create(&g_worker_thread2, NULL, worker_thread_func, &g_worker_args2)) {
+                fprintf(stderr, "ldpc_hexagon: cdsp1 worker thread failed -- single device\n");
+                break;
+            }
+            g_worker_running2 = 1;
+            ok = 1;
+        } while (0);
+        if (ok) {
+            g_ndev = 2;
+            fprintf(stderr, "ldpc_hexagon: DUAL CDSP active -- segments split across cdsp0+cdsp1\n");
+        }
+    }
+
     return 0;
 
 fail_queue:
@@ -961,7 +1052,8 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
         return -1;
 
     /* The DSP writes C entries; clear only those, not all 144. */
-    memset(g_batch_meta, 0, b->C);
+    for (int d = 0; d < g_ndev; d++)
+        memset(dev_meta(d), 0, b->C);
 
     struct dspqueue_buffer bufs[3];
     memset(bufs, 0, sizeof bufs);
@@ -983,9 +1075,19 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     bufs[1].fd    = g_batch_out_fd;
     bufs[1].ptr   = g_batch_out;
     bufs[1].size  = (uint32_t)b->C * LDPC_HEX_BATCH_OUT_STR;
-    bufs[1].flags = 0;
-    bufs[2].fd    = g_batch_meta_fd;
-    bufs[2].ptr   = g_batch_meta;
+    /* INVALIDATE on the way in, which a single device did not need.
+     *
+     * Each device now writes and flushes only ITS segments. C varies with TB size, so the
+     * split point MOVES between transport blocks -- and a device that wrote segment k in an
+     * earlier batch can still hold that line dirty after k has passed to the other device.
+     * Evicted later, it writes back over the other device's result. That showed up as
+     * intermittent CRC failures with retransmissions that never recovered, because the
+     * corruption simply recurred.
+     *
+     * Invalidating drops those stale lines before the DSP writes. Discarding them is
+     * correct: nothing in the output buffer is live input. */
+    bufs[1].flags = DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+    /* meta is filled in per device below -- it is the one buffer that is NOT shared */
     bufs[2].size  = (uint32_t)sizeof(ldpc_q_batch_meta_t);
     bufs[2].flags = 0;
 
@@ -1035,14 +1137,45 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     req.harq_pid   = b->harq_pid;
     req.G          = b->G;
 
+    /* Split the TB across the devices we have. The split point is a pure function of C,
+     * which matters for more than tidiness: `d`, the soft-combining buffer HARQ
+     * accumulates across rounds, lives on the DSP that decoded the segment, so a
+     * retransmission MUST land on the same device or it combines against an empty buffer.
+     * No dynamic balancing across devices for that reason -- the pull queue still balances
+     * within each. */
+    uint16_t seg0[LDPC_NDEV_MAX], segn[LDPC_NDEV_MAX];
+    if (g_ndev == 2 && b->C >= 2) {
+        seg0[0] = 0;
+        segn[0] = (uint16_t)((b->C + 1) / 2);
+        seg0[1] = segn[0];
+        segn[1] = (uint16_t)(b->C - segn[0]);
+    } else {
+        seg0[0] = 0;
+        segn[0] = b->C;
+        seg0[1] = 0;
+        segn[1] = 0;
+    }
+    const int ndev = (segn[1] > 0) ? 2 : 1;
+
     struct timespec t_w0, t_w1, t_r1, t_p1;
     clock_gettime(CLOCK_MONOTONIC, &t_w0);
-    int qerr = dspqueue_write_noblock(g_queue, 0, 3, bufs, sizeof req, (const uint8_t *)&req);
-    clock_gettime(CLOCK_MONOTONIC, &t_w1);
-    if (qerr) {
-        fprintf(stderr, "ldpc_hexagon: batch write_noblock failed: 0x%08x\n", (unsigned)qerr);
-        return -1;
+    /* Post to BOTH devices before reading either: the writes are non-blocking, so the two
+     * DSPs run concurrently and the wait below is max(A,B) rather than A+B. */
+    for (int d = 0; d < ndev; d++) {
+        req.seg_first = seg0[d];
+        req.seg_count = segn[d];
+        bufs[2].fd  = dev_meta_fd(d);
+        bufs[2].ptr = dev_meta(d);
+        int werr = dspqueue_write_noblock(dev_queue(d), 0, 3, bufs, sizeof req,
+                                          (const uint8_t *)&req);
+        if (werr) {
+            fprintf(stderr, "ldpc_hexagon: batch write_noblock dev%d failed: 0x%08x\n",
+                    d, (unsigned)werr);
+            return -1;
+        }
     }
+    clock_gettime(CLOCK_MONOTONIC, &t_w1);
+    int qerr = 0;
 
     /* SLEEP, do not spin. This is the entire reason for batching: one wake of
      * ~326 us against the DSP's whole compute (11,250 us/slot at 273 PRB), so
@@ -1069,45 +1202,67 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
         const char *e = getenv("OAI_LDPC_SLEEP");
         batch_sleep = (e && e[0] == '0') ? 0 : 1;
     }
-    if (batch_sleep) {
-        qerr = dspqueue_read(g_queue, &rflags, 8, &rnbufs, rbufs, sizeof rmsg, &rlen,
-                             (uint8_t *)&rmsg, 1000000 /* us; bounded so a dead PD is not fatal */);
-    } else {
-        for (;;) {
-            qerr = dspqueue_read_noblock(g_queue, &rflags, 8, &rnbufs, rbufs, sizeof rmsg,
-                                         &rlen, (uint8_t *)&rmsg);
-            if (qerr != AEE_EWOULDBLOCK)
-                break;
+    /* Read every device. Sequential reads, but they were both posted above and are
+     * running concurrently, so this costs max(A,B). */
+    ldpc_q_batch_resp_t resp_d[LDPC_NDEV_MAX];
+    memset(resp_d, 0, sizeof resp_d);
+    for (int d = 0; d < ndev; d++) {
+        memset(&rmsg, 0, sizeof rmsg);
+        rflags = rlen = rnbufs = 0;
+        if (batch_sleep) {
+            qerr = dspqueue_read(dev_queue(d), &rflags, 8, &rnbufs, rbufs, sizeof rmsg, &rlen,
+                                 (uint8_t *)&rmsg, 1000000 /* us; bounded so a dead PD is not fatal */);
+        } else {
+            for (;;) {
+                qerr = dspqueue_read_noblock(dev_queue(d), &rflags, 8, &rnbufs, rbufs,
+                                             sizeof rmsg, &rlen, (uint8_t *)&rmsg);
+                if (qerr != AEE_EWOULDBLOCK)
+                    break;
+            }
+        }
+        static int shape_logged = 0;
+        if (!shape_logged) {
+            shape_logged = 1;
+            fprintf(stderr, "ldpc_hexagon: batch response shape err=0x%x nbufs=%u msg_len=%u"
+                            " (expected <=3 bufs, %u bytes)\n",
+                    (unsigned)qerr, (unsigned)rnbufs, (unsigned)rlen,
+                    (unsigned)sizeof(ldpc_q_batch_resp_t));
+        }
+        resp_d[d] = rmsg.r;
+        if (qerr) {
+            fprintf(stderr, "ldpc_hexagon: batch dspqueue_read dev%d failed: 0x%08x\n",
+                    d, (unsigned)qerr);
+            return -1;
+        }
+        if (rlen < sizeof(ldpc_q_batch_resp_t) || resp_d[d].msg_type != LDPC_QMSG_BRESULT
+            || resp_d[d].status != 0) {
+            fprintf(stderr, "ldpc_hexagon: batch response dev%d bad (len %u type %u status %u)\n",
+                    d, (unsigned)rlen, (unsigned)resp_d[d].msg_type, (unsigned)resp_d[d].status);
+            return -1;
+        }
+        /* Each device reports only the segments IT decoded. */
+        if (resp_d[d].C != segn[d]) {
+            fprintf(stderr, "ldpc_hexagon: dev%d decoded %u of %u segments\n",
+                    d, (unsigned)resp_d[d].C, (unsigned)segn[d]);
+            return -1;
         }
     }
     clock_gettime(CLOCK_MONOTONIC, &t_r1);
-    static int shape_logged = 0;
-    if (!shape_logged) {
-        shape_logged = 1;
-        fprintf(stderr, "ldpc_hexagon: batch response shape err=0x%x nbufs=%u msg_len=%u"
-                        " (expected <=3 bufs, %u bytes)\n",
-                (unsigned)qerr, (unsigned)rnbufs, (unsigned)rlen,
-                (unsigned)sizeof(ldpc_q_batch_resp_t));
-    }
-    resp = rmsg.r;
-    if (qerr) {
-        fprintf(stderr, "ldpc_hexagon: batch dspqueue_read failed: 0x%08x\n", (unsigned)qerr);
-        return -1;
-    }
-    if (rlen < sizeof resp || resp.msg_type != LDPC_QMSG_BRESULT || resp.status != 0) {
-        fprintf(stderr, "ldpc_hexagon: batch response bad (len %u type %u status %u)\n",
-                (unsigned)rlen, (unsigned)resp.msg_type, (unsigned)resp.status);
-        return -1;
-    }
-    if (resp.C != b->C) {
-        fprintf(stderr, "ldpc_hexagon: batch decoded %u of %u segments\n",
-                (unsigned)resp.C, (unsigned)b->C);
-        return -1;
-    }
+    /* Report against device 0 for the stats below, but take the batch wall from whichever
+     * device finished last -- that, not the average, is what the slot actually waited. */
+    resp = resp_d[0];
+    for (int d = 1; d < ndev; d++)
+        if (resp_d[d].batch_us > resp.batch_us)
+            resp.batch_us = resp_d[d].batch_us;
 
-    memcpy(iters, g_batch_meta, b->C);
-    for (int i = 0; i < 8; i++)
-        g_phase_us_total[i] += resp.phase_us[i];
+    /* Merge the per-device iteration counts; each device wrote only its own range. */
+    for (int d = 0; d < ndev; d++)
+        memcpy(iters + seg0[d], dev_meta(d) + seg0[d], segn[d]);
+    /* Sum compute across every device, since g_decode_count counts the whole TB.
+     * Taking device 0's phases alone would halve the reported us/codeword. */
+    for (int d = 0; d < ndev; d++)
+        for (int i = 0; i < 8; i++)
+            g_phase_us_total[i] += resp_d[d].phase_us[i];
     g_decode_count += b->C;
     g_batch_wall_us_total += resp.batch_us;
     g_batch_count++;
@@ -1133,7 +1288,8 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
     g_disp_post_us  += DISP_US(t_r1, t_p1);
 #undef DISP_US
     for (int i = 0; i < 4; i++)
-        g_claims_total[i] += (resp.claims >> (8 * i)) & 0xff;
+        for (int d = 0; d < ndev; d++)
+            g_claims_total[i] += (resp_d[d].claims >> (8 * i)) & 0xff;
     if (resp.batch_us < g_batch_wall_min_us)
         g_batch_wall_min_us = resp.batch_us;
     if (resp.batch_us > g_batch_wall_max_us)

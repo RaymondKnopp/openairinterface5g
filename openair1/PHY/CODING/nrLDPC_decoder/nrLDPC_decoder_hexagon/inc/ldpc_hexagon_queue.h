@@ -91,6 +91,19 @@ typedef struct __attribute__((packed)) {
     uint32_t tbslbrm;
     uint32_t harq_pid;   // harq_unique_pid: selects this TB's persistent `d`
     uint32_t G;          // codeword LLRs in bufs[0], for bounds checking
+    /* ---- segment range, for splitting one TB across BOTH CDSPs ----
+     * This device decodes segments [seg_first, seg_first + seg_count). Indices stay
+     * ABSOLUTE, so both devices address the shared llr/out/meta buffers identically and
+     * only the range differs. seg_count == 0 means "all C", which is what a caller that
+     * does not split sends, so the single-device path is unchanged.
+     *
+     * The split MUST be deterministic for a given (harq_pid, C). `d` -- the soft-combining
+     * buffer HARQ accumulates across rounds -- lives on the DSP that decoded the segment,
+     * so a retransmission has to land on the SAME device or it combines against an empty
+     * buffer. That rules out dynamic load balancing ACROSS devices; the pull queue still
+     * balances dynamically WITHIN one. */
+    uint16_t seg_first;
+    uint16_t seg_count;
 } ldpc_q_batch_req_t;
 
 typedef struct __attribute__((packed)) {

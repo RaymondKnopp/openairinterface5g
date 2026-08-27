@@ -1866,9 +1866,15 @@ static void ldpc_pool_body(void *arg)
         if (!g_job.br) /* shutdown */
             break;
         uint32_t local_phase[LDPC_NUM_PHASES] = {0};
+        /* Segment range for THIS device. Indices stay absolute so both CDSPs address
+         * the shared buffers identically; only the range differs. seg_count == 0 is a
+         * caller that does not split, i.e. the whole TB. */
+        const int seg_first = (int)g_job.br->seg_first;
+        const int seg_end = seg_first + (g_job.br->seg_count ? (int)g_job.br->seg_count
+                                                             : (int)g_job.br->C);
         for (;;) {
-            const int r = __sync_fetch_and_add((int *)&g_job.next_seg, 1);
-            if (r >= (int)g_job.br->C)
+            const int r = seg_first + __sync_fetch_and_add((int *)&g_job.next_seg, 1);
+            if (r >= seg_end || r >= (int)g_job.br->C)
                 break;
             ldpc_decode_one(w, r, local_phase);
             g_job.claims[wi]++;
@@ -1924,7 +1930,7 @@ static int ldpc_pool_start(int n)
 
 // Increment this counter any time you need to confirm a fresh skel is loaded.
 // Returned in every dspqueue response so the ARM can print it without FARF/logcat.
-#define LDPC_SKEL_VERSION 5
+#define LDPC_SKEL_VERSION 6 /* v6: seg_first/seg_count, for the dual-CDSP split */
 
 // =============================================================================
 // dspqueue spinning worker — tight DSP polling loop, zero-interrupt decode path.
@@ -2018,14 +2024,21 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
                         qurt_sem_down(&g_done);
                     for (int i = 0; i < LDPC_NUM_PHASES; i++)
                         phase_us[i] += g_phase_accum[i];
-                    done = br->C;
+                    /* Report what THIS device decoded, not the whole TB: with the batch
+                     * split the ARM validates each response against that device's share. */
+                    done = br->seg_count ? br->seg_count : (uint32_t)br->C;
                 } else {
                     g_job.br = br;
                     g_job.llr_base = llr_base;
                     g_job.out_base = out_base;
                     g_job.meta = meta;
                     g_job.out_bytes = out_bytes;
-                    for (uint16_t r = 0; r < br->C; r++) {
+                    /* Serial path honours the same range, so nworkers == 1 behaves like
+                     * the pool with one worker rather than silently decoding the whole TB
+                     * on both devices. */
+                    const uint16_t s0 = br->seg_first;
+                    const uint16_t sn = br->seg_count ? br->seg_count : br->C;
+                    for (uint16_t r = s0; r < s0 + sn && r < br->C; r++) {
                         ldpc_decode_one(w, (int)r, phase_us);
                         done++;
                     }
@@ -2039,6 +2052,29 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
              * rejects the whole packet with AEE_EBADPARM, which reads as "packet
              * too large" and sends you looking at sizes. The input needs no
              * response entry at all -- the DSP only read it. */
+            /* Flush ONLY the segments this device decoded. With the TB split across both
+             * CDSPs, flushing the whole range would write back lines this device never
+             * wrote. out_stride is 1152 = 9 x 128, so segment boundaries fall on cache
+             * lines and the two devices' ranges never share one.
+             *
+             * `meta` is different and is why it is a PER-DEVICE buffer: it is ONE BYTE per
+             * segment, so a shared meta would put both devices' entries in the same
+             * 128-byte line. Each would hold that line dirty with only its own bytes valid
+             * and the later flush would clobber the other's -- silent corruption of the
+             * iteration counts. Per-device buffers make the whole range safe to flush. */
+            /* Describe the WHOLE output range, from the mapped base -- do NOT narrow this
+             * to the device's own segments.
+             *
+             * Narrowing it looked like an obvious saving and was wrong twice over. The
+             * response ptr has to be the address the buffer was mapped at; an offset into
+             * the mapping does not resolve, so the ARM-side INVALIDATE is silently skipped
+             * and the ARM reads stale lines for that device's half. That cost ~5% of
+             * transport blocks, only on the device with a non-zero seg_first, which is
+             * exactly the shape of "works single, fails split".
+             *
+             * The wide range is safe: a device only ever holds DIRTY lines for the segments
+             * it decoded, and the request now invalidates this buffer on the way in, so
+             * flushing the rest writes back nothing. */
             struct dspqueue_buffer rb[2];
             memset(rb, 0, sizeof rb);
             rb[0].fd = bufs[1].fd; rb[0].ptr = out_base;
