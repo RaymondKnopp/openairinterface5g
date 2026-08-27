@@ -428,7 +428,20 @@ static void irx_sym_pool_start(void)
  * machine. It therefore posts to workers 1..N-1, does a share itself, then collects. */
 static void irx_run_symbols(void)
 {
-  const unsigned n = g_sym_pool_up ? IRX_MAX_WORKERS : 1u;
+  /* ONE worker for 2 layers. The 1-layer kernels are pure functions and parallelise
+   * safely, but the 2-layer path is not re-entrant: inner_rx_llr64_hvx.c and
+   * inner_rx_llr256_hvx.c were written for a single caller, and running four HVX contexts
+   * through them corrupted ~57% of the codeword. Making their scratch __thread fixed most
+   * of it and left 0.42%, with 94% of the residual in each symbol's FINAL (partial) block
+   * -- so there is more single-caller state in the tail handling, in those kernels or in
+   * the vscatter demap, that has not been found yet.
+   *
+   * Serialising 2 layers costs it the speedup and keeps it correct. 1 layer, which is the
+   * configuration that fits the slot budget anyway, keeps all four contexts. Lift this once
+   * the 2-layer kernels are re-entrant AND a 2-layer shadow run is clean -- not before. */
+  const unsigned n = (g_sym_pool_up && g_symjob.r && g_symjob.r->nb_layer == 1u)
+                         ? IRX_MAX_WORKERS
+                         : 1u;
   for (unsigned w = 1; w < n; w++)
     qurt_sem_up(&g_sym_go[w]);
   irx_symbol_work(0);

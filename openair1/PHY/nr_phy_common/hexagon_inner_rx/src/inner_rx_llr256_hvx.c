@@ -80,6 +80,16 @@ typedef struct {
  * one call at a time, so there is nothing to share. A static keeps the calling
  * convention unchanged -- no scratch argument to thread through the skel, the
  * plumbing, and the simulator harness. */
+/* SINGLE-CALLER scratch -- this kernel is NOT re-entrant.
+ *
+ * inner_rx spreads its symbol loop over four HVX contexts, and that is gated to 1 layer
+ * precisely because of this buffer: four workers through here corrupted ~57%% of the
+ * 2-layer codeword. See irx_run_symbols() in inner_rx_hexagon_imp.c.
+ *
+ * Making it __thread is NOT the fix, and was tried: it cut the corruption to 0.42%% but
+ * made the SERIAL case worse (0.02%% -> 0.42%%), because worker 0 is the dispatching FastRPC
+ * thread rather than a qurt_thread we created, and TLS is not reliable there. Whoever makes
+ * this re-entrant should pass per-worker scratch in as a parameter instead. */
 static llr256_scratch_t g_llr256_sc __attribute__((aligned(INNER_RX_LLR_ALIGN)));
 _Static_assert(sizeof(llr256_scratch_t) <= INNER_RX_LLR256_SCRATCH_BYTES,
                "INNER_RX_LLR256_SCRATCH_BYTES too small");
