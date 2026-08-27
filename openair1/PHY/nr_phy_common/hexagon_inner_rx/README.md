@@ -240,3 +240,55 @@ ideal filler. A fused kernel cannot do this -- each context is locked into its o
   * Expect to save one wake latency (~205 us) by keeping it to a single dispatch, plus the
     DDR round trip: today the descramble writes VTCM -> shared DDR (216 us/slot) and LDPC
     reads it back through the RPC.
+
+### Superseded in part: the dual-CDSP split comes FIRST (2026-08-26, later same day)
+
+The section above recommends the single-dispatch merge as the next step and leans on keeping
+the LLRs in VTCM. Measuring the two-DSP end state changes that ordering. Both points below
+correct it; the decision to keep the stages SEPARATE still stands.
+
+**inner-RX is nowhere near LDPC, and it gets worse with MIMO.** Measured DSP wall, 273 PRB,
+MCS 20, four HVX contexts each:
+
+    layers   inner-RX   LDPC     ratio
+      1       228 us    1561 us  1 : 6.8
+      2       667 us    5105 us  1 : 7.7
+
+(2-layer LDPC: 611 us/codeword x 30 codewords/batch = 18,330 us of busy against a 5105 us
+steady wall. Its tail is only ~10% idle, against 28% at single layer -- 30 codewords balance
+across 4 workers far better than 15 do.)
+
+So a FUNCTIONAL split across the two CDSPs -- inner-RX on one, LDPC on the other -- is a
+non-starter: it would leave one DSP ~87% idle. The second CDSP has to take LDPC segments,
+i.e. a DATA split of the batch, which the existing pull queue already suits.
+
+**That removes most of the merge's value.** VTCM is DSP-local, so once LDPC segments are
+split across CDSP0 and CDSP1, the second DSP physically cannot read LLRs sitting in the
+first's VTCM -- its share has to come through DDR exactly as it does today. Only the
+segments decoded on the same DSP as inner-RX benefit. The merge's honest remaining worth is
+the ~208-260 us of one FastRPC round trip, not the ~380 us quoted above, and it stops being
+a prerequisite for anything.
+
+Order of work, revised: **data-split the LDPC batch across both CDSPs first** (5105 -> ~2900
+us at 2 layers, the single biggest lever), then treat the merge as a ~200 us follow-on.
+
+**2-layer at 100 MHz does not fit, even with both CDSPs.**
+
+    LDPC 2-layer, one DSP        5105 us
+    split across two            ~2900 us   (2x less tail inefficiency)
+    + inner-RX                   ~667 us
+                                 --------
+    critical path               ~3000 us   against a 2500 us DDDSU budget
+
+Roughly 20% over before any margin. Extrapolating linearly in PRB from that measured point
+(ESTIMATES, not measurements):
+
+    2 layers, one CDSP    fits to ~118 PRB  (~44 MHz)
+    2 layers, two CDSPs   fits to ~191 PRB  (~70 MHz)
+    2 layers, 106 PRB (40 MHz), two CDSPs   ~1390 us -- comfortable
+    2 layers, 133 PRB (50 MHz), two CDSPs   ~1745 us -- comfortable
+
+So 2-layer MIMO is a 40-50 MHz feature on this hardware unless the heaviest cases go to a
+PCIe accelerator. Single layer at 100 MHz fits comfortably either way (1789 us today, ~1030
+with the LDPC split). Improving the decoder itself moves these thresholds and is the other
+lever worth pulling.
