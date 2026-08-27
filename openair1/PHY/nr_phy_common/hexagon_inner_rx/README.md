@@ -292,3 +292,42 @@ So 2-layer MIMO is a 40-50 MHz feature on this hardware unless the heaviest case
 PCIe accelerator. Single layer at 100 MHz fits comfortably either way (1789 us today, ~1030
 with the LDPC split). Improving the decoder itself moves these thresholds and is the other
 lever worth pulling.
+
+### CORRECTED: 2-layer reaches ~90 MHz, not 40-50 (2026-08-27)
+
+Both earlier estimates in this file are wrong and are superseded here. The thresholds, the
+inner-RX : LDPC ratio, and the conclusion that 2-layer is a 40-50 MHz feature were all built
+on two bad measurements.
+
+**What was wrong.** The LDPC figures (5105 us at 273 PRB) were taken at BLER 1.0, where the
+CRC never terminates early and every codeword runs to numMaxIter -- worst case, not the
+operating point. And the inner-RX figures came from a path the HVX symbol pool had silently
+broken, because those 2-layer runs were only ever grepped for TIMINGS. A run printing
+plausible microseconds while producing a wrong codeword looks perfectly healthy. ALWAYS read
+BLER or the shadow diff in a measurement sweep, never the phase lines alone.
+
+**Measured, dual CDSP, both stages on 4 HVX contexts, 2 layers, MCS 20, BLER 0 at every
+point:**
+
+    PRB   BW       inner-RX   LDPC   total   vs 2500 us
+    273   100 MHz    884      1874   2758    10% over
+    217    80 MHz    813      1424   2237    fits
+    162    60 MHz    805      1259   2064    fits
+    133    50 MHz    748      1089   1837    fits
+    106    40 MHz    641       934   1575    fits
+     51    20 MHz    378       524    902    fits
+
+(78 PRB is absent because OAI refuses it: "N_RB 78 not yet supported for numerology 1".)
+
+Interpolating between the 217 and 273 points, 9.3 us/PRB, the budget is met at **~245 PRB,
+about 90 MHz**. So 2-layer at 100 MHz misses by 258 us -- close, not a different league.
+
+**The ratio was wrong too.** inner-RX to LDPC is **1 : 2.1** at 273 PRB (884 vs 1874), not
+the 1 : 7.7 recorded above. The conclusion built on it survives anyway -- a functional split
+across the two CDSPs would still leave the inner-RX device ~2/3 idle, so splitting LDPC
+segments is still the right use of the second device -- but the margin is much narrower than
+that section claims, and the claim itself should not be quoted.
+
+**This puts the single-dispatch merge back on the table.** It is worth ~200-260 us, and the
+gap at 100 MHz is 258 us. What was demoted to a minor follow-on is now the specific thing
+that would bring 2-layer 100 MHz inside the slot budget.
