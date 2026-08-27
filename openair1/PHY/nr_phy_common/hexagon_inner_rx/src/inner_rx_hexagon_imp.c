@@ -190,6 +190,8 @@ static int irx_vtcm_setup(irx_ctx_t *c)
   return AEE_SUCCESS;
 }
 
+#define IRX_IDLE_TIMEOUT_US (180u * 1000u * 1000u) /* 3 min; see the watchdog note */
+#define IRX_IDLE_SPIN_CHECK 200000u
 #define IRX_EARLY_WAKEUP_SYMS 3u /* symbols of work left when the hint is sent */
 #define IRX_EARLY_WAKEUP_US (190u * IRX_EARLY_WAKEUP_SYMS)
 #define IRX_WORKER_STACK_BYTES (256u * 1024u)
@@ -715,13 +717,27 @@ static void irx_worker_body(void *argp)
 
   struct dspqueue_buffer bufs[INNER_RX_NUM_BUFS];
   uint32_t flags = 0, num_bufs = 0, msg_len = 0;
+  uint64_t wd_last = HAP_perf_get_time_us();
+  uint32_t wd_spins = 0;
   uint8_t msg[sizeof(inner_rx_q_req_t)];
 
   while (1) {
     err = dspqueue_read_noblock(c->dq, &flags, INNER_RX_NUM_BUFS, &num_bufs, bufs, sizeof msg,
                                 &msg_len, msg);
-    if (err == AEE_EWOULDBLOCK)
+    if (err == AEE_EWOULDBLOCK) {
+      /* Idle watchdog -- see the note in ldpc_hexagon_imp.c. Without it an ARM-side death
+       * that skips STOP leaves this spinning forever and leaks the PD. */
+      if (++wd_spins >= IRX_IDLE_SPIN_CHECK) {
+        wd_spins = 0;
+        if (HAP_perf_get_time_us() - wd_last > IRX_IDLE_TIMEOUT_US) {
+          FARF(ALWAYS, "inner_rx: idle watchdog fired, releasing the PD");
+          break;
+        }
+      }
       continue; /* spin: no syscall, no futex */
+    }
+    wd_spins = 0;
+    wd_last = HAP_perf_get_time_us();
     if (err) {
       FARF(ERROR, "inner_rx: read_noblock 0x%08x", (unsigned)err);
       break;

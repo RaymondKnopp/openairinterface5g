@@ -1970,10 +1970,40 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
     ldpc_q_req_t req;
     uint32_t flags, msg_len, num_bufs;
 
+#define LDPC_IDLE_TIMEOUT_US (180u * 1000u * 1000u) /* 3 min: a live DU is never this quiet */
+#define LDPC_IDLE_SPIN_CHECK 200000u
+/* ---- idle watchdog ----------------------------------------------------------------
+ *
+ * The worker SPINS on dspqueue_read_noblock and, without this, leaves the loop only on an
+ * explicit STOP packet. So any ARM-side death that skips STOP -- a timeout kill, a crash,
+ * Ctrl-C -- leaves this thread spinning forever inside the blocking worker_start FastRPC
+ * call. The PD cannot then be reclaimed, because a thread never returns from the call, and
+ * each abandoned run leaks one. Enough of them and remote_handle64_open starts failing with
+ * -1 for every client, which reads as "the DSP is broken" and is only cleared by restarting
+ * the subsystem -- or, if that wedges, rebooting the board.
+ *
+ * Bounding the idle spin lets the worker return so the PD is reclaimed. The timeout is
+ * deliberately long: a DU sees an UL slot every 2.5 ms, so minutes of silence means the
+ * peer is gone, not idle. Cost on the hot path is one increment and a compare -- the clock
+ * is only read once every LDPC_IDLE_SPIN_CHECK spins, because HAP_perf_get_time_us() in the spin would add
+ * latency to exactly the path the spinning exists to keep short. */
+    uint64_t wd_last = HAP_perf_get_time_us();
+    uint32_t wd_spins = 0;
     while (1) {
         err = dspqueue_read_noblock(ctx->dq, &flags, 3, &num_bufs, bufs,
                                     sizeof(msg), &msg_len, (uint8_t *)&msg);
-        if (err == AEE_EWOULDBLOCK) continue;
+        if (err == AEE_EWOULDBLOCK) {
+            if (++wd_spins >= LDPC_IDLE_SPIN_CHECK) {
+                wd_spins = 0;
+                if (HAP_perf_get_time_us() - wd_last > LDPC_IDLE_TIMEOUT_US) {
+                    FARF(ALWAYS, "ldpc_hexagon: idle watchdog fired, releasing the PD");
+                    break;
+                }
+            }
+            continue;
+        }
+        wd_spins = 0;
+        wd_last = HAP_perf_get_time_us();
         if (err != 0) {
             FARF(ERROR, "ldpc_hexagon: dspqueue_read_noblock err 0x%08x", (unsigned)err);
             break;
