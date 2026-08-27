@@ -28,6 +28,7 @@
 
 #include "../inner_rx_vec.h"
 #include "../inner_rx_stage1_scalar.h"
+#include "../inc/inner_rx_llr_scratch.h"
 
 #if defined(__hexagon__)
 #include <hexagon_standalone.h>
@@ -80,7 +81,8 @@ void inner_rx_stage1_sym_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_
                              INNER_RX_C16 *rxC0, INNER_RX_C16 *rxC1);
 void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1in, const INNER_RX_C16 *z2in,
                               const INNER_RX_C16 *cm0in, const INNER_RX_C16 *cm1in,
-                              int16_t *out, const INNER_RX_C16 *rho01, uint32_t length);
+                              int16_t *out, const INNER_RX_C16 *rho01, uint32_t length,
+                              void *scratch);
 /* Single-layer split kernels (nb_layer == 1): no cross terms, so the invariant pass
  * emits maga/magb/magc only and the per-symbol pass emits rxC0 only. */
 void inner_rx_stage1_slot_1layer_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
@@ -119,12 +121,19 @@ void inner_rx_llr_16qam_2layer_hvx(uint32_t length, const INNER_RX_C16 *stream0,
                                    int16_t *llr);
 void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1in, const INNER_RX_C16 *z2in,
                                const INNER_RX_C16 *cm0in, const INNER_RX_C16 *cm1in,
-                               int16_t *out, const INNER_RX_C16 *rho01, uint32_t length, int pattern);
+                               int16_t *out, const INNER_RX_C16 *rho01, uint32_t length, int pattern,
+                               void *scratch);
 void inner_rx_descramble_hvx(uint32_t n, int16_t *cw, const int16_t *scramble);
 #else
 #define KERNEL inner_rx_stage1_scalar
 #define KERNEL_NAME "scalar"
 #endif
+
+/* single-threaded harness, so one buffer suffices -- the DSP allocates one per worker */
+static uint8_t g_sim_llrsc[INNER_RX_LLR256_SCRATCH_BYTES > INNER_RX_LLR64_SCRATCH_BYTES
+                               ? INNER_RX_LLR256_SCRATCH_BYTES
+                               : INNER_RX_LLR64_SCRATCH_BYTES]
+    __attribute__((aligned(INNER_RX_LLR_ALIGN)));
 
 #define ALIGN 128
 static void *xalloc(size_t bytes)
@@ -431,13 +440,13 @@ int main(int argc, char **argv)
       const INNER_RX_C16 *M0 = g1 + 2 * h.buffer_length, *M1 = g1 + 3 * h.buffer_length;
       const INNER_RX_C16 *R01 = g1 + 4 * h.buffer_length, *R10 = g1 + 5 * h.buffer_length;
       for (int it = 0; it < N_WARMUP; it++) {
-        inner_rx_llr256_lbest_hvx(A, B, M0, M1, t0, R01, nre, pat256);
-        inner_rx_llr256_lbest_hvx(B, A, M1, M0, t1, R10, nre, pat256);
+        inner_rx_llr256_lbest_hvx(A, B, M0, M1, t0, R01, nre, pat256, g_sim_llrsc);
+        inner_rx_llr256_lbest_hvx(B, A, M1, M0, t1, R10, nre, pat256, g_sim_llrsc);
       }
       const unsigned long long c0 = READ_PCYCLES();
       for (int it = 0; it < N_ITER; it++) {
-        inner_rx_llr256_lbest_hvx(A, B, M0, M1, t0, R01, nre, pat256);
-        inner_rx_llr256_lbest_hvx(B, A, M1, M0, t1, R10, nre, pat256);
+        inner_rx_llr256_lbest_hvx(A, B, M0, M1, t0, R01, nre, pat256, g_sim_llrsc);
+        inner_rx_llr256_lbest_hvx(B, A, M1, M0, t1, R10, nre, pat256, g_sim_llrsc);
       }
       const unsigned long long c1 = READ_PCYCLES();
       /* Qm=8: stride-8 source IS the per-layer codeword stride */
@@ -584,13 +593,13 @@ int main(int argc, char **argv)
       const INNER_RX_C16 *g_rho01 = g1 + 4 * h.buffer_length, *g_rho10 = g1 + 5 * h.buffer_length;
 
       for (int it = 0; it < N_WARMUP; it++) {
-        inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tl0, g_rho01, nre);
-        inner_rx_llr64_lbest_hvx(g_rxC1, g_rxC0, g_mag1, g_mag0, tl1, g_rho10, nre);
+        inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tl0, g_rho01, nre, g_sim_llrsc);
+        inner_rx_llr64_lbest_hvx(g_rxC1, g_rxC0, g_mag1, g_mag0, tl1, g_rho10, nre, g_sim_llrsc);
       }
       const unsigned long long l0 = READ_PCYCLES();
       for (int it = 0; it < N_ITER; it++) {
-        inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tl0, g_rho01, nre);
-        inner_rx_llr64_lbest_hvx(g_rxC1, g_rxC0, g_mag1, g_mag0, tl1, g_rho10, nre);
+        inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tl0, g_rho01, nre, g_sim_llrsc);
+        inner_rx_llr64_lbest_hvx(g_rxC1, g_rxC0, g_mag1, g_mag0, tl1, g_rho10, nre, g_sim_llrsc);
       }
       const unsigned long long l1 = READ_PCYCLES();
       /* time the demap+descramble pass separately: is the FUSE=1 store-fusion
@@ -620,8 +629,8 @@ int main(int argc, char **argv)
           if (tA && tB) {
             memset(tA, 0, ((size_t)nre_up + 64) * 8 * sizeof(int16_t));
             memset(tB, 0, ((size_t)nre_up + 64) * 8 * sizeof(int16_t));
-            inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tA, g_rho01, nre);
-            inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tB, g_rho01, nre_up);
+            inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tA, g_rho01, nre, g_sim_llrsc);
+            inner_rx_llr64_lbest_hvx(g_rxC0, g_rxC1, g_mag0, g_mag1, tB, g_rho01, nre_up, g_sim_llrsc);
             const uint32_t blk = nre & ~63u; /* first RE of the final 64-block */
             uint32_t nd = 0, fd = 0;
             for (uint32_t re = blk; re < nre; re++)

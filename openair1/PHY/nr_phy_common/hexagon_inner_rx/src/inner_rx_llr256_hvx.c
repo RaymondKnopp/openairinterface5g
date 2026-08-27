@@ -76,21 +76,18 @@ typedef struct {
   HVX_Vector met[5][5];
 } llr256_scratch_t;
 
-/* ONE instance, file-static. The kernel is called from a single worker thread and
- * one call at a time, so there is nothing to share. A static keeps the calling
- * convention unchanged -- no scratch argument to thread through the skel, the
- * plumbing, and the simulator harness. */
-/* SINGLE-CALLER scratch -- this kernel is NOT re-entrant.
+/* Scratch is supplied BY THE CALLER, one buffer per worker.
  *
- * inner_rx spreads its symbol loop over four HVX contexts, and that is gated to 1 layer
- * precisely because of this buffer: four workers through here corrupted ~57%% of the
- * 2-layer codeword. See irx_run_symbols() in inner_rx_hexagon_imp.c.
+ * inner_rx_llr_scratch.h already specified this contract; the kernel kept a file-scope
+ * static instead, justified by "called from a single worker thread, so there is nothing to
+ * share". Spreading the symbol loop over four HVX contexts made that false: the workers
+ * trampled this buffer and ~57% of the 2-layer codeword came out wrong, concentrated in
+ * each symbol's final partial block, which is the only place it is touched.
  *
- * Making it __thread is NOT the fix, and was tried: it cut the corruption to 0.42%% but
- * made the SERIAL case worse (0.02%% -> 0.42%%), because worker 0 is the dispatching FastRPC
- * thread rather than a qurt_thread we created, and TLS is not reliable there. Whoever makes
- * this re-entrant should pass per-worker scratch in as a parameter instead. */
-static llr256_scratch_t g_llr256_sc __attribute__((aligned(INNER_RX_LLR_ALIGN)));
+ * __thread is NOT an alternative and was measured. It made the SERIAL case worse
+ * (0.02% -> 0.42% differing LLRs), because worker 0 is the dispatching FastRPC thread
+ * rather than a qurt_thread we create, and TLS is not dependable there.
+ */
 _Static_assert(sizeof(llr256_scratch_t) <= INNER_RX_LLR256_SCRATCH_BYTES,
                "INNER_RX_LLR256_SCRATCH_BYTES too small");
 
@@ -319,9 +316,10 @@ void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1in,
                                int16_t *out,
                                const INNER_RX_C16 *rho01,
                                uint32_t length,
-                               int pattern)
+                               int pattern,
+                               void *scratch)
 {
-  llr256_scratch_t *const sc = &g_llr256_sc;
+  llr256_scratch_t *const sc = (llr256_scratch_t *)scratch; /* caller-owned, see the note above */
   /* pattern 1 = 3x3 (default), pattern 0 = 5x5 */
   static const int16_t offs5[5] = {-4, -2, 0, 2, 4};
   static const int16_t offs3[5] = {-2, 0, 2, 0, 0};

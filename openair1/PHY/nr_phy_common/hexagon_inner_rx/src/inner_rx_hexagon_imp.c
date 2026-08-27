@@ -44,6 +44,7 @@
 #include "inner_rx_hexagon.h"
 #include "../inc/inner_rx_hexagon_queue.h"
 #include "../inner_rx_stage1_scalar.h"
+#include "../inc/inner_rx_llr_scratch.h"
 
 /* ---- kernels (validated bit-exact under hexagon-sim) ---- */
 void inner_rx_stage1_slot_inv_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
@@ -61,10 +62,12 @@ void inner_rx_stage1_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
                          INNER_RX_C16 *mag1, INNER_RX_C16 *rho01, INNER_RX_C16 *rho10);
 void inner_rx_llr64_lbest_hvx(const INNER_RX_C16 *z1, const INNER_RX_C16 *z2,
                               const INNER_RX_C16 *cm0, const INNER_RX_C16 *cm1,
-                              int16_t *out, const INNER_RX_C16 *rho, uint32_t length);
+                              int16_t *out, const INNER_RX_C16 *rho, uint32_t length,
+                              void *scratch);
 void inner_rx_llr256_lbest_hvx(const INNER_RX_C16 *z1, const INNER_RX_C16 *z2,
                                const INNER_RX_C16 *cm0, const INNER_RX_C16 *cm1,
-                               int16_t *out, const INNER_RX_C16 *rho, uint32_t length, int pattern);
+                               int16_t *out, const INNER_RX_C16 *rho, uint32_t length, int pattern,
+                               void *scratch);
 void inner_rx_stage1_slot_1layer_hvx(uint32_t length, uint32_t buffer_length, int nb_rx_ant,
                                      const INNER_RX_C16 *chFext, int mod_order, int output_shift,
                                      INNER_RX_C16 *maga, INNER_RX_C16 *magb, INNER_RX_C16 *magc,
@@ -125,6 +128,8 @@ typedef struct {
    * stay shared -- they are read-only once the invariant pass has finished. */
   INNER_RX_C16 *rxC0[IRX_MAX_WORKERS], *rxC1[IRX_MAX_WORKERS];
   int16_t *tl0[IRX_MAX_WORKERS], *tl1[IRX_MAX_WORKERS], *cw[IRX_MAX_WORKERS];
+  /* caller-owned working set for the 2-layer L-best kernels; see inner_rx_llr_scratch.h */
+  void *llrsc[IRX_MAX_WORKERS];
 } irx_ctx_t;
 
 static irx_ctx_t g_ctx;
@@ -146,10 +151,14 @@ static int irx_vtcm_setup(irx_ctx_t *c)
    * ~944 kB, against ~308 kB of shared invariants. ~1.23 MB total, and the LDPC batch
    * alongside is ~2 MB of the 7 MB available. Capacity is not the constraint here; the
    * 4 MB single-page limit is, which is why the acquire below falls back to fragmented. */
-  const uint32_t per_worker = (2u * bl * c16) + (2u * bl * 8u * 2u) + (bl * 2u * 8u * 2u);
+  const uint32_t llrsc_sz = (INNER_RX_LLR256_SCRATCH_BYTES > INNER_RX_LLR64_SCRATCH_BYTES)
+                                ? INNER_RX_LLR256_SCRATCH_BYTES
+                                : INNER_RX_LLR64_SCRATCH_BYTES;
+  const uint32_t per_worker = (2u * bl * c16) + (2u * bl * 8u * 2u) + (bl * 2u * 8u * 2u)
+                              + llrsc_sz;
   const uint32_t need = (IRX_CHF_LAYOUTS * ((4u * bl * c16) + (IRX_MAX_LAYER * IRX_MAX_RX * bl * c16))
                          + IRX_MAX_WORKERS * per_worker
-                         + (IRX_CHF_LAYOUTS + IRX_MAX_WORKERS * 5u) * 128u);
+                         + (IRX_CHF_LAYOUTS + IRX_MAX_WORKERS * 6u) * 128u);
   compute_res_attr_t attr;
   HAP_compute_res_attr_init(&attr);
   HAP_compute_res_attr_set_vtcm_param(&attr, need, 1 /* single_page */);
@@ -186,6 +195,7 @@ static int irx_vtcm_setup(irx_ctx_t *c)
     VTCM_TAKE(c->tl0[w], bl * 8u * 2u);
     VTCM_TAKE(c->tl1[w], bl * 8u * 2u);
     VTCM_TAKE(c->cw[w], bl * 2u * 8u * 2u);
+    VTCM_TAKE(c->llrsc[w], llrsc_sz);
   }
   return AEE_SUCCESS;
 }
@@ -313,12 +323,12 @@ static void irx_symbol_work(unsigned wi)
       }
     } else if (r->mod_order == 8) {
       inner_rx_llr256_lbest_hvx(c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->tl0[wi], c->rho01[L], len,
-                                r->pattern);
+                                r->pattern, c->llrsc[wi]);
       inner_rx_llr256_lbest_hvx(c->rxC1[wi], c->rxC0[wi], c->mag1[L], c->mag0[L], c->tl1[wi], c->rho10[L], len,
-                                r->pattern);
+                                r->pattern, c->llrsc[wi]);
     } else {
-      inner_rx_llr64_lbest_hvx(c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->tl0[wi], c->rho01[L], len);
-      inner_rx_llr64_lbest_hvx(c->rxC1[wi], c->rxC0[wi], c->mag1[L], c->mag0[L], c->tl1[wi], c->rho10[L], len);
+      inner_rx_llr64_lbest_hvx(c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->tl0[wi], c->rho01[L], len, c->llrsc[wi]);
+      inner_rx_llr64_lbest_hvx(c->rxC1[wi], c->rxC0[wi], c->mag1[L], c->mag0[L], c->tl1[wi], c->rho10[L], len, c->llrsc[wi]);
     }
     t1 = HAP_perf_get_time_us();
     llr += (uint32_t)(t1 - t0);
@@ -428,20 +438,11 @@ static void irx_sym_pool_start(void)
  * machine. It therefore posts to workers 1..N-1, does a share itself, then collects. */
 static void irx_run_symbols(void)
 {
-  /* ONE worker for 2 layers. The 1-layer kernels are pure functions and parallelise
-   * safely, but the 2-layer path is not re-entrant: inner_rx_llr64_hvx.c and
-   * inner_rx_llr256_hvx.c were written for a single caller, and running four HVX contexts
-   * through them corrupted ~57% of the codeword. Making their scratch __thread fixed most
-   * of it and left 0.42%, with 94% of the residual in each symbol's FINAL (partial) block
-   * -- so there is more single-caller state in the tail handling, in those kernels or in
-   * the vscatter demap, that has not been found yet.
-   *
-   * Serialising 2 layers costs it the speedup and keeps it correct. 1 layer, which is the
-   * configuration that fits the slot budget anyway, keeps all four contexts. Lift this once
-   * the 2-layer kernels are re-entrant AND a 2-layer shadow run is clean -- not before. */
-  const unsigned n = (g_sym_pool_up && g_symjob.r && g_symjob.r->nb_layer == 1u)
-                         ? IRX_MAX_WORKERS
-                         : 1u;
+  /* All layers use the pool now. It was gated to 1 layer while the 2-layer L-best kernels
+   * kept a single file-scope scratch and were not re-entrant; they take caller-owned
+   * per-worker scratch since, so the gate is gone. Do not reinstate it without also
+   * reverting that. */
+  const unsigned n = g_sym_pool_up ? IRX_MAX_WORKERS : 1u;
   for (unsigned w = 1; w < n; w++)
     qurt_sem_up(&g_sym_go[w]);
   irx_symbol_work(0);
