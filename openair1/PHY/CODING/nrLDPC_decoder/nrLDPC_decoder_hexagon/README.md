@@ -437,3 +437,56 @@ The number that matters here: the batch leaves **28% of worker-time idle** while
 decode-time variance and the ragged tail, NOT pooling overhead -- there are only 15 claims
 per batch, so per-claim cost is ~1% at most. Do not try to fix it by making work units
 coarser; the fix is finer granularity and filling the tail with the next stage's work.
+
+## When FastRPC opens start failing for everything
+
+Symptom: `ldpc_hexagon_open failed: -1`, or `dspqueue_read` returning `0xc` (AEE_EEXPIRED,
+a timed-out wait) -- and crucially it happens for configurations that worked minutes
+earlier, including single-device ones. It reads as "the DSP is broken". It is not; it is
+resource exhaustion.
+
+Cause: both DSP workers SPIN on `dspqueue_read_noblock`, and before the idle watchdog they
+left that loop only on an explicit STOP packet. Any ARM-side death that skips STOP -- a
+`timeout` kill, a crash, Ctrl-C -- left the thread spinning inside the blocking
+`worker_start` FastRPC call, so the PD could never be reclaimed. Each abandoned run leaked
+one, and a sweep of back-to-back runs exhausted the DSP.
+
+The idle watchdog (180 s of silence -> the worker returns) makes this self-healing: 18 runs
+killed mid-flight no longer degrade anything. If you see the symptom anyway, WAIT three
+minutes before concluding something is wrong.
+
+### Do NOT restart the subsystem to clear it
+
+That is what turns a recoverable state into a reboot:
+
+    echo stop  > /sys/class/remoteproc/remoteproc2/state   # cdsp; remoteproc3 is cdsp1
+    echo start > /sys/class/remoteproc/remoteproc2/state
+
+The stop times out waiting for a shutdown response (the spinning worker never answers) but
+eventually completes. The start then takes MINUTES to boot `cdsp0.mbn`. Retrying it, or
+killing the write because it looks hung, interrupts the boot:
+
+    remoteproc remoteproc2: can't lock rproc cdsp: -4     <- EINTR
+    remoteproc remoteproc2: Boot failed: -4
+
+and leaves the writer stuck in D state holding the rproc lock. `kill -9` will not clear a D
+state, every later `start` blocks on the same lock, and the subsystem stays `offline`. At
+that point only a reboot recovers it: `echo b > /proc/sysrq-trigger`, which takes ~25 s.
+Plain `reboot` hangs on this board and needs a power cycle.
+
+If you do restart a subsystem, issue the start ONCE and let it run to completion however
+long it takes.
+
+### After any reboot, re-apply the RT tuning
+
+Nothing survives. A fresh boot comes up `schedutil` at 1632 MHz with cpu-sleep-0/1 ENABLED,
+and every DSP measurement taken in that state is noise -- cpu-sleep-1 costs 1763 us to exit
+against 50-200 us of per-task work. Run:
+
+    adb shell sh /data/oai/dsp-rt-tune.sh
+
+That is the CDSP-only equivalent of the CPU tuning in `setup-sriov.sh`; the latter also does
+SR-IOV/DPDK/hugepage work that is wrong on this kernel, but its CPU tuning is mandatory for
+both. Verify before trusting numbers:
+
+    gov=performance sleep0=1 sleep1=1
