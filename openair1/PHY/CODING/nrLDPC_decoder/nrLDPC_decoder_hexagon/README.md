@@ -308,6 +308,34 @@ not -- so on a CDSP-only boot nothing applies it and every timing is ~1000 us pe
 Check `cpu-sleep-0`'s `disable` before trusting any number here; a partially-applied state
 (only `cpu-sleep-1` disabled) has been observed.
 
+## KNOWN BROKEN: Zc not a multiple of 128
+
+The Hexagon decoder only works for **Zc in {128, 256, 384}**. For every other lifting size
+it fails completely -- BLER 1.0, and the decode runs every iteration without converging.
+The ARM reference decodes the same vectors at BLER 0.
+
+    ldpctest -v _hexagon -l 1280 -r 1 -d 5   Zc=128  BLER 0        116 us
+    ldpctest -v _hexagon -l 2560 -r 1 -d 5   Zc=256  BLER 0        163 us
+    ldpctest -v _hexagon -l 3840 -r 1 -d 5   Zc=384  BLER 0        166 us
+    ldpctest -v _hexagon -l 1200 -r 1 -d 5   Zc=120  BLER 1.0   30484 us   <-- broken
+    ldpctest -v _hexagon -l 1760 -r 1 -d 5   Zc=176  BLER 1.0   13041 us   <-- broken
+    ldpctest -v _hexagon -l 2400 -r 1 -d 5   Zc=240  BLER 1.0   28644 us   <-- broken
+    ldpctest              -l 2400 -r 1 -d 5  Zc=240  BLER 0        201 us   (ARM, fine)
+
+The 13-30 ms is the tell: it runs every iteration and never converges.
+
+`ldpctest` is the tool for this: `Zc` is `min{lift_size >= Kprime/Kb}`, so BG2 at rate 1/5
+reaches any lifting size by choice of `-l`. `nr_ulsim -r 11` reproduces it independently
+(BG1 Z=240, BLER 1.0 on Hexagon, 0 on ARM).
+
+**This is why it has not bitten us**: every allocation we run lands on 384 or 256 --
+273/106/51 PRB give Z=384, 24 PRB gives Z=256. A small UL grant would fail outright.
+
+Suspects are the code paths that only run when `Z % HVX_VLEN != 0`: the scalar tail in
+`cnProc_fused_group`, `hvx_circ_copy_any`, and the masked tails in `hvx_bnProcPc` /
+`bnProc_fused`. Not yet bisected. Predates the prefetch removal and the Pass-2 fold
+(verified: identical BLER and decode time before and after both).
+
 ## Every software prefetch in the decoder was a net loss
 
 `DCFETCH128` appeared in three places -- the incoming codeword LLRs in the scatter,
@@ -326,6 +354,8 @@ arms alternated inside one batch and reproduced over two reps, us/codeword:
 | termtest | 7 | 7 |
 | gather | 15 | 15 |
 | **total** | **285** | **202** |
+
+(the Pass-2 fold below then took cnProc 77 -> 58 and the total to 185)
 
 ULSCH segments decoding 1725 -> 1403 us/slot (-19%); Total PHY proc rx 2815 -> 2492
 (-11%); dual-CDSP 1 layer 854 us/slot. BLER 0 in every arm -- prefetch is semantically
@@ -346,6 +376,67 @@ Two reasons, and neither is "prefetching is bad":
 `-DLDPC_HEX_MSG_DCFETCH=1`, `-DLDPC_HEX_LLR_DCFETCH=1`, `-DLDPC_HEX_IN_DCFETCH=1` restore
 them individually (the `dsp/Makefile` takes `EXTRA_CFLAGS=`). If a buffer moves back out of
 VTCM, re-measure rather than re-enabling on principle.
+
+## cnProc Pass-2 fold: the rotated extrinsic goes straight to bn_msg
+
+`cnProc_fused_group` used to stage each code block's extrinsics in a stack `tmp[]` and then
+run a circular scatter that loaded them straight back out, rotated, into `bn_msg`. Since the
+kernel is bound by HVX issue bandwidth (see below), that round-trip was pure cost:
+`cnProc_fused_row` now produces the rotation from registers as Pass 2 computes it.
+
+Per BP iteration this removes ~1400 vector stores and ~1400 vector loads of the kernel's
+~7100 vector memory ops. Measured, us/codeword, 273 PRB / 1 layer / MCS 20 / 200 slots:
+
+| | before | after |
+|---|---|---|
+| cnProc | 77 | **58** (-25%) |
+| decode total | 202 | **185** |
+| ULSCH segments decoding, us/slot | 1403 | **1325** |
+| ... dual CDSP | 854 | **812** |
+
+`ldpctest` reaches every lifting size, but is NOT comparable to the profile above -- one
+codeword on one worker, parity termination instead of the segment CRC, and a rate you choose
+rather than the one the scheduler picked.
+
+**`ldpctest -n` below ~100 reports garbage, and it does not look like garbage.** Its
+"Decoding time mean" is contaminated by a cold first call that its "max" accumulator never
+sees, so the mean can come out ABOVE the max -- 622 us mean against 435 us max at `-n 10`,
+549 us mean against 391 us max at `-n 20`. Both are plausible-looking numbers. Always check
+mean < max, and use `-n 300`; at that length the same configuration repeats to ~1%. Its mean
+iteration count also drifts, so compare us/iteration when it does.
+
+At `-n 300 -i 5 -s 3`, decode us (us/iteration), across all three steps:
+
+| ldpctest | Zc | original | prefetch removed | + Pass-2 fold |
+|---|---|---|---|---|
+| `-l 8448 -r 1 -d 3`   | 384 | 454.8 (113.7) | 363.4 (90.9) | **330.3 (82.6)** |
+| `-l 8448 -r 2 -d 3`   | 384 | 233.6 ( 58.4) | 190.5 (47.6) | **173.6 (43.4)** |
+| `-l 8448 -r 22 -d 25` | 384 | 143.8 ( 43.9) | 118.2 (38.0) | **110.2 (35.6)** |
+| `-l 2560 -r 1 -d 5`   | 256 | 220.7 ( 55.2) | 185.3 (46.3) | **162.5 (40.6)** |
+| `-l 1280 -r 1 -d 5`   | 128 | 155.1 ( 38.8) | 125.1 (31.3) | **116.1 (29.0)** |
+
+BLER 0 in every arm (the 22/25 rows ran 3.28 / 3.11 / 3.10 iterations, hence per-iteration).
+The fold alone is 9% at rate 1/3 and 9% at 2/3; the two changes together are 27% and 26%.
+Note the fold's share of the whole decode here is far smaller than its 25% cut of cnProc,
+because ldpctest at these rates spends much of the decode outside cnProc.
+
+Two things make this safe to have done:
+
+- **Pass 2 had to be turned inside out.** A rotated store needs several chunks of the SAME
+  k at once, so Pass 2 runs k-outer / chunk-inner, which makes the 2-best state
+  chunk-indexed. `NV = Z/HVX_VLEN` is therefore a literal at each call site (1, 2, 3) --
+  with a variable bound the compiler spills `m1`/`m2`/`sg` and the reloads cost more than
+  the fold saves. Same trap as the 2-layer 16QAM metric loop in `inner_rx_ml2_hvx.c`.
+- **The rotation is derived independently of `hvx_circ_copy`**, so the two can drift. The
+  guard is the sim harness FNV64, which must be identical with `-DLDPC_CNPROC_FOLD=0`.
+  It is, at every Z (and the cycle counts are not): Z=128 `3d0aa6f542c16123`, 144600 ->
+  113976; Z=256 `3288cf385d2e5f23`, 306888 -> 174552; Z=384 `b4424e5eb7542f23`, 422760 ->
+  232056. Use `-DSIM_Z=` to pick.
+
+Only three vectors stay live rather than all NV: dst chunk m is `valign(e[q+1], e[q])` with
+q = (m + r/128) mod NV, so walking q upward emits one store per chunk one step behind the
+producer, and the ring's wrap needs chunk 0 kept to the end -- first / prev / cur. `m` is
+only ever a store offset, never a register index.
 
 ## Reading the PMU, and one thing it does NOT mean
 

@@ -76,6 +76,14 @@
 #ifndef LDPC_CNPROC_STAGES
 #define LDPC_CNPROC_STAGES 0xF
 #endif
+
+/* Pass-2 fold: write the rotated extrinsic straight to bn_msg instead of staging it in
+ * tmp[] for the circular scatter to copy. See cnProc_fused_row. 0 restores the staged
+ * path, which is what the fold is validated against -- the sim harness FNV64 must be
+ * identical with the fold on and off, at every Z (it is, for Z = 128 / 256 / 384). */
+#ifndef LDPC_CNPROC_FOLD
+#define LDPC_CNPROC_FOLD 1
+#endif
 // Max numCnInCnGroups across all BG1 and BG2 rate variants (BG1 R=1/3 group 2 = 18, BG2 R=1/5 group 1 = 20)
 #define LDPC_HEX_MAX_NC 24
 // bn_msg has NR_LDPC_NUM_EDGE_BG1 (316) Z-byte slots; bn_base/Z is always in [0,316)
@@ -546,6 +554,95 @@ static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
 // reads from L1 rather than L2, eliminating the 121 KB cnProcBufRes readback
 // that the old separate scatter pass required.
 
+/* One CN row, with Pass 2 writing the ROTATED extrinsic straight into bn_msg.
+ *
+ * Why: --packet_analyze says cnProc is bound by HVX issue bandwidth (COPROC_BUSY is 72% of
+ * its stall cycles, CU_BUSY only 10%), and the tmp[] round-trip was pure HVX op count --
+ * Pass 2 stored every extrinsic vector to tmp[] and the circular scatter loaded it right
+ * back. Producing the rotation from registers removes both, ~2900 of the kernel's ~7100
+ * vector memory ops per BP iteration.
+ *
+ * NV (= Z/HVX_VLEN) MUST be a literal at every call site. Pass 2 has to run k-outer /
+ * chunk-inner, because a rotated store needs several chunks of the SAME k at once, and that
+ * makes the per-chunk 2-best state (m1/m2/sg) chunk-indexed. With a variable bound those
+ * arrays go to the stack and the reloads cost more than the fold saves -- the same trap as
+ * the 2-layer 16QAM metric loop in inner_rx_ml2_hvx.c. With NV literal the loops unroll,
+ * the indices are constants and all of it stays in registers.
+ *
+ * The rotation keeps only THREE vectors live rather than all NV. dst chunk m is
+ * valign(e[q+1], e[q]) with q = (m + r/HVX_VLEN) mod NV, so walking q upwards emits one
+ * store per chunk one step behind the producer, and the ring's wrap needs e[0] kept to the
+ * end: hence first / prev / cur. m is only ever a store OFFSET, never a register index.
+ *
+ * This reproduces hvx_circ_copy exactly -- dst[j] = src[(j + r) mod Z] -- by a different
+ * route, so the two can drift. The sim harness FNV64 over cn_msg/bn_msg/llrRes/llrout is
+ * the guard: it must not move. */
+__attribute__((always_inline)) static inline void
+cnProc_fused_row(const int8_t *cn_msg, int8_t *bn_msg, uint32_t startAddr,
+                 int numBN, int numCN, int i, uint16_t Z, int32_t bitOff, int32_t row,
+                 const uint16_t *lut_cs, const uint32_t *lut_sb, const uint8_t *lut_bp,
+                 HVX_Vector vzero, HVX_Vector vmax_ub, const int NV)
+{
+    HVX_Vector m1[3], m2[3], sg[3];
+
+    /* Pass 1, chunk-outer: the 2-best and sign reduction over all k, per chunk. */
+#pragma clang loop unroll(full)
+    for (int c = 0; c < NV; c++) {
+        const int32_t voff = c * HVX_VLEN;
+        HVX_Vector vmin1 = vmax_ub, vmin2 = vmax_ub, vsgn = vzero;
+        for (int k = 0; k < numBN; k++) {
+            HVX_Vector vk   = *(HVX_UVector *)(cn_msg + startAddr
+                                               + (int32_t)k * bitOff + row + voff);
+            HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);
+            vsgn = Q6_V_vxor_VV(vsgn, vk);
+            HVX_VectorPred new_min  = Q6_Q_vcmp_gt_VubVub(vmin1, vabs);
+            HVX_Vector     old_min1 = vmin1;
+            vmin1 = Q6_Vub_vmin_VubVub(vmin1, vabs);
+            vmin2 = Q6_Vub_vmin_VubVub(vmin2, Q6_V_vmux_QVV(new_min, old_min1, vabs));
+        }
+        m1[c] = vmin1; m2[c] = vmin2; sg[c] = vsgn;
+    }
+
+    /* Pass 2, k-outer: extrinsic per chunk, rotated into bn_msg as it is produced. */
+    for (int k = 0; k < numBN; k++) {
+        uint32_t bn_addr = lut_sb[k * numCN + i];
+        if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
+        int8_t *dst = &bn_msg[bn_addr];
+        const uint32_t cs = (uint32_t)lut_cs[k * numCN + i];
+        const uint32_t r  = (cs == 0u) ? 0u : (uint32_t)Z - cs;
+        const uint32_t sh = r / (uint32_t)HVX_VLEN;   /* whole chunks; < NV */
+        const uint32_t rr = r % (uint32_t)HVX_VLEN;
+
+        HVX_Vector efirst = vzero, eprev = vzero, ecur = vzero;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < NV; c++) {
+            const int32_t voff = c * HVX_VLEN;
+            HVX_Vector vk   = *(HVX_UVector *)(cn_msg + startAddr
+                                               + (int32_t)k * bitOff + row + voff);
+            HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);
+            HVX_Vector vmag = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(vabs, m1[c]), m2[c], m1[c]);
+            HVX_Vector vsign_j = Q6_V_vxor_VV(sg[c], vk);
+            HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VbVb(vzero, vsign_j);
+            ecur = Q6_V_vmux_QVV(is_neg, Q6_Vb_vsub_VbVb(vzero, vmag), vmag);
+            if (c == 0) {
+                efirst = ecur;
+            } else {
+                /* q = c-1 is now complete: (e[q+1], e[q]) = (ecur, eprev) */
+                uint32_t m = (uint32_t)(c - 1) + (uint32_t)NV - sh;  /* in [1, 2*NV-1] */
+                if (m >= (uint32_t)NV) m -= (uint32_t)NV;
+                *(HVX_UVector *)(dst + m * HVX_VLEN) = Q6_V_valign_VVR(ecur, eprev, rr);
+            }
+            eprev = ecur;
+        }
+        /* the wrap: q = NV-1, whose upper neighbour is chunk 0 */
+        {
+            uint32_t m = (uint32_t)(NV - 1) + (uint32_t)NV - sh;
+            if (m >= (uint32_t)NV) m -= (uint32_t)NV;
+            *(HVX_UVector *)(dst + m * HVX_VLEN) = Q6_V_valign_VVR(efirst, ecur, rr);
+        }
+    }
+}
+
 static void cnProc_fused_group(
     const int8_t *cn_msg, int8_t *bn_msg,
     uint32_t startAddr, int numBN, int numCN, uint16_t Z,
@@ -561,8 +658,32 @@ static void cnProc_fused_group(
     HVX_Vector vzero   = Q6_V_vzero();
     HVX_Vector vmax_ub = Q6_Vb_vsplat_R(0x7f);
 
+    /* Whole chunks per row, or 0 when Z is not a multiple of the vector length. Only the
+     * exact-multiple case can skip tmp[]: a partial chunk needs the scalar tail, which
+     * writes bytes rather than vectors. NR_LDPC_ZMAX is 384, so 1..3 is exhaustive. */
+    const int nv = (Z % (uint16_t)HVX_VLEN == 0) ? (int)(Z / (uint16_t)HVX_VLEN) : 0;
+
     for (int i = 0; i < numCN; i++) {
         int32_t row = i * Z;
+
+        /* Literal NV per call: see cnProc_fused_row. */
+#if LDPC_CNPROC_FOLD
+        if (nv == 3) {
+            cnProc_fused_row(cn_msg, bn_msg, startAddr, numBN, numCN, i, Z, bitOff, row,
+                             lut_cs, lut_sb, lut_bp, vzero, vmax_ub, 3);
+            continue;
+        } else if (nv == 2) {
+            cnProc_fused_row(cn_msg, bn_msg, startAddr, numBN, numCN, i, Z, bitOff, row,
+                             lut_cs, lut_sb, lut_bp, vzero, vmax_ub, 2);
+            continue;
+        } else if (nv == 1) {
+            cnProc_fused_row(cn_msg, bn_msg, startAddr, numBN, numCN, i, Z, bitOff, row,
+                             lut_cs, lut_sb, lut_bp, vzero, vmax_ub, 1);
+            continue;
+        }
+#else
+        (void)nv;
+#endif
 
         // Process each 128-byte chunk: pass1 (min/sgn) then pass2 (extrinsic → tmp)
         for (int32_t voff = 0; voff < full; voff += HVX_VLEN) {

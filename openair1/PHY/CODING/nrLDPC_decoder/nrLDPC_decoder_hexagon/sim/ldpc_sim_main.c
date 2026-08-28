@@ -40,6 +40,13 @@
 #ifndef SIM_KERNEL
 #define SIM_KERNEL  0
 #endif
+
+/* Lifting size. 384 is what the 273-PRB / MCS 20 case runs, but the cnProc Pass-2 fold has
+ * a separate code path per Z/128, so 128 / 256 / 384 each need their FNV64 compared against
+ * a -DLDPC_CNPROC_FOLD=0 build. */
+#ifndef SIM_Z
+#define SIM_Z       384
+#endif
 #define RUN_K(n) (SIM_KERNEL == 0 || SIM_KERNEL == (n))
 #define SIM_R_STR (SIM_R == 13 ? "1/3" : SIM_R == 23 ? "2/3" : SIM_R == 89 ? "8/9" : "?")
 #define CLK_MHZ     1459.0  // TURBO clock on IQ-9075 (signed-PD)
@@ -68,7 +75,7 @@ int main(void)
 {
     t_nrLDPC_dec_params dp;
     memset(&dp, 0, sizeof(dp));
-    dp.BG = 1; dp.Z = 384; dp.R = SIM_R; dp.numMaxIter = N_WARMUP + N_ITER + 4;
+    dp.BG = 1; dp.Z = SIM_Z; dp.R = SIM_R; dp.numMaxIter = N_WARMUP + N_ITER + 4;
 
     t_nrLDPC_lut lut;
     memset(&lut, 0, sizeof(lut));
@@ -95,15 +102,15 @@ int main(void)
 
     // Warm-up: prime caches, not timed (mirrors steady-state on device where
     // buffers are warm from previous codewords in the same slot).
-    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, 384, 1);
-    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, 384);
+    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
+    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);
     for (int w = 0; w < N_WARMUP; w++) {
-        if (RUN_K(1)) cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
-        if (RUN_K(2)) hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
-        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
-        if (RUN_K(4)) cnProcPc_fused(llrRes, &lut, 384, 1);
+        if (RUN_K(1)) cnProc_fused(cn_msg, bn_msg, &lut, SIM_Z, 1);
+        if (RUN_K(2)) hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, SIM_Z);
+        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z);
+        if (RUN_K(4)) cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
     }
-    nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, 384, 1);
+    nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, SIM_Z, 1);
 
     // --- Timed region — mirrors ldpc_scalar_core() structure ---
     uint64_t t0, t1;
@@ -111,8 +118,8 @@ int main(void)
     // scatter (1× per codeword)
     memset(llrProcBuf, 0, NR_LDPC_MAX_NUM_LLR);
     t0 = hexagon_sim_read_pcycles();
-    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, 384, 1);
-    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, 384);
+    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
+    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);
     t1 = hexagon_sim_read_pcycles();
     uint64_t cyc_scatter = t1 - t0;
 
@@ -122,28 +129,28 @@ int main(void)
     for (int it = 0; it < N_ITER; it++) {
         if (RUN_K(1)) {
             t0 = hexagon_sim_read_pcycles();
-            cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
+            cnProc_fused(cn_msg, bn_msg, &lut, SIM_Z, 1);
             t1 = hexagon_sim_read_pcycles();
             cyc_cnProc += t1 - t0;
         }
 
         if (RUN_K(2)) {
             t0 = hexagon_sim_read_pcycles();
-            hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
+            hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, SIM_Z);
             t1 = hexagon_sim_read_pcycles();
             cyc_bnProcPc += t1 - t0;
         }
 
         if (RUN_K(4)) {
             t0 = hexagon_sim_read_pcycles();
-            cnProcPc_fused(llrRes, &lut, 384, 1);
+            cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
             t1 = hexagon_sim_read_pcycles();
             cyc_cnProcPc += t1 - t0;
         }
 
         if (RUN_K(3) && it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
             t0 = hexagon_sim_read_pcycles();
-            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
+            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z);
             t1 = hexagon_sim_read_pcycles();
             cyc_bnProc += t1 - t0;
         }
@@ -151,7 +158,7 @@ int main(void)
 
     // gather (1× per codeword) — volatile sink prevents DCE of llrout writes
     t0 = hexagon_sim_read_pcycles();
-    nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, 384, 1);
+    nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, SIM_Z, 1);
     t1 = hexagon_sim_read_pcycles();
     uint64_t cyc_gather = t1 - t0;
     volatile uint8_t _sink = llrout[0]; (void)_sink;
@@ -178,8 +185,8 @@ int main(void)
 #define US(c)  ((double)(c) / CLK_MHZ)
 #define PCT(c) (100.0 * (double)(c) / (double)cyc_total)
 
-    printf("\n=== LDPC phase profile: BG1 Z=384 R=%s, %d BP iters, -O3, sim @%.0f MHz ===\n",
-           SIM_R_STR,
+    printf("\n=== LDPC phase profile: BG1 Z=%d R=%s, %d BP iters, -O3, sim @%.0f MHz ===\n",
+           SIM_Z, SIM_R_STR,
            N_ITER, CLK_MHZ);
     printf("  %-32s  %8s  %6s  %10s  %10s\n",
            "phase", "cycles", "%", "sim µs", "dev µs");
