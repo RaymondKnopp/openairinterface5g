@@ -412,12 +412,18 @@ static inline void hvx_circ_copy(int8_t * restrict dst,
 // Circular copy for arbitrary Z: dst[z] = src[(z+r)%Z] for z in [0,Z).
 // Use hvx_circ_copy instead for Z ∈ {128,256,384} (register-only, no stack).
 //
-// This version is VTCM-safe: all writes to dst go through 128-byte aligned
-// HVX stores plus one masked-store tail (Q6_vmaskedstoreq_QAV requires
-// alignment; dst+full is guaranteed aligned since dst is 128-aligned and
-// full = floor(Z/128)*128).  The intermediate assembly in L1 `tmp` avoids
-// unaligned or byte-at-a-time VTCM writes (scalar VTCM writes cost ~6-20
-// cy/byte; HVX aligned stores cost 1 cy/128 bytes).
+// The intermediate assembly in L1 `tmp` avoids byte-at-a-time VTCM writes
+// (scalar VTCM writes cost ~6-20 cy/byte; HVX stores cost 1 cy/128 bytes).
+//
+// BUG, fixed here: the tail used to go out through Q6_vmaskedstoreq_QAV, on the
+// stated assumption that "dst is 128-aligned, so dst+full is too". dst is
+// &bn_msg[lut_sb[..] + bnPos*Z] (and &cn_msg[..] in the llr2CnProcBuf scatters),
+// so it is a multiple of Z, NOT of 128 -- for Z = 384/256/128 those coincide and
+// the assumption holds, for every other lifting size it does not.
+// Q6_vmaskedstoreq_QAV takes an HVX_VectorAddress: the address is truncated to a
+// vector boundary, so an unaligned dst wrote the tail up to 127 bytes BELOW where
+// it belonged, corrupting the previous BN's messages. The full-chunk stores above
+// were always fine -- HVX_UVector is the unaligned form (vmemu).
 static void hvx_circ_copy_any(int8_t * restrict dst,
                                const int8_t * restrict src,
                                uint32_t r, uint16_t Z)
@@ -432,16 +438,22 @@ static void hvx_circ_copy_any(int8_t * restrict dst,
         __builtin_memcpy(tmp + rem, src,     r);    // src[0..r-1] → tmp[rem..Z-1]
     }
 
-    // Write tmp[0..Z-1] → dst (VTCM) via aligned HVX stores + masked tail.
-    // dst is 128-aligned; dst+full is 128-aligned since full is a multiple of 128.
+    /* Write tmp[0..Z-1] -> dst. Unaligned vector stores for the full chunks; the
+     * residual tail goes out as bytes, because a masked vector store needs an aligned
+     * address and dst has no such guarantee (see above). At most 127 bytes. */
     uint32_t full = ((uint32_t)Z / HVX_VLEN) * HVX_VLEN;
     for (uint32_t i = 0; i < full; i += HVX_VLEN)
         *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(tmp + i);
-    uint32_t tail = (uint32_t)Z - full;
-    if (tail > 0) {
-        HVX_VectorPred qmask = Q6_Q_vsetq2_R((int32_t)tail);
-        Q6_vmaskedstoreq_QAV(qmask, (void *)(dst + full),
-                             *(HVX_UVector *)(tmp + full));
+    if (((uintptr_t)(dst + full) & (HVX_VLEN - 1u)) == 0u) {
+        uint32_t tail = (uint32_t)Z - full;
+        if (tail > 0) {
+            HVX_VectorPred qmask = Q6_Q_vsetq2_R((int32_t)tail);
+            Q6_vmaskedstoreq_QAV(qmask, (void *)(dst + full),
+                                 *(HVX_UVector *)(tmp + full));
+        }
+    } else {
+        for (uint32_t i = full; i < (uint32_t)Z; i++)
+            dst[i] = tmp[i];
     }
 }
 
