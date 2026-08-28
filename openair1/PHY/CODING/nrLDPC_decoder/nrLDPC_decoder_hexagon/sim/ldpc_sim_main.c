@@ -102,6 +102,48 @@ int main(void)
     int8_t *llrRes     = ctx.llrRes;
     int8_t *llrProcBuf = ctx.llrProcBuf;
 
+    /* ---- cnProcPc ring test -------------------------------------------------------
+     * Comparing the flag on the harness's own LLRs is nearly worthless: they are chosen
+     * NOT to converge, so parity always fails and any implementation that just returned 1
+     * would pass. This plants ONE sign bit at a time and requires the HVX version and the
+     * scalar oracle to agree on every position, which is a direct test of the ring
+     * indexing -- a wrong offset looks at the wrong byte and disagrees.
+     *
+     * Zero llrRes must give "pass"; that is the only way the pass path gets exercised. */
+    {
+        int bad = 0, saw_pass = 0, saw_fail = 0;
+        memset(llrRes, 0, NR_LDPC_MAX_NUM_LLR);
+        if (cnProcPc_fused(llrRes, &lut, SIM_Z, 1) != 0 ||
+            cnProcPc_ref(llrRes, &lut, SIM_Z, 1) != 0) {
+            printf("  cnProcPc: all-zero llrRes must pass, it does not\n");
+            bad++;
+        }
+        /* Positions clustered on the boundaries where a ring bug lives: slot starts, the
+         * 128-byte chunk edges, and the wrap itself. */
+        for (uint32_t base = 0; base + SIM_Z <= NR_LDPC_MAX_NUM_LLR; base += 7u * SIM_Z) {
+            static const int off[] = {0, 1, 126, 127, 128, 129, 254, 255, 256, 257};
+            for (unsigned oi = 0; oi < sizeof off / sizeof off[0]; oi++) {
+                int32_t o = off[oi];
+                if (o >= SIM_Z) o = SIM_Z - 1 - (o % (SIM_Z ? SIM_Z : 1));
+                if (o < 0) continue;
+                uint32_t idx = base + (uint32_t)o;
+                llrRes[idx] = -1;
+                int32_t a = cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
+                int32_t b = cnProcPc_ref(llrRes, &lut, SIM_Z, 1);
+                llrRes[idx] = 0;
+                if (a != b) {
+                    if (bad < 6) printf("  cnProcPc MISMATCH: llrRes[%u]=-1 hvx=%d ref=%d\n",
+                                        idx, (int)a, (int)b);
+                    bad++;
+                }
+                if (a) saw_fail++; else saw_pass++;
+            }
+        }
+        printf("  cnProcPc ring test (Z=%d): %s  %d mismatches, %d fail / %d pass outcomes\n",
+               SIM_Z, bad ? "FAIL" : "ok", bad, saw_fail, saw_pass);
+        memset(llrRes, 0, NR_LDPC_MAX_NUM_LLR);
+    }
+
     // Warm-up: prime caches, not timed (mirrors steady-state on device where
     // buffers are warm from previous codewords in the same slot).
     nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
@@ -128,6 +170,7 @@ int main(void)
     // BP iterations (accumulated, as on device) — matches ldpc_scalar_core() order:
     // cnProcPc runs immediately after bnProcPc; bnProc_fused skipped on last iter.
     uint64_t cyc_cnProc = 0, cyc_bnProcPc = 0, cyc_bnProc = 0, cyc_cnProcPc = 0;
+    int pc_bad = 0; unsigned pc_seen = 0;
     for (int it = 0; it < N_ITER; it++) {
         if (RUN_K(1)) {
             t0 = hexagon_sim_read_pcycles();
@@ -145,9 +188,19 @@ int main(void)
 
         if (RUN_K(4)) {
             t0 = hexagon_sim_read_pcycles();
-            cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
+            int32_t pc = cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
             t1 = hexagon_sim_read_pcycles();
             cyc_cnProcPc += t1 - t0;
+            /* cnProcPc writes no buffer, so the FNV64 below cannot see it. Check it
+             * against the scalar oracle every iteration instead -- this is the only
+             * thing standing between a wrong parity ring and silence. */
+            int32_t pc_ref = cnProcPc_ref(llrRes, &lut, SIM_Z, 1);
+            if (pc != pc_ref) {
+                printf("  cnProcPc MISMATCH at iter %d: hvx=%d ref=%d (Z=%d)\n",
+                       it, (int)pc, (int)pc_ref, SIM_Z);
+                pc_bad++;
+            }
+            pc_seen |= (pc ? 2u : 1u);
         }
 
         if (RUN_K(3) && it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
@@ -179,6 +232,9 @@ int main(void)
             for (uint32_t i = 0; i < regions[r].n; i++) { h ^= q[i]; h *= 1099511628211ULL; }
         }
         printf("  FNV64(cn_msg,bn_msg,llrRes,llrout) = %016llx\n", (unsigned long long)h);
+        printf("  cnProcPc vs scalar oracle: %s  (saw %s%s)\n",
+               pc_bad ? "MISMATCH" : "match",
+               (pc_seen & 1u) ? "pass " : "", (pc_seen & 2u) ? "fail" : "");
     }
 
     uint64_t cyc_total = cyc_scatter + cyc_cnProc + cyc_bnProcPc +

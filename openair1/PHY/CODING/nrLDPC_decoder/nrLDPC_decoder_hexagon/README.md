@@ -367,15 +367,51 @@ wrong before. The production path is unchanged: 273 PRB / 1 layer / MCS 20 gives
 178 us/codeword, ULSCH segments decoding 1304 us/slot, 802 dual-CDSP, and `nr_ulsim -r 11`
 (Z=240), which used to fail outright, decodes at BLER 0 in 322 us/slot.
 
-### Still open: cnProcPc_fused's ring is only right for Z=384
+### cnProcPc_fused's ring: was only right for Z=384, now right for all of them
 
-`cnProcPc_fused` loads three vectors at `col`, `col+128`, `col+256` and valigns them as if
-the ring were always 3x128. For any smaller Z the wrap region reads the NEXT slot instead
-of the ring's start, so the parity check is wrong -- it errs toward reporting failure, so
-it costs iterations rather than accuracy (visible as mean iterations pinned at the maximum
-for every Z except 384). It is a termination test only, and **production never calls it**:
-`use_crc` is true for every real transport block, so the CRC path runs instead. It matters
-only for `ldpctest`, which passes `check_crc = NULL`. Not fixed.
+`cnProcPc_fused` loaded exactly three vectors at `col`, `col+128`, `col+256` and valigned
+them as if the ring were always 3x128, gating the accumulation with `full`. For **any Z
+below 384** -- 256 and 128 included, not just the non-multiples -- the wrap region then read
+the NEXT `llrRes` slot instead of the ring's start. It erred toward reporting failure, so it
+cost iterations rather than accuracy: the parity check simply never terminated early.
+
+The ring is now handled for any Z. Chunk m wants the 128 bytes at ring offset
+`o = (m*128 + cs) mod Z`, of which only `n = min(128, Z - m*128)` lanes are real, and
+`w = Z - o` bytes are available before the wrap:
+
+- `w >= n`: one unaligned load, the part we use does not wrap.
+- `w < n`: lanes `[0,w)` from that load, lanes `[w,n)` from the ring start shifted right by
+  w. `valign(vstart, vzero, 128-w)` does the shift and `vsetq2(w)` selects between them.
+
+At most one wrap per chunk, since `n <= Z`. The last chunk's lanes past Z are masked to zero
+before the reduction -- otherwise a padding lane can report a parity failure that is not one.
+
+Effect, `ldpctest -n 300 -i 5 -s 3` (mean iterations, decode us):
+
+| ldpctest | Zc | before | after |
+|---|---|---|---|
+| `-l 1280 -r 1 -d 5` | 128 | 4.00 / 112.5 | **1.06 / 81.9** |
+| `-l 2560 -r 1 -d 5` | 256 | 4.00 / 158.0 | **1.03 / 114.7** |
+| `-l 2400 -r 1 -d 5` | 240 | 4.00 / 285.8 | **1.01 / 190.0** |
+| `-l 3840 -r 1 -d 5` | 384 | 1.01 / 144.6 | 1.05 / 148.3 |
+| `-l 8448 -r 1 -d 3` | 384 | 4.00 / 315.8 | 4.00 / 315.2 |
+| `-l 8448 -r 22 -d 25` | 384 | 2.99 / 106.9 | 3.11 / 109.3 |
+
+Z=384 is unchanged, as it must be -- it was the one size that already worked. Production is
+untouched either way, since `use_crc` is true for every real transport block and the CRC
+path runs instead; `OAI_LDPC_CRC=0` now decodes at BLER 0 in the same 1306 us/slot as the
+CRC path.
+
+**How this hid for months, and what now stops it.** The sim harness FNV64 covers the message
+buffers, and `cnProcPc` returns a flag and writes nothing -- so it had no check on it at
+all. Comparing the flag on the harness's own LLRs is nearly worthless, too: they are chosen
+*not* to converge, so parity always fails and an implementation that just returned 1 would
+pass. The harness now carries `cnProcPc_ref`, a deliberately dumb scalar transcription of
+the definition, and a test that plants ONE sign bit at a time and requires the two to agree
+on every position, clustered on the slot and 128-byte boundaries where a ring bug lives.
+That test was itself validated by reintroducing the bug: with the wrap correction disabled
+it reports mismatches at Z=240 (`hvx=1 ref=0`, the false-failure signature) and stays clean
+at Z=384.
 
 ## Every software prefetch in the decoder was a net loss
 

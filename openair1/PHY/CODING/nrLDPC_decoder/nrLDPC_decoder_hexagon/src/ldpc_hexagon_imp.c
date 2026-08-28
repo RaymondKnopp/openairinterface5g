@@ -889,6 +889,69 @@ static inline HVX_Vector hvx_sat8_sub(HVX_Vector va, HVX_Vector vb,
 //   at least one parity byte has its sign bit set → parity failure.
 //   Cost: ~15 HVX ops per CN vs the old 384-iteration scalar loop.
 
+#ifdef LDPC_SIM_STANDALONE
+/* Scalar oracle for cnProcPc_fused, built only into the standalone sim harness.
+ *
+ * Deliberately the dumbest possible transcription of the definition --
+ *   par[z] = XOR over k of llrRes[llrPos_k + ((z + cs_k) mod Z)],  fail if any par[z] < 0
+ * -- with no vectors and no chunking, so it cannot share a bug with the HVX version. It
+ * exists because the sim's FNV64 covers only the message buffers, and cnProcPc returns a
+ * flag and writes nothing, so the vector implementation had no check on it at all. That is
+ * how its ring stayed wrong for every Z below 384 without anyone noticing. */
+static int32_t cnProcPc_ref(const int8_t *llrRes,
+                            t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
+{
+    const int8_t *tbl  = (BG == 1) ? numBN_BG1 : numBN_BG2;
+    int           ngrp = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1
+                                   : NR_LDPC_NUM_CN_GROUPS_BG2;
+    const uint8_t  *nb_bn  = p_lut->numBnInBnGroups;
+    const uint32_t *sa_bn  = p_lut->startAddrBnGroups;
+    const uint16_t *sa_llr = p_lut->startAddrBnGroupsLlr;
+
+    uint8_t slot_to_bngrp[LDPC_HEX_BN_SLOTS];
+    {
+        int ci = 0, num_ci = 0;
+        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++)
+            if (nb_bn[bg]) num_ci++;
+        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
+            if (!nb_bn[bg]) continue;
+            uint32_t s0 = sa_bn[ci] / NR_LDPC_ZMAX;
+            uint32_t s1 = (ci + 1 < num_ci) ? sa_bn[ci + 1] / NR_LDPC_ZMAX
+                                            : (uint32_t)LDPC_HEX_BN_SLOTS;
+            for (uint32_t sl = s0; sl < s1; sl++) slot_to_bngrp[sl] = (uint8_t)ci;
+            ci++;
+        }
+    }
+
+    for (int g = 0; g < ngrp; g++) {
+        int nc = (int)p_lut->numCnInCnGroups[g];
+        if (!nc) continue;
+        int nb = (int)tbl[g];
+        const uint16_t *lut_cs = p_lut->circShift[g].d;
+        const uint32_t *lut_sb = p_lut->startAddrBnProcBuf[g].d;
+        const uint8_t  *lut_bp = p_lut->bnPosBnProcBuf[g].d;
+
+        for (int i = 0; i < nc; i++) {
+            for (uint32_t z = 0; z < (uint32_t)Z; z++) {
+                int8_t par = 0;
+                for (int k = 0; k < nb; k++) {
+                    uint32_t bn_base = lut_sb[k * nc + i];
+                    uint8_t  bnPos   = lut_bp ? lut_bp[k * nc + i] : 0;
+                    int bnGrp = slot_to_bngrp[bn_base / NR_LDPC_ZMAX];
+                    uint32_t llrPos = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
+                    uint32_t cs = (uint32_t)lut_cs[k * nc + i];
+                    uint32_t bz = z + cs;
+                    if (bz >= (uint32_t)Z) bz -= (uint32_t)Z;
+                    par ^= llrRes[llrPos + bz];
+                }
+                if (par & 0x80) return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif // LDPC_SIM_STANDALONE
+
 static int32_t cnProcPc_fused(const int8_t *llrRes,
                                t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
 {
@@ -918,8 +981,9 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
     }
 
     uint32_t llrPos_arr[LDPC_HEX_MAX_BN_PER_CN_GROUP];
-    int32_t full = (Z / HVX_VLEN) * HVX_VLEN;
-    int32_t tail = (int32_t)Z - full;  // bytes not covered by HVX (0 when Z is a multiple of 128)
+    /* Chunks needed to cover Z, rounded up, and the valid lane count in the last one. */
+    const uint32_t nchunk = (((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN);
+    const uint32_t n_last = (uint32_t)Z - (nchunk - 1u) * HVX_VLEN;
     HVX_Vector vzero = Q6_V_vzero();
 
     for (int g = 0; g < ngrp; g++) {
@@ -944,58 +1008,65 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
                 DCFETCH128_LLR(llrRes + lp + 256);
             }
 
-            // Pass 2: HVX accumulation — vpar0/1/2 stay in registers; no par[]
-            // memory writes, so there are no store-to-load WAR stalls across k.
-            HVX_Vector vpar0 = vzero, vpar1 = vzero, vpar2 = vzero;
-            // Scalar tail accumulator (non-zero only when Z is not a multiple of 128)
-            int8_t par_tail[HVX_VLEN];
-            if (tail > 0) memset(par_tail, 0, (size_t)tail);
+            /* Pass 2: par[z] = XOR over k of llrRes[llrPos_k + ((z + cs_k) mod Z)],
+             * accumulated one 128-byte chunk at a time, entirely in registers.
+             *
+             * BUG, fixed here: this used to load exactly three vectors at col, col+128,
+             * col+256 and valign them as if the ring were always 3x128, guarding the
+             * accumulation with `full`. For any Z below 384 the wrap region then read the
+             * NEXT llrRes slot instead of the ring's start, so the parity check was wrong
+             * -- it erred toward reporting failure, which cost iterations rather than
+             * accuracy (mean iterations sat at the maximum for every Z except 384) and was
+             * masked in production, where use_crc is always true and this is never called.
+             *
+             * The ring is now handled for any Z. Chunk m wants the 128 bytes at ring
+             * offset o = (m*128 + cs) mod Z. Only the first n = min(128, Z - m*128) lanes
+             * of it are real. w = Z - o bytes are available before the ring wraps, so:
+             *   w >= n : one unaligned load, no wrap in the part we use
+             *   w <  n : lanes [0,w) from that load, lanes [w,n) from the ring start
+             *            shifted right by w -- valign(B, vzero, 128-w) does the shift,
+             *            and vsetq2(w) selects between them
+             * At most one wrap per chunk, because n <= Z. The load can read up to 127
+             * bytes past the slot; those lanes are never used, and llrRes carries
+             * HVX_VLEN of slack. */
+            HVX_Vector vpar[3] = { vzero, vzero, vzero };
 
             for (int k = 0; k < nb; k++) {
                 uint32_t llrPos = llrPos_arr[k];
                 uint32_t cs     = (uint32_t)lut_cs[k * nc + i];
                 const int8_t *col = llrRes + llrPos;
-                // valign(hi, lo, r): selects 128B starting at byte r of [lo|hi]
-                // if-else on cs avoids ternary-on-HVX_Vector which forces reg spills.
-                HVX_Vector vl0 = *(HVX_UVector *)(col);
-                HVX_Vector vl1 = *(HVX_UVector *)(col + 128);
-                HVX_Vector vl2 = *(HVX_UVector *)(col + 256);
-                HVX_Vector q0, q1, q2;
-                if (cs < 128) {
-                    q0 = Q6_V_valign_VVR(vl1, vl0, cs);
-                    q1 = Q6_V_valign_VVR(vl2, vl1, cs);
-                    q2 = Q6_V_valign_VVR(vl0, vl2, cs);
-                } else if (cs < 256) {
-                    uint32_t r = cs - 128;
-                    q0 = Q6_V_valign_VVR(vl2, vl1, r);
-                    q1 = Q6_V_valign_VVR(vl0, vl2, r);
-                    q2 = Q6_V_valign_VVR(vl1, vl0, r);
-                } else {
-                    uint32_t r = cs - 256;
-                    q0 = Q6_V_valign_VVR(vl0, vl2, r);
-                    q1 = Q6_V_valign_VVR(vl1, vl0, r);
-                    q2 = Q6_V_valign_VVR(vl2, vl1, r);
-                }
-                // Accumulate into register — these are pure reg→reg XOR, 1 cycle each,
-                // no memory access, no WAR dependency on the previous k iteration.
-                if (full >= HVX_VLEN)       vpar0 = Q6_V_vxor_VV(vpar0, q0);
-                if (full > HVX_VLEN)        vpar1 = Q6_V_vxor_VV(vpar1, q1);
-                if (full > 2 * HVX_VLEN)   vpar2 = Q6_V_vxor_VV(vpar2, q2);
-                // Scalar tail for Z not a multiple of HVX_VLEN (Z=384,256,128 → tail=0)
-                for (int32_t z = 0; z < tail; z++) {
-                    uint32_t bz = (uint32_t)(full + z) + cs;
-                    if (bz >= (uint32_t)Z) bz -= (uint32_t)Z;
-                    par_tail[z] ^= llrRes[llrPos + bz];
+                HVX_Vector vstart = *(HVX_UVector *)col;   /* ring start, for the wrap */
+
+#pragma clang loop unroll(full)
+                for (uint32_t m = 0; m < 3u; m++) {
+                    if (m >= nchunk) continue;
+                    uint32_t n = (uint32_t)Z - m * HVX_VLEN;
+                    if (n > (uint32_t)HVX_VLEN) n = HVX_VLEN;
+                    uint32_t o = m * HVX_VLEN + cs;        /* < 2Z */
+                    if (o >= (uint32_t)Z) o -= (uint32_t)Z;
+                    uint32_t w = (uint32_t)Z - o;
+                    HVX_Vector v = *(HVX_UVector *)(col + o);
+                    if (w < n) {
+                        HVX_Vector shifted =
+                            Q6_V_valign_VVR(vstart, vzero, (uint32_t)HVX_VLEN - w);
+                        v = Q6_V_vmux_QVV(Q6_Q_vsetq2_R((int32_t)w), v, shifted);
+                    }
+                    vpar[m] = Q6_V_vxor_VV(vpar[m], v);
                 }
             }
 
-            // Vectorized parity check: unsigned horizontal max of vpar0/1/2.
-            // vfail[i] = unsigned max across the three 128-byte chunks at position i.
+            /* The last chunk's lanes past Z accumulated garbage; zero them before the
+             * reduction, or a padding lane could report a parity failure that is not one. */
+            if (n_last < (uint32_t)HVX_VLEN)
+                vpar[nchunk - 1u] = Q6_V_vmux_QVV(Q6_Q_vsetq2_R((int32_t)n_last),
+                                                  vpar[nchunk - 1u], vzero);
+
+            // Vectorized parity check: unsigned horizontal max over the live chunks.
             // If the max of any byte is >= 0x80 the sign bit is set → parity fail.
             // 7-step vror+vmax reduces 128 bytes to byte[0] in log2(128) rounds.
-            HVX_Vector vfail = vpar0;
-            if (full > HVX_VLEN)      vfail = Q6_Vub_vmax_VubVub(vfail, vpar1);
-            if (full > 2 * HVX_VLEN) vfail = Q6_Vub_vmax_VubVub(vfail, vpar2);
+            HVX_Vector vfail = vpar[0];
+            if (nchunk > 1u) vfail = Q6_Vub_vmax_VubVub(vfail, vpar[1]);
+            if (nchunk > 2u) vfail = Q6_Vub_vmax_VubVub(vfail, vpar[2]);
             vfail = Q6_Vub_vmax_VubVub(vfail, Q6_V_vror_VR(vfail, 64));
             vfail = Q6_Vub_vmax_VubVub(vfail, Q6_V_vror_VR(vfail, 32));
             vfail = Q6_Vub_vmax_VubVub(vfail, Q6_V_vror_VR(vfail, 16));
@@ -1003,11 +1074,8 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
             vfail = Q6_Vub_vmax_VubVub(vfail, Q6_V_vror_VR(vfail,  4));
             vfail = Q6_Vub_vmax_VubVub(vfail, Q6_V_vror_VR(vfail,  2));
             vfail = Q6_Vub_vmax_VubVub(vfail, Q6_V_vror_VR(vfail,  1));
-            if (full >= HVX_VLEN && ((uint32_t)Q6_R_vextract_VR(vfail, 0) & 0x80u))
+            if ((uint32_t)Q6_R_vextract_VR(vfail, 0) & 0x80u)
                 return 1;
-            // Scalar tail check (skipped when Z is a multiple of HVX_VLEN)
-            for (int32_t z = 0; z < tail; z++)
-                if (par_tail[z] & 0x80) return 1;
         }
     }
     return 0;
