@@ -28,10 +28,27 @@
 #ifndef SIM_R
 #define SIM_R       13      // rate code: 13=1/3, 23=2/3, 89=8/9 (BG1)
 #endif
+
+/* PMU isolation.  hexagon-sim --statsfile aggregates over the entire run, so the only
+ * way to attribute packets/stalls to a single kernel is to make it the only thing in
+ * the loop.  Build one binary per kernel and diff the statsfiles.
+ *   0 = all phases (the default: relative cycle profile, matches the device order)
+ *   1 = cnProc_fused only   2 = hvx_bnProcPc only
+ *   3 = bnProc_fused only   4 = cnProcPc_fused only
+ * Skipping a kernel freezes its neighbours' input, which does not change the cycle
+ * count: the HVX kernels are branch-free over the data. */
+#ifndef SIM_KERNEL
+#define SIM_KERNEL  0
+#endif
+#define RUN_K(n) (SIM_KERNEL == 0 || SIM_KERNEL == (n))
 #define SIM_R_STR (SIM_R == 13 ? "1/3" : SIM_R == 23 ? "2/3" : SIM_R == 89 ? "8/9" : "?")
 #define CLK_MHZ     1459.0  // TURBO clock on IQ-9075 (signed-PD)
 
-// Device reference (IQ-9075, signed-PD TURBO, BG1 Z=384, 8 iters, SNR=3dB, QTIMER)
+// Device reference (IQ-9075, signed-PD TURBO, BG1 Z=384, 8 iters, SNR=3dB, QTIMER).
+// These are for a codeword that runs the full 8 iterations.  The in-service profile
+// (273 PRB / MCS 20) is roughly half of each, because the segment CRC terminates
+// early -- do not compare these against that.  Its termination test is also the CRC,
+// not cnProcPc; cnProcPc is profiled here purely as a kernel.
 #define DEV_SCATTER_US    113
 #define DEV_CNPROC_US     197
 #define DEV_BNPROCPC_US    64
@@ -58,7 +75,7 @@ int main(void)
     uint32_t numLLR = nrLDPC_init(&dp, &lut);
     if (!numLLR) { printf("nrLDPC_init failed\n"); return 1; }
 
-    ldpc_dsp_ctx_t ctx;
+    ldpc_worker_t ctx;   /* the working set moved here from ldpc_dsp_ctx_t with the worker pool */
     ctx.cn_msg     = calloc(NR_LDPC_SIZE_CN_PROC_BUF, 1);
     ctx.bn_msg     = calloc(NR_LDPC_SIZE_BN_PROC_BUF, 1);
     ctx.llrRes     = calloc(NR_LDPC_MAX_NUM_LLR, 1);
@@ -81,10 +98,10 @@ int main(void)
     nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, 384, 1);
     nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, 384);
     for (int w = 0; w < N_WARMUP; w++) {
-        cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
-        hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
-        bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
-        cnProcPc_fused(llrRes, &lut, 384, 1);
+        if (RUN_K(1)) cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
+        if (RUN_K(2)) hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
+        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
+        if (RUN_K(4)) cnProcPc_fused(llrRes, &lut, 384, 1);
     }
     nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, 384, 1);
 
@@ -103,22 +120,28 @@ int main(void)
     // cnProcPc runs immediately after bnProcPc; bnProc_fused skipped on last iter.
     uint64_t cyc_cnProc = 0, cyc_bnProcPc = 0, cyc_bnProc = 0, cyc_cnProcPc = 0;
     for (int it = 0; it < N_ITER; it++) {
-        t0 = hexagon_sim_read_pcycles();
-        cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
-        t1 = hexagon_sim_read_pcycles();
-        cyc_cnProc += t1 - t0;
+        if (RUN_K(1)) {
+            t0 = hexagon_sim_read_pcycles();
+            cnProc_fused(cn_msg, bn_msg, &lut, 384, 1);
+            t1 = hexagon_sim_read_pcycles();
+            cyc_cnProc += t1 - t0;
+        }
 
-        t0 = hexagon_sim_read_pcycles();
-        hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
-        t1 = hexagon_sim_read_pcycles();
-        cyc_bnProcPc += t1 - t0;
+        if (RUN_K(2)) {
+            t0 = hexagon_sim_read_pcycles();
+            hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, 384);
+            t1 = hexagon_sim_read_pcycles();
+            cyc_bnProcPc += t1 - t0;
+        }
 
-        t0 = hexagon_sim_read_pcycles();
-        cnProcPc_fused(llrRes, &lut, 384, 1);
-        t1 = hexagon_sim_read_pcycles();
-        cyc_cnProcPc += t1 - t0;
+        if (RUN_K(4)) {
+            t0 = hexagon_sim_read_pcycles();
+            cnProcPc_fused(llrRes, &lut, 384, 1);
+            t1 = hexagon_sim_read_pcycles();
+            cyc_cnProcPc += t1 - t0;
+        }
 
-        if (it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
+        if (RUN_K(3) && it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
             t0 = hexagon_sim_read_pcycles();
             bnProc_fused(bn_msg, llrRes, cn_msg, &lut, 384);
             t1 = hexagon_sim_read_pcycles();
@@ -132,6 +155,22 @@ int main(void)
     t1 = hexagon_sim_read_pcycles();
     uint64_t cyc_gather = t1 - t0;
     volatile uint8_t _sink = llrout[0]; (void)_sink;
+
+    /* Bit-exactness check across builds: any restructuring of the kernels must leave
+     * every buffer identical.  Compare this line between two builds, do not eyeball
+     * the cycle counts and assume the maths held. */
+    {
+        uint64_t h = 1469598103934665603ULL;
+        const struct { const void *p; uint32_t n; } regions[] = {
+            { cn_msg, NR_LDPC_SIZE_CN_PROC_BUF }, { bn_msg, NR_LDPC_SIZE_BN_PROC_BUF },
+            { llrRes, NR_LDPC_MAX_NUM_LLR },      { llrout, numLLR },
+        };
+        for (unsigned r = 0; r < 4; r++) {
+            const uint8_t *q = regions[r].p;
+            for (uint32_t i = 0; i < regions[r].n; i++) { h ^= q[i]; h *= 1099511628211ULL; }
+        }
+        printf("  FNV64(cn_msg,bn_msg,llrRes,llrout) = %016llx\n", (unsigned long long)h);
+    }
 
     uint64_t cyc_total = cyc_scatter + cyc_cnProc + cyc_bnProcPc +
                          cyc_bnProc + cyc_cnProcPc + cyc_gather;

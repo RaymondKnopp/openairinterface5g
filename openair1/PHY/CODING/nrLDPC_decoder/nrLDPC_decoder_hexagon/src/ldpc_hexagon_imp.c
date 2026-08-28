@@ -68,6 +68,14 @@
 
 #define HVX_VLEN 128   // HVX vector width in bytes (-mhvx-length=128B)
 #define LDPC_HEX_MAX_BN_PER_CN_GROUP 19  // BG1 CN group 8 has 19 BNs (max across all groups)
+/* PROFILING KNOB, not a tunable. Selects which stages of cnProc_fused_group are emitted,
+ * so cycles can be attributed to them under hexagon-sim: bit0 DCFETCH prefetch, bit1
+ * Pass 1 (min1/min2/sgn), bit2 Pass 2 (extrinsic -> tmp), bit3 the circular scatter to
+ * bn_msg. Anything but 0xF produces WRONG OUTPUT and exists only to be measured; the
+ * default folds away at compile time and costs nothing. */
+#ifndef LDPC_CNPROC_STAGES
+#define LDPC_CNPROC_STAGES 0xF
+#endif
 // Max numCnInCnGroups across all BG1 and BG2 rate variants (BG1 R=1/3 group 2 = 18, BG2 R=1/5 group 1 = 20)
 #define LDPC_HEX_MAX_NC 24
 // bn_msg has NR_LDPC_NUM_EDGE_BG1 (316) Z-byte slots; bn_base/Z is always in [0,316)
@@ -107,8 +115,11 @@
 #include "ldpc_hexagon.h"
 #include "dspqueue.h"
 #include "qurt.h"
-#include "ldpc_hexagon_queue.h"
 #endif
+
+/* Outside the guard: this is plain struct/constant definitions (no dspqueue or QuRT
+ * types), and the standalone sim needs LDPC_HEX_MAX_WORKERS to size g_workers[]. */
+#include "ldpc_hexagon_queue.h"
 
 // Wire parameter struct — must match ldpc_hexagon_arm.c
 typedef struct __attribute__((packed)) {
@@ -215,6 +226,115 @@ static void scalar_cnProc_group(
     Q6_dcfetch_A((void *)(uintptr_t)((p) + 64));    \
     Q6_dcfetch_A((void *)(uintptr_t)((p) + 96));    \
 } while (0)
+
+/* ---------------------------------------------------------------------------------------
+ * SOFTWARE PREFETCH: all three classes measured, all three REMOVED.
+ *
+ * Every DCFETCH in this file was a net loss on the IQ-9075. Summed over the three A/B runs
+ * below (273 PRB / 1 layer / MCS 20 / SNR 13.2 / 200 slots, arms alternated inside one
+ * batch, two reps), us/codeword:
+ *
+ *     phase       before  after
+ *     scatter        29     15
+ *     cnProc         97     77
+ *     cn2bn          14     13
+ *     bnProcPc       32     18
+ *     bnProc         76     42
+ *     bn2cn          15     15
+ *     termtest        7      7
+ *     gather         15     15
+ *     total         285    202     (-29%)
+ *
+ *   ULSCH segments decoding 1725 -> 1403 us/slot (-19%), Total PHY proc rx 2815 -> 2495
+ *   (-11%), BLER 0 throughout -- prefetch is semantically neutral, so this is pure cost.
+ *
+ * The lesson is not "prefetching is bad" but that DCFETCH128 is FOUR dcfetch instructions
+ * and this decoder issues them in nested loops, tens per inner iteration, against data
+ * that is either in VTCM (uncached, so unprefetchable) or already resident in L2. That is
+ * scalar issue bandwidth spent to buy nothing, in kernels whose PMU profile (see the Pass 1
+ * comment in cnProc_fused_group) shows them already short of issue slots per packet.
+ *
+ * If any buffer moves back out of VTCM, re-measure rather than re-enabling on principle.
+ * --------------------------------------------------------------------------------------- */
+
+/* DCFETCH on a cn_msg/bn_msg address -- the same instruction, but on memory that is not
+ * cached at all.
+ *
+ * These prefetch loops were added when every buffer lived in the heap. cn_msg and bn_msg
+ * then MOVED TO VTCM, and VTCM is not backed by L1/L2: there is nothing for a dcfetch to
+ * prime, while the instruction still issues and still occupies the data unit. The prefetch
+ * silently turned into pure overhead without anyone touching the loops.
+ *
+ * Measured on the IQ-9075, 273 PRB / 1 layer / MCS 20 / SNR 13.2 / 200 slots, both
+ * variants alternated inside one batch (the phase profile drifts ~20% across batches) and
+ * reproduced to 1 us over two reps -- us/codeword, prefetch ON -> OFF:
+ *     cnProc    97 -> 79     (-19%)
+ *     bnProcPc  32 -> 18     (-44%)
+ *     bnProc    76 -> 66     (-13%)
+ *     every other phase unchanged; BLER 0 either way
+ *   decode 285 -> 244 us/codeword, ULSCH segments decoding 1725 -> 1560 us/slot.
+ *
+ * hexagon-sim --timing agrees in DIRECTION even with the buffers in heap, where the
+ * prefetch was supposed to be earning its keep: dropping just the cnProc loop takes it
+ * from 1427717 to 909436 cycles over 32 iterations. So there is no configuration in which
+ * this has been shown to pay. The gate is nevertheless keyed to VTCM rather than removed,
+ * because only the VTCM case has been measured ON THE DEVICE, and the VTCM acquire does
+ * have a heap fallback -- that degraded path keeps the old behaviour.
+ *
+ * llrRes and llrProcBuf are deliberately still heap (scalar-read by the gather), so their
+ * prefetches are a separate question -- see LDPC_HEX_LLR_DCFETCH.
+ *
+ * -DLDPC_HEX_MSG_DCFETCH=1 forces the old behaviour back for A/B measurement. */
+#if defined(LDPC_HEX_VTCM) && !defined(LDPC_HEX_MSG_DCFETCH)
+#  define LDPC_HEX_MSG_DCFETCH 0
+#endif
+#ifndef LDPC_HEX_MSG_DCFETCH
+#  define LDPC_HEX_MSG_DCFETCH 1
+#endif
+#if LDPC_HEX_MSG_DCFETCH
+#  define DCFETCH128_MSG(p) DCFETCH128(p)
+#else
+#  define DCFETCH128_MSG(p) ((void)(p))
+#endif
+
+/* DCFETCH on an llrRes address. Unlike cn_msg/bn_msg this really IS cached memory, so the
+ * prefetch has something to prime -- and it is still a loss, by more than the VTCM one.
+ * Same rig as above, msg prefetch already off in both arms, us/codeword ON -> OFF:
+ *     bnProc    66 -> 42   (-36%)
+ *     bnProcPc  18 -> 18   (neutral -- its llrRes prefetch is simply free)
+ *     cnProc    79 -> 78
+ *   ULSCH segments decoding 1556 -> 1457 us/slot. Reproduced to 0 us over two reps.
+ *
+ * The reason is issue pressure, not cache behaviour: DCFETCH128 is FOUR dcfetch
+ * instructions, and bnProc_fused's look-ahead fires 3 offsets x 2 buffers = 24 scalar
+ * instructions per CN position, to cover loads that were going to hit L2 anyway.
+ *
+ * -DLDPC_HEX_LLR_DCFETCH=1 restores them. */
+#ifndef LDPC_HEX_LLR_DCFETCH
+#  define LDPC_HEX_LLR_DCFETCH 0
+#endif
+#if LDPC_HEX_LLR_DCFETCH
+#  define DCFETCH128_LLR(p) DCFETCH128(p)
+#else
+#  define DCFETCH128_LLR(p) ((void)(p))
+#endif
+
+/* DCFETCH on the incoming codeword LLRs in the scatter (nrLDPC_llr2CnProcBuf). Heap
+ * source, streamed once, nothing has touched the data yet -- the one place a prefetch had a
+ * plausible story. It loses too, and by the largest relative margin of the three:
+ *     scatter  29 -> 15 us/codeword  (-48%)
+ * with every other phase unchanged. ULSCH segments decoding 1455 -> 1403 us/slot,
+ * reproduced to 0.1 us over two reps.
+ *
+ * -DLDPC_HEX_IN_DCFETCH=1 restores them. */
+#ifndef LDPC_HEX_IN_DCFETCH
+#  define LDPC_HEX_IN_DCFETCH 0
+#endif
+#if LDPC_HEX_IN_DCFETCH
+#  define DCFETCH128_IN(p) DCFETCH128(p)
+#else
+#  define DCFETCH128_IN(p) ((void)(p))
+#endif
 
 // 2D L2 prefetch: `height` rows of `width` bytes, rows spaced `stride` bytes apart.
 // Descriptor format (Hexagon ISA): stride→bits[63:48], width→bits[47:32], height→bits[31:16].
@@ -333,7 +453,7 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
         for (int j = 0; j < 3; j++) {
             const int8_t *src = llr + (uint32_t)lut_pos[j] * Z;
             for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                DCFETCH128(src + off);
+                DCFETCH128_IN(src + off);
             int8_t *dst0 = &cn_msg[sa[0] + (uint32_t)j * bitOff];
             if (Z % (uint16_t)HVX_VLEN == 0)
                 hvx_circ_copy(dst0, src, (uint32_t)lut_cs[j], Z);
@@ -356,13 +476,13 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
             int8_t         *dst     = &cn_msg[sa[bn] + (uint32_t)j * bitOff];
             const int8_t   *src0    = llr + (uint32_t)lut_pos[0] * Z;
             for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                DCFETCH128(src0 + off);
+                DCFETCH128_IN(src0 + off);
             for (int i = 0; i < nc; i++, dst += Z) {
                 const int8_t *src = llr + (uint32_t)lut_pos[i] * Z;
                 if (i + 1 < nc) {
                     const int8_t *nxt = llr + (uint32_t)lut_pos[i + 1] * Z;
                     for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                        DCFETCH128(nxt + off);
+                        DCFETCH128_IN(nxt + off);
                 }
                 if (aligned)
                     hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
@@ -394,13 +514,13 @@ static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
             int8_t         *dst     = &cn_msg[sa[bn] + (uint32_t)j * bitOff];
             const int8_t   *src0    = llr + (uint32_t)lut_pos[0] * Z;
             for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                DCFETCH128(src0 + off);
+                DCFETCH128_IN(src0 + off);
             for (int i = 0; i < nc; i++, dst += Z) {
                 const int8_t *src = llr + (uint32_t)lut_pos[i] * Z;
                 if (i + 1 < nc) {
                     const int8_t *nxt = llr + (uint32_t)lut_pos[i + 1] * Z;
                     for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                        DCFETCH128(nxt + off);
+                        DCFETCH128_IN(nxt + off);
                 }
                 if (aligned)
                     hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
@@ -448,11 +568,30 @@ static void cnProc_fused_group(
         for (int32_t voff = 0; voff < full; voff += HVX_VLEN) {
 
             // Prime L1 for cn_msg reads (same benefit as before)
+#if (LDPC_CNPROC_STAGES & 1)
             for (int k = 0; k < numBN; k++)
-                DCFETCH128(cn_msg + startAddr + (int32_t)k * bitOff + row + voff);
+                DCFETCH128_MSG(cn_msg + startAddr + (int32_t)k * bitOff + row + voff);
+#endif
 
-            // Pass 1: min1, min2, sgn_all
+            /* Pass 1: min1, min2, sgn_all.
+             *
+             * PMU under hexagon-sim --timing, per BP iteration: ICACHE_DEMAND_MISS 0,
+             * DCACHE_DEMAND_MISS 61, CU_PKT_READY_NOT_DISPATCHED 0, yet 61% of cycles are
+             * bubbles, 64% of committed packets carry EXACTLY ONE bubble, and packets hold
+             * only 2.12 instructions of 4 slots. So: not memory, not issue slots.
+             *
+             * TRIED AND SLOWER -- do not redo. The obvious reading of "one bubble per
+             * packet" is that m1/m2/sgn form a serial chain across k (m2's path
+             * vcmp->vmux->vmin is three dependent ops deep), so the reduction was split
+             * into W independent (m1,m2) streams merged at the end with
+             *   min1 = min(a1,b1);  min2 = min(max(a1,b1), min(a2,b2))
+             * which is exact including multiplicity -- the FNV64 over cn_msg/bn_msg/
+             * llrRes/llrout was identical for W=1..5. It was also monotonically SLOWER:
+             * 1427717 cycles at W=1 against 1478943 / 1483389 / 1496196 / 1487942 for
+             * W=2..5 (cnProc alone, 32 iterations). The dependency chain is therefore not
+             * what this loop is waiting on. */
             HVX_Vector vmin1 = vmax_ub, vmin2 = vmax_ub, vsgn_all = vzero;
+#if (LDPC_CNPROC_STAGES & 2)
             for (int k = 0; k < numBN; k++) {
                 HVX_Vector vk   = *(HVX_UVector *)(cn_msg + startAddr
                                                    + (int32_t)k * bitOff + row + voff);
@@ -463,8 +602,10 @@ static void cnProc_fused_group(
                 vmin1 = Q6_Vub_vmin_VubVub(vmin1, vabs);
                 vmin2 = Q6_Vub_vmin_VubVub(vmin2, Q6_V_vmux_QVV(new_min, old_min1, vabs));
             }
+#endif
 
             // Pass 2: extrinsic for each k → tmp[k][voff..voff+127]
+#if (LDPC_CNPROC_STAGES & 4)
             for (int k = 0; k < numBN; k++) {
                 HVX_Vector vk   = *(HVX_UVector *)(cn_msg + startAddr
                                                    + (int32_t)k * bitOff + row + voff);
@@ -476,6 +617,7 @@ static void cnProc_fused_group(
                 *(HVX_UVector *)(tmp + (int32_t)k * NR_LDPC_ZMAX + voff) =
                     Q6_V_vmux_QVV(is_neg, vneg, vmag);
             }
+#endif
         }
 
         // Scalar tail (Z % 128 != 0)
@@ -500,6 +642,7 @@ static void cnProc_fused_group(
         }
 
         // Scatter: inv_circ_memcpy from L1 tmp[k] → bn_msg at BN-indexed address
+#if (LDPC_CNPROC_STAGES & 8)
         for (int k = 0; k < numBN; k++) {
             uint32_t bn_addr = lut_sb[k * numCN + i];
             if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
@@ -511,6 +654,7 @@ static void cnProc_fused_group(
             else
                 hvx_circ_copy_any(&bn_msg[bn_addr], tsrc, r, Z);
         }
+#endif
     }
 }
 
@@ -639,9 +783,9 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
                 int bnGrp = slot_to_bngrp[bn_base / NR_LDPC_ZMAX];
                 uint32_t lp = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
                 llrPos_arr[k] = lp;
-                DCFETCH128(llrRes + lp);
-                DCFETCH128(llrRes + lp + 128);
-                DCFETCH128(llrRes + lp + 256);
+                DCFETCH128_LLR(llrRes + lp);
+                DCFETCH128_LLR(llrRes + lp + 128);
+                DCFETCH128_LLR(llrRes + lp + 256);
             }
 
             // Pass 2: HVX accumulation — vpar0/1/2 stay in registers; no par[]
@@ -772,7 +916,7 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
 
         for (uint32_t b = 0; b < full; b += HVX_VLEN) {
             for (int k = 0; k <= cnidx; k++)
-                DCFETCH128(bn_msg + sa + (uint32_t)k * cnOff + b);
+                DCFETCH128_MSG(bn_msg + sa + (uint32_t)k * cnOff + b);
 
             HVX_VectorPair wsum = Q6_Wh_vsxt_Vb(*(HVX_UVector *)(llrProcBuf + sl + b));
             HVX_Vector sum_lo = Q6_V_lo_W(wsum);
@@ -880,8 +1024,8 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
             // Leading DCFETCH for i=0: covers exactly Z bytes per buffer.
             if (nc > 0) {
                 for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN) {
-                    DCFETCH128(llrRes + llrPos_tab[0] + off);
-                    DCFETCH128(bn_msg + bn_addr_tab[0] + off);
+                    DCFETCH128_LLR(llrRes + llrPos_tab[0] + off);
+                    DCFETCH128_MSG(bn_msg + bn_addr_tab[0] + off);
                 }
             }
 
@@ -892,8 +1036,8 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
                 // Look-ahead DCFETCH for i+1.
                 if (i + 1 < nc) {
                     for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN) {
-                        DCFETCH128(llrRes + llrPos_tab[i+1] + off);
-                        DCFETCH128(bn_msg + bn_addr_tab[i+1] + off);
+                        DCFETCH128_LLR(llrRes + llrPos_tab[i+1] + off);
+                        DCFETCH128_MSG(bn_msg + bn_addr_tab[i+1] + off);
                     }
                 }
 
@@ -1565,6 +1709,12 @@ static int ldpc_rate_dematch(uint32_t Tbslbrm, uint8_t BG, uint16_t Z, int16_t *
 }
 
 
+
+/* Everything below is batch dispatch, the QuRT worker pool and the FastRPC entry
+ * points -- none of which the standalone simulator harness uses (it calls the
+ * cnProc/bnProc kernels directly).  Excluding it keeps the sim build free of
+ * dspqueue.h/qurt.h, which have no standalone equivalent. */
+#ifndef LDPC_SIM_STANDALONE
 
 /* Build one code block's int8 decoder input from the TB's codeword LLRs. */
 static int ldpc_batch_prep(ldpc_worker_t *w, const ldpc_q_batch_req_t *br,
@@ -2515,3 +2665,5 @@ int ldpc_hexagon_decode(remote_handle64 handle,
 }
 
 #endif // !LDPC_SIM_STANDALONE
+
+#endif // !LDPC_SIM_STANDALONE (batch dispatch + worker pool + FastRPC)

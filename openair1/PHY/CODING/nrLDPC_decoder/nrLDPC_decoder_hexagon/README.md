@@ -308,22 +308,73 @@ not -- so on a CDSP-only boot nothing applies it and every timing is ~1000 us pe
 Check `cpu-sleep-0`'s `disable` before trusting any number here; a partially-applied state
 (only `cpu-sleep-1` disabled) has been observed.
 
-## HVX upgrade path
+## Every software prefetch in the decoder was a net loss
 
-The `cnProc_group` inner loops are the compute bottleneck. Each iteration
-touches `numBN × numCN × Z` int8 samples with `numBN` passes. The HVX
-equivalent replaces the two scalar passes with 3–4 vector instructions per
-128-byte chunk:
+`DCFETCH128` appeared in three places -- the incoming codeword LLRs in the scatter,
+`cn_msg` in `cnProc_fused_group`, and `bn_msg`/`llrRes` in `hvx_bnProcPc` and
+`bnProc_fused`. All three were removed. 273 PRB / 1 layer / MCS 20 / SNR 13.2 / 200 slots,
+arms alternated inside one batch and reproduced over two reps, us/codeword:
 
-| Scalar operation | HVX intrinsic |
-|-----------------|---------------|
-| `abs8(v)` | `Q6_V_vabs_VB` |
-| `min(min1, av)` | `Q6_Vub_vmin_VubVub` |
-| `sgn ^= v` (sign accumulation) | `Q6_V_vxor_VV` |
-| `(sgn & 0x80) ? -mag : mag` | `Q6_Q_vcmp_gt_VbVb` + `Q6_V_vmux_QVV` |
+| phase | with prefetch | without |
+|---|---|---|
+| scatter | 29 | **15** |
+| cnProc | 97 | **77** |
+| cn2bn | 14 | 13 |
+| bnProcPc | 32 | **18** |
+| bnProc | 76 | **42** |
+| bn2cn | 15 | 15 |
+| termtest | 7 | 7 |
+| gather | 15 | 15 |
+| **total** | **285** | **202** |
 
-Compile the skel with `-mhvx -mhvx-length=128B` and replace the body of
-`cnProc_group` to unlock full cDSP throughput.
+ULSCH segments decoding 1725 -> 1403 us/slot (-19%); Total PHY proc rx 2815 -> 2492
+(-11%); dual-CDSP 1 layer 854 us/slot. BLER 0 in every arm -- prefetch is semantically
+neutral, so all of this was pure cost. The `hexagon-sim` harness confirms the output is
+bit-identical (same FNV64 over `cn_msg`/`bn_msg`/`llrRes`/`llrout`).
+
+Two reasons, and neither is "prefetching is bad":
+
+1. **`cn_msg` and `bn_msg` moved to VTCM and nobody revisited the prefetch.** VTCM is not
+   backed by L1/L2, so there is nothing for a `dcfetch` to prime, but the instruction still
+   issues. A 36%-of-kernel optimisation became pure overhead through a change made
+   somewhere else entirely.
+2. **`DCFETCH128` is four `dcfetch` instructions**, issued in nested loops. `bnProc_fused`'s
+   look-ahead fired 3 offsets x 2 buffers = 24 scalar instructions per CN position to cover
+   loads that hit L2 anyway. `llrRes` genuinely *is* cached, and its prefetch was still the
+   single biggest loss (`bnProc` -36%).
+
+`-DLDPC_HEX_MSG_DCFETCH=1`, `-DLDPC_HEX_LLR_DCFETCH=1`, `-DLDPC_HEX_IN_DCFETCH=1` restore
+them individually (the `dsp/Makefile` takes `EXTRA_CFLAGS=`). If a buffer moves back out of
+VTCM, re-measure rather than re-enabling on principle.
+
+## Reading the PMU, and one thing it does NOT mean
+
+`sim/` builds the kernels for `hexagon-sim`, which is where the above started.
+`make sim` gives the relative phase profile; `--timing` runs the microarchitecture model
+and populates the PMU counters, without which almost everything reads zero:
+
+    cd sim && make clean && make EXTRA_CFLAGS="-DSIM_KERNEL=1 -DN_ITER=32"
+    hexagon-sim -mv73 --timing --statsfile pmu.txt ./ldpc_sim_test
+
+`SIM_KERNEL=1..4` isolates one kernel (the whole-run counters cannot be attributed
+otherwise); `LDPC_CNPROC_STAGES` selects which stages of `cnProc_fused_group` are emitted.
+Take counter *deltas* between two `N_ITER` values -- that removes init, scatter and gather
+exactly. Beware that disabling a stage lets the compiler delete its consumers: dropping the
+scatter makes Pass 2's stores dead, so that arm measures nothing useful.
+
+Per BP iteration, `cnProc`: `ICACHE_DEMAND_MISS` 0, `DCACHE_DEMAND_MISS` 61,
+`CU_PKT_READY_NOT_DISPATCHED` 0 -- yet 61% of cycles are bubbles, 64% of committed packets
+carry **exactly one** bubble, and packets hold 2.12 instructions of 4 slots. So: not
+memory, not issue slots.
+
+**One bubble per packet is not proof of a dependency chain.** The obvious reading is that
+`m1`/`m2`/`sgn` carry across `k` (`m2`'s path `vcmp -> vmux -> vmin` is three dependent ops
+deep), so the 2-best reduction was split into W independent streams and merged with
+`min1 = min(a1,b1)`, `min2 = min(max(a1,b1), min(a2,b2))` -- exact including multiplicity,
+and the sim checksum was identical for W=1..5. It was also monotonically **slower**:
+1427717 cycles at W=1 against 1478943 / 1483389 / 1496196 / 1487942 for W=2..5. Do not
+redo it. What the kernel is actually waiting on is still open; the prefetch removal above
+came out of the same measurement and is where the 29% went.
 
 ## CRC termination on the DSP
 

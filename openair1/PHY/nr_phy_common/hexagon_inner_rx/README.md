@@ -200,7 +200,8 @@ The counter-argument was that one large job per context amortises pool overhead 
 many short inner-RX jobs. Measured on target (single layer, 273 PRB, MCS 20, 30 batches,
 450 codewords):
 
-    DSP compute        288 us/codeword
+    DSP compute        202 us/codeword   (was 288 before the prefetch removal,
+                                          see nrLDPC_decoder_hexagon/README.md)
     codewords/batch     15        -> sum(busy) 4320 us/batch
     balanced ideal    1080 us
     steady batch wall 1505 us     (min; avg 1569 incl. first-batch outlier 3024)
