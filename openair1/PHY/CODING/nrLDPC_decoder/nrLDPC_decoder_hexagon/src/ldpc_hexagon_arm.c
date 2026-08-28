@@ -421,8 +421,11 @@ static void print_phase_profile(void)
 {
     if (g_decode_count == 0) return;
     static const char * const phase_names[8] = {
-        "scatter", "cnProc", "cn2bn", "bnProcPc",
-        "bnProc",  "bn2cn",  "cnProcPc", "gather"
+        /* slot 6 is the termination test: llr2bits+crc24 under CRC termination (the normal
+         * path), or the cnProcPc parity check when CRC is unavailable -- never both.
+         * slot 7, the gather, runs EVERY iteration under CRC termination, not once. */
+        "scatter", "cnProc",  "cn2bn",    "bnProcPc",
+        "bnProc",  "bn2cn",   "termtest", "gather"
     };
     uint64_t compute_us = 0;
     for (int i = 0; i < 8; i++) compute_us += g_phase_us_total[i];

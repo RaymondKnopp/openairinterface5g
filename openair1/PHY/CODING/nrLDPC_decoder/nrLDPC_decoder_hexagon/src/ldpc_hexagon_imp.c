@@ -80,7 +80,18 @@
 #define LDPC_PHASE_BNPROCPC  3
 #define LDPC_PHASE_BNPROC    4
 #define LDPC_PHASE_BN2CN     5
-#define LDPC_PHASE_CNPROCPC  6
+/* Slot 6 is the TERMINATION TEST, whichever form it takes -- the two are mutually
+ * exclusive and never both run:
+ *   use_crc (every real transport block, Kprime > 0): ldpc_llr2bits + ldpc_check_crc24
+ *   !use_crc:                                         cnProcPc_fused, the parity check
+ * It was named CNPROCPC when only the parity check existed, which is now the path we never
+ * take -- reading the profile as "cnProcPc 3%" sends you looking for a syndrome computation
+ * that does not happen. */
+#define LDPC_PHASE_TERMTEST  6
+/* Slot 7 is the gather. NOTE it is NOT a once-per-codeword epilogue under CRC termination:
+ * from LDPC_CRC_FIRST_ITER onward it runs EVERY iteration, because the CRC needs llr_out.
+ * It is the price of early termination, so do not "optimise" it without checking the
+ * iteration count it is buying back. */
 #define LDPC_PHASE_GATHER    7
 #define LDPC_NUM_PHASES      8
 
@@ -1704,7 +1715,7 @@ static int32_t ldpc_scalar_core(
             _t = HAP_perf_get_time_us();
             ldpc_llr2bits(w->crc_bits, (const int8_t *)llr_out, Kprime);
             done = ldpc_check_crc24(w->crc_bits, Kprime, crc_type);
-            phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+            phase_us[LDPC_PHASE_TERMTEST] += (uint32_t)(HAP_perf_get_time_us() - _t);
             pcRes = done ? 0 : 1;
             crc_gathered = 1;
         } else if (use_crc) {
@@ -1714,7 +1725,7 @@ static int32_t ldpc_scalar_core(
             // cnProcPc immediately after bnProcPc — llrRes hot in L1.
             _t = HAP_perf_get_time_us();
             pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG);
-            phase_us[LDPC_PHASE_CNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+            phase_us[LDPC_PHASE_TERMTEST] += (uint32_t)(HAP_perf_get_time_us() - _t);
             done = (pcRes == 0);
         }
 
