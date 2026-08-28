@@ -362,6 +362,23 @@ Take counter *deltas* between two `N_ITER` values -- that removes init, scatter 
 exactly. Beware that disabling a stage lets the compiler delete its consumers: dropping the
 scatter makes Pass 2's stores dead, so that arm measures nothing useful.
 
+For stall *attribution* rather than counting, use `--packet_analyze`, which writes a JSON
+carrying per-packet-address stall cycles split by cause:
+
+    hexagon-sim -mv73 --timing --packet_analyze pa.json ./ldpc_sim_test
+    hexagon-profiler --json=pa.json --elf=ldpc_sim_test --packet_analyze -o pa.html
+
+The JSON is more useful than the HTML if you want to aggregate: `core_packet_profile` is
+keyed by packet address, and `core_packet_profile_help` documents every counter. Map
+addresses to functions with `hexagon-nm --print-size` and `hexagon-llvm-objdump -d`.
+**The sim build does not define `LDPC_HEX_VTCM`, so `LDPC_HEX_MSG_DCFETCH` defaults back
+to 1 there** -- pass `-DLDPC_HEX_MSG_DCFETCH=0` or you are profiling a configuration the
+device does not run. (Doing this by accident was useful once: the three `dcfetch` packets
+came out as the top three stall sites at 5 stall cycles per commit, cause
+`DU_BUSY_OTHER`, i.e. dcfetch generating DU replays -- an independent confirmation of the
+device measurement, and `DU_BUSY_OTHER` then collapsed from 57812 to 892 cycles with the
+prefetch off.)
+
 Per BP iteration, `cnProc`: `ICACHE_DEMAND_MISS` 0, `DCACHE_DEMAND_MISS` 61,
 `CU_PKT_READY_NOT_DISPATCHED` 0 -- yet 61% of cycles are bubbles, 64% of committed packets
 carry **exactly one** bubble, and packets hold 2.12 instructions of 4 slots. So: not
@@ -373,8 +390,50 @@ deep), so the 2-best reduction was split into W independent streams and merged w
 `min1 = min(a1,b1)`, `min2 = min(max(a1,b1), min(a2,b2))` -- exact including multiplicity,
 and the sim checksum was identical for W=1..5. It was also monotonically **slower**:
 1427717 cycles at W=1 against 1478943 / 1483389 / 1496196 / 1487942 for W=2..5. Do not
-redo it. What the kernel is actually waiting on is still open; the prefetch removal above
-came out of the same measurement and is where the 29% went.
+redo it.
+
+`--packet_analyze` says why, in the configuration the device runs (prefetch off, 4 BP
+iterations, `cnProc_fused_group` only):
+
+| stall cause | % of stalls | % of cycles |
+|---|---|---|
+| `COPROC_BUSY` -- HVX coprocessor busy | **72.4** | **37.5** |
+| `REDIRECT` -- branch mispredict | 12.7 | 6.6 |
+| `CU_BUSY` -- register interlock, no-B2B-HVX | 9.8 | 5.1 |
+| `DU_CACHE_MISS` | 3.5 | 1.8 |
+| `DU_BUSY_OTHER` -- DU replay/bubble | 1.1 | 0.6 |
+
+`CU_BUSY` is the category that *contains* register interlocks, and it is 5% of cycles --
+that is why splitting the reduction did nothing. The kernel is waiting on **HVX issue
+bandwidth**: 30507 of 76026 committed packets contain HVX, `HVXPIPE_ALU` 80514 and
+`HVXPIPE_PERM` 34128 against `HVXPIPE_MPY` 54, and packets containing a vector load or
+store are 35% of all cycles. The inlined circular scatter (`hvx_circ_copy`) alone is
+**39% of the kernel**.
+
+Dynamic vector memory ops per BP iteration, from the disassembly weighted by commits:
+
+| region | loads | stores | valign |
+|---|---|---|---|
+| Pass 1 + Pass 2 + scalar tail | 2844 | 1353 | 0 |
+| inlined circular scatter | 1422 | 1491 | 1422 |
+
+Pass 1 and Pass 2 load exactly 1422 each -- Pass 2 re-reads every `vk` Pass 1 already had
+and recomputes its `vabs`. And the scatter's 1422 loads are re-reads of the `tmp[]` Pass 2
+had just written. So two levers, both aimed at HVX op *count*, which is the thing that is
+actually scarce:
+
+1. **Fold the rotation into Pass 2** and store to `bn_msg` directly, dropping `tmp[]`:
+   removes ~1400 stores and 1422 loads per iteration, ~40% of the kernel's vector memory
+   ops. Needs a one-chunk lag, since a rotated store spans two source vectors (Z=384 is
+   only 3 chunks, so the pipeline is short).
+2. **Fuse Pass 1 and Pass 2 for low-degree CN groups**, keeping `vk` in registers: removes
+   up to 1422 loads. Only possible while `numBN` vectors plus accumulators fit in the 32
+   HVX registers, so groups of degree 3/4/5 yes, degree 19 no -- Pass 2 needs `vmin1`/
+   `vmin2`/`vsgn_all`, which are not known until Pass 1 has seen every `k`.
+
+Note this is NOT the cache-miss argument for removing the redundant load -- `DU_CACHE_MISS`
+is 1.8% of cycles and on the device `cn_msg` is in VTCM anyway. A vector load costs because
+it consumes HVX issue, which is the resource in short supply.
 
 ## CRC termination on the DSP
 

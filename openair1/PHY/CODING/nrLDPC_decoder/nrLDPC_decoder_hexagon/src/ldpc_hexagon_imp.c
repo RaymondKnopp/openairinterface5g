@@ -580,6 +580,13 @@ static void cnProc_fused_group(
              * bubbles, 64% of committed packets carry EXACTLY ONE bubble, and packets hold
              * only 2.12 instructions of 4 slots. So: not memory, not issue slots.
              *
+             * --packet_analyze then attributed the stalls: COPROC_BUSY (the HVX
+             * coprocessor is busy) is 72% of stall cycles and 37.5% of all cycles, while
+             * CU_BUSY -- the category that CONTAINS register interlocks -- is 5%. The
+             * kernel is waiting on HVX issue bandwidth, not on itself. See the README for
+             * the full table and the two levers that follow from it (fold the rotation
+             * into Pass 2 to drop tmp[]; fuse Pass 1 and Pass 2 for low-degree groups).
+             *
              * TRIED AND SLOWER -- do not redo. The obvious reading of "one bubble per
              * packet" is that m1/m2/sgn form a serial chain across k (m2's path
              * vcmp->vmux->vmin is three dependent ops deep), so the reduction was split
