@@ -83,10 +83,12 @@ int main(void)
     if (!numLLR) { printf("nrLDPC_init failed\n"); return 1; }
 
     ldpc_worker_t ctx;   /* the working set moved here from ldpc_dsp_ctx_t with the worker pool */
-    ctx.cn_msg     = calloc(NR_LDPC_SIZE_CN_PROC_BUF, 1);
-    ctx.bn_msg     = calloc(NR_LDPC_SIZE_BN_PROC_BUF, 1);
-    ctx.llrRes     = calloc(NR_LDPC_MAX_NUM_LLR, 1);
-    ctx.llrProcBuf = calloc(NR_LDPC_MAX_NUM_LLR, 1);
+    /* +128 of slack each: the kernels round the chunk count UP and let the last vector
+     * run past Z, so a read can reach just beyond the last group. Matches the skel. */
+    ctx.cn_msg     = calloc(NR_LDPC_SIZE_CN_PROC_BUF + 128, 1);
+    ctx.bn_msg     = calloc(NR_LDPC_SIZE_BN_PROC_BUF + 128, 1);
+    ctx.llrRes     = calloc(NR_LDPC_MAX_NUM_LLR + 128, 1);
+    ctx.llrProcBuf = calloc(NR_LDPC_MAX_NUM_LLR + 128, 1);
     int8_t  *llr    = malloc(numLLR);
     uint8_t *llrout = malloc(numLLR);
 

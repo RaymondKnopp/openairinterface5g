@@ -409,56 +409,79 @@ static inline void hvx_circ_copy(int8_t * restrict dst,
     }
 }
 
-// Circular copy for arbitrary Z: dst[z] = src[(z+r)%Z] for z in [0,Z).
-// Use hvx_circ_copy instead for Z ∈ {128,256,384} (register-only, no stack).
-//
-// The intermediate assembly in L1 `tmp` avoids byte-at-a-time VTCM writes
-// (scalar VTCM writes cost ~6-20 cy/byte; HVX stores cost 1 cy/128 bytes).
-//
-// BUG, fixed here: the tail used to go out through Q6_vmaskedstoreq_QAV, on the
-// stated assumption that "dst is 128-aligned, so dst+full is too". dst is
-// &bn_msg[lut_sb[..] + bnPos*Z] (and &cn_msg[..] in the llr2CnProcBuf scatters),
-// so it is a multiple of Z, NOT of 128 -- for Z = 384/256/128 those coincide and
-// the assumption holds, for every other lifting size it does not.
-// Q6_vmaskedstoreq_QAV takes an HVX_VectorAddress: the address is truncated to a
-// vector boundary, so an unaligned dst wrote the tail up to 127 bytes BELOW where
-// it belonged, corrupting the previous BN's messages. The full-chunk stores above
-// were always fine -- HVX_UVector is the unaligned form (vmemu).
-static void hvx_circ_copy_any(int8_t * restrict dst,
-                               const int8_t * restrict src,
-                               uint32_t r, uint16_t Z)
+/* Store the first n bytes of v to dst (n <= HVX_VLEN), leaving the rest of the 128-byte
+ * window intact by read-modify-write.
+ *
+ * This is how every kernel here handles a Z that is not a multiple of the vector length.
+ * The alternative -- a scalar loop over the residual bytes -- is correct but ruinous, since
+ * cn_msg and bn_msg live in VTCM where each scalar access is ~20 cycles and the residual is
+ * touched per edge per iteration. It needs no alignment, unlike a masked vector store.
+ *
+ * Callers must ensure the 128-byte window at dst is readable; all buffers here are sized
+ * for the Z=384 case, and the allocations carry HVX_VLEN of slack on top. */
+static inline void hvx_store_partial(int8_t *dst, HVX_Vector v, uint32_t n)
 {
-    int8_t tmp[NR_LDPC_ZMAX] __attribute__((aligned(128)));
-
-    if (r == 0) {
-        __builtin_memcpy(tmp, src, (size_t)Z);
+    if (n >= (uint32_t)HVX_VLEN) {
+        *(HVX_UVector *)dst = v;
     } else {
-        uint32_t rem = (uint32_t)Z - r;
-        __builtin_memcpy(tmp,       src + r, rem);  // src[r..Z-1] → tmp[0..rem-1]
-        __builtin_memcpy(tmp + rem, src,     r);    // src[0..r-1] → tmp[rem..Z-1]
-    }
-
-    /* Write tmp[0..Z-1] -> dst. Unaligned vector stores for the full chunks; the
-     * residual tail goes out as bytes, because a masked vector store needs an aligned
-     * address and dst has no such guarantee (see above). At most 127 bytes. */
-    uint32_t full = ((uint32_t)Z / HVX_VLEN) * HVX_VLEN;
-    for (uint32_t i = 0; i < full; i += HVX_VLEN)
-        *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(tmp + i);
-    if (((uintptr_t)(dst + full) & (HVX_VLEN - 1u)) == 0u) {
-        uint32_t tail = (uint32_t)Z - full;
-        if (tail > 0) {
-            HVX_VectorPred qmask = Q6_Q_vsetq2_R((int32_t)tail);
-            Q6_vmaskedstoreq_QAV(qmask, (void *)(dst + full),
-                                 *(HVX_UVector *)(tmp + full));
-        }
-    } else {
-        for (uint32_t i = full; i < (uint32_t)Z; i++)
-            dst[i] = tmp[i];
+        HVX_VectorPred q = Q6_Q_vsetq2_R((int32_t)n);
+        *(HVX_UVector *)dst = Q6_V_vmux_QVV(q, v, *(HVX_UVector *)dst);
     }
 }
 
+/* Scratch slot size for the rotation scratch buffers: a whole Z plus one vector of wrap
+ * replica (see hvx_circ_copy_pad). */
+#define LDPC_TMP_SLOT (NR_LDPC_ZMAX + HVX_VLEN)
+
+// Circular copy for arbitrary Z: dst[z] = src[(z+r)%Z] for z in [0,Z).
+// Use hvx_circ_copy instead for Z in {128,256,384} (register-only, no scratch).
+//
+// src must have HVX_VLEN bytes of WRITABLE slack after Z; src[Z..Z+127] is overwritten
+// with a replica of src[0..127]. That one store is what makes the whole thing branchless:
+// with the ring's start repeated after its end, destination chunk m is just the 128 bytes
+// at src + ((m*128 + r) mod Z) -- a single unaligned load, no valign, no pair selection,
+// and no scalar pass at all.
+//
+// The version this replaces assembled the rotated copy with two scalar memcpys into a
+// stack buffer before storing it out. That is two extra passes over the data per edge per
+// iteration, and it is why odd Z stayed ~7x slower than Z=256 even after the scalar tails
+// were gone. Use hvx_circ_copy_ro when src is read-only.
+static void hvx_circ_copy_pad(int8_t * restrict dst, int8_t * restrict src,
+                              uint32_t r, uint16_t Z)
+{
+    *(HVX_UVector *)(src + Z) = *(HVX_UVector *)src;   /* wrap replica */
+
+    uint32_t padded = (((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
+    for (uint32_t m = 0; m < padded; m += HVX_VLEN) {
+        uint32_t o = m + r;                 /* m < Z and r < Z, so o < 2Z */
+        if (o >= (uint32_t)Z) o -= (uint32_t)Z;
+        hvx_store_partial(dst + m, *(HVX_UVector *)(src + o), (uint32_t)Z - m);
+    }
+}
+
+// Same rotation, for a src that must not be written (the channel-LLR scatter reads the
+// caller's llr buffer). Stages through a local ring copy, then stores out. Called once per
+// codeword rather than once per edge per iteration, so the extra pass does not matter.
+static void hvx_circ_copy_ro(int8_t * restrict dst, const int8_t * restrict src,
+                             uint32_t r, uint16_t Z)
+{
+    int8_t ring[LDPC_TMP_SLOT] __attribute__((aligned(128)));
+
+    if (r == 0) {
+        __builtin_memcpy(ring, src, (size_t)Z);
+    } else {
+        uint32_t rem = (uint32_t)Z - r;
+        __builtin_memcpy(ring,       src + r, rem);  // src[r..Z-1] -> ring[0..rem-1]
+        __builtin_memcpy(ring + rem, src,     r);    // src[0..r-1] -> ring[rem..Z-1]
+    }
+
+    uint32_t padded = (((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
+    for (uint32_t i = 0; i < padded; i += HVX_VLEN)
+        hvx_store_partial(dst + i, *(HVX_UVector *)(ring + i), (uint32_t)Z - i);
+}
+
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG1).
-// Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_any otherwise.
+// Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_ro otherwise.
 static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
                                     int8_t *cn_msg, uint16_t Z)
 {
@@ -478,7 +501,7 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
             if (Z % (uint16_t)HVX_VLEN == 0)
                 hvx_circ_copy(dst0, src, (uint32_t)lut_cs[j], Z);
             else
-                hvx_circ_copy_any(dst0, src, (uint32_t)lut_cs[j], Z);
+                hvx_circ_copy_ro(dst0, src, (uint32_t)lut_cs[j], Z);
         }
     }
 
@@ -507,14 +530,14 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
                 if (aligned)
                     hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
                 else
-                    hvx_circ_copy_any(dst, src, (uint32_t)lut_cs[i], Z);
+                    hvx_circ_copy_ro(dst, src, (uint32_t)lut_cs[i], Z);
             }
         }
     }
 }
 
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG2).
-// Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_any otherwise.
+// Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_ro otherwise.
 static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
                                     int8_t *cn_msg, uint16_t Z)
 {
@@ -545,7 +568,7 @@ static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
                 if (aligned)
                     hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
                 else
-                    hvx_circ_copy_any(dst, src, (uint32_t)lut_cs[i], Z);
+                    hvx_circ_copy_ro(dst, src, (uint32_t)lut_cs[i], Z);
             }
         }
     }
@@ -663,9 +686,23 @@ static void cnProc_fused_group(
     const uint8_t  *lut_bp)   // bnPosBnProcBuf[g].d:     index [k*numCN + i]
 {
     int32_t bitOff = (int32_t)numCN * NR_LDPC_ZMAX;
-    int32_t full   = (Z / HVX_VLEN) * HVX_VLEN;
+    /* Chunk count ROUNDED UP: process ceil(Z/128) whole vectors and let the last one run
+     * past Z into padding, rather than dropping to a scalar tail for the Z % 128 bytes.
+     *
+     * This is safe, not merely tolerable. HVX is lane-wise, so the lanes past Z compute
+     * garbage independently of the valid lanes, and Pass 2 deposits that garbage in
+     * tmp[]'s padding -- tmp has a 384-byte slot per k, and the scatter below copies only
+     * Z bytes out of it, so the garbage is never read. Pass 1's over-read cannot leave the
+     * k-slab either: rows are at stride Z inside a slab of numCN*NR_LDPC_ZMAX, and
+     * (numCN-1)*Z + padded <= numCN*384 because both Z and padded are <= 384.
+     *
+     * The scalar tail this replaces was catastrophic, not just slow: it did two passes of
+     * numBN SCALAR reads per tail byte, and cn_msg is in VTCM where a scalar access is
+     * ~20 cycles. At Z=240 cnProc cost 9288192 cycles against Z=256's 174552 -- 53x more
+     * for less data. It also meant Z < 128 was decoded entirely scalar (full = 0). */
+    int32_t padded = (int32_t)(((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
 
-    int8_t tmp[LDPC_HEX_MAX_BN_PER_CN_GROUP * NR_LDPC_ZMAX] __attribute__((aligned(128)));
+    int8_t tmp[LDPC_HEX_MAX_BN_PER_CN_GROUP * LDPC_TMP_SLOT] __attribute__((aligned(128)));
 
     HVX_Vector vzero   = Q6_V_vzero();
     HVX_Vector vmax_ub = Q6_Vb_vsplat_R(0x7f);
@@ -698,7 +735,7 @@ static void cnProc_fused_group(
 #endif
 
         // Process each 128-byte chunk: pass1 (min/sgn) then pass2 (extrinsic → tmp)
-        for (int32_t voff = 0; voff < full; voff += HVX_VLEN) {
+        for (int32_t voff = 0; voff < padded; voff += HVX_VLEN) {
 
             // Prime L1 for cn_msg reads (same benefit as before)
 #if (LDPC_CNPROC_STAGES & 1)
@@ -754,31 +791,10 @@ static void cnProc_fused_group(
                 HVX_Vector vsign_j = Q6_V_vxor_VV(vsgn_all, vk);
                 HVX_VectorPred is_neg = Q6_Q_vcmp_gt_VbVb(vzero, vsign_j);
                 HVX_Vector vneg = Q6_Vb_vsub_VbVb(vzero, vmag);
-                *(HVX_UVector *)(tmp + (int32_t)k * NR_LDPC_ZMAX + voff) =
+                *(HVX_UVector *)(tmp + (int32_t)k * LDPC_TMP_SLOT + voff) =
                     Q6_V_vmux_QVV(is_neg, vneg, vmag);
             }
 #endif
-        }
-
-        // Scalar tail (Z % 128 != 0)
-        for (int32_t z = full; z < (int32_t)Z; z++) {
-            int32_t samp = row + z;
-            int8_t  sgn_all = 0;
-            uint8_t min1 = 127, min2 = 127;
-            int     min1_k = 0;
-            for (int k = 0; k < numBN; k++) {
-                int8_t v = cn_msg[startAddr + (uint32_t)k * bitOff + samp];
-                sgn_all ^= v;
-                uint8_t av = abs8(v);
-                if (av < min1) { min2 = min1; min1 = av; min1_k = k; }
-                else if (av < min2) { min2 = av; }
-            }
-            for (int k = 0; k < numBN; k++) {
-                int8_t v_k  = cn_msg[startAddr + (uint32_t)k * bitOff + samp];
-                int8_t sgn_k = sgn_all ^ v_k;
-                uint8_t mag  = (k == min1_k) ? min2 : min1;
-                tmp[(int32_t)k * NR_LDPC_ZMAX + z] = (sgn_k & 0x80) ? -(int8_t)mag : (int8_t)mag;
-            }
         }
 
         // Scatter: inv_circ_memcpy from L1 tmp[k] → bn_msg at BN-indexed address
@@ -786,13 +802,13 @@ static void cnProc_fused_group(
         for (int k = 0; k < numBN; k++) {
             uint32_t bn_addr = lut_sb[k * numCN + i];
             if (lut_bp) bn_addr += (uint32_t)lut_bp[k * numCN + i] * Z;
-            const int8_t *tsrc = tmp + (int32_t)k * NR_LDPC_ZMAX;
+            int8_t *tsrc = tmp + (int32_t)k * LDPC_TMP_SLOT;
             uint32_t cs = (uint32_t)lut_cs[k * numCN + i];
             uint32_t r = (cs == 0u) ? 0u : (uint32_t)Z - cs;
             if (Z % (uint16_t)HVX_VLEN == 0)
                 hvx_circ_copy(&bn_msg[bn_addr], tsrc, r, Z);
             else
-                hvx_circ_copy_any(&bn_msg[bn_addr], tsrc, r, Z);
+                hvx_circ_copy_pad(&bn_msg[bn_addr], tsrc, r, Z);
         }
 #endif
     }
@@ -1032,13 +1048,12 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
         uint32_t total = nb * (uint32_t)Z;
         uint32_t sa    = sBn[0];
         uint32_t sl    = sLlr[0];
-        uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
-        for (uint32_t b = 0; b < full; b += HVX_VLEN)
-            *(HVX_UVector *)(llrRes + sl + b) = hvx_sat8_add(
-                *(HVX_UVector *)(llrProcBuf + sl + b),
-                *(HVX_UVector *)(bn_msg     + sa + b), v127, vn128);
-        for (uint32_t b = full; b < total; b++)
-            llrRes[sl + b] = sat8_add(llrProcBuf[sl + b], bn_msg[sa + b]);
+        for (uint32_t b = 0; b < total; b += HVX_VLEN)
+            hvx_store_partial(llrRes + sl + b,
+                              hvx_sat8_add(*(HVX_UVector *)(llrProcBuf + sl + b),
+                                           *(HVX_UVector *)(bn_msg     + sa + b),
+                                           v127, vn128),
+                              total - b);
     }
 
     // Groups 1+: accumulate cnidx+1 CN messages per BN
@@ -1052,9 +1067,7 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
         uint32_t total = nb * (uint32_t)Z;
         uint32_t sa    = sBn[idxBnGroup];
         uint32_t sl    = sLlr[idxBnGroup];
-        uint32_t full  = (total / HVX_VLEN) * HVX_VLEN;
-
-        for (uint32_t b = 0; b < full; b += HVX_VLEN) {
+        for (uint32_t b = 0; b < total; b += HVX_VLEN) {
             for (int k = 0; k <= cnidx; k++)
                 DCFETCH128_MSG(bn_msg + sa + (uint32_t)k * cnOff + b);
 
@@ -1071,14 +1084,9 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
 
             sum_lo = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(sum_lo, v127), vn128);
             sum_hi = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(sum_hi, v127), vn128);
-            *(HVX_UVector *)(llrRes + sl + b) = Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(sum_hi, sum_lo));
-        }
-
-        for (uint32_t b = full; b < total; b++) {
-            int16_t s = (int16_t)llrProcBuf[sl + b];
-            for (int k = 0; k <= cnidx; k++)
-                s += (int16_t)bn_msg[sa + (uint32_t)k * cnOff + b];
-            llrRes[sl + b] = s > 127 ? 127 : s < -128 ? -128 : (int8_t)s;
+            hvx_store_partial(llrRes + sl + b,
+                              Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(sum_hi, sum_lo)),
+                              total - b);
         }
     }
 }
@@ -1110,8 +1118,8 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
     HVX_Vector v127  = Q6_Vh_vsplat_R(127);
     HVX_Vector vn128 = Q6_Vh_vsplat_R(-128);
 
-    int8_t tmp[NR_LDPC_ZMAX] __attribute__((aligned(128)));  // used by Z != 384 path
-    int32_t full = (Z / HVX_VLEN) * HVX_VLEN;
+    int8_t tmp[LDPC_TMP_SLOT] __attribute__((aligned(128)));  // used by Z != 384 path
+    int32_t padded = (int32_t)(((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
 
     // Write-back BN count per CN group: mirrors bn2cn's BNs[] array.
     // BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8.
@@ -1240,15 +1248,17 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
                     *(HVX_UVector *)(cdst + 128) = q1;
                     *(HVX_UVector *)(cdst + 256) = q2;
                 } else {
-                    // Z not in {128,256,384}: HVX for full 128-byte chunks, scalar tail.
-                    // Covers Z < 128 (full=0, HVX loop skipped) and non-aligned Z like 352.
-                    for (int32_t voff = 0; voff < full; voff += HVX_VLEN)
+                    /* Z not in {128,256,384}, including Z < 128. Compute ceil(Z/128)
+                     * whole vectors into tmp and let the last run past Z: tmp is a
+                     * 384-byte scratch and hvx_circ_copy_pad reads only Z bytes of it, so
+                     * the padding lanes are never used. HVX is lane-wise, so they do not
+                     * disturb the valid ones. This replaces a scalar tail that read
+                     * bn_msg -- VTCM -- a byte at a time, per edge, per iteration. */
+                    for (int32_t voff = 0; voff < padded; voff += HVX_VLEN)
                         *(HVX_UVector *)(tmp + voff) = hvx_sat8_sub(
                             *(HVX_UVector *)(llrRes + llrPos + voff),
                             *(HVX_UVector *)(bn_msg  + bn_addr + voff), v127, vn128);
-                    for (int32_t b = full; b < (int32_t)Z; b++)
-                        tmp[b] = sat8_sub(llrRes[llrPos + b], bn_msg[bn_addr + b]);
-                    hvx_circ_copy_any(cdst, tmp, (uint32_t)cs, Z);
+                    hvx_circ_copy_pad(cdst, tmp, (uint32_t)cs, Z);
                 }
             }
         }
@@ -1311,7 +1321,10 @@ static int           g_nworkers = 1;
 // in heap ensures the gather reads from L2 cache (12 µs, same as no-VTCM).
 // cn_msg and bn_msg are accessed exclusively via HVX vector loads/stores
 // (1-cycle VTCM latency), so they benefit fully from VTCM placement.
-#define VTCM_MSGS_SIZE  (NR_LDPC_SIZE_CN_PROC_BUF + NR_LDPC_SIZE_BN_PROC_BUF)
+/* HVX_VLEN of slack per buffer: the kernels process ceil(Z/128) whole vectors and let the
+ * last one run past Z rather than dropping to a scalar tail, so a read can reach up to
+ * 127 bytes beyond the last group. Cheaper than bounds-checking the inner loops. */
+#define VTCM_MSGS_SIZE  (NR_LDPC_SIZE_CN_PROC_BUF + NR_LDPC_SIZE_BN_PROC_BUF + 2u * HVX_VLEN)
 // = 2 x 121,344 = 242,688 B.
 //
 // Budget, measured on this device: 8 MB total, 7 MB available, largest single
@@ -2542,8 +2555,8 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
 #ifdef LDPC_HEX_VTCM
         if (ctx->vtcm_base) {
             uint8_t *p = (uint8_t *)ctx->vtcm_base + (size_t)wi * VTCM_PER_WORKER;
-            w->cn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_CN_PROC_BUF;
-            w->bn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_BN_PROC_BUF;
+            w->cn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_CN_PROC_BUF + HVX_VLEN;
+            w->bn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_BN_PROC_BUF + HVX_VLEN;
 #ifdef LDPC_HEX_GATHER
             w->gv_f = (int16_t *)p;
             w->gv_e = w->gv_f + LDPC_GV_F_HW;
@@ -2551,11 +2564,11 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
         }
 #endif
         if (!w->cn_msg) {
-            w->cn_msg = malloc(NR_LDPC_SIZE_CN_PROC_BUF);
-            w->bn_msg = malloc(NR_LDPC_SIZE_BN_PROC_BUF);
+            w->cn_msg = malloc(NR_LDPC_SIZE_CN_PROC_BUF + HVX_VLEN);
+            w->bn_msg = malloc(NR_LDPC_SIZE_BN_PROC_BUF + HVX_VLEN);
         }
-        w->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR);
-        w->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR);
+        w->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
+        w->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
         w->llrout     = memalign(128, NR_LDPC_MAX_NUM_LLR);
         w->crc_bits   = memalign(128, (((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u);
         w->prep_e     = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t));

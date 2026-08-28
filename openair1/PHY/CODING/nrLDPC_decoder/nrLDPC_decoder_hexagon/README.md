@@ -308,33 +308,74 @@ not -- so on a CDSP-only boot nothing applies it and every timing is ~1000 us pe
 Check `cpu-sleep-0`'s `disable` before trusting any number here; a partially-applied state
 (only `cpu-sleep-1` disabled) has been observed.
 
-## KNOWN BROKEN: Zc not a multiple of 128
+## Every lifting size works now (it did not until 2026-08-28)
 
-The Hexagon decoder only works for **Zc in {128, 256, 384}**. For every other lifting size
-it fails completely -- BLER 1.0, and the decode runs every iteration without converging.
-The ARM reference decodes the same vectors at BLER 0.
+The decoder used to work only for **Zc in {128, 256, 384}**. Every other lifting size
+returned BLER 1.0 while the ARM reference decoded the same vectors at BLER 0, and the
+LDPC offload had been carried for months in that state -- unnoticed because every
+allocation we normally run lands on 384 or 256 (273/106/51 PRB give Z=384, 24 PRB gives
+Z=256). A small UL grant failed outright.
 
-    ldpctest -v _hexagon -l 1280 -r 1 -d 5   Zc=128  BLER 0        116 us
-    ldpctest -v _hexagon -l 2560 -r 1 -d 5   Zc=256  BLER 0        163 us
-    ldpctest -v _hexagon -l 3840 -r 1 -d 5   Zc=384  BLER 0        166 us
-    ldpctest -v _hexagon -l 1200 -r 1 -d 5   Zc=120  BLER 1.0   30484 us   <-- broken
-    ldpctest -v _hexagon -l 1760 -r 1 -d 5   Zc=176  BLER 1.0   13041 us   <-- broken
-    ldpctest -v _hexagon -l 2400 -r 1 -d 5   Zc=240  BLER 1.0   28644 us   <-- broken
-    ldpctest              -l 2400 -r 1 -d 5  Zc=240  BLER 0        201 us   (ARM, fine)
+**The bug was one instruction.** `hvx_circ_copy_any` wrote its residual tail through
+`Q6_vmaskedstoreq_QAV`, on the stated assumption that "dst is 128-aligned, so dst+full is
+too". It is not: dst is `&bn_msg[lut_sb[..] + bnPos*Z]`, a multiple of Z, not of 128 -- for
+Z = 128/256/384 those coincide and the assumption holds, for anything else it fails. The
+intrinsic takes an `HVX_VectorAddress`, so the address is truncated to a vector boundary
+and the tail landed up to 127 bytes BELOW where it belonged, corrupting the previous BN's
+messages.
 
-The 13-30 ms is the tell: it runs every iteration and never converges.
+**Fixing correctness exposed that the odd-Z paths were also unusably slow** -- 8181 / 7085
+/ 15507 us per codeword at Zc = 120 / 176 / 240, against ~150 for the aligned sizes. Every
+path that only ran when `Z % 128 != 0` was scalar, and cn_msg/bn_msg are in VTCM where a
+scalar access costs ~20 cycles. In the sim, Z=120 cost 12692958 cycles against Z=128's
+452205 -- 28x more for less data.
 
-`ldpctest` is the tool for this: `Zc` is `min{lift_size >= Kprime/Kb}`, so BG2 at rate 1/5
-reaches any lifting size by choice of `-l`. `nr_ulsim -r 11` reproduces it independently
-(BG1 Z=240, BLER 1.0 on Hexagon, 0 on ARM).
+The fix throughout is **round the chunk count UP and let the last vector run past Z**,
+instead of dropping to a scalar tail:
 
-**This is why it has not bitten us**: every allocation we run lands on 384 or 256 --
-273/106/51 PRB give Z=384, 24 PRB gives Z=256. A small UL grant would fail outright.
+- HVX is lane-wise, so lanes past Z compute garbage that never disturbs the valid lanes.
+- Where the garbage lands in our own scratch (`tmp[]` in cnProc and bnProc), it is simply
+  never read back -- the rotation copies only Z bytes out.
+- Where it would land in a shared buffer, `hvx_store_partial` blends the valid bytes over
+  a re-read of the destination. Unlike a masked store that needs no alignment.
+- Reads can run up to 127 bytes past the last group, so every buffer carries `HVX_VLEN` of
+  slack. Cheaper than bounds-checking the inner loops.
 
-Suspects are the code paths that only run when `Z % HVX_VLEN != 0`: the scalar tail in
-`cnProc_fused_group`, `hvx_circ_copy_any`, and the masked tails in `hvx_bnProcPc` /
-`bnProc_fused`. Not yet bisected. Predates the prefetch removal and the Pass-2 fold
-(verified: identical BLER and decode time before and after both).
+The rotation itself was the last scalar holdout: `hvx_circ_copy_any` assembled each rotated
+copy with two scalar `memcpy`s into a stack buffer. `hvx_circ_copy_pad` instead writes one
+vector of wrap replica after the ring (`src[Z..Z+127] = src[0..127]`), which turns every
+destination chunk into a single unaligned load at `src + ((m*128 + r) mod Z)` -- no valign,
+no pair selection, no scalar pass. `hvx_circ_copy_ro` keeps the staging copy for the one
+caller whose source is read-only (the channel-LLR scatter, once per codeword).
+
+Sim cycles per codeword, and the FNV64 that had to stay fixed through all of it:
+
+| Z | broken/slow | now | | FNV64 |
+|---|---|---|---|---|
+| 120 | 12692958 | **557994** | 22.7x | `10484ad9dd0c60b3` |
+| 176 | 6324873 | **778116** | 8.1x | `f1be8884279db4a3` |
+| 240 | 12764616 | **837912** | 15.2x | `8b7c5df650393803` |
+| 128 | 452205 | 452205 | -- | `3d0aa6f542c16123` |
+| 256 | 677169 | 675633 | -- | `3288cf385d2e5f23` |
+| 384 | 877785 | 876681 | -- | `b4424e5eb7542f23` |
+
+On hardware, `ldpctest -n 300 -i 5 -s 3` BG2 rate 1/5, **BLER 0 at every lifting size**:
+Zc = 120 / 128 / 160 / 176 / 208 / 240 / 256 / 320 / 384 at 257 / 112 / 262 / 270 / 278 /
+286 / 158 / 321 / 145 us. Odd sizes settle ~1.8x the nearest aligned size, because they
+still use the `tmp[]` staging rather than cnProc's register fold -- against 54x slower and
+wrong before. The production path is unchanged: 273 PRB / 1 layer / MCS 20 gives decode
+178 us/codeword, ULSCH segments decoding 1304 us/slot, 802 dual-CDSP, and `nr_ulsim -r 11`
+(Z=240), which used to fail outright, decodes at BLER 0 in 322 us/slot.
+
+### Still open: cnProcPc_fused's ring is only right for Z=384
+
+`cnProcPc_fused` loads three vectors at `col`, `col+128`, `col+256` and valigns them as if
+the ring were always 3x128. For any smaller Z the wrap region reads the NEXT slot instead
+of the ring's start, so the parity check is wrong -- it errs toward reporting failure, so
+it costs iterations rather than accuracy (visible as mean iterations pinned at the maximum
+for every Z except 384). It is a termination test only, and **production never calls it**:
+`use_crc` is true for every real transport block, so the CRC path runs instead. It matters
+only for `ldpctest`, which passes `check_crc = NULL`. Not fixed.
 
 ## Every software prefetch in the decoder was a net loss
 
