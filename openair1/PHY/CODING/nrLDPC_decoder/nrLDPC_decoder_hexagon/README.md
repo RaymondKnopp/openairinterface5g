@@ -582,6 +582,55 @@ rotation, is worse at every Z: 15072 -> 15807 (Z=384), 12942 -> 14082 (256), 274
 (240). The extra bound check and live pointer cost more than the chain does. So the stall
 `--packet_analyze` pointed at is real but not removable this way.
 
+### bnProc: scalar-bound, and the fix is not in the vector code
+
+`--packet_analyze` on `bnProc_fused` in the device configuration, per call (one BP
+iteration): **7878 commits + 8845 stalls = 16723 cycles**, 2.12 cycles per packet.
+
+| stall cause | % of stalls | % of cycles |
+|---|---|---|
+| `COPROC_BUSY` -- HVX busy | 40.3 | 21.3 |
+| `CU_BUSY` -- register interlock | 35.1 | 18.6 |
+| `DU_BUSY_OTHER` -- DU replay/bubble | 13.9 | 7.4 |
+| `REDIRECT` -- mispredict | 10.0 | 5.3 |
+| `DU_CACHE_MISS` | 0.4 | 0.2 |
+
+`DCACHE_DEMAND_MISS` is **2**. There is no memory problem. What there is:
+
+- **Only 23% of committed packets contain any HVX** -- 1781 of 7878. The other ~6100 carry
+  **14312 scalar instructions**, about 45 per edge.
+- The vector work is small and well packed: 3288 permutes, 822 ALU, 3288 loads, 1644
+  stores, 5.1 HVX ops per HVX packet.
+- Worst single packet is `r11 = add(r17,r3)` at 4.00 stall cycles per commit, feeding the
+  `vmemu(r11)` two packets later -- address arithmetic gating a vector load again. Next is
+  `r21 = memuh(r27+r21<<#0x1)`, the `lut_cs[i]` halfword load, at 2.09.
+- All 308 DU replays are `DU_BANK_CONFLICT_REPLAY`: the paired `llrRes` and `bn_msg` loads
+  hitting the same bank. Now that both are in VTCM their relative offset is fixed, so this
+  is tunable with padding -- but at ~308 replays it is worth a few percent, not more.
+
+**So bnProc is not waiting on its arithmetic; it is drowning in address arithmetic.** The
+largest identified slice of that is work it repeats needlessly: every call rebuilds
+`slot_to_bngrp[316]` and then, for each of the 316 edges, recomputes `llrPos_tab[i]` and
+`bn_addr_tab[i]` -- a divide by `NR_LDPC_ZMAX`, a table lookup and two multiplies by Z.
+**All of it depends only on the LUT and Z, both invariant across BP iterations**, and
+`cnProcPc_fused` rebuilds the same slot table again. That is roughly 4800 of the 14312
+scalar instructions, call after call.
+
+Caching those tables once per batch is worth an estimated ~19% of bnProc, about 6 us of the
+118. It is a real refactor rather than a local edit -- the tables need a flat layout, and
+they must be built before the four workers start or the rebuild races -- so it is written
+down here rather than done in passing.
+
+**Two profiling traps caught in the act, both already documented above and both walked into
+anyway.** The first bnProc profile measured 28488 cycles per call with `dcfetch` packets as
+the top four stall sites at 5.00 cycles per commit -- because the sim build does not define
+`LDPC_HEX_VTCM`, so `LDPC_HEX_MSG_DCFETCH` defaults back to 1 and the prefetches the device
+does not run were dominating. With `-DLDPC_HEX_MSG_DCFETCH=0` the real figure is 16723 and
+the dcfetches vanish. The second: differencing per-address profiles between two `N_ITER`
+builds is invalid, because `N_ITER` is a compile-time constant and the two binaries have
+different code layouts -- the aggregate delta is fine, per-address is not. Restrict to one
+build and one symbol's address range instead.
+
 ## Reducing ALU ops, once the profile said that is what is scarce
 
 `--packet_analyze` established that these kernels are bound by HVX issue, and the failed
