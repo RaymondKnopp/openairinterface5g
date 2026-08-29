@@ -132,8 +132,8 @@ int main(void)
                 int32_t b = cnProcPc_ref(llrRes, &lut, SIM_Z, 1);
                 llrRes[idx] = 0;
                 if (a != b) {
-                    if (bad < 6) printf("  cnProcPc MISMATCH: llrRes[%u]=-1 hvx=%d ref=%d\n",
-                                        idx, (int)a, (int)b);
+                    if (bad < 6) printf("  cnProcPc MISMATCH: llrRes[%lu]=-1 hvx=%d ref=%d\n",
+                                        (unsigned long)idx, (int)a, (int)b);
                     bad++;
                 }
                 if (a) saw_fail++; else saw_pass++;

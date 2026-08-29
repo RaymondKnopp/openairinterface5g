@@ -599,9 +599,38 @@ actually scarce:
    HVX registers, so groups of degree 3/4/5 yes, degree 19 no -- Pass 2 needs `vmin1`/
    `vmin2`/`vsgn_all`, which are not known until Pass 1 has seen every `k`.
 
-Note this is NOT the cache-miss argument for removing the redundant load -- `DU_CACHE_MISS`
-is 1.8% of cycles and on the device `cn_msg` is in VTCM anyway. A vector load costs because
-it consumes HVX issue, which is the resource in short supply.
+Lever 1 is done (see the Pass-2 fold above). **Lever 2 was tried and loses** -- kept here
+because the reasoning above is what made it look attractive, and it is wrong.
+
+Holding the row's `cn_msg` vectors in registers so Pass 2 need not reload them fits only for
+low-degree CN groups (NV*numBN vectors plus 3*NV of 2-best state, against 32 registers), but
+degree <= 6 is 51% of BG1 R=1/3's 316 edges, so the coverage looked worthwhile. On hardware
+it loses, monotonically in the degree covered:
+
+| fused up to degree | cnProc us/codeword | ULSCH us/slot |
+|---|---|---|
+| off | **52** | **1289 / 1294** |
+| 6 | 53 | 1312 / 1305 |
+| 7 | 57 | 1321 / 1318 |
+
+Not spills: no variant has a stack-relative `vmem` in its disassembly. The cause is that
+cnProc is **ALU-bound, not load-bound** -- `HVXPIPE_ALU` 80514 against 28440 vector loads --
+and on the device `cn_msg` is in VTCM, where a load is ~1 cycle and rides in the same packet
+as the ALU work that is the real constraint. Removing loads frees nothing, while holding
+12-21 vectors live costs the scheduler its freedom to interleave.
+
+So the sentence that motivated it -- "a vector load costs because it consumes HVX issue" --
+is only half right. It does consume issue, but not the *contended* issue. `DU_CACHE_MISS` at
+1.8% correctly ruled out the cache argument; what it did not establish is that loads were on
+the critical resource, and they are not.
+
+**Two measurement traps here, both worth remembering.** The probe that sold the idea deleted
+Pass 2's load by substituting a register and showed 652205 -> 549369 cycles (15.8%) -- but
+that let the compiler fold the dependent `vabs` and `vcmp_eq` too, so it measured "remove the
+load *and its ALU work*". A probe that removes a value must keep the arithmetic that consumed
+it. And `hexagon-sim` agreed only in sign and only barely (2.3% at best, where hardware lost
+10%), because it holds these buffers in heap and models no VTCM, so it systematically
+overvalues a removed load.
 
 ## CRC termination on the DSP
 

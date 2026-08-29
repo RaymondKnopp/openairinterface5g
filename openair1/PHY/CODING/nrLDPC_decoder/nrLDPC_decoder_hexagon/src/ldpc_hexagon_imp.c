@@ -611,7 +611,31 @@ static void hvx_llr2CnProcBuf_BG2(t_nrLDPC_lut *p_lut, const int8_t *llr,
  *
  * This reproduces hvx_circ_copy exactly -- dst[j] = src[(j + r) mod Z] -- by a different
  * route, so the two can drift. The sim harness FNV64 over cn_msg/bn_msg/llrRes/llrout is
- * the guard: it must not move. */
+ * the guard: it must not move.
+ *
+ * TRIED AND SLOWER -- do not redo. Pass 2 re-reads every vk that Pass 1 already loaded,
+ * 1422 vector loads per BP iteration, so the obvious next step is to hold the row's cn_msg
+ * vectors in registers and fuse the two passes. It only fits for low-degree CN groups
+ * (NV*numBN vectors plus 3*NV of 2-best state, against 32 registers), but BG1 R=1/3 has
+ * 51% of its 316 edges at degree <= 6, so the coverage looked worth having.
+ *
+ * On hardware it loses, monotonically in the degree covered (273 PRB / 1 layer / MCS 20,
+ * two reps): cnProc 52 us/codeword off, 53 fusing degree <= 6, 57 fusing <= 7; ULSCH
+ * segments decoding 1289 -> 1312 -> 1321 us/slot. Not spills -- no variant has a
+ * stack-relative vmem anywhere in its disassembly.
+ *
+ * cnProc is ALU-bound, not load-bound: HVXPIPE_ALU is 80514 against 28440 vector loads,
+ * and on the device cn_msg is in VTCM, where a load is ~1 cycle and rides in the same
+ * packet as the ALU work that is the actual constraint. Removing loads frees nothing,
+ * while holding 12-21 vectors live costs the scheduler the freedom to interleave.
+ *
+ * Two traps, both worth remembering. The probe that sold the idea deleted Pass 2's load by
+ * substituting a register and showed 652205 -> 549369 cycles (15.8%) -- but that let the
+ * compiler fold the dependent vabs and vcmp_eq as well, so it measured "remove the load AND
+ * its ALU work". A probe that removes a value must keep the arithmetic that consumed it.
+ * And hexagon-sim agreed only in sign and only barely (2.3% at best, where hardware lost
+ * 10%): it holds these buffers in heap and models no VTCM, so it overvalues every removed
+ * load. */
 __attribute__((always_inline)) static inline void
 cnProc_fused_row(const int8_t *cn_msg, int8_t *bn_msg, uint32_t startAddr,
                  int numBN, int numCN, int i, uint16_t Z, int32_t bitOff, int32_t row,
