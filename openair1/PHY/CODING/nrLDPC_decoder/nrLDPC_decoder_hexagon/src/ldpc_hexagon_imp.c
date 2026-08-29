@@ -644,7 +644,20 @@ cnProc_fused_row(const int8_t *cn_msg, int8_t *bn_msg, uint32_t startAddr,
 {
     HVX_Vector m1[3], m2[3], sg[3];
 
-    /* Pass 1, chunk-outer: the 2-best and sign reduction over all k, per chunk. */
+    /* Pass 1, chunk-outer: the 2-best and sign reduction over all k, per chunk.
+     *
+     * The 2-best update is THREE ALU ops, not the four the textbook form needs:
+     *     cand  = max(vmin1, vabs)      // the OLD vmin1, so this must come first
+     *     vmin2 = min(vmin2, cand)
+     *     vmin1 = min(vmin1, vabs)
+     * against cmp -> mux -> min -> min. If vabs < vmin1 the max IS the old vmin1, which is
+     * exactly what the mux selected; otherwise it is vabs, likewise; ties agree as well.
+     * Bit-exact -- the sim FNV64 does not move at any Z.
+     *
+     * It is worth the trouble because --packet_analyze says this kernel is ALU-bound
+     * (HVXPIPE_ALU 80514 against 28440 vector loads), so an ALU op removed is the only kind
+     * of saving that reaches the bottom line. See the register-fusion note above for what
+     * happens when you go after the loads instead. */
 #pragma clang loop unroll(full)
     for (int c = 0; c < NV; c++) {
         const int32_t voff = c * HVX_VLEN;
@@ -654,10 +667,10 @@ cnProc_fused_row(const int8_t *cn_msg, int8_t *bn_msg, uint32_t startAddr,
                                                + (int32_t)k * bitOff + row + voff);
             HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);
             vsgn = Q6_V_vxor_VV(vsgn, vk);
-            HVX_VectorPred new_min  = Q6_Q_vcmp_gt_VubVub(vmin1, vabs);
-            HVX_Vector     old_min1 = vmin1;
+            /* 2-best in three ALU ops, not four -- see the note on Pass 1 below. */
+            HVX_Vector cand = Q6_Vub_vmax_VubVub(vmin1, vabs);
+            vmin2 = Q6_Vub_vmin_VubVub(vmin2, cand);
             vmin1 = Q6_Vub_vmin_VubVub(vmin1, vabs);
-            vmin2 = Q6_Vub_vmin_VubVub(vmin2, Q6_V_vmux_QVV(new_min, old_min1, vabs));
         }
         m1[c] = vmin1; m2[c] = vmin2; sg[c] = vsgn;
     }
@@ -798,10 +811,10 @@ static void cnProc_fused_group(
                                                    + (int32_t)k * bitOff + row + voff);
                 HVX_Vector vabs = Q6_Vb_vabs_Vb(vk);
                 vsgn_all = Q6_V_vxor_VV(vsgn_all, vk);
-                HVX_VectorPred new_min  = Q6_Q_vcmp_gt_VubVub(vmin1, vabs);
-                HVX_Vector     old_min1 = vmin1;
+                /* 2-best in three ALU ops, not four -- see the note on Pass 1 below. */
+                HVX_Vector cand = Q6_Vub_vmax_VubVub(vmin1, vabs);
+                vmin2 = Q6_Vub_vmin_VubVub(vmin2, cand);
                 vmin1 = Q6_Vub_vmin_VubVub(vmin1, vabs);
-                vmin2 = Q6_Vub_vmin_VubVub(vmin2, Q6_V_vmux_QVV(new_min, old_min1, vabs));
             }
 #endif
 
@@ -870,26 +883,25 @@ static void cnProc_fused(const int8_t *cn_msg, int8_t *bn_msg,
 //   vshuff([e0..e63 | o0..o63]) → [e0,o0, e1,o1, ..., e63,o63]
 // This must be applied after every vpacke to restore linear byte order.
 
+/* Saturating signed-byte add/sub. These are ONE instruction each on HVX --
+ * Vd.b = vadd(Vu.b, Vv.b):sat, CVI_VA, SLOT0123 -- and used to be about twelve: sign-extend
+ * both operands to halfword pairs, add, clamp with vmin/vmax against splatted +127/-128,
+ * pack the low bytes, vshuff back into order. Identical result, and it runs per edge per
+ * 128-byte chunk in bnProc_fused and hvx_bnProcPc, so the difference is not small.
+ *
+ * The v127/vn128 arguments are what the emulation needed; kept so the call sites do not all
+ * have to change, and unused. */
 static inline HVX_Vector hvx_sat8_add(HVX_Vector va, HVX_Vector vb,
-                                       HVX_Vector v127, HVX_Vector vn128)
+                                      HVX_Vector v127, HVX_Vector vn128)
 {
-    HVX_VectorPair wa = Q6_Wh_vsxt_Vb(va), wb = Q6_Wh_vsxt_Vb(vb);
-    HVX_Vector lo = Q6_Vh_vadd_VhVh(Q6_V_lo_W(wa), Q6_V_lo_W(wb));
-    HVX_Vector hi = Q6_Vh_vadd_VhVh(Q6_V_hi_W(wa), Q6_V_hi_W(wb));
-    lo = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(lo, v127), vn128);
-    hi = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(hi, v127), vn128);
-    return Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(hi, lo));
+    (void)v127; (void)vn128;
+    return Q6_Vb_vadd_VbVb_sat(va, vb);
 }
-
 static inline HVX_Vector hvx_sat8_sub(HVX_Vector va, HVX_Vector vb,
-                                       HVX_Vector v127, HVX_Vector vn128)
+                                      HVX_Vector v127, HVX_Vector vn128)
 {
-    HVX_VectorPair wa = Q6_Wh_vsxt_Vb(va), wb = Q6_Wh_vsxt_Vb(vb);
-    HVX_Vector lo = Q6_Vh_vsub_VhVh(Q6_V_lo_W(wa), Q6_V_lo_W(wb));
-    HVX_Vector hi = Q6_Vh_vsub_VhVh(Q6_V_hi_W(wa), Q6_V_hi_W(wb));
-    lo = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(lo, v127), vn128);
-    hi = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(hi, v127), vn128);
-    return Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(hi, lo));
+    (void)v127; (void)vn128;
+    return Q6_Vb_vsub_VbVb_sat(va, vb);
 }
 
 // =============================================================================
@@ -1174,10 +1186,11 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
                 sum_hi = Q6_Vh_vadd_VhVh(sum_hi, Q6_V_hi_W(wbn));
             }
 
-            sum_lo = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(sum_lo, v127), vn128);
-            sum_hi = Q6_Vh_vmax_VhVh(Q6_Vh_vmin_VhVh(sum_hi, v127), vn128);
+            /* vpackhb:sat clamps to [-128,127] and narrows in one instruction, replacing
+             * four vmin/vmax against splatted +-limits plus the plain vpacke. The vshuff
+             * still undoes the halfword de-interleave from vsxt. */
             hvx_store_partial(llrRes + sl + b,
-                              Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(sum_hi, sum_lo)),
+                              Q6_Vb_vshuff_Vb(Q6_Vb_vpack_VhVh_sat(sum_hi, sum_lo)),
                               total - b);
         }
     }

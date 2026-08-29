@@ -454,6 +454,61 @@ Two reasons, and neither is "prefetching is bad":
 them individually (the `dsp/Makefile` takes `EXTRA_CFLAGS=`). If a buffer moves back out of
 VTCM, re-measure rather than re-enabling on principle.
 
+## Reducing ALU ops, once the profile said that is what is scarce
+
+`--packet_analyze` established that these kernels are bound by HVX issue, and the failed
+register-fusion experiment narrowed that further: it is the **ALU** pipe specifically
+(`HVXPIPE_ALU` 80514 against 28440 vector loads). Loads are nearly free; instructions are
+not. Three changes follow from that, all bit-exact -- the sim FNV64 is unchanged at every Z:
+
+**1. The 2-best update in three ops instead of four.** cnProc's Pass 1 tracked the two
+smallest magnitudes with `cmp -> mux -> min -> min`. It is exactly:
+
+    cand  = max(vmin1, vabs)     // the OLD vmin1, so this must come first
+    vmin2 = min(vmin2, cand)
+    vmin1 = min(vmin1, vabs)
+
+If `vabs < vmin1` the max IS the old `vmin1`, which is what the mux selected; otherwise it
+is `vabs`, likewise; ties agree too.
+
+**2. `hvx_sat8_add`/`hvx_sat8_sub` were about twelve instructions each.** They sign-extended
+both operands into halfword pairs, added, clamped with `vmin`/`vmax` against splatted
++127/-128, packed the low bytes and shuffled back. HVX does saturating signed-byte
+arithmetic natively -- `Vd.b = vadd(Vu.b,Vv.b):sat`, CVI_VA, SLOT0123 -- in **one**. These
+run per edge per 128-byte chunk in `bnProc_fused` and `hvx_bnProcPc`.
+
+**3. `hvx_bnProcPc`'s clamp-and-pack in one op.** Its group accumulator genuinely needs
+halfword width (it sums up to 20 messages), but the narrowing back to bytes was four
+`vmin`/`vmax` plus a plain `vpacke`. `Q6_Vb_vpack_VhVh_sat` (`vpackhb:sat`) clamps and
+narrows in a single instruction.
+
+Measured, 273 PRB / 1 layer / MCS 20 / 200 slots, two reps, us/codeword:
+
+| phase | before | after |
+|---|---|---|
+| scatter | 16 | 16 |
+| cnProc | 52 | **49** |
+| cn2bn | 13 | 13 |
+| bnProcPc | 18 | **14** |
+| bnProc | 40 | **31** |
+| bn2cn | 15 | 15 |
+| termtest | 7 | 7 |
+| gather | 15 | 15 |
+| **total** | **181** | **160** |
+
+ULSCH segments decoding 1290 -> 1229 us/slot, dual-CDSP 802 -> 764, 2 layers 2424 -> 2278,
+Total PHY proc rx 2384 -> 2322. BLER 0 at every lifting size, on both termination paths.
+
+Pass 2 of cnProc was worked through for the same kind of saving and has none: precomputing
++-m1/+-m2, sign-mask arithmetic instead of `cmp`+`sub`+`mux`, a 4-way select, and dropping
+`vabs` in favour of an argmin tracked in Pass 1 all come out at the same op count or worse.
+It stands at 7 ops, Pass 1 at 5.
+
+**The general lesson: check whether an emulated sequence has a native instruction before
+optimising around it.** Two of these three were multi-instruction emulations of things the
+ISA does in one, sitting in the hottest loops, and no amount of restructuring the
+surrounding code would have found them.
+
 ## cnProc Pass-2 fold: the rotated extrinsic goes straight to bn_msg
 
 `cnProc_fused_group` used to stage each code block's extrinsics in a stack `tmp[]` and then
