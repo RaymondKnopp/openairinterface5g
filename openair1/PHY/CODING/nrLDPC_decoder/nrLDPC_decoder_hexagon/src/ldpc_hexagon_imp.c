@@ -616,6 +616,23 @@ static const ldpc_addr_cache_t *ldpc_addr_cache_find(uint8_t BG, uint16_t Z, uin
     return NULL;
 }
 
+/* Look up, building on demand. SINGLE-THREADED CALLERS ONLY -- the per-segment dspqueue
+ * handler and the synchronous RPC entry, both of which run on one thread at a time. The
+ * pool workers must never call this: their entries are built by the dispatching thread
+ * before it releases them, precisely so that four workers do not race to fill the same
+ * arrays. Clobbering entry 0 here is harmless, because the batch path rebuilds both entries
+ * for its own (BG, Z, R) pair on every batch. */
+static const ldpc_addr_cache_t *ldpc_addr_cache_get(t_nrLDPC_lut *p_lut,
+                                                    uint8_t BG, uint16_t Z, uint8_t R)
+{
+    const ldpc_addr_cache_t *ac = ldpc_addr_cache_find(BG, Z, R);
+    if (ac) return ac;
+    g_addr_cache[0].valid = 0;
+    ldpc_addr_cache_build(&g_addr_cache[0], p_lut, BG, Z, R);
+    return g_addr_cache[0].valid ? &g_addr_cache[0] : NULL;
+}
+
+
 /* Scratch slot size for the rotation scratch buffers: a whole Z plus one vector of wrap
  * replica (see hvx_circ_copy_pad). */
 #define LDPC_TMP_SLOT (NR_LDPC_ZMAX + HVX_VLEN)
@@ -2929,7 +2946,8 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
              * construction (one dispatch, one response, one decode). */
             numIter = ldpc_scalar_core(p_llr, llr_out, numLLR, &lut,
                                        req.BG, req.Z, req.numMaxIter, &g_workers[0], 0,
-                                       req.Kprime, req.crc_type, phase_us, NULL);
+                                       req.Kprime, req.crc_type, phase_us,
+                                       ldpc_addr_cache_get(&lut, req.BG, req.Z, req.R));
 
         // Release input ref; flush+invalidate output so ARM sees updated LLRs.
         struct dspqueue_buffer resp_bufs[2];
@@ -3294,7 +3312,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
     int32_t numIter = ldpc_scalar_core(
         (const int8_t *)llr, llr_out, numLLR,
         &lut, p.BG, p.Z, p.numMaxIter, &g_workers[0], skip_gather, p.Kprime, p.crc_type,
-        phase_us, NULL);
+        phase_us, ldpc_addr_cache_get(&lut, p.BG, p.Z, p.R));
 
     FARF(RUNTIME_HIGH, "ldpc_hexagon: done in %d iter", numIter);
 

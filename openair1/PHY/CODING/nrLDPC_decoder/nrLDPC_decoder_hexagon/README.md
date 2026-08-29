@@ -619,9 +619,18 @@ scalar instructions, call after call.
 **Done.** The tables are now built once per (BG, Z, R) by the dispatching thread, before it
 releases the workers -- building them lazily inside the kernel would have four workers
 racing to fill the same arrays. Two entries, because a transport block uses at most two
-rates (segments `r < first_rE2` take R, the rest R2). Anything that cannot guarantee the
-pre-worker ordering -- the per-segment RPC path, the diag paths -- passes NULL and
-`bnProc_fused` computes inline exactly as before.
+rates (segments `r < first_rE2` take R, the rest R2). The diag paths pass NULL and `bnProc_fused` computes inline exactly as
+before. The per-segment dspqueue handler and the synchronous RPC entry build it on demand
+via `ldpc_addr_cache_get`, which is safe there because each runs on one thread at a time --
+**pool workers must never call it**, which is the whole reason the batch path builds ahead
+of releasing them.
+
+That distinction matters for measurement, because **`ldpctest` uses the per-segment path,
+not the batch path** -- no "batch path active" line, and it decodes one segment at a time.
+Until the per-segment path got the cache, `ldpctest` numbers reflected every other
+optimisation but not this one. With it: `-l 8448 -r 1 -d 3` 246 -> 226 us, `-r 2 -d 3`
+133 -> 120 us, both at an unchanged 4.00 iterations, while the batch path stays exactly
+where it was (bnProc 22 us, DSP compute 109).
 
 **bnProc 31 -> 23 us/codeword (-26%), DSP compute 118 -> 112.** BLER 0 at every lifting size,
 both termination paths, 2 layers and dual-CDSP; the sim FNV64 is identical with the cache on
