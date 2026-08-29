@@ -454,6 +454,48 @@ Two reasons, and neither is "prefetching is bad":
 them individually (the `dsp/Makefile` takes `EXTRA_CFLAGS=`). If a buffer moves back out of
 VTCM, re-measure rather than re-enabling on principle.
 
+## libc memcpy is not vectorised here, and three phases were nothing but memcpy
+
+Two of the profile's phase names were lying, which is why this went unlooked-at: slots 2 and
+5 were labelled `cn2bn` / `bn2cn`, for a message-passing pair that no longer exists --
+`cnProc_fused` and `bnProc_fused` absorbed both -- and had been quietly repurposed as
+timers for the two input-side copies. They are now `llrcopy` and `llr2proc`. Reading the
+profile as "cn2bn 13 us" sends you looking for message passing; reading it as "a 26 KB
+memcpy costs 13 us" does not.
+
+Once relabelled, three of the eight phases turned out to be pure `memcpy`:
+
+- `llrcopy`: `memcpy(llrRes, p_llr, numLLR)`, one 26 KB block.
+- `llr2proc`: `nrLDPC_llr2llrProcBuf`, one bulk copy plus 22 copies of Z bytes.
+- `gather`: `nrLDPC_llrRes2llrOut`, the same shape inverted -- and it runs EVERY iteration
+  under CRC termination.
+
+**libc's `memcpy` is not using the vector unit on this DSP.** The 26 KB copy measured 13 us,
+about 1.4 bytes per cycle. A 128-byte-at-a-time loop (`hvx_memcpy`) is the entire fix; the
+two reference functions get HVX twins here rather than edits to `nrLDPC_mPass.h`, which the
+ARM decoder shares.
+
+| phase | before | after |
+|---|---|---|
+| llrcopy | 13 | **3** |
+| llr2proc | 15 | **2** |
+| gather | 15 | **2** |
+| **DSP compute total** | **164** | **127 us/codeword** |
+
+ULSCH segments decoding 1229 -> 1084 us/slot, dual-CDSP 764 -> 687, 2 layers 2278 -> 1972,
+Total PHY proc rx 2324 -> 2175. BLER 0 at every lifting size and on both termination paths.
+
+The residual is copied as bytes rather than with a partial vector store, so `hvx_memcpy`
+neither reads nor writes outside its buffers -- the input is FastRPC-mapped and the last
+segment's end is a real boundary. Correctness is checked against the reference directly in
+the sim harness (`hvx_memcpy` at lengths 1/127/128/129/383/384/385 and numLLR, plus both
+scatter and gather), because `ldpc_scalar_core` is not exercised there and the FNV64 cannot
+see any of it.
+
+This also settles the untimed `memset`s at the top of `ldpc_scalar_core` (269 KB across
+cn_msg, bn_msg and llrProcBuf): DSP compute is 127 us against a phase sum of 123, so they
+cost about 4 us and are not worth pursuing.
+
 ## Reducing ALU ops, once the profile said that is what is scarce
 
 `--packet_analyze` established that these kernels are bound by HVX issue, and the failed

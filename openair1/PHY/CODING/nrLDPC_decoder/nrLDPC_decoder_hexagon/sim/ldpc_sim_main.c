@@ -102,6 +102,48 @@ int main(void)
     int8_t *llrRes     = ctx.llrRes;
     int8_t *llrProcBuf = ctx.llrProcBuf;
 
+    /* ---- HVX copy / scatter / gather vs the OAI reference --------------------------
+     * hvx_memcpy, hvx_llr2llrProcBuf and hvx_llrRes2llrOut live in ldpc_scalar_core, which
+     * this harness never calls, so the FNV64 below cannot see them. Check them directly
+     * against nrLDPC_mPass.h, which is what they replaced. */
+    {
+        int bad = 0;
+        uint32_t n = numLLR;
+        int8_t *a = calloc(NR_LDPC_MAX_NUM_LLR + 128, 1);
+        int8_t *b = calloc(NR_LDPC_MAX_NUM_LLR + 128, 1);
+        int8_t *src = calloc(NR_LDPC_MAX_NUM_LLR + 128, 1);
+        for (uint32_t i = 0; i < NR_LDPC_MAX_NUM_LLR; i++)
+            src[i] = (int8_t)((i * 37u + (i >> 5)) & 0xff);
+
+        /* plain block copy, at a few awkward lengths as well as numLLR */
+        static const uint32_t lens[] = {1, 127, 128, 129, 383, 384, 385};
+        for (unsigned li = 0; li < sizeof lens / sizeof lens[0]; li++) {
+            memset(a, 0x5a, NR_LDPC_MAX_NUM_LLR); memset(b, 0x5a, NR_LDPC_MAX_NUM_LLR);
+            memcpy(a, src, lens[li]);
+            hvx_memcpy(b, src, lens[li]);
+            if (memcmp(a, b, NR_LDPC_MAX_NUM_LLR)) { printf("  hvx_memcpy DIFF at n=%lu\n",
+                                                            (unsigned long)lens[li]); bad++; }
+        }
+        memset(a, 0x5a, NR_LDPC_MAX_NUM_LLR); memset(b, 0x5a, NR_LDPC_MAX_NUM_LLR);
+        memcpy(a, src, n); hvx_memcpy(b, src, n);
+        if (memcmp(a, b, NR_LDPC_MAX_NUM_LLR)) { printf("  hvx_memcpy DIFF at numLLR\n"); bad++; }
+
+        /* scatter and gather */
+        memset(a, 0, NR_LDPC_MAX_NUM_LLR); memset(b, 0, NR_LDPC_MAX_NUM_LLR);
+        nrLDPC_llr2llrProcBuf(&lut, src, a, SIM_Z, 1);
+        hvx_llr2llrProcBuf(&lut, src, b, SIM_Z, 1);
+        if (memcmp(a, b, NR_LDPC_MAX_NUM_LLR)) { printf("  hvx_llr2llrProcBuf DIFF\n"); bad++; }
+
+        memset(a, 0, NR_LDPC_MAX_NUM_LLR); memset(b, 0, NR_LDPC_MAX_NUM_LLR);
+        nrLDPC_llrRes2llrOut(&lut, a, src, SIM_Z, 1);
+        hvx_llrRes2llrOut(&lut, b, src, SIM_Z, 1);
+        if (memcmp(a, b, NR_LDPC_MAX_NUM_LLR)) { printf("  hvx_llrRes2llrOut DIFF\n"); bad++; }
+
+        printf("  HVX copy/scatter/gather vs reference (Z=%d): %s\n", SIM_Z,
+               bad ? "FAIL" : "identical");
+        free(a); free(b); free(src);
+    }
+
     /* ---- cnProcPc ring test -------------------------------------------------------
      * Comparing the flag on the harness's own LLRs is nearly worthless: they are chosen
      * NOT to converge, so parity always fails and any implementation that just returned 1

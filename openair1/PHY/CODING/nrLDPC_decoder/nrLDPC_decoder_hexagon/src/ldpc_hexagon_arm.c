@@ -423,9 +423,12 @@ static void print_phase_profile(void)
     static const char * const phase_names[8] = {
         /* slot 6 is the termination test: llr2bits+crc24 under CRC termination (the normal
          * path), or the cnProcPc parity check when CRC is unavailable -- never both.
-         * slot 7, the gather, runs EVERY iteration under CRC termination, not once. */
-        "scatter", "cnProc",  "cn2bn",    "bnProcPc",
-        "bnProc",  "bn2cn",   "termtest", "gather"
+         * slot 7, the gather, runs EVERY iteration under CRC termination, not once.
+         * slots 2 and 5 were named cn2bn/bn2cn for a message-passing pair that no longer
+         * exists -- cnProc_fused and bnProc_fused absorbed both. They time the input-side
+         * copies. */
+        "scatter", "cnProc",  "llrcopy",  "bnProcPc",
+        "bnProc",  "llr2proc", "termtest", "gather"
     };
     uint64_t compute_us = 0;
     for (int i = 0; i < 8; i++) compute_us += g_phase_us_total[i];

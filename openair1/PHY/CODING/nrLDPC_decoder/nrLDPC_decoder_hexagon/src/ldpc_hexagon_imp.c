@@ -92,10 +92,13 @@
 // Per-phase timing indices for HAP_perf_get_time_us() profiling (meta[8..39]).
 #define LDPC_PHASE_SCATTER   0  // llr2llrProcBuf + llr2CnProcBuf
 #define LDPC_PHASE_CNPROC    1
-#define LDPC_PHASE_CN2BN     2
+/* Slots 2 and 5 were named for a cn2bn/bn2cn pair that no longer exists -- cnProc_fused
+ * and bnProc_fused absorbed both. They time the two input-side copies instead, and the
+ * old names sent you looking for message-passing that is not there. */
+#define LDPC_PHASE_LLRCOPY   2  /* copy the segment's LLRs into the working buffer */
 #define LDPC_PHASE_BNPROCPC  3
 #define LDPC_PHASE_BNPROC    4
-#define LDPC_PHASE_BN2CN     5
+#define LDPC_PHASE_LLR2PROC  5  /* llr2llrProcBuf: channel LLRs into BN-group order */
 /* Slot 6 is the TERMINATION TEST, whichever form it takes -- the two are mutually
  * exclusive and never both run:
  *   use_crc (every real transport block, Kprime > 0): ldpc_llr2bits + ldpc_check_crc24
@@ -426,6 +429,66 @@ static inline void hvx_store_partial(int8_t *dst, HVX_Vector v, uint32_t n)
     } else {
         HVX_VectorPred q = Q6_Q_vsetq2_R((int32_t)n);
         *(HVX_UVector *)dst = Q6_V_vmux_QVV(q, v, *(HVX_UVector *)dst);
+    }
+}
+
+/* Vector block copy. The reference scatter/gather and the input copy are all sequences of
+ * memcpy, and libc's is not using the vector unit here: the 26 KB input copy alone measured
+ * 13 us, about 1.4 bytes/cycle. A 128-byte-at-a-time loop is the whole trick. The residual
+ * is copied as bytes rather than with a partial vector store, so this neither reads nor
+ * writes outside [src, src+n) / [dst, dst+n) -- the input buffer is FastRPC-mapped and the
+ * last segment's end is a real boundary. */
+static inline void hvx_memcpy(int8_t * restrict dst, const int8_t * restrict src, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + (uint32_t)HVX_VLEN <= n; i += (uint32_t)HVX_VLEN)
+        *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(src + i);
+    for (; i < n; i++)
+        dst[i] = src[i];
+}
+
+/* HVX forms of nrLDPC_llr2llrProcBuf / nrLDPC_llrRes2llrOut, which are pure memcpy
+ * sequences -- one bulk copy plus startColParity copies of Z bytes each. Kept here rather
+ * than changed in nrLDPC_mPass.h, which the ARM decoder shares. The index arithmetic
+ * mirrors the reference exactly; the only difference is who does the copying. */
+static inline void hvx_llr2llrProcBuf(t_nrLDPC_lut *p_lut, const int8_t *llr,
+                                      int8_t *llrProcBuf, uint16_t Z, uint8_t BG)
+{
+    const uint8_t numBn2CnG1 = p_lut->numBnInBnGroups[0];
+    const uint32_t startColParity = (BG == 1) ? NR_LDPC_START_COL_PARITY_BG1
+                                              : NR_LDPC_START_COL_PARITY_BG2;
+    const uint16_t *lut_addr  = p_lut->llr2llrProcBufAddr;
+    const uint8_t  *lut_bnpos = p_lut->llr2llrProcBufBnPos;
+
+    if (numBn2CnG1 > 0)
+        hvx_memcpy(&llrProcBuf[0], &llr[startColParity * (uint32_t)Z],
+                   (uint32_t)numBn2CnG1 * Z);
+
+    for (uint32_t i = 0; i < startColParity; i++) {
+        const uint32_t idxBn = (uint32_t)lut_addr[i] + (uint32_t)lut_bnpos[i] * Z;
+        hvx_memcpy(&llrProcBuf[idxBn], llr, Z);
+        llr += Z;
+    }
+}
+
+static inline void hvx_llrRes2llrOut(t_nrLDPC_lut *p_lut, int8_t *llrOut,
+                                     const int8_t *llrRes, uint16_t Z, uint8_t BG)
+{
+    const uint8_t numBn2CnG1 = p_lut->numBnInBnGroups[0];
+    const uint32_t startColParity = (BG == 1) ? NR_LDPC_START_COL_PARITY_BG1
+                                              : NR_LDPC_START_COL_PARITY_BG2;
+    const uint16_t *lut_addr  = p_lut->llr2llrProcBufAddr;
+    const uint8_t  *lut_bnpos = p_lut->llr2llrProcBufBnPos;
+
+    if (numBn2CnG1 > 0)
+        hvx_memcpy(&llrOut[startColParity * (uint32_t)Z], llrRes,
+                   (uint32_t)numBn2CnG1 * Z);
+
+    int8_t *p_llrOut = llrOut;
+    for (uint32_t i = 0; i < startColParity; i++) {
+        const uint32_t idxBn = (uint32_t)lut_addr[i] + (uint32_t)lut_bnpos[i] * Z;
+        hvx_memcpy(p_llrOut, &llrRes[idxBn], Z);
+        p_llrOut += Z;
     }
 }
 
@@ -2052,15 +2115,13 @@ static int32_t ldpc_scalar_core(
     // initialises llrProcBuf on the stack; replicate that here.
     memset(llrProcBuf, 0, NR_LDPC_MAX_NUM_LLR);
 
-    // Diagnostic split: cn2bn slot repurposed as llr_copy timer.
     _t = HAP_perf_get_time_us();
-    memcpy(llrRes, p_llr, numLLR);
-    phase_us[LDPC_PHASE_CN2BN] += (uint32_t)(HAP_perf_get_time_us() - _t);
+    hvx_memcpy(llrRes, p_llr, numLLR);
+    phase_us[LDPC_PHASE_LLRCOPY] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
-    // Diagnostic split: bn2cn slot repurposed as llr2llrProcBuf timer.
     _t = HAP_perf_get_time_us();
-    nrLDPC_llr2llrProcBuf(p_lut, (int8_t *)llrRes, llrProcBuf, Z, BG);
-    phase_us[LDPC_PHASE_BN2CN] += (uint32_t)(HAP_perf_get_time_us() - _t);
+    hvx_llr2llrProcBuf(p_lut, llrRes, llrProcBuf, Z, BG);
+    phase_us[LDPC_PHASE_LLR2PROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     _t = HAP_perf_get_time_us();
     if (BG == 1)
@@ -2115,9 +2176,9 @@ static int32_t ldpc_scalar_core(
              * for itself the moment it saves one iteration. */
             _t = HAP_perf_get_time_us();
             if (skip_gather)
-                memcpy(llr_out, llrRes, numLLR);
+                hvx_memcpy(llr_out, llrRes, numLLR);
             else
-                nrLDPC_llrRes2llrOut(p_lut, (int8_t *)llr_out, llrRes, Z, BG);
+                hvx_llrRes2llrOut(p_lut, llr_out, llrRes, Z, BG);
             phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
             _t = HAP_perf_get_time_us();
@@ -2154,9 +2215,9 @@ static int32_t ldpc_scalar_core(
     if (!gather_done) {
         _t = HAP_perf_get_time_us();
         if (skip_gather)
-            memcpy(llr_out, llrRes, numLLR);
+            hvx_memcpy(llr_out, llrRes, numLLR);
         else
-            nrLDPC_llrRes2llrOut(p_lut, (int8_t *)llr_out, llrRes, Z, BG);
+            hvx_llrRes2llrOut(p_lut, llr_out, llrRes, Z, BG);
         phase_us[LDPC_PHASE_GATHER] += (uint32_t)(HAP_perf_get_time_us() - _t);
     }
 
