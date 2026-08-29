@@ -1815,8 +1815,10 @@ static void scalar_ref_bnProc(t_nrLDPC_lut *p_lut,
 #define LDPC_POLY24A 0x864cfb00u
 #define LDPC_POLY24B 0x80006300u
 
-static uint32_t g_crc24a_tab[256];
-static uint32_t g_crc24b_tab[256];
+/* Four tables per polynomial, for slicing-by-4: t[0] is the classic byte table, and
+ * t[k][i] is the same value pushed through k more zero bytes. 8 KB total for both polys. */
+static uint32_t g_crc24a_tab[4][256];
+static uint32_t g_crc24b_tab[4][256];
 static int g_crc_tabs_ready = 0;
 
 static uint32_t ldpc_crcbit(uint8_t b, uint32_t poly)
@@ -1833,27 +1835,76 @@ static void ldpc_crc_tabs_init(void)
 {
     if (g_crc_tabs_ready) return;
     for (int c = 0; c < 256; c++) {
-        g_crc24a_tab[c] = ldpc_crcbit((uint8_t)c, LDPC_POLY24A);
-        g_crc24b_tab[c] = ldpc_crcbit((uint8_t)c, LDPC_POLY24B);
+        g_crc24a_tab[0][c] = ldpc_crcbit((uint8_t)c, LDPC_POLY24A);
+        g_crc24b_tab[0][c] = ldpc_crcbit((uint8_t)c, LDPC_POLY24B);
     }
+    /* t[k][i] = t[k-1][i] pushed through one more zero byte, which is exactly one
+     * application of the byte step with data byte 0. */
+    for (int k = 1; k < 4; k++)
+        for (int c = 0; c < 256; c++) {
+            uint32_t a = g_crc24a_tab[k - 1][c];
+            uint32_t b = g_crc24b_tab[k - 1][c];
+            g_crc24a_tab[k][c] = (a << 8) ^ g_crc24a_tab[0][a >> 24];
+            g_crc24b_tab[k][c] = (b << 8) ^ g_crc24b_tab[0][b >> 24];
+        }
     g_crc_tabs_ready = 1;
 }
 
-static uint32_t ldpc_crc24(const uint8_t *in, int bitlen, const uint32_t *tab)
+#ifdef LDPC_SIM_STANDALONE
+/* Byte-at-a-time reference, built only into the sim harness. It is the oracle the sliced
+ * version is checked against; ldpc_crc24() below must agree with it for every input. */
+static uint32_t ldpc_crc24_ref(const uint8_t *in, int bitlen, const uint32_t (*tab)[256])
 {
     int octetlen = bitlen / 8;
     const int resbit = bitlen % 8;
     uint32_t crc = 0;
     while (octetlen-- > 0)
-        crc = (crc << 8) ^ tab[(*in++) ^ (crc >> 24)];
+        crc = (crc << 8) ^ tab[0][(*in++) ^ (crc >> 24)];
     if (resbit > 0)
-        crc = (crc << resbit) ^ tab[((*in) >> (8 - resbit)) ^ (crc >> (32 - resbit))];
+        crc = (crc << resbit) ^ tab[0][((*in) >> (8 - resbit)) ^ (crc >> (32 - resbit))];
+    return crc;
+}
+#endif // LDPC_SIM_STANDALONE
+
+/* Slicing-by-4.
+ *
+ * --packet_analyze on the CRC termination path: ldpc_check_crc24 was 7701 cycles per call
+ * against ldpc_llr2bits's 926, entirely scalar (0 of 3246 packets contained HVX) with
+ * CU_BUSY at 94% of stalls -- a register interlock, which is what a byte-at-a-time table
+ * CRC is: crc feeds the next index, one byte per step, over 1056 bytes, every iteration.
+ * The worst packets were all the `immext` carrying the table base.
+ *
+ * Slicing-by-4 folds four bytes into ONE dependent step: the four table lookups are
+ * independent of each other and only their XOR feeds the next iteration, so the chain is a
+ * quarter as long. The identity is the standard one for an MSB-first 32-bit register, which
+ * this is -- the 24-bit CRC sits in bits [31:8] and the low byte is always zero. Bytes are
+ * assembled big-endian explicitly rather than word-loaded, because the register order is
+ * defined by the CRC, not by the machine. */
+static uint32_t ldpc_crc24(const uint8_t *in, int bitlen, const uint32_t (*tab)[256])
+{
+    int octetlen = bitlen / 8;
+    const int resbit = bitlen % 8;
+    uint32_t crc = 0;
+
+    while (octetlen >= 4) {
+        const uint32_t w = ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16)
+                         | ((uint32_t)in[2] << 8)  | (uint32_t)in[3];
+        const uint32_t d = crc ^ w;
+        crc = tab[3][(d >> 24) & 0xffu] ^ tab[2][(d >> 16) & 0xffu]
+            ^ tab[1][(d >> 8) & 0xffu]  ^ tab[0][d & 0xffu];
+        in += 4;
+        octetlen -= 4;
+    }
+    while (octetlen-- > 0)
+        crc = (crc << 8) ^ tab[0][(*in++) ^ (crc >> 24)];
+    if (resbit > 0)
+        crc = (crc << resbit) ^ tab[0][((*in) >> (8 - resbit)) ^ (crc >> (32 - resbit))];
     return crc;
 }
 
 /* Mirrors check_crc() in crc_byte.c: trailing 24 bits are the transmitted CRC.
  * crc_type 0 = CRC24_A, 1 = CRC24_B (the enum order in coding_defs.h). */
-static int ldpc_check_crc24(const uint8_t *bytes, uint32_t n, uint8_t crc_type)
+LDPC_KERNEL static int ldpc_check_crc24(const uint8_t *bytes, uint32_t n, uint8_t crc_type)
 {
     if (n < 32u) return 0;
     uint32_t oldcrc = 0;
@@ -1896,7 +1947,7 @@ static int ldpc_check_crc24(const uint8_t *bytes, uint32_t n, uint8_t crc_type)
  * bit-at-a-time reference under hexagon-sim, over lengths spanning the ragged
  * tail. Re-verify there, not on hardware, if you touch it: on hardware a wrong
  * order costs iterations without ever failing a test. */
-static void ldpc_llr2bits(uint8_t *out, const int8_t *llr, uint32_t nbits)
+LDPC_KERNEL static void ldpc_llr2bits(uint8_t *out, const int8_t *llr, uint32_t nbits)
 {
     uint32_t k = 0;
 

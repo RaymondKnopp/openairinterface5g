@@ -648,6 +648,44 @@ builds is invalid, because `N_ITER` is a compile-time constant and the two binar
 different code layouts -- the aggregate delta is fine, per-address is not. Restrict to one
 build and one symbol's address range instead.
 
+### termtest: the CRC was the whole phase, and it was a dependency chain
+
+`termtest` is whichever termination test runs -- and under `use_crc`, which is every real
+transport block, that is `ldpc_llr2bits` + `ldpc_check_crc24`. The sim harness had never
+exercised that path: `SIM_KERNEL=4` runs `cnProcPc_fused`, the OTHER test, the one the device
+never takes. `SIM_KERNEL=6` runs the CRC form.
+
+Split across the two, per call:
+
+| | commits | stalls | cycles | HVX packets |
+|---|---|---|---|---|
+| `ldpc_llr2bits` | 454 | 472 | 926 | 22% |
+| `ldpc_check_crc24` | 3246 | 4455 | **7701** | **0%** |
+
+The bit packing is fine. The CRC was **eight times larger and entirely scalar**, with
+`CU_BUSY` at 94% of stalls -- a register interlock, which is exactly what a byte-at-a-time
+table CRC is: `crc = (crc << 8) ^ tab[*in++ ^ (crc >> 24)]`, where each step's index needs
+the previous step's result, over 1056 bytes, every BP iteration. The worst packets were all
+the `immext` carrying the table base address.
+
+**Slicing-by-4** folds four bytes into one dependent step: four table lookups that do not
+depend on each other, and only their XOR carries forward, so the chain is a quarter as long.
+Three extra tables per polynomial, built by the same recurrence
+(`t[k][i] = (t[k-1][i] << 8) ^ t[0][t[k-1][i] >> 24]`, one more zero byte pushed through),
+8 KB total. The identity is the standard one for an MSB-first 32-bit register, which this is:
+the 24-bit CRC sits in bits [31:8] and the low byte is always zero because `LDPC_POLY24A` is
+the polynomial pre-shifted by 8.
+
+**termtest 9 -> 5 us/codeword, DSP compute 112 -> 109.** In the sim the CRC goes 7701 -> 5320
+cycles and `CU_BUSY` falls from 94% to 48% of stalls, with `DU_BUSY_OTHER` rising to 45% --
+the interlock is gone and what is left is the four clustered table loads, which is why
+slicing further would buy less than the first step did.
+
+Exactness is the whole requirement here -- a CRC that is merely usually right is a decoder
+that merely usually terminates correctly -- so the byte-at-a-time version is kept as
+`ldpc_crc24_ref` (sim-only) and the harness compares the two over random data at **every bit
+length from 1 to 1200 for both polynomials**, plus the production length. 0 mismatches.
+
 ### bnProcPc is already near the machine, and that is the answer
 
 `--packet_analyze` on `hvx_bnProcPc`, device configuration, per call:

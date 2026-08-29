@@ -47,8 +47,16 @@
 #ifndef SIM_Z
 #define SIM_Z       384
 #endif
+
+/* K' for the CRC termination test: 8448 is what a 273-PRB transport block uses. */
+#ifndef SIM_KPRIME
+#define SIM_KPRIME  8448
+#endif
 #define RUN_K(n) (SIM_KERNEL == 0 || SIM_KERNEL == (n))
-/* 5 = the scatter (hvx_llr2llrProcBuf + hvx_llr2CnProcBuf_BG1), repeated N_ITER times */
+/* 5 = the scatter (hvx_llr2llrProcBuf + hvx_llr2CnProcBuf_BG1), repeated N_ITER times
+ * 6 = the CRC termination test (ldpc_llr2bits + ldpc_check_crc24), the `termtest` phase
+ *     under the path production actually takes. SIM_KERNEL=4 is the OTHER termination
+ *     test, cnProcPc's parity check, which use_crc means the device never runs. */
 #define SIM_R_STR (SIM_R == 13 ? "1/3" : SIM_R == 23 ? "2/3" : SIM_R == 89 ? "8/9" : "?")
 #define CLK_MHZ     1459.0  // TURBO clock on IQ-9075 (signed-PD)
 
@@ -173,6 +181,35 @@ int main(void)
         free(a); free(b); free(src);
     }
 
+    /* ---- CRC-24 slicing-by-4 vs the byte-at-a-time reference ----------------------
+     * Exact equality is the whole requirement: a CRC that is merely usually right is a
+     * decoder that merely usually terminates correctly. Random data, every bit length that
+     * exercises the 4-byte main loop, the byte tail and the partial-byte residue. */
+    {
+        int bad = 0;
+        ldpc_crc_tabs_init();
+        uint8_t *buf = calloc(2048, 1);
+        uint32_t st = 0x12345678u;
+        for (int i = 0; i < 2048; i++) { st = st * 1664525u + 1013904223u; buf[i] = (uint8_t)(st >> 24); }
+        for (int bitlen = 1; bitlen <= 1200; bitlen++) {
+            for (int t = 0; t < 2; t++) {
+                const uint32_t (*tab)[256] = t ? g_crc24b_tab : g_crc24a_tab;
+                if (ldpc_crc24(buf, bitlen, tab) != ldpc_crc24_ref(buf, bitlen, tab)) {
+                    if (bad < 4) printf("  CRC24 DIFF at bitlen=%d poly=%c\n", bitlen, t ? 'B' : 'A');
+                    bad++;
+                }
+            }
+        }
+        /* and the production length */
+        for (int t = 0; t < 2; t++) {
+            const uint32_t (*tab)[256] = t ? g_crc24b_tab : g_crc24a_tab;
+            if (ldpc_crc24(buf, 8448 - 24, tab) != ldpc_crc24_ref(buf, 8448 - 24, tab)) bad++;
+        }
+        printf("  CRC24 slicing-by-4 vs reference: %s (%d mismatches over 2400 lengths)\n",
+               bad ? "FAIL" : "exact", bad);
+        free(buf);
+    }
+
     /* ---- cnProcPc ring test -------------------------------------------------------
      * Comparing the flag on the harness's own LLRs is nearly worthless: they are chosen
      * NOT to converge, so parity always fails and any implementation that just returned 1
@@ -245,6 +282,22 @@ int main(void)
     hvx_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);   /* what the device runs */
     t1 = hexagon_sim_read_pcycles();
     uint64_t cyc_scatter = t1 - t0;
+
+#if SIM_KERNEL == 6
+    /* termtest, CRC form. Kprime is the production value; llrout is the gather's output,
+     * which is what the device hands to llr2bits. */
+    {
+        uint8_t *crc_bits = memalign(128, ((SIM_KPRIME + 7) / 8 + 127) & ~127u);
+        volatile int sink = 0;
+        ldpc_crc_tabs_init();
+        for (int r = 0; r < N_ITER; r++) {
+            ldpc_llr2bits(crc_bits, (const int8_t *)llrout, SIM_KPRIME);
+            sink += ldpc_check_crc24(crc_bits, SIM_KPRIME, 0);
+        }
+        (void)sink;
+        free(crc_bits);
+    }
+#endif
 
     // BP iterations (accumulated, as on device) — matches ldpc_scalar_core() order:
     // cnProcPc runs immediately after bnProcPc; bnProc_fused skipped on last iter.
