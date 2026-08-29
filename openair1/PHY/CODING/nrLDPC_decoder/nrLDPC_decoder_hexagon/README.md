@@ -542,9 +542,45 @@ the Zc=240 grant 313 -> 248. Odd lifting sizes gain the most, because they were 
 scalar tails: Zc = 120 / 176 / 240 / 320 go 133 / 162 / 171 / 186 -> 109 / 137 / 142 / 159
 us. BLER 0 everywhere.
 
-The scatter itself barely moved (15 -> 14), so its 15 us is NOT simply L2 latency on
-`llrRes` as guessed -- that part of the diagnosis was wrong, and what it is actually waiting
-on is still open.
+The scatter itself barely moved (15 -> 14), so its cost is NOT L2 latency on `llrRes` as
+guessed. `--packet_analyze` settled what it is: see below.
+
+### What the scatter is actually waiting on
+
+Profiling it needed two fixes to the harness first. The sim was timing the **reference**
+`nrLDPC_llr2CnProcBuf_BG1` while the device ran `hvx_llr2CnProcBuf_BG1`, so the kernel that
+ships had never been exercised there at all; it now runs the device one and checks it
+against the reference. And `THREAD_OFF_PVIEW_CYCLES`, which looked like 50% of the scatter's
+cycles, is attributed to address `0xdeadbeef` with **zero commits** -- it is the simulator's
+accounting for cycles with no thread running, not a stall in our code. Excluding it, the
+scatter is 9830 cycles per codeword (4396 commits + 5434 stalls), not 22591.
+
+Per repetition it is 2826 permutes, 1878 vector loads, 1896 vector stores and **zero**
+`HVXPIPE_ALU` -- pure data movement. Only 32% of committed packets contain any HVX; the
+other 2983 carry 6479 scalar instructions, about 20 per edge, of address arithmetic and loop
+control.
+
+The two worst packets are named exactly:
+
+    r19 += mpyi(r11,r24)     219 commits, 438 stalls   2.00/commit   CU_BUSY
+    v22 = vmemu(r19+#0x0)    219 commits, 438 stalls   2.00/commit
+
+which is `src = llr + lut_pos[i] * Z` feeding a vector load address immediately: the load
+cannot issue until the multiply retires.
+
+**Hoisting the Z dispatch out of the per-edge path works** -- `hvx_circ_copy` re-tested Z
+against 128/256/384 on every one of the 316 edges, on a value invariant for the whole
+codeword. Specialised on `NV = Z/HVX_VLEN` and dispatched once: **scatter 14 -> 11 us**,
+DSP compute 120 -> 118, ULSCH 1041 -> 1032 us/slot.
+
+Note the sim called that change *neutral* (15072 cycles either way) and the device made it a
+21% win. Third time this session the two have disagreed on a verdict; the device decides.
+
+**TRIED AND SLOWER -- breaking the multiply-to-load chain.** Computing edge i+1's source
+address before copying edge i, the same one-step-behind shape that works in the cnProc
+rotation, is worse at every Z: 15072 -> 15807 (Z=384), 12942 -> 14082 (256), 27450 -> 29331
+(240). The extra bound check and live pointer cost more than the chain does. So the stall
+`--packet_analyze` pointed at is real but not removable this way.
 
 ## Reducing ALU ops, once the profile said that is what is scarce
 

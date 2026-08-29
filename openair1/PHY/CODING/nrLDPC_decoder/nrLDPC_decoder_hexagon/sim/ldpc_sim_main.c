@@ -3,7 +3,7 @@
 // ldpc_sim_main.c — Standalone Hexagon simulator profiling harness.
 //
 // Mirrors the phase breakdown of ldpc_scalar_core() on the device:
-//   scatter  (1× per codeword)   — nrLDPC_llr2llrProcBuf + llr2CnProcBuf
+//   scatter  (1× per codeword)   — hvx_llr2llrProcBuf + hvx_llr2CnProcBuf_BG1
 //   cnProc   (N_ITER× accum)     — cnProc_fused
 //   bnProcPc (N_ITER× accum)     — hvx_bnProcPc
 //   bnProc   (N_ITER× accum)     — bnProc_fused
@@ -48,6 +48,7 @@
 #define SIM_Z       384
 #endif
 #define RUN_K(n) (SIM_KERNEL == 0 || SIM_KERNEL == (n))
+/* 5 = the scatter (hvx_llr2llrProcBuf + hvx_llr2CnProcBuf_BG1), repeated N_ITER times */
 #define SIM_R_STR (SIM_R == 13 ? "1/3" : SIM_R == 23 ? "2/3" : SIM_R == 89 ? "8/9" : "?")
 #define CLK_MHZ     1459.0  // TURBO clock on IQ-9075 (signed-PD)
 
@@ -139,6 +140,22 @@ int main(void)
         hvx_llrRes2llrOut(&lut, b, src, SIM_Z, 1);
         if (memcmp(a, b, NR_LDPC_MAX_NUM_LLR)) { printf("  hvx_llrRes2llrOut DIFF\n"); bad++; }
 
+        /* The scatter to cn_msg. This harness used to time the REFERENCE here while the
+         * device ran hvx_llr2CnProcBuf_BG1, so the kernel actually shipped had never been
+         * exercised in the sim at all. */
+        {
+            int8_t *ca = calloc(NR_LDPC_SIZE_CN_PROC_BUF + 128, 1);
+            int8_t *cb = calloc(NR_LDPC_SIZE_CN_PROC_BUF + 128, 1);
+            if (ca && cb) {
+                nrLDPC_llr2CnProcBuf_BG1(&lut, src, ca, SIM_Z);
+                hvx_llr2CnProcBuf_BG1(&lut, src, cb, SIM_Z);
+                if (memcmp(ca, cb, NR_LDPC_SIZE_CN_PROC_BUF)) {
+                    printf("  hvx_llr2CnProcBuf_BG1 DIFF\n"); bad++;
+                }
+            }
+            free(ca); free(cb);
+        }
+
         printf("  HVX copy/scatter/gather vs reference (Z=%d): %s\n", SIM_Z,
                bad ? "FAIL" : "identical");
         free(a); free(b); free(src);
@@ -188,8 +205,8 @@ int main(void)
 
     // Warm-up: prime caches, not timed (mirrors steady-state on device where
     // buffers are warm from previous codewords in the same slot).
-    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
-    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);
+    hvx_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
+    hvx_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);   /* what the device runs */
     for (int w = 0; w < N_WARMUP; w++) {
         if (RUN_K(1)) cnProc_fused(cn_msg, bn_msg, &lut, SIM_Z, 1);
         if (RUN_K(2)) hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, SIM_Z);
@@ -201,11 +218,19 @@ int main(void)
     // --- Timed region — mirrors ldpc_scalar_core() structure ---
     uint64_t t0, t1;
 
-    // scatter (1× per codeword)
+    // scatter (1x per codeword). SIM_KERNEL=5 isolates it, and repeats it N_ITER times so
+    // it dominates the run -- it is a once-per-codeword phase, too small to attribute
+    // against init otherwise.
     memset(llrProcBuf, 0, NR_LDPC_MAX_NUM_LLR);
+#if SIM_KERNEL == 5
+    for (int r = 0; r < N_ITER; r++) {
+        hvx_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
+        hvx_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);
+    }
+#endif
     t0 = hexagon_sim_read_pcycles();
-    nrLDPC_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
-    nrLDPC_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);
+    hvx_llr2llrProcBuf(&lut, llr, llrProcBuf, SIM_Z, 1);
+    hvx_llr2CnProcBuf_BG1(&lut, llr, cn_msg, SIM_Z);   /* what the device runs */
     t1 = hexagon_sim_read_pcycles();
     uint64_t cyc_scatter = t1 - t0;
 

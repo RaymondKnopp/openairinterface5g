@@ -514,6 +514,60 @@ static inline void hvx_llrRes2llrOut(t_nrLDPC_lut *p_lut, int8_t *llrOut,
  * replica (see hvx_circ_copy_pad). */
 #define LDPC_TMP_SLOT (NR_LDPC_ZMAX + HVX_VLEN)
 
+/* hvx_circ_copy with the Z dispatch resolved at compile time.
+ *
+ * hvx_circ_copy tests Z against 128/256/384 on every call, and the scatter calls it once per
+ * edge -- 316 times per codeword -- on a value that is invariant for the whole codeword.
+ * --packet_analyze on the scatter: only 32% of committed packets contain any HVX, the other
+ * 2983 carry 6479 scalar instructions (~20 per edge) of address arithmetic and loop control,
+ * and mispredicts are 10% of cycles. Hoisting the dispatch to once per codeword is the same
+ * fix the cnProc row loop needed. */
+__attribute__((always_inline)) static inline void
+hvx_circ_copy_nv(int8_t * restrict dst, const int8_t * restrict src, uint32_t r, const int NV)
+{
+    if (NV == 1) {
+        HVX_Vector vs = *(HVX_UVector *)src;
+        *(HVX_UVector *)dst = Q6_V_valign_VVR(vs, vs, r);
+    } else if (NV == 2) {
+        HVX_Vector vs0 = *(HVX_UVector *)src;
+        HVX_Vector vs1 = *(HVX_UVector *)(src + 128);
+        HVX_Vector q0, q1;
+        if (r < 128u) {
+            q0 = Q6_V_valign_VVR(vs1, vs0, r);
+            q1 = Q6_V_valign_VVR(vs0, vs1, r);
+        } else {
+            uint32_t rr = r - 128u;
+            q0 = Q6_V_valign_VVR(vs0, vs1, rr);
+            q1 = Q6_V_valign_VVR(vs1, vs0, rr);
+        }
+        *(HVX_UVector *)dst         = q0;
+        *(HVX_UVector *)(dst + 128) = q1;
+    } else {
+        HVX_Vector vs0 = *(HVX_UVector *)src;
+        HVX_Vector vs1 = *(HVX_UVector *)(src + 128);
+        HVX_Vector vs2 = *(HVX_UVector *)(src + 256);
+        HVX_Vector q0, q1, q2;
+        if (r < 128u) {
+            q0 = Q6_V_valign_VVR(vs1, vs0, r);
+            q1 = Q6_V_valign_VVR(vs2, vs1, r);
+            q2 = Q6_V_valign_VVR(vs0, vs2, r);
+        } else if (r < 256u) {
+            uint32_t rr = r - 128u;
+            q0 = Q6_V_valign_VVR(vs2, vs1, rr);
+            q1 = Q6_V_valign_VVR(vs0, vs2, rr);
+            q2 = Q6_V_valign_VVR(vs1, vs0, rr);
+        } else {
+            uint32_t rr = r - 256u;
+            q0 = Q6_V_valign_VVR(vs0, vs2, rr);
+            q1 = Q6_V_valign_VVR(vs1, vs0, rr);
+            q2 = Q6_V_valign_VVR(vs2, vs1, rr);
+        }
+        *(HVX_UVector *)dst         = q0;
+        *(HVX_UVector *)(dst + 128) = q1;
+        *(HVX_UVector *)(dst + 256) = q2;
+    }
+}
+
 // Circular copy for arbitrary Z: dst[z] = src[(z+r)%Z] for z in [0,Z).
 // Use hvx_circ_copy instead for Z in {128,256,384} (register-only, no scratch).
 //
@@ -565,8 +619,12 @@ static void hvx_circ_copy_ro(int8_t * restrict dst, const int8_t * restrict src,
 
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG1).
 // Works for any Z; uses hvx_circ_copy for aligned Z, hvx_circ_copy_ro otherwise.
-static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
-                                    int8_t *cn_msg, uint16_t Z)
+/* Body of the BG1 channel-LLR scatter, specialised on NV = Z/HVX_VLEN (0 = the general
+ * odd-Z path). Dispatched ONCE per codeword: Z is invariant, and the version that tested it
+ * inside the innermost loop spent two thirds of its committed packets on scalar work. */
+__attribute__((always_inline)) static inline void
+hvx_llr2CnProcBuf_BG1_body(t_nrLDPC_lut *p_lut, const int8_t *llr,
+                           int8_t *cn_msg, uint16_t Z, const int NV)
 {
     const uint8_t  *numCn = p_lut->numCnInCnGroups;
     const uint32_t *sa    = p_lut->startAddrCnGroups;
@@ -578,19 +636,14 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
         const uint8_t  *lut_pos = p_lut->posBnInCnProcBuf[0].d;
         for (int j = 0; j < 3; j++) {
             const int8_t *src = llr + (uint32_t)lut_pos[j] * Z;
-            for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                DCFETCH128_IN(src + off);
             int8_t *dst0 = &cn_msg[sa[0] + (uint32_t)j * bitOff];
-            if (Z % (uint16_t)HVX_VLEN == 0)
-                hvx_circ_copy(dst0, src, (uint32_t)lut_cs[j], Z);
-            else
-                hvx_circ_copy_ro(dst0, src, (uint32_t)lut_cs[j], Z);
+            if (NV) hvx_circ_copy_nv(dst0, src, (uint32_t)lut_cs[j], NV);
+            else    hvx_circ_copy_ro(dst0, src, (uint32_t)lut_cs[j], Z);
         }
     }
 
     // Groups 1-8: 2D LUT via arrPos, BNs = {4,5,6,7,8,9,10,19}
     static const int BNs[] = {3, 4, 5, 6, 7, 8, 9, 10, 19};
-    int aligned = (Z % (uint16_t)HVX_VLEN == 0);
     for (int bn = 1; bn < (int)(sizeof(BNs) / sizeof(BNs[0])); bn++) {
         int nc = (int)numCn[bn];
         if (!nc)
@@ -600,23 +653,31 @@ static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
             const uint16_t *lut_cs  = arrPos(p_lut->circShift[bn], j);
             const uint8_t  *lut_pos = arrPos(p_lut->posBnInCnProcBuf[bn], j);
             int8_t         *dst     = &cn_msg[sa[bn] + (uint32_t)j * bitOff];
-            const int8_t   *src0    = llr + (uint32_t)lut_pos[0] * Z;
-            for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                DCFETCH128_IN(src0 + off);
+            /* TRIED AND SLOWER -- do not redo. --packet_analyze names the two worst
+             * packets here precisely: `r19 += mpyi(r11,r24)` computing
+             * llr + lut_pos[i]*Z, and the `vmemu(r19)` immediately after it, each stalling
+             * 2.00 cycles per commit because the vector load cannot issue until the address
+             * multiply retires. Computing edge i+1's address before copying edge i -- the
+             * same one-step-behind shape that works in the cnProc rotation -- makes it
+             * WORSE at every Z: 15072 -> 15807 (Z=384), 12942 -> 14082 (256), 27450 -> 29331
+             * (240). The extra bound check and live pointer cost more than the chain. */
             for (int i = 0; i < nc; i++, dst += Z) {
                 const int8_t *src = llr + (uint32_t)lut_pos[i] * Z;
-                if (i + 1 < nc) {
-                    const int8_t *nxt = llr + (uint32_t)lut_pos[i + 1] * Z;
-                    for (uint32_t off = 0; off < (uint32_t)Z; off += HVX_VLEN)
-                        DCFETCH128_IN(nxt + off);
-                }
-                if (aligned)
-                    hvx_circ_copy(dst, src, (uint32_t)lut_cs[i], Z);
-                else
-                    hvx_circ_copy_ro(dst, src, (uint32_t)lut_cs[i], Z);
+                if (NV) hvx_circ_copy_nv(dst, src, (uint32_t)lut_cs[i], NV);
+                else    hvx_circ_copy_ro(dst, src, (uint32_t)lut_cs[i], Z);
             }
         }
     }
+}
+
+static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
+                                    int8_t *cn_msg, uint16_t Z)
+{
+    const int nv = (Z % (uint16_t)HVX_VLEN == 0) ? (int)(Z / (uint16_t)HVX_VLEN) : 0;
+    if      (nv == 3) hvx_llr2CnProcBuf_BG1_body(p_lut, llr, cn_msg, Z, 3);
+    else if (nv == 2) hvx_llr2CnProcBuf_BG1_body(p_lut, llr, cn_msg, Z, 2);
+    else if (nv == 1) hvx_llr2CnProcBuf_BG1_body(p_lut, llr, cn_msg, Z, 1);
+    else              hvx_llr2CnProcBuf_BG1_body(p_lut, llr, cn_msg, Z, 0);
 }
 
 // HVX scatter: channel LLRs → cn_msg (replaces nrLDPC_llr2CnProcBuf_BG2).
