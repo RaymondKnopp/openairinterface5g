@@ -496,6 +496,28 @@ This also settles the untimed `memset`s at the top of `ldpc_scalar_core` (269 KB
 cn_msg, bn_msg and llrProcBuf): DSP compute is 127 us against a phase sum of 123, so they
 cost about 4 us and are not worth pursuing.
 
+### scatter: diagnosed, and one attempt that failed
+
+`hvx_llr2CnProcBuf_BG1` is already HVX and is now the third-largest phase at 15 us. Per
+edge it does 3 loads, 3 valigns and 3 stores; 316 edges is ~2800 vector ops, which should be
+about 2 us. It measures 15. The reads are the suspect: 316 scattered 384-byte reads of
+`llrRes`, a 26 KB heap buffer against a 16 KB L1, so most miss L1 and hit L2.
+
+That points at moving `llrRes`/`llrProcBuf` into VTCM, where an HVX read is 1 cycle. The
+comment that had kept them in heap -- "the gather reads them with a scalar memcpy, and a
+scalar VTCM read bypasses L1/L2 for ~20 cycles" -- **is now obsolete**, because the gather,
+scatter and input copy are all HVX. The comment has been corrected in place so nobody acts
+on the old reason.
+
+**The move itself was tried and broke, and is NOT diagnosed.** Carving both buffers out of
+the same VTCM block (per worker 374016 -> 428272 B, 1.43 -> 1.63 MB total) gave BLER 1.0 and
+made everything about twice as slow: cnProc 49 -> 95 us, bnProc 31 -> 77, bnProcPc 14 -> 29.
+cnProc never touches `llrRes`, so its doubling means `cn_msg`/`bn_msg` lost VTCM too --
+consistent with `HAP_compute_res_acquire` granting less than requested and the per-worker
+slices then overlapping, but that was not confirmed: FARF output was not reachable at the
+time. Reverted. Anyone retrying should first get at the "VTCM %u B for %d workers ->
+ok/FAILED" line and check what the acquire actually returned.
+
 ## Reducing ALU ops, once the profile said that is what is scarce
 
 `--packet_analyze` established that these kernels are bound by HVX issue, and the failed

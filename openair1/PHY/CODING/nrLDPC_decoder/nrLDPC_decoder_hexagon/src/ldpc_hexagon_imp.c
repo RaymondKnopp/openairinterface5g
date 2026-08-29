@@ -1483,10 +1483,22 @@ static int           g_nworkers = 1;
 
 #ifdef LDPC_HEX_VTCM
 // VTCM holds only the HVX-accessed message buffers (cn_msg, bn_msg).
-// llrRes and llrProcBuf stay in heap/L2: they are read by scalar memcpy in the
-// gather (nrLDPC_llrRes2llrOut), and scalar reads from VTCM bypass L1/L2 and
-// hit VTCM SRAM at ~20 cy/access — 10× slower than an L2 hit.  Keeping them
-// in heap ensures the gather reads from L2 cache (12 µs, same as no-VTCM).
+//
+// llrRes and llrProcBuf stay in heap. The ORIGINAL reason -- that the gather read them with
+// a scalar memcpy, and a scalar VTCM read bypasses L1/L2 for ~20 cycles -- NO LONGER
+// APPLIES: the gather, scatter and input copy are all HVX now, so every access to these two
+// is a vector access and VTCM would be 1 cycle. The scatter is 15 us and looks
+// L2-latency-bound on exactly these reads, so this is the obvious next thing to try.
+//
+// TRIED, BROKE, NOT DIAGNOSED -- do not repeat blind. Carving llrRes/llrProcBuf out of the
+// same VTCM block (per-worker 374016 -> 428272 B, 1.43 -> 1.63 MB total) produced BLER 1.0
+// AND made everything ~2x slower: cnProc 49 -> 95 us, bnProc 31 -> 77, bnProcPc 14 -> 29.
+// cnProc never touches llrRes, so its doubling means cn_msg/bn_msg lost VTCM as well --
+// consistent with the acquire granting less than requested and the per-worker slices then
+// overlapping, but NOT confirmed: FARF output was not reachable at the time. Anyone
+// retrying this should first get at the "VTCM %u B for %d workers -> ok/FAILED" log line
+// and check what HAP_compute_res_acquire actually returned.
+//
 // cn_msg and bn_msg are accessed exclusively via HVX vector loads/stores
 // (1-cycle VTCM latency), so they benefit fully from VTCM placement.
 /* HVX_VLEN of slack per buffer: the kernels process ceil(Z/128) whole vectors and let the
