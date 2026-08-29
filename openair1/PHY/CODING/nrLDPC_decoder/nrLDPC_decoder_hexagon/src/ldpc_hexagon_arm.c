@@ -1279,7 +1279,13 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
         fprintf(stderr, "ldpc_hexagon: batch path active, DSP clock %u MHz, skel v%u,"
                         " decoding with %u worker(s), %u HVX units reported\n",
                 resp.dsp_clk_hz / 1000000u, resp.skel_version, resp.nworkers, resp.hvx_units);
-        fprintf(stderr, "ldpc_hexagon: VTCM %s (signed PD %s)\n",
+        /* vtcm_ok carries the BYTES granted, not a flag. A non-zero acquire context is not
+         * the same as getting what was asked for, and a short grant silently overlaps the
+         * per-worker slices -- so the number is what matters. No FARF channel reaches the
+         * host on this platform (printf forwarding off, FARF(ERROR) absent from /dev/kmsg,
+         * no mini_dm), which makes this response field the only working diagnostic path. */
+        fprintf(stderr, "ldpc_hexagon: VTCM granted %u B (%.2f MB) -- %s (signed PD %s)\n",
+                resp.vtcm_ok, (double)resp.vtcm_ok / (1024.0 * 1024.0),
                 resp.vtcm_ok ? "acquired" : "NOT acquired",
                 resp.vtcm_ok ? "ok" : "absent or refused");
         fprintf(stderr, "ldpc_hexagon: first batch %u us, blocks claimed %u/%u/%u/%u"

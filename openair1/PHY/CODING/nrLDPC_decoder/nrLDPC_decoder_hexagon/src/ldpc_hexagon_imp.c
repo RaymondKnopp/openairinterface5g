@@ -447,6 +447,24 @@ static inline void hvx_memcpy(int8_t * restrict dst, const int8_t * restrict src
         dst[i] = src[i];
 }
 
+/* Same copy, but the residual goes out as a masked vector read-modify-write instead of
+ * bytes. Requires HVX_VLEN of readable slack past src and dst, so it is only for buffers we
+ * own -- never for the FastRPC-mapped input.
+ *
+ * It exists because those buffers moved to VTCM, where a SCALAR access is ~20 cycles. With
+ * Z not a multiple of 128 the byte tails alone dominated: the scatter/gather do 22 copies
+ * of Z bytes each, and at Zc=240 that took the whole decode from 171 to 279 us. Vector tail,
+ * and it is back to 171. */
+static inline void hvx_memcpy_slack(int8_t * restrict dst, const int8_t * restrict src,
+                                    uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + (uint32_t)HVX_VLEN <= n; i += (uint32_t)HVX_VLEN)
+        *(HVX_UVector *)(dst + i) = *(HVX_UVector *)(src + i);
+    if (i < n)
+        hvx_store_partial(dst + i, *(HVX_UVector *)(src + i), n - i);
+}
+
 /* HVX forms of nrLDPC_llr2llrProcBuf / nrLDPC_llrRes2llrOut, which are pure memcpy
  * sequences -- one bulk copy plus startColParity copies of Z bytes each. Kept here rather
  * than changed in nrLDPC_mPass.h, which the ARM decoder shares. The index arithmetic
@@ -461,12 +479,12 @@ static inline void hvx_llr2llrProcBuf(t_nrLDPC_lut *p_lut, const int8_t *llr,
     const uint8_t  *lut_bnpos = p_lut->llr2llrProcBufBnPos;
 
     if (numBn2CnG1 > 0)
-        hvx_memcpy(&llrProcBuf[0], &llr[startColParity * (uint32_t)Z],
+        hvx_memcpy_slack(&llrProcBuf[0], &llr[startColParity * (uint32_t)Z],
                    (uint32_t)numBn2CnG1 * Z);
 
     for (uint32_t i = 0; i < startColParity; i++) {
         const uint32_t idxBn = (uint32_t)lut_addr[i] + (uint32_t)lut_bnpos[i] * Z;
-        hvx_memcpy(&llrProcBuf[idxBn], llr, Z);
+        hvx_memcpy_slack(&llrProcBuf[idxBn], llr, Z);
         llr += Z;
     }
 }
@@ -481,13 +499,13 @@ static inline void hvx_llrRes2llrOut(t_nrLDPC_lut *p_lut, int8_t *llrOut,
     const uint8_t  *lut_bnpos = p_lut->llr2llrProcBufBnPos;
 
     if (numBn2CnG1 > 0)
-        hvx_memcpy(&llrOut[startColParity * (uint32_t)Z], llrRes,
+        hvx_memcpy_slack(&llrOut[startColParity * (uint32_t)Z], llrRes,
                    (uint32_t)numBn2CnG1 * Z);
 
     int8_t *p_llrOut = llrOut;
     for (uint32_t i = 0; i < startColParity; i++) {
         const uint32_t idxBn = (uint32_t)lut_addr[i] + (uint32_t)lut_bnpos[i] * Z;
-        hvx_memcpy(p_llrOut, &llrRes[idxBn], Z);
+        hvx_memcpy_slack(p_llrOut, &llrRes[idxBn], Z);
         p_llrOut += Z;
     }
 }
@@ -530,12 +548,14 @@ static void hvx_circ_copy_ro(int8_t * restrict dst, const int8_t * restrict src,
 {
     int8_t ring[LDPC_TMP_SLOT] __attribute__((aligned(128)));
 
+    /* hvx_memcpy, not __builtin_memcpy: the source may be in VTCM, where a scalar access
+     * costs ~20 cycles and bypasses L1/L2 entirely. */
     if (r == 0) {
-        __builtin_memcpy(ring, src, (size_t)Z);
+        hvx_memcpy_slack(ring, src, (uint32_t)Z);
     } else {
         uint32_t rem = (uint32_t)Z - r;
-        __builtin_memcpy(ring,       src + r, rem);  // src[r..Z-1] -> ring[0..rem-1]
-        __builtin_memcpy(ring + rem, src,     r);    // src[0..r-1] -> ring[rem..Z-1]
+        hvx_memcpy_slack(ring,       src + r, rem);  // src[r..Z-1] -> ring[0..rem-1]
+        hvx_memcpy_slack(ring + rem, src,     r);    // src[0..r-1] -> ring[rem..Z-1]
     }
 
     uint32_t padded = (((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
@@ -1477,34 +1497,41 @@ typedef struct {
 /* One working set per concurrent decode. g_nworkers is how many are actually in
  * use; 1 reproduces the previous single-threaded behaviour exactly. */
 static ldpc_worker_t g_workers[LDPC_MAX_WORKERS];
+/* Bytes of VTCM actually granted (0 = none/heap). Reported to the ARM in the batch
+ * response, because on this platform no FARF channel reaches the host: printf forwarding
+ * is off, FARF(ERROR) does not reach /dev/kmsg, and mini_dm is not available. The response
+ * struct is the only diagnostic path that demonstrably works. */
+static uint32_t g_vtcm_granted = 0;
 static int           g_nworkers = 1;
 
 
 
 #ifdef LDPC_HEX_VTCM
-// VTCM holds only the HVX-accessed message buffers (cn_msg, bn_msg).
+// VTCM holds every buffer the kernels touch: cn_msg, bn_msg, llrRes, llrProcBuf.
 //
-// llrRes and llrProcBuf stay in heap. The ORIGINAL reason -- that the gather read them with
-// a scalar memcpy, and a scalar VTCM read bypasses L1/L2 for ~20 cycles -- NO LONGER
-// APPLIES: the gather, scatter and input copy are all HVX now, so every access to these two
-// is a vector access and VTCM would be 1 cycle. The scatter is 15 us and looks
-// L2-latency-bound on exactly these reads, so this is the obvious next thing to try.
+// llrRes and llrProcBuf were deliberately kept in heap for a long time, because the gather
+// read them with a scalar memcpy and a scalar VTCM read bypasses L1/L2 for ~20 cycles. That
+// reason died when the gather, scatter and input copy all became HVX: every access to these
+// two is now a vector access, and an HVX read of VTCM is 1 cycle.
 //
-// TRIED, BROKE, NOT DIAGNOSED -- do not repeat blind. Carving llrRes/llrProcBuf out of the
-// same VTCM block (per-worker 374016 -> 428272 B, 1.43 -> 1.63 MB total) produced BLER 1.0
-// AND made everything ~2x slower: cnProc 49 -> 95 us, bnProc 31 -> 77, bnProcPc 14 -> 29.
-// cnProc never touches llrRes, so its doubling means cn_msg/bn_msg lost VTCM as well --
-// consistent with the acquire granting less than requested and the per-worker slices then
-// overlapping, but NOT confirmed: FARF output was not reachable at the time. Anyone
-// retrying this should first get at the "VTCM %u B for %d workers -> ok/FAILED" log line
-// and check what HAP_compute_res_acquire actually returned.
+// EVERY SLICE MUST BE 128-BYTE ALIGNED. NR_LDPC_MAX_NUM_LLR is 27000, which is not a
+// multiple of the vector length, so carving the llr buffers out at their natural size
+// misaligns everything after them -- including gv_f, whose vgather/vscatter staging
+// REQUIRES an aligned VTCM address. That is what broke the first attempt at this: BLER 1.0
+// and everything ~2x slower, which looked like a short VTCM grant and was not. The grant
+// was never short; reporting it (see g_vtcm_granted) showed 4 MB handed back for a 1.43 MB
+// request, because single_page rounds up to a 4 MB page.
+#define LDPC_VTCM_ALIGN(n) (((uint32_t)(n) + HVX_VLEN - 1u) & ~((uint32_t)HVX_VLEN - 1u))
+#define LDPC_VTCM_LLR_SZ   LDPC_VTCM_ALIGN(NR_LDPC_MAX_NUM_LLR + HVX_VLEN)
 //
 // cn_msg and bn_msg are accessed exclusively via HVX vector loads/stores
 // (1-cycle VTCM latency), so they benefit fully from VTCM placement.
 /* HVX_VLEN of slack per buffer: the kernels process ceil(Z/128) whole vectors and let the
  * last one run past Z rather than dropping to a scalar tail, so a read can reach up to
  * 127 bytes beyond the last group. Cheaper than bounds-checking the inner loops. */
-#define VTCM_MSGS_SIZE  (NR_LDPC_SIZE_CN_PROC_BUF + NR_LDPC_SIZE_BN_PROC_BUF + 2u * HVX_VLEN)
+#define VTCM_MSGS_SIZE  (LDPC_VTCM_ALIGN(NR_LDPC_SIZE_CN_PROC_BUF + HVX_VLEN)  \
+                         + LDPC_VTCM_ALIGN(NR_LDPC_SIZE_BN_PROC_BUF + HVX_VLEN) \
+                         + 2u * LDPC_VTCM_LLR_SZ)
 // = 2 x 121,344 = 242,688 B.
 //
 // Budget, measured on this device: 8 MB total, 7 MB available, largest single
@@ -2616,7 +2643,10 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
             bresp.status = status;
             bresp.nworkers = (uint32_t)nw;
             bresp.hvx_units = (uint32_t)qurt_hvx_get_units();
-            bresp.vtcm_ok = g_workers[0].gv_f ? 1u : 0u;
+            /* Not a boolean any more: the number of VTCM bytes granted. "Non-zero context"
+             * is not the same as "got what I asked for", and a short grant silently
+             * overlaps the per-worker slices. */
+            bresp.vtcm_ok = g_vtcm_granted;
             bresp.batch_us = (uint32_t)(HAP_perf_get_time_us() - batch_t0);
             bresp.claims = ((uint32_t)(g_job.claims[0] & 0xff))
                            | ((uint32_t)(g_job.claims[1] & 0xff) << 8)
@@ -2722,19 +2752,60 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
             HAP_compute_res_attr_set_vtcm_param(&attr, VTCM_TOTAL_SIZE, 0);
             ctx->vtcm_ctx = HAP_compute_res_acquire(&attr, 0);
         }
-        if (ctx->vtcm_ctx != 0)
-            ctx->vtcm_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
-        FARF(ALWAYS, "ldpc_hexagon: VTCM %u B for %d workers -> %s", (unsigned)VTCM_TOTAL_SIZE,
+        /* Read back what was ACTUALLY granted, not just whether the acquire returned a
+         * context. The v2 getter reports the size, and a grant can legitimately be smaller
+         * than the request -- that is what set_vtcm_param_v2's min_vtcm_size exists for.
+         * Believing a non-zero context means "got what I asked for" is how a too-large
+         * request turns into per-worker slices that overlap.
+         *
+         * printf, not FARF: on Linux HLOS there is no logcat, and the fastrpc driver
+         * forwards DSP stdout to the ARM process (see FARF_DEBUG.md). */
+        unsigned int vtcm_granted = 0;
+        if (ctx->vtcm_ctx != 0) {
+            void *p2 = NULL;
+            int rc2 = HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &p2, &vtcm_granted);
+            if (rc2 == 0 && p2) {
+                ctx->vtcm_base = p2;
+            } else {
+                ctx->vtcm_base = HAP_compute_res_attr_get_vtcm_ptr(&attr);
+                vtcm_granted = 0;   /* unknown */
+            }
+        }
+        printf("[ldpc-dsp] VTCM req=%u granted=%u base=%p per_worker=%u workers=%d -> %s\n",
+               (unsigned)VTCM_TOTAL_SIZE, vtcm_granted, ctx->vtcm_base,
+               (unsigned)VTCM_PER_WORKER, LDPC_MAX_WORKERS,
+               ctx->vtcm_base ? "ok" : "FAILED, heap fallback");
+        /* ERROR level is the one that reaches the ARM kernel ring buffer on Linux HLOS
+         * (no logcat here); read it with dmesg. Not an error -- it is the only channel. */
+        FARF(ERROR, "ldpc-dsp VTCM req=%u granted=%u base=%p per_worker=%u workers=%d %s",
+             (unsigned)VTCM_TOTAL_SIZE, vtcm_granted, ctx->vtcm_base,
+             (unsigned)VTCM_PER_WORKER, LDPC_MAX_WORKERS,
+             ctx->vtcm_base ? "ok" : "FAILED");
+        /* A short grant is worse than none: the slices would overlap and silently corrupt
+         * every worker above the first. Refuse it and take the heap path instead. */
+        g_vtcm_granted = ctx->vtcm_base ? vtcm_granted : 0u;
+        if (ctx->vtcm_base && vtcm_granted != 0 && vtcm_granted < (unsigned)VTCM_TOTAL_SIZE) {
+            ctx->vtcm_base = NULL;
+            g_vtcm_granted = 0u;
+        }
+        FARF(ALWAYS, "ldpc_hexagon: VTCM %u B granted %u for %d workers -> %s",
+             (unsigned)VTCM_TOTAL_SIZE, vtcm_granted,
              LDPC_MAX_WORKERS, ctx->vtcm_base ? "ok" : "FAILED, heap fallback");
     }
 #endif
     for (int wi = 0; wi < LDPC_MAX_WORKERS; wi++) {
         ldpc_worker_t *w = &g_workers[wi];
+        int vtcm_llr = 0;   /* llrRes/llrProcBuf came from VTCM: not ours to free */
 #ifdef LDPC_HEX_VTCM
         if (ctx->vtcm_base) {
             uint8_t *p = (uint8_t *)ctx->vtcm_base + (size_t)wi * VTCM_PER_WORKER;
-            w->cn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_CN_PROC_BUF + HVX_VLEN;
-            w->bn_msg = (int8_t *)p;  p += NR_LDPC_SIZE_BN_PROC_BUF + HVX_VLEN;
+            w->cn_msg     = (int8_t *)p;
+            p += LDPC_VTCM_ALIGN(NR_LDPC_SIZE_CN_PROC_BUF + HVX_VLEN);
+            w->bn_msg     = (int8_t *)p;
+            p += LDPC_VTCM_ALIGN(NR_LDPC_SIZE_BN_PROC_BUF + HVX_VLEN);
+            w->llrRes     = (int8_t *)p;  p += LDPC_VTCM_LLR_SZ;
+            w->llrProcBuf = (int8_t *)p;  p += LDPC_VTCM_LLR_SZ;
+            vtcm_llr = 1;
 #ifdef LDPC_HEX_GATHER
             w->gv_f = (int16_t *)p;
             w->gv_e = w->gv_f + LDPC_GV_F_HW;
@@ -2745,9 +2816,11 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
             w->cn_msg = malloc(NR_LDPC_SIZE_CN_PROC_BUF + HVX_VLEN);
             w->bn_msg = malloc(NR_LDPC_SIZE_BN_PROC_BUF + HVX_VLEN);
         }
-        w->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
-        w->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
-        w->llrout     = memalign(128, NR_LDPC_MAX_NUM_LLR);
+        if (!vtcm_llr) {   /* heap fallback: VTCM unavailable, or a no-VTCM build */
+            w->llrRes     = malloc(NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
+            w->llrProcBuf = malloc(NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
+        }
+        w->llrout     = memalign(128, NR_LDPC_MAX_NUM_LLR + HVX_VLEN);  /* slack: vector tail */
         w->crc_bits   = memalign(128, (((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u);
         w->prep_e     = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t));
         w->prep_z     = memalign(128, (68 * 384 + 16) * sizeof(int16_t));
@@ -2841,9 +2914,9 @@ int ldpc_hexagon_close(remote_handle64 handle)
             if (ctx->vtcm_ctx == 0) { /* heap fallback: these are ours to free */
                 free(w->cn_msg);
                 free(w->bn_msg);
+                free(w->llrRes);
+                free(w->llrProcBuf);
             }
-            free(w->llrRes);
-            free(w->llrProcBuf);
             free(w->llrout);
             free(w->crc_bits);
             free(w->prep_e);

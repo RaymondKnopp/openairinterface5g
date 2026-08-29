@@ -496,27 +496,55 @@ This also settles the untimed `memset`s at the top of `ldpc_scalar_core` (269 KB
 cn_msg, bn_msg and llrProcBuf): DSP compute is 127 us against a phase sum of 123, so they
 cost about 4 us and are not worth pursuing.
 
-### scatter: diagnosed, and one attempt that failed
+### Getting diagnostics off the DSP at all
 
-`hvx_llr2CnProcBuf_BG1` is already HVX and is now the third-largest phase at 15 us. Per
-edge it does 3 loads, 3 valigns and 3 stores; 316 edges is ~2800 vector ops, which should be
-about 2 us. It measures 15. The reads are the suspect: 316 scattered 384-byte reads of
-`llrRes`, a 26 KB heap buffer against a 16 KB L1, so most miss L1 and hit L2.
+None of the usual FARF channels work on this platform, and it is worth knowing that before
+spending an afternoon on it: `printf` forwarding over FastRPC is not active, `FARF(ERROR)`
+does not reach `/dev/kmsg` (and `dmesg` here is a stub -- read `/dev/kmsg` directly, it
+works), and `mini_dm` is not in the SDK tree. See `FARF_DEBUG.md` for the option list.
 
-That points at moving `llrRes`/`llrProcBuf` into VTCM, where an HVX read is 1 cycle. The
-comment that had kept them in heap -- "the gather reads them with a scalar memcpy, and a
-scalar VTCM read bypasses L1/L2 for ~20 cycles" -- **is now obsolete**, because the gather,
-scatter and input copy are all HVX. The comment has been corrected in place so nobody acts
-on the old reason.
+What does work is **the batch response struct**, which the ARM already prints. `vtcm_ok`
+now carries the number of VTCM bytes actually granted rather than a flag, because "the
+acquire returned a context" is not the same as "we got what we asked for". That one change
+turned a guess into a measurement.
 
-**The move itself was tried and broke, and is NOT diagnosed.** Carving both buffers out of
-the same VTCM block (per worker 374016 -> 428272 B, 1.43 -> 1.63 MB total) gave BLER 1.0 and
-made everything about twice as slow: cnProc 49 -> 95 us, bnProc 31 -> 77, bnProcPc 14 -> 29.
-cnProc never touches `llrRes`, so its doubling means `cn_msg`/`bn_msg` lost VTCM too --
-consistent with `HAP_compute_res_acquire` granting less than requested and the per-worker
-slices then overlapping, but that was not confirmed: FARF output was not reachable at the
-time. Reverted. Anyone retrying should first get at the "VTCM %u B for %d workers ->
-ok/FAILED" line and check what the acquire actually returned.
+### llrRes and llrProcBuf now live in VTCM
+
+They were deliberately kept in heap because the gather read them with a scalar memcpy, and a
+scalar VTCM access bypasses L1/L2 for ~20 cycles. Vectorising the copies killed that reason:
+every access is now a vector access, and an HVX read of VTCM is 1 cycle.
+
+**The first attempt broke** -- BLER 1.0 and everything ~2x slower -- and the obvious
+explanation was wrong. Reporting the grant showed **4 MB handed back for a 1.43 MB request**
+(`single_page` rounds up to a 4 MB page), so it was never short. The real cause was
+alignment: `NR_LDPC_MAX_NUM_LLR` is 27000, not a multiple of 128, so carving the two llr
+buffers out at their natural size misaligned everything after them -- including `gv_f`,
+whose vgather/vscatter staging requires an aligned VTCM address. Every slice is rounded to
+`HVX_VLEN` now.
+
+**The second trap was the copy tail.** `hvx_memcpy` copies its residual as bytes, which is
+right for the FastRPC-mapped input but catastrophic once the destination is VTCM: the
+scatter and gather do 22 copies of Z bytes each, so at Zc=240 the byte tails alone took the
+decode from 171 to 279 us. `hvx_memcpy_slack` finishes with a masked vector RMW instead, and
+is used only on buffers we own (which carry `HVX_VLEN` of slack).
+
+| | heap | VTCM |
+|---|---|---|
+| scatter | 15 | **14** |
+| llrcopy | 3 | **1** |
+| llr2proc | 2 | **1** |
+| gather | 2 | **1** |
+| bnProc | 31 | **30** |
+| **DSP compute** | **127** | **120 us/codeword** |
+
+ULSCH segments decoding 1077 -> 1036 us/slot, dual-CDSP 687 -> 635, 2 layers 1972 -> 1893,
+the Zc=240 grant 313 -> 248. Odd lifting sizes gain the most, because they were paying the
+scalar tails: Zc = 120 / 176 / 240 / 320 go 133 / 162 / 171 / 186 -> 109 / 137 / 142 / 159
+us. BLER 0 everywhere.
+
+The scatter itself barely moved (15 -> 14), so its 15 us is NOT simply L2 latency on
+`llrRes` as guessed -- that part of the diagnosis was wrong, and what it is actually waiting
+on is still open.
 
 ## Reducing ALU ops, once the profile said that is what is scarce
 
