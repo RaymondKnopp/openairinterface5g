@@ -648,6 +648,50 @@ builds is invalid, because `N_ITER` is a compile-time constant and the two binar
 different code layouts -- the aggregate delta is fine, per-address is not. Restrict to one
 build and one symbol's address range instead.
 
+### bnProcPc is already near the machine, and that is the answer
+
+`--packet_analyze` on `hvx_bnProcPc`, device configuration, per call:
+**2637 commits + 2899 stalls = 5536 cycles**, 2.10 cycles per packet.
+
+| stall cause | % of stalls | % of cycles |
+|---|---|---|
+| `COPROC_BUSY` -- HVX busy | **90.0** | **47.1** |
+| `REDIRECT` | 6.3 | 3.3 |
+| `CU_BUSY` | 3.1 | 1.6 |
+| `DU_CACHE_MISS` | 0.0 | 0.0 |
+
+This is the opposite shape to bnProc. There is no scalar problem and no memory problem
+(`DCACHE_DEMAND_MISS` 0, two DU replays, fourteen mispredicts in the whole call). 44% of
+committed packets contain HVX -- against bnProc's 23% -- at **6.7 HVX ops per HVX packet**,
+and the kernel sustains 1.41 HVX ops per cycle across 3570 ALU, 1512 permute, 2304 load and
+408 store operations. It is packed about as tightly as this machine allows.
+
+**So there is no scheduling slack to recover, and the only remaining lever is doing fewer
+HVX operations.** The ALU count comes from the accumulator being halfword-wide: each of the
+up to 20 messages per BN is sign-extended into a vector pair and added twice, four ops per
+message, because the sum reaches +-2688 and cannot live in a byte.
+
+That is reducible, but not cheaply or safely:
+
+- Saturating byte accumulation is wrong -- saturation is not associative. `sat8(sat8(100+100)-100)`
+  is 27 where the true sum is 100.
+- HVX has no signed widening byte add; `Q6_Wh_vadd_VubVub` is unsigned only. Using it needs
+  every operand biased by 128 (an extra `vxor` each) and a constant correction at the end,
+  which nets about 5 ops per two messages against the current 8 -- roughly a third off the
+  ALU count, so perhaps 2-3 us of the 112.
+- `Q6_Wh_vmpaacc_WhWubRb` could fold two messages into one accumulate, but it is a
+  byte-pair dot product with its own operand ordering, and it is also unsigned.
+
+Both routes change the arithmetic domain of the decoder's message passing for a few
+microseconds. **Left alone deliberately**: the measurement says this kernel is not where the
+remaining time is, and the cheap structural wins that worked elsewhere -- hoisted dispatch,
+cached tables, native instructions -- have no equivalent here.
+
+**Profiling note:** `hvx_bnProcPc` had been inlined into `main`, and `--packet_analyze`
+reports per packet *address*, so there was no range to attribute to. Build the harness with
+`-DLDPC_PROFILE_NOINLINE` to keep the kernels as real symbols. It changes inlining, so use
+it to find *where* the cycles go and measure the verdict on the device.
+
 ## Reducing ALU ops, once the profile said that is what is scarce
 
 `--packet_analyze` established that these kernels are bound by HVX issue, and the failed

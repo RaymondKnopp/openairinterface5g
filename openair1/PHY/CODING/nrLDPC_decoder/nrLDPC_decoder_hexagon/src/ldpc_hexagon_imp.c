@@ -67,6 +67,17 @@
 #include <hexagon_circ_brev_intrinsics.h>  // Q6_vmaskedstoreq_QAV
 
 #define HVX_VLEN 128   // HVX vector width in bytes (-mhvx-length=128B)
+
+/* Profiling only. hexagon-sim's --packet_analyze reports per packet ADDRESS, so attributing
+ * cycles to a kernel means finding its symbol -- and a kernel that got inlined into main
+ * has no range to restrict to. Build the harness with -DLDPC_PROFILE_NOINLINE to keep the
+ * kernels as real symbols. It changes inlining, so use it to find WHERE the cycles go, and
+ * measure the verdict on the device. */
+#ifdef LDPC_PROFILE_NOINLINE
+#  define LDPC_KERNEL __attribute__((noinline))
+#else
+#  define LDPC_KERNEL
+#endif
 #define LDPC_HEX_MAX_BN_PER_CN_GROUP 19  // BG1 CN group 8 has 19 BNs (max across all groups)
 /* PROFILING KNOB, not a tunable. Selects which stages of cnProc_fused_group are emitted,
  * so cycles can be attributed to them under hexagon-sim: bit0 DCFETCH prefetch, bit1
@@ -765,7 +776,7 @@ hvx_llr2CnProcBuf_BG1_body(t_nrLDPC_lut *p_lut, const int8_t *llr,
     }
 }
 
-static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
+LDPC_KERNEL static void hvx_llr2CnProcBuf_BG1(t_nrLDPC_lut *p_lut, const int8_t *llr,
                                     int8_t *cn_msg, uint16_t Z)
 {
     const int nv = (Z % (uint16_t)HVX_VLEN == 0) ? (int)(Z / (uint16_t)HVX_VLEN) : 0;
@@ -954,7 +965,7 @@ cnProc_fused_row(const int8_t *cn_msg, int8_t *bn_msg, uint32_t startAddr,
     }
 }
 
-static void cnProc_fused_group(
+LDPC_KERNEL static void cnProc_fused_group(
     const int8_t *cn_msg, int8_t *bn_msg,
     uint32_t startAddr, int numBN, int numCN, uint16_t Z,
     const uint16_t *lut_cs,   // circShift[g].d:          index [k*numCN + i]
@@ -1227,7 +1238,7 @@ static int32_t cnProcPc_ref(const int8_t *llrRes,
 }
 #endif // LDPC_SIM_STANDALONE
 
-static int32_t cnProcPc_fused(const int8_t *llrRes,
+LDPC_KERNEL static int32_t cnProcPc_fused(const int8_t *llrRes,
                                t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG,
                                const ldpc_addr_cache_t *ac)
 {
@@ -1365,7 +1376,7 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
 // int16 sums in two register-pair halves, then saturates and packs to int8.
 // All accesses within a group are sequential — no cache-miss-latency issue.
 
-static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
+LDPC_KERNEL static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
                           const int8_t *bn_msg,
                           const int8_t *llrProcBuf, int8_t *llrRes,
                           uint16_t Z)
@@ -1444,7 +1455,7 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
 // exactly as bn2cn excluded it; cn_msg at those positions retains the channel
 // LLR written by llr2CnProcBuf_BG1 during initialisation.
 
-static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_msg,
+LDPC_KERNEL static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_msg,
                           t_nrLDPC_lut *p_lut, uint16_t Z, const ldpc_addr_cache_t *ac)
 {
     const uint8_t  *numCn  = p_lut->numCnInCnGroups;
