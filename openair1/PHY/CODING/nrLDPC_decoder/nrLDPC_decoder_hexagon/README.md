@@ -616,10 +616,27 @@ largest identified slice of that is work it repeats needlessly: every call rebui
 `cnProcPc_fused` rebuilds the same slot table again. That is roughly 4800 of the 14312
 scalar instructions, call after call.
 
-Caching those tables once per batch is worth an estimated ~19% of bnProc, about 6 us of the
-118. It is a real refactor rather than a local edit -- the tables need a flat layout, and
-they must be built before the four workers start or the rebuild races -- so it is written
-down here rather than done in passing.
+**Done.** The tables are now built once per (BG, Z, R) by the dispatching thread, before it
+releases the workers -- building them lazily inside the kernel would have four workers
+racing to fill the same arrays. Two entries, because a transport block uses at most two
+rates (segments `r < first_rE2` take R, the rest R2). Anything that cannot guarantee the
+pre-worker ordering -- the per-segment RPC path, the diag paths -- passes NULL and
+`bnProc_fused` computes inline exactly as before.
+
+**bnProc 31 -> 23 us/codeword (-26%), DSP compute 118 -> 112.** BLER 0 at every lifting size,
+both termination paths, 2 layers and dual-CDSP; the sim FNV64 is identical with the cache on
+and off at every Z, which is what proves the cached edge order matches the order the kernel
+consumes it in.
+
+Two things worth knowing before touching it. `ldpc_addr_cache_build` walks `(g, j, i)` in
+**exactly** the order `bnProc_fused` consumes them, and the two share `LDPC_BNS_WRITE` so
+they cannot disagree about the group loop -- but nothing enforces the rest, so
+`-DSIM_AC=0/1` and the FNV64 are the guard if that nest is ever changed. And
+**hexagon-sim reports this change 35% SLOWER** (239547 -> 322350 cycles at Z=384) where the
+device makes it 26% faster. That is the fourth sim/device disagreement of the session and
+the widest; the sim holds every buffer in heap, so trading scalar arithmetic for table loads
+looks bad there in a way it is not when cn_msg/bn_msg/llrRes are in VTCM. `restrict` on the
+table pointers changed nothing either way.
 
 **Two profiling traps caught in the act, both already documented above and both walked into
 anyway.** The first bnProc profile measured 28488 cycles per call with `dcfetch` packets as

@@ -510,6 +510,101 @@ static inline void hvx_llrRes2llrOut(t_nrLDPC_lut *p_lut, int8_t *llrOut,
     }
 }
 
+/* Address tables for bnProc_fused, precomputed once per (BG, Z, R).
+ *
+ * bnProc_fused rebuilt all of this on EVERY BP iteration: slot_to_bngrp[316], and then for
+ * each of its 274 written edges a divide by NR_LDPC_ZMAX, a table lookup and two multiplies
+ * by Z. --packet_analyze put 14312 scalar instructions in one call -- about 45 per edge --
+ * against only 23% of packets containing any HVX at all, with DCACHE_DEMAND_MISS = 2. The
+ * kernel was not waiting on memory or on its arithmetic; it was drowning in address
+ * arithmetic, and this part of it depends only on the LUT and Z, which do not change
+ * between iterations.
+ *
+ * Two entries because a transport block uses at most two rates: segments r < first_rE2 take
+ * R, the rest take R2 (38.212 5.4.2.1). They are built by the DISPATCHING thread before it
+ * releases the workers, so the four workers only ever read them -- building lazily inside
+ * the kernel would race. Anything that cannot guarantee that (the per-segment RPC path, the
+ * diag paths) passes NULL and bnProc_fused computes inline exactly as before. */
+#define LDPC_ADDR_CACHE_N 2
+typedef struct {
+    uint8_t  valid;
+    uint8_t  BG;
+    uint8_t  R;
+    uint16_t Z;
+    uint16_t n_edge;                              /* entries filled in llrPos/bn_addr */
+    uint8_t  slot_to_bngrp[LDPC_HEX_BN_SLOTS];
+    uint32_t llrPos[NR_LDPC_NUM_EDGE_BG1];
+    uint32_t bn_addr[NR_LDPC_NUM_EDGE_BG1];
+} ldpc_addr_cache_t;
+
+static ldpc_addr_cache_t g_addr_cache[LDPC_ADDR_CACHE_N];
+
+/* Write-back BN count per CN group: mirrors bn2cn's BNs[] array.
+ * BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8. */
+static const int LDPC_BNS_WRITE[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
+
+/* Fill the slot -> BN-group map. sa_bn[] and lut_sb[] are always ZMAX-relative (multiples
+ * of NR_LDPC_ZMAX) whatever Z is, so dividing by NR_LDPC_ZMAX gives the exact slot index. */
+static void ldpc_build_slot_map(t_nrLDPC_lut *p_lut, uint8_t *slot_to_bngrp)
+{
+    const uint8_t  *nb_bn = p_lut->numBnInBnGroups;
+    const uint32_t *sa_bn = p_lut->startAddrBnGroups;
+    int ci = 0, num_ci = 0;
+    for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++)
+        if (nb_bn[bg]) num_ci++;
+    for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
+        if (!nb_bn[bg]) continue;
+        uint32_t s0 = sa_bn[ci] / NR_LDPC_ZMAX;
+        uint32_t s1 = (ci + 1 < num_ci) ? sa_bn[ci + 1] / NR_LDPC_ZMAX
+                                        : (uint32_t)LDPC_HEX_BN_SLOTS;
+        for (uint32_t sl = s0; sl < s1; sl++) slot_to_bngrp[sl] = (uint8_t)ci;
+        ci++;
+    }
+}
+
+/* Walks (g, j, i) in EXACTLY the order bnProc_fused consumes them; the kernel then just
+ * steps a running index. Any change to that loop nest has to change here too -- the sim
+ * harness FNV64 is what catches it if they drift. */
+static void ldpc_addr_cache_build(ldpc_addr_cache_t *ac, t_nrLDPC_lut *p_lut,
+                                  uint8_t BG, uint16_t Z, uint8_t R)
+{
+    const uint8_t  *numCn  = p_lut->numCnInCnGroups;
+    const uint16_t *sa_llr = p_lut->startAddrBnGroupsLlr;
+
+    ldpc_build_slot_map(p_lut, ac->slot_to_bngrp);
+
+    uint32_t e = 0;
+    for (int g = 0; g < NR_LDPC_NUM_CN_GROUPS_BG1; g++) {
+        int nc = (int)numCn[g];
+        if (!nc) continue;
+        for (int j = 0; j < LDPC_BNS_WRITE[g]; j++) {
+            const uint32_t *lut_sb = arrPos(p_lut->startAddrBnProcBuf[g], j);
+            const uint8_t  *lut_bp = arrPos(p_lut->bnPosBnProcBuf[g], j);
+            for (int i = 0; i < nc; i++) {
+                if (e >= NR_LDPC_NUM_EDGE_BG1) { ac->valid = 0; return; }
+                uint32_t bn_base = lut_sb[i];
+                uint8_t  bnPos   = lut_bp ? lut_bp[i] : 0;
+                int bnGrp = ac->slot_to_bngrp[bn_base / NR_LDPC_ZMAX];
+                ac->llrPos[e]  = (uint32_t)sa_llr[bnGrp] + (uint32_t)bnPos * Z;
+                ac->bn_addr[e] = bn_base + (uint32_t)bnPos * Z;
+                e++;
+            }
+        }
+    }
+    ac->n_edge = (uint16_t)e;
+    ac->BG = BG; ac->Z = Z; ac->R = R;
+    ac->valid = 1;
+}
+
+static const ldpc_addr_cache_t *ldpc_addr_cache_find(uint8_t BG, uint16_t Z, uint8_t R)
+{
+    for (int i = 0; i < LDPC_ADDR_CACHE_N; i++) {
+        const ldpc_addr_cache_t *ac = &g_addr_cache[i];
+        if (ac->valid && ac->BG == BG && ac->Z == Z && ac->R == R) return ac;
+    }
+    return NULL;
+}
+
 /* Scratch slot size for the rotation scratch buffers: a whole Z plus one vector of wrap
  * replica (see hvx_circ_copy_pad). */
 #define LDPC_TMP_SLOT (NR_LDPC_ZMAX + HVX_VLEN)
@@ -1133,7 +1228,8 @@ static int32_t cnProcPc_ref(const int8_t *llrRes,
 #endif // LDPC_SIM_STANDALONE
 
 static int32_t cnProcPc_fused(const int8_t *llrRes,
-                               t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG)
+                               t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG,
+                               const ldpc_addr_cache_t *ac)
 {
     const int8_t *tbl  = (BG == 1) ? numBN_BG1 : numBN_BG2;
     int           ngrp = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1
@@ -1143,21 +1239,14 @@ static int32_t cnProcPc_fused(const int8_t *llrRes,
     const uint32_t *sa_bn  = p_lut->startAddrBnGroups;
     const uint16_t *sa_llr = p_lut->startAddrBnGroupsLlr;
 
-    // Build O(1) slot→bnGrp lookup (same approach as bnProc_fused).
-    uint8_t slot_to_bngrp[LDPC_HEX_BN_SLOTS];
-    {
-        int ci = 0, num_ci = 0;
-        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++)
-            if (nb_bn[bg]) num_ci++;
-        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
-            if (!nb_bn[bg]) continue;
-            uint32_t s0 = sa_bn[ci] / NR_LDPC_ZMAX;
-            uint32_t s1 = (ci + 1 < num_ci) ? sa_bn[ci + 1] / NR_LDPC_ZMAX
-                                             : (uint32_t)LDPC_HEX_BN_SLOTS;
-            for (uint32_t s = s0; s < s1; s++)
-                slot_to_bngrp[s] = (uint8_t)ci;
-            ci++;
-        }
+    // O(1) slot->bnGrp lookup, from the cache when there is one (same map bnProc uses).
+    uint8_t slot_local[LDPC_HEX_BN_SLOTS];
+    const uint8_t *slot_to_bngrp;
+    if (ac) {
+        slot_to_bngrp = ac->slot_to_bngrp;
+    } else {
+        ldpc_build_slot_map(p_lut, slot_local);
+        slot_to_bngrp = slot_local;
     }
 
     uint32_t llrPos_arr[LDPC_HEX_MAX_BN_PER_CN_GROUP];
@@ -1356,7 +1445,7 @@ static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
 // LLR written by llr2CnProcBuf_BG1 during initialisation.
 
 static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_msg,
-                          t_nrLDPC_lut *p_lut, uint16_t Z)
+                          t_nrLDPC_lut *p_lut, uint16_t Z, const ldpc_addr_cache_t *ac)
 {
     const uint8_t  *numCn  = p_lut->numCnInCnGroups;
     const uint32_t *sa_cn  = p_lut->startAddrCnGroups;
@@ -1370,32 +1459,21 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
     int8_t tmp[LDPC_TMP_SLOT] __attribute__((aligned(128)));  // used by Z != 384 path
     int32_t padded = (int32_t)(((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
 
-    // Write-back BN count per CN group: mirrors bn2cn's BNs[] array.
-    // BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8.
-    static const int BNs_write[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
+    /* Write-back BN count per CN group, shared with ldpc_addr_cache_build so the two
+     * cannot disagree about the edge order. */
+    const int *BNs_write = LDPC_BNS_WRITE;
 
     // Flat slot→bnGrp table: sa_bn[] and lut_sb[] are always ZMAX-relative (multiples of
     // NR_LDPC_ZMAX=384) regardless of the actual Z.  Dividing by NR_LDPC_ZMAX gives the
     // exact integer slot index in [0, NR_LDPC_NUM_EDGE_BG1).
-    uint8_t  slot_to_bngrp[LDPC_HEX_BN_SLOTS];
-    {
-        int ci = 0, num_ci = 0;
-        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++)
-            if (nb_bn[bg]) num_ci++;
-        for (int bg = 0; bg < NR_LDPC_NUM_BN_GROUPS_BG1_R13; bg++) {
-            if (!nb_bn[bg]) continue;
-            uint32_t s0 = sa_bn[ci] / NR_LDPC_ZMAX;
-            uint32_t s1 = (ci + 1 < num_ci) ? sa_bn[ci + 1] / NR_LDPC_ZMAX : (uint32_t)LDPC_HEX_BN_SLOTS;
-            for (uint32_t s = s0; s < s1; s++)
-                slot_to_bngrp[s] = (uint8_t)ci;
-            ci++;
-        }
-    }
+    uint8_t slot_to_bngrp[LDPC_HEX_BN_SLOTS];
+    if (!ac) ldpc_build_slot_map(p_lut, slot_to_bngrp);
+    uint32_t e_cache = 0;   /* running index into the precomputed flat tables */
 
     // Per-(g,j) address tables: hoists the BN-group lookup out of the hot i-loop
     // and provides the leading DCFETCH enough fill distance.
-    uint32_t llrPos_tab[LDPC_HEX_MAX_NC];
-    uint32_t bn_addr_tab[LDPC_HEX_MAX_NC];
+    uint32_t llrPos_loc[LDPC_HEX_MAX_NC];
+    uint32_t bn_addr_loc[LDPC_HEX_MAX_NC];
 
     for (int g = 0; g < NR_LDPC_NUM_CN_GROUPS_BG1; g++) {
         int nc = (int)numCn[g];
@@ -1408,14 +1486,36 @@ static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_
             const uint32_t *lut_sb = arrPos(p_lut->startAddrBnProcBuf[g], j);
             const uint8_t  *lut_bp = arrPos(p_lut->bnPosBnProcBuf[g], j);
 
-            // Pre-compute (llrPos, bn_addr) for all nc positions using the slot table.
-            // Gives the leading DCFETCH (below) time to fill L1 before the first HVX load.
-            for (int i = 0; i < nc; i++) {
-                uint32_t bn_base = lut_sb[i];
-                uint8_t  bnPos   = lut_bp ? lut_bp[i] : 0;
-                int bnGrp = slot_to_bngrp[bn_base / NR_LDPC_ZMAX];
-                llrPos_tab[i]  = sa_llr[bnGrp] + (uint32_t)bnPos * Z;
-                bn_addr_tab[i] = bn_base + (uint32_t)bnPos * Z;
+            /* (llrPos, bn_addr) for all nc positions. With a cache they were computed
+             * once for this (BG, Z, R) before the workers started, and the loop nest here
+             * consumes them in the same order they were written -- so this is a pointer
+             * bump rather than nc divides, lookups and multiplies, every BP iteration. */
+            /* restrict is here on principle -- the int8_t stores to cn_msg below cannot
+             * alias these uint32_t reads -- but measurably it changed nothing, so do not
+             * credit it with the win.
+             *
+             * Note hexagon-sim reports this cached path 35% SLOWER than recomputing
+             * (239547 -> 322350 cycles at Z=384) while the DEVICE makes it 26% faster
+             * (bnProc 31 -> 23 us/codeword). Fourth time the two have disagreed on a
+             * verdict this session and the widest gap yet; the device decides. The sim has
+             * every buffer in heap, so trading scalar arithmetic for table loads looks bad
+             * there in a way it is not when cn_msg/bn_msg/llrRes are in VTCM. */
+            const uint32_t * restrict llrPos_tab;
+            const uint32_t * restrict bn_addr_tab;
+            if (ac && e_cache + (uint32_t)nc <= ac->n_edge) {
+                llrPos_tab  = ac->llrPos  + e_cache;
+                bn_addr_tab = ac->bn_addr + e_cache;
+                e_cache += (uint32_t)nc;
+            } else {
+                for (int i = 0; i < nc; i++) {
+                    uint32_t bn_base = lut_sb[i];
+                    uint8_t  bnPos   = lut_bp ? lut_bp[i] : 0;
+                    int bnGrp = slot_to_bngrp[bn_base / NR_LDPC_ZMAX];
+                    llrPos_loc[i]  = sa_llr[bnGrp] + (uint32_t)bnPos * Z;
+                    bn_addr_loc[i] = bn_base + (uint32_t)bnPos * Z;
+                }
+                llrPos_tab  = llrPos_loc;
+                bn_addr_tab = bn_addr_loc;
             }
 
             // Leading DCFETCH for i=0: covers exactly Z bytes per buffer.
@@ -2199,7 +2299,7 @@ static int32_t ldpc_scalar_core(
     t_nrLDPC_lut *p_lut, uint8_t BG, uint16_t Z, uint8_t numMaxIter,
     ldpc_worker_t *w, int skip_gather,
     uint16_t Kprime, uint8_t crc_type,
-    uint32_t *phase_us)
+    uint32_t *phase_us, const ldpc_addr_cache_t *ac)
 {
     int8_t *cn_msg     = w->cn_msg;
     int8_t *bn_msg     = w->bn_msg;
@@ -2240,7 +2340,7 @@ static int32_t ldpc_scalar_core(
     phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     _t = HAP_perf_get_time_us();
-    bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
+    bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z, ac);
     phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     // BP iteration loop with parity check.
@@ -2293,7 +2393,7 @@ static int32_t ldpc_scalar_core(
         } else {
             // cnProcPc immediately after bnProcPc — llrRes hot in L1.
             _t = HAP_perf_get_time_us();
-            pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG);
+            pcRes = cnProcPc_fused(llrRes, p_lut, Z, BG, ac);
             phase_us[LDPC_PHASE_TERMTEST] += (uint32_t)(HAP_perf_get_time_us() - _t);
             done = (pcRes == 0);
         }
@@ -2302,7 +2402,7 @@ static int32_t ldpc_scalar_core(
         // not consumed again, and llrRes stays warm for gather.
         if (!done && numIter < (int32_t)numMaxIter) {
             _t = HAP_perf_get_time_us();
-            bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z);
+            bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z, ac);
             phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         }
     }
@@ -2399,9 +2499,11 @@ static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
                         }
                     }
                     if (seg_in) {
+                        const ldpc_addr_cache_t *ac =
+                            ldpc_addr_cache_find(br->BG, br->Z, dp.R);
                         it = ldpc_scalar_core(seg_in, (uint8_t *)w->llrout, numLLR, &lut,
                                               br->BG, br->Z, br->numMaxIter, w, 0,
-                                              br->Kprime, br->crc_type, phase_us);
+                                              br->Kprime, br->crc_type, phase_us, ac);
                         /* Hard-decide K bits straight into the caller's slot. */
                         uint8_t *op = g_job.out_base + (size_t)r * br->out_stride;
                         ldpc_llr2bits(op, w->llrout, br->K);
@@ -2612,6 +2714,25 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
             const uint32_t out_bytes = ((uint32_t)br->K + 7u) >> 3;
             uint32_t done = 0, status = 0;
 
+            /* Precompute bnProc's address tables for both rates this TB can use, HERE --
+             * on the dispatching thread, before any worker is released. Building them
+             * inside the kernel would have four workers racing to fill the same arrays. */
+            {
+                t_nrLDPC_dec_params dp0;
+                t_nrLDPC_lut lut0;
+                const uint8_t rates[2] = { br->R, br->R2 };
+                for (int v = 0; v < LDPC_ADDR_CACHE_N; v++) {
+                    g_addr_cache[v].valid = 0;
+                    if (v == 1 && br->R2 == br->R) break;
+                    memset(&dp0, 0, sizeof dp0);
+                    dp0.BG = br->BG; dp0.Z = br->Z;
+                    dp0.numMaxIter = br->numMaxIter; dp0.R = rates[v];
+                    memset(&lut0, 0, sizeof lut0);
+                    if (nrLDPC_init(&dp0, &lut0))
+                        ldpc_addr_cache_build(&g_addr_cache[v], &lut0,
+                                              br->BG, br->Z, rates[v]);
+                }
+            }
             const int nw = ldpc_pool_start(br->nworkers ? br->nworkers : 1);
             const uint64_t batch_t0 = HAP_perf_get_time_us();
             if (br->C == 0 || out_bytes > br->out_stride) {
@@ -2746,7 +2867,7 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
              * construction (one dispatch, one response, one decode). */
             numIter = ldpc_scalar_core(p_llr, llr_out, numLLR, &lut,
                                        req.BG, req.Z, req.numMaxIter, &g_workers[0], 0,
-                                       req.Kprime, req.crc_type, phase_us);
+                                       req.Kprime, req.crc_type, phase_us, NULL);
 
         // Release input ref; flush+invalidate output so ARM sees updated LLRs.
         struct dspqueue_buffer resp_bufs[2];
@@ -3111,7 +3232,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
     int32_t numIter = ldpc_scalar_core(
         (const int8_t *)llr, llr_out, numLLR,
         &lut, p.BG, p.Z, p.numMaxIter, &g_workers[0], skip_gather, p.Kprime, p.crc_type,
-        phase_us);
+        phase_us, NULL);
 
     FARF(RUNTIME_HIGH, "ldpc_hexagon: done in %d iter", numIter);
 

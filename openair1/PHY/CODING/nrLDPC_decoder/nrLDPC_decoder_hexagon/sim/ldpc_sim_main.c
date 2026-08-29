@@ -81,6 +81,18 @@ int main(void)
     t_nrLDPC_lut lut;
     memset(&lut, 0, sizeof(lut));
     uint32_t numLLR = nrLDPC_init(&dp, &lut);
+
+    /* SIM_AC=0 runs the kernels with no address cache (they compute inline), 1 with it.
+     * The FNV64 must be identical either way -- that is what proves the cached edge order
+     * matches the order bnProc_fused consumes. */
+#ifndef SIM_AC
+#define SIM_AC 1
+#endif
+    const ldpc_addr_cache_t *sim_ac = NULL;
+#if SIM_AC
+    ldpc_addr_cache_build(&g_addr_cache[0], &lut, 1, SIM_Z, (uint8_t)SIM_R);
+    sim_ac = &g_addr_cache[0];
+#endif
     if (!numLLR) { printf("nrLDPC_init failed\n"); return 1; }
 
     ldpc_worker_t ctx;   /* the working set moved here from ldpc_dsp_ctx_t with the worker pool */
@@ -172,7 +184,7 @@ int main(void)
     {
         int bad = 0, saw_pass = 0, saw_fail = 0;
         memset(llrRes, 0, NR_LDPC_MAX_NUM_LLR);
-        if (cnProcPc_fused(llrRes, &lut, SIM_Z, 1) != 0 ||
+        if (cnProcPc_fused(llrRes, &lut, SIM_Z, 1, sim_ac) != 0 ||
             cnProcPc_ref(llrRes, &lut, SIM_Z, 1) != 0) {
             printf("  cnProcPc: all-zero llrRes must pass, it does not\n");
             bad++;
@@ -187,7 +199,7 @@ int main(void)
                 if (o < 0) continue;
                 uint32_t idx = base + (uint32_t)o;
                 llrRes[idx] = -1;
-                int32_t a = cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
+                int32_t a = cnProcPc_fused(llrRes, &lut, SIM_Z, 1, sim_ac);
                 int32_t b = cnProcPc_ref(llrRes, &lut, SIM_Z, 1);
                 llrRes[idx] = 0;
                 if (a != b) {
@@ -210,8 +222,8 @@ int main(void)
     for (int w = 0; w < N_WARMUP; w++) {
         if (RUN_K(1)) cnProc_fused(cn_msg, bn_msg, &lut, SIM_Z, 1);
         if (RUN_K(2)) hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, SIM_Z);
-        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z);
-        if (RUN_K(4)) cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
+        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z, sim_ac);
+        if (RUN_K(4)) cnProcPc_fused(llrRes, &lut, SIM_Z, 1, sim_ac);
     }
     nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, SIM_Z, 1);
 
@@ -255,7 +267,7 @@ int main(void)
 
         if (RUN_K(4)) {
             t0 = hexagon_sim_read_pcycles();
-            int32_t pc = cnProcPc_fused(llrRes, &lut, SIM_Z, 1);
+            int32_t pc = cnProcPc_fused(llrRes, &lut, SIM_Z, 1, sim_ac);
             t1 = hexagon_sim_read_pcycles();
             cyc_cnProcPc += t1 - t0;
             /* cnProcPc writes no buffer, so the FNV64 below cannot see it. Check it
@@ -272,7 +284,7 @@ int main(void)
 
         if (RUN_K(3) && it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
             t0 = hexagon_sim_read_pcycles();
-            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z);
+            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z, sim_ac);
             t1 = hexagon_sim_read_pcycles();
             cyc_bnProc += t1 - t0;
         }
