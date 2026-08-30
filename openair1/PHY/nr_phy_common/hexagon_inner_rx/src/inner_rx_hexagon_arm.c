@@ -278,9 +278,17 @@ static int inner_rx_hex_init_body(const char *uri)
                 "inner_rx_hexagon: DSP worker ready, skel v%u, clock %u Hz (%u MHz), worker prio %u\n",
                 (unsigned)ready.skel_version, (unsigned)ready.dsp_clk_hz,
                 (unsigned)(ready.dsp_clk_hz / 1000000u), (unsigned)ready.status);
-fprintf(stderr,
-                "inner_rx_hexagon: VTCM total %u B (%.2f MB, %u pages of %u B),"
-                " available %u B (%.2f MB, %u pages of %u B)\n",
+        /* Our own VTCM is ALREADY ACQUIRED at this point -- irx_vtcm_setup() runs before
+         * READY is sent, and the worker refuses to come up without it. So "free" here is
+         * what is left AFTER us, and zero is NORMAL, not a failure: the query reports the
+         * largest contiguous free PAGE, and LDPC on the same domain asks ~1.43 MB with
+         * single_page=1 and is handed a whole 4 MB page. We still fit, because
+         * irx_vtcm_setup() retries with single_page=0. Do not read a 0 here as "no VTCM"
+         * and go split the two offloads across CDSP domains -- that measured 37% WORSE
+         * and costs the second CDSP that 2-layer needs. */
+        fprintf(stderr,
+                "inner_rx_hexagon: VTCM acquired ok; domain total %u B (%.2f MB, %u pages of %u B),"
+                " largest free page after us %u B (%.2f MB, %u pages of %u B)\n",
                 (unsigned)ready.phase_us[0], ready.phase_us[0] / 1048576.0,
                 (unsigned)ready.phase_us[3], (unsigned)ready.phase_us[2],
                 (unsigned)ready.phase_us[1], ready.phase_us[1] / 1048576.0,
