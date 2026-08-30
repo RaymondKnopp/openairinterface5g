@@ -837,6 +837,11 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
   }
 
   struct timespec ta, tb, tc, td;
+  /* CLOCK_MONOTONIC gives the wall span; the thread clock gives what the ARM
+   * actually burns. They differ by an order of magnitude here, because the wait
+   * below blocks -- which is exactly what "PUSCH inner-receiver" alone hides. */
+  struct timespec ca, cd;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ca);
   clock_gettime(CLOCK_MONOTONIC, &ta);
 
   /* extract into the backend's buffers */
@@ -962,10 +967,23 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
   clock_gettime(CLOCK_MONOTONIC, &tc);
   memcpy(nr_pusch_llr_buf(pv, slot), bufs.llr, n_llr * sizeof(int16_t));
   clock_gettime(CLOCK_MONOTONIC, &td);
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cd);
 
   {
 #define IRX_US(a, b) \
   ((unsigned)((uint64_t)((b).tv_sec - (a).tv_sec) * 1000000u + ((b).tv_nsec - (a).tv_nsec) / 1000))
+#define IRX_USF(a, b) \
+  (((double)((b).tv_sec - (a).tv_sec) * 1000000.0) + ((double)((b).tv_nsec - (a).tv_nsec) / 1000.0))
+    /* Running breakdown, printed under "PUSCH inner-receiver" in nrL1_stats.log.
+     * The one-shot LOG_W below is the first call only -- it is dominated by
+     * FastRPC bring-up and is not representative of steady state. */
+    add_meas_us(&gNB->rx_pusch_offl_cpu, IRX_USF(ca, cd));
+    add_meas_us(&gNB->rx_pusch_offl_extract, IRX_USF(ta, tb));
+    add_meas_us(&gNB->rx_pusch_offl_wait, IRX_USF(tb, tc));
+    add_meas_us(&gNB->rx_pusch_offl_copyout, IRX_USF(tc, td));
+    add_meas_us(&gNB->rx_pusch_offl_dsp,
+                (double)(st.phase_us[0] + st.phase_us[1] + st.phase_us[2] + st.phase_us[3]
+                         + st.phase_us[4] + st.phase_us[5]));
     static bool t_logged = false;
     if (!t_logged) {
       t_logged = true;
@@ -977,6 +995,7 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
                 + st.phase_us[5]);
     }
 #undef IRX_US
+#undef IRX_USF
   }
   return 0;
 }

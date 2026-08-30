@@ -181,6 +181,26 @@ static inline void merge_meas(time_stats_t *dst_ts, const time_stats_t *src_ts)
     dst_ts->max = src_ts->max;
 }
 
+/* Fold an already-measured duration into a time_stats_t. start_meas/stop_meas
+ * bracket a span in this thread; this is for a duration that arrives some other
+ * way -- reported by an offload device, or read from a different clock than
+ * rdtsc_oai() -- so that it can still be printed by print_meas_log alongside the
+ * rest. Converts to the cycle domain the struct stores. */
+static inline void add_meas_us(time_stats_t *ts, double us)
+{
+  if (!cpu_meas_enabled)
+    return;
+  static double f_GHz = 0.0;
+  if (f_GHz == 0.0)
+    f_GHz = get_cpu_freq_GHz();
+  const oai_cputime_t d = (oai_cputime_t)(us * 1000.0 * f_GHz);
+  ts->trials++;
+  ts->diff += d;
+  ts->diff_square += (double)d * (double)d;
+  if (d > ts->max)
+    ts->max = d;
+}
+
 #define CPUMEASUR_SECTION "cpumeasur"
 
 // clang-format off

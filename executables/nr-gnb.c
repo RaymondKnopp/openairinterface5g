@@ -441,6 +441,31 @@ static size_t dump_L1_meas_stats(PHY_VARS_gNB *gNB, RU_t *ru, char *output, size
   output += print_meas_log(&gNB->ul_indication_stats, "UL Indication", NULL, NULL, output, end - output);
   output += print_meas_log(&gNB->slot_indication_stats, "Slot Indication", NULL, NULL, output, end - output);
   output += print_meas_log(&gNB->rx_pusch_stats, "PUSCH inner-receiver", NULL, NULL, output, end - output);
+  /* Breakdown when an inner-RX offload is loaded. The line above is wall clock,
+   * so with an offload it counts the RX thread blocked on the device as if it
+   * were work -- these say how much of it the ARM actually pays.
+   *
+   * They cover the offload call only, not the whole "PUSCH inner-receiver" span:
+   * channel estimation and the rest of nr_rx_pusch_group_tp() stay on the ARM,
+   * so extract+wait+copyout comes to less than the line above and the remainder
+   * is un-offloaded ARM work. That boundary is deliberate. Widening "ARM cpu" to
+   * the outer span would undercount, badly on the native path, because the work
+   * there is spread over the thread pool and a thread clock only sees the caller.
+   * Inside the offload call the caller does all of it, so these are exact.
+   *
+   * "ARM cpu" is
+   * this thread's CLOCK_THREAD_CPUTIME_ID over the same span; note it does not
+   * capture the transport's own polling thread, which is charged to the process
+   * but not to this one. "device cpu" sums the DSP's phase counters, and the
+   * per-symbol phases are accumulated across its worker contexts, so like the
+   * PDSCH sub-stats above it is CPU time and legitimately exceeds the wall time
+   * of "submit+wait" -- it is not a latency. Nothing prints on the native path:
+   * print_meas_log skips a measure with no trials. */
+  output += print_meas_log(&gNB->rx_pusch_offl_cpu, "  inner-RX ARM cpu", NULL, NULL, output, end - output);
+  output += print_meas_log(&gNB->rx_pusch_offl_extract, "  inner-RX extract (ARM)", NULL, NULL, output, end - output);
+  output += print_meas_log(&gNB->rx_pusch_offl_wait, "  inner-RX submit+wait", NULL, NULL, output, end - output);
+  output += print_meas_log(&gNB->rx_pusch_offl_copyout, "  inner-RX copyout (ARM)", NULL, NULL, output, end - output);
+  output += print_meas_log(&gNB->rx_pusch_offl_dsp, "  inner-RX device cpu (sum)", NULL, NULL, output, end - output);
   output += print_meas_log(&gNB->rx_prach, "PRACH RX", NULL, NULL, output, end - output);
   if (ru->feprx)
     output += print_meas_log(&ru->ofdm_demod_stats, "feprx", NULL, NULL, output, end - output);

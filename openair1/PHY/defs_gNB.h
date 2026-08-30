@@ -465,6 +465,19 @@ typedef struct PHY_VARS_gNB_s {
   time_stats_t rx_pusch_stats;
   time_stats_t rx_pusch_init_stats;
   time_stats_t rx_pusch_symbol_processing_stats;
+  /* Inner-RX offload breakdown. "PUSCH inner-receiver" is wall clock, and with
+   * an offload most of that span is the RX thread blocked in the backend rather
+   * than ARM work -- reading it as CPU load overstates the ARM cost badly (it
+   * read 11 ms/slot while the thread was asleep for nearly all of it). These
+   * split it into what the ARM actually spends, what it spends waiting, and what
+   * the device reports. All stay at zero trials on the native path, and
+   * print_meas_log skips a measure with no trials, so nothing is printed unless
+   * an offload ran. */
+  time_stats_t rx_pusch_offl_cpu;     /*!< \brief ARM CPU consumed by the offload call */
+  time_stats_t rx_pusch_offl_extract; /*!< \brief ARM: extract into the shared buffers */
+  time_stats_t rx_pusch_offl_wait;    /*!< \brief wall: submit + wait for the device */
+  time_stats_t rx_pusch_offl_copyout; /*!< \brief ARM: LLR copy out of the shared buffer */
+  time_stats_t rx_pusch_offl_dsp;     /*!< \brief compute time the device reports */
   time_stats_t ul_indication_stats;
   time_stats_t slot_indication_stats;
   time_stats_t ulsch_decoding_stats;
