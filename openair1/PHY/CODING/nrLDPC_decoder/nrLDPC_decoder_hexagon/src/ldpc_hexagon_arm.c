@@ -17,6 +17,8 @@
 //
 // FastRPC / rpcmem docs: Hexagon SDK → ipc/fastrpc/
 
+#define _GNU_SOURCE  // pthread_attr_setaffinity_np, cpu_set_t
+
 #include "ldpc_hexagon.h"        // qaic-generated from ldpc_hexagon.idl
 #include "ldpc_hexagon_queue.h"  // dspqueue packet format
 #include "ldpc_hexagon_batch.h"  // TB-level batch API
@@ -30,6 +32,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 // OAI LDPC interface
 #include "nrLDPCdecoder_defs.h"
@@ -198,7 +202,7 @@ static int        dev_meta_fd(int i) { return i ? g_batch_meta2_fd : g_batch_met
 // ---------------------------------------------------------------------------
 // LDPCinit — open FastRPC session to cDSP and pre-allocate ION buffers.
 // ---------------------------------------------------------------------------
-int32_t LDPCinit(void)
+static int32_t LDPCinit_body(void)
 {
     // ldpctest calls LDPCinit() before every codeword to reset the decoder.
     // Re-opening the FastRPC session and re-allocating ION buffers on every
@@ -413,6 +417,59 @@ fail_queue:
     fprintf(stderr, "ldpc_hexagon: dspqueue init failed — falling back to synchronous FastRPC\n");
     return 0;  // non-fatal: LDPCdecoder falls back to ldpc_hexagon_decode()
 }
+
+// FastRPC's helper threads inherit whatever thread creates them, and OAI reaches
+// LDPCinit() lazily from whichever thread decodes first -- a Tpool worker or
+// L1_rx_thread, both SCHED_RR 97 pinned to a single core. pthreads default to
+// PTHREAD_INHERIT_SCHED and the affinity mask is inherited unconditionally, so
+// libcdsprpc's internal threads would otherwise land at RT 97 on that core and
+// contend with the very thread waiting on them. Under SCHED_RR an equal-priority
+// wakeup does not preempt, so each response waits out an RR peer's quantum; on
+// the inner-RX offload that cost 11,252 us per slot against 1,114 us, and dropped
+// 85% of UL slots. Same fix here, same reasoning as inner_rx_hexagon_arm.c.
+// PTHREAD_EXPLICIT_SCHED is load-bearing: without it the attr's policy is
+// ignored and the creator's RT parameters are inherited regardless.
+static void *ldpc_boot_thread(void *p)
+{
+    *(int32_t *)p = LDPCinit_body();
+    return NULL;
+}
+
+int32_t LDPCinit(void)
+{
+    if (dsp_hdl != (remote_handle64)-1)
+        return 0;
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0)
+        return LDPCinit_body();
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+    const struct sched_param sp = { .sched_priority = 0 };
+    pthread_attr_setschedparam(&attr, &sp);
+
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    for (long i = 0; i < (ncpu > 0 ? ncpu : 1); i++)
+        CPU_SET((int)i, &all);
+    pthread_attr_setaffinity_np(&attr, sizeof all, &all);
+
+    int32_t rc = -1;
+    pthread_t boot;
+    const int cerr = pthread_create(&boot, &attr, ldpc_boot_thread, &rc);
+    pthread_attr_destroy(&attr);
+    if (cerr != 0) {
+        // Non-fatal: initialising on the caller's thread is the old behaviour,
+        // and a working offload with bad thread placement beats no offload.
+        fprintf(stderr, "ldpc_hexagon: bootstrap pthread_create failed (%d), initialising on"
+                        " the calling thread -- expect degraded RX timing\n", cerr);
+        return LDPCinit_body();
+    }
+    pthread_join(boot, NULL);
+    return rc;
+}
+
 
 // ---------------------------------------------------------------------------
 // LDPCshutdown — close FastRPC session.

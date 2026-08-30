@@ -27,6 +27,8 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 #include <time.h>
 
 #include "rpcmem.h"
@@ -126,7 +128,7 @@ const inner_rx_hex_bufs_t *inner_rx_hex_buffers(void)
   return g_worker_up ? &g_bufs : NULL;
 }
 
-int inner_rx_hex_init(const char *uri)
+static int inner_rx_hex_init_body(const char *uri)
 {
   if (g_worker_up)
     return 0;
@@ -328,6 +330,76 @@ fail_rpcmem:
   g_rpcmem_up = 0;
   return -1;
 }
+
+/* FastRPC's helper threads inherit whatever created them. OAI reaches this
+ * initialiser lazily from inside the first PUSCH slot -- that is, on
+ * L1_rx_thread, which is SCHED_RR 97 pinned to a single core. pthreads default
+ * to PTHREAD_INHERIT_SCHED and the CPU affinity mask is inherited
+ * unconditionally, so every thread libcdsprpc creates underneath used to land at
+ * RT 97 on that one core. Five of them did, and one of the five burned 63% of
+ * the core in the kernel. An equal-priority wakeup does not preempt under
+ * SCHED_RR, so the RX thread then had to wait out an RR peer on every DSP
+ * response: measured PUSCH inner-receiver mean 11,252 us against 1,114 us when
+ * spinning, with 85% of UL slots dropped (5,604 calls against 32,628).
+ *
+ * Running the init on a bootstrap thread with default scheduling and an
+ * unrestricted affinity mask is the fix -- the helpers, and our own g_worker,
+ * inherit from this thread instead. It also takes the one-shot FastRPC bring-up
+ * (~11 ms) off the real-time thread. Do not inline this back into the caller,
+ * and do not "simplify" it by dropping PTHREAD_EXPLICIT_SCHED: without that the
+ * attr's policy is ignored and the creator's RT parameters are inherited anyway.
+ *
+ * Demoting the helpers after the fact with chrt/taskset reproduces the same win
+ * (1,344 us, 32,423 calls), which is what confirmed the mechanism. */
+struct irx_boot_arg {
+  const char *uri;
+  int rc;
+};
+
+static void *irx_bootstrap(void *p)
+{
+  struct irx_boot_arg *a = (struct irx_boot_arg *)p;
+  a->rc = inner_rx_hex_init_body(a->uri);
+  return NULL;
+}
+
+int inner_rx_hex_init(const char *uri)
+{
+  if (g_worker_up)
+    return 0;
+
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0)
+    return inner_rx_hex_init_body(uri);
+  pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+  pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+  const struct sched_param sp = {.sched_priority = 0};
+  pthread_attr_setschedparam(&attr, &sp);
+
+  cpu_set_t all;
+  CPU_ZERO(&all);
+  const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  for (long i = 0; i < (ncpu > 0 ? ncpu : 1); i++)
+    CPU_SET((int)i, &all);
+  pthread_attr_setaffinity_np(&attr, sizeof all, &all);
+
+  struct irx_boot_arg arg = {.uri = uri, .rc = -1};
+  pthread_t boot;
+  const int cerr = pthread_create(&boot, &attr, irx_bootstrap, &arg);
+  pthread_attr_destroy(&attr);
+  if (cerr != 0) {
+    /* Non-fatal: initialising on the caller's thread is what we did before, and
+     * a working offload with bad thread placement still beats no offload. */
+    fprintf(stderr,
+            "inner_rx_hexagon: bootstrap pthread_create failed (%d), initialising on the"
+            " calling thread -- expect degraded RX timing\n",
+            cerr);
+    return inner_rx_hex_init_body(uri);
+  }
+  pthread_join(boot, NULL);
+  return arg.rc;
+}
+
 
 int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
 {
