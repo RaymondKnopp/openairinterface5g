@@ -195,6 +195,42 @@ static void usr_upcall(struct socket *so, void *arg, int flags)
   }
 }
 
+/* Tear the associations down on the way out.
+ *
+ * This matters more than it looks. With kernel SCTP the kernel owns the socket,
+ * so when the process dies it sends SHUTDOWN or ABORT and the peer drops the
+ * association immediately. usrsctp runs INSIDE this process: if we exit without
+ * closing, nothing is ever sent and the peer is left heartbeating an
+ * association that will never answer. On F1-C that is not cosmetic -- the CU
+ * keeps gNB_DU_id registered and answers the next F1 Setup Request with a
+ * Setup Failure until its own timeout expires, so a DU restart appears to work
+ * once and then be rejected.
+ *
+ * Registered with atexit() so it covers OAI's normal shutdown path and any
+ * exit() elsewhere. It cannot cover SIGKILL, but nothing can: that is inherent
+ * to a userspace stack, and the peer falls back to its heartbeat timeout. */
+static void usr_shutdown_atexit(void)
+{
+  bool any = false;
+
+  pthread_mutex_lock(&g_tbl_lock);
+  for (unsigned i = 0; i < USR_MAX_SOCKETS; i++) {
+    if (g_socks[i].so != NULL) {
+      usrsctp_close(g_socks[i].so);
+      g_socks[i].so = NULL;
+      any = true;
+    }
+  }
+  pthread_mutex_unlock(&g_tbl_lock);
+
+  /* usrsctp_close() only queues the SHUTDOWN; give its thread a moment to put
+   * it on the wire before the process disappears underneath it. Deliberately
+   * not usrsctp_finish(), which waits for associations to close and can hang a
+   * shutdown path that must not hang. */
+  if (any)
+    usleep(200000);
+}
+
 /* ------------------------------------------------------------------- init */
 
 static void *usr_boot(void *arg)
@@ -255,6 +291,7 @@ int oai_sctp_usr_init(void)
   for (unsigned i = 0; i < USR_MAX_SOCKETS; i++)
     pthread_mutex_init(&g_socks[i].lock, NULL);
 
+  atexit(usr_shutdown_atexit);
   g_inited = true;
   pthread_mutex_unlock(&g_tbl_lock);
   return 0;
