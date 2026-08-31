@@ -166,13 +166,72 @@ int oai_sctp_close(int sd)
 
 int oai_sctp_setsockopt(int sd, int level, int optname, const void *optval, socklen_t optlen)
 {
-  OAI_SCTP_DISPATCH(setsockopt, sd, level, optname, optval, optlen);
+#ifdef ENABLE_USRSCTP
+  if (use_usr()) {
+    /* Translate rather than forward: the option numbers and the payload structs
+     * both differ between the stacks. Forwarding the Linux ones is what made
+     * sctp_set_init_opt() fail with the userspace backend selected. */
+    if (level == IPPROTO_SCTP && optname == SCTP_INITMSG) {
+      const struct sctp_initmsg *im = (const struct sctp_initmsg *)optval;
+      const oai_sctp_initmsg_t m = {.num_ostreams = im->sinit_num_ostreams,
+                                    .max_instreams = im->sinit_max_instreams,
+                                    .max_attempts = im->sinit_max_attempts,
+                                    .max_init_timeo = im->sinit_max_init_timeo};
+      return oai_sctp_usr_setopt(sd, OAI_SCTP_OPT_INITMSG, &m);
+    }
+    if (level == IPPROTO_SCTP && optname == SCTP_NODELAY)
+      return oai_sctp_usr_setopt(sd, OAI_SCTP_OPT_NODELAY, optval);
+    if (level == SOL_SOCKET && optname == SO_REUSEADDR)
+      return oai_sctp_usr_setopt(sd, OAI_SCTP_OPT_REUSEADDR, optval);
+    if (level == IPPROTO_SCTP && optname == SCTP_EVENTS) {
+      const struct sctp_event_subscribe *e = (const struct sctp_event_subscribe *)optval;
+      const oai_sctp_events_t ev = {.data_io = e->sctp_data_io_event != 0,
+                                    .association = e->sctp_association_event != 0,
+                                    .address = e->sctp_address_event != 0,
+                                    .send_failure = e->sctp_send_failure_event != 0,
+                                    .peer_error = e->sctp_peer_error_event != 0,
+                                    .shutdown = e->sctp_shutdown_event != 0,
+                                    .partial_delivery = e->sctp_partial_delivery_event != 0};
+      return oai_sctp_usr_setopt(sd, OAI_SCTP_OPT_EVENTS, &ev);
+    }
+    SCTP_ERROR("usrsctp backend: no translation for setsockopt(level=%d, optname=%d);"
+               " add one in oai_sctp.c rather than forwarding it\n", level, optname);
+    errno = ENOPROTOOPT;
+    return -1;
+  }
+  (void)optlen;
+#endif
   return setsockopt(sd, level, optname, optval, optlen);
 }
 
 int oai_sctp_getsockopt(int sd, int level, int optname, void *optval, socklen_t *optlen)
 {
-  OAI_SCTP_DISPATCH(getsockopt, sd, level, optname, optval, optlen);
+#ifdef ENABLE_USRSCTP
+  if (use_usr()) {
+    if (level == IPPROTO_SCTP && optname == SCTP_STATUS) {
+      struct sctp_status *st = (struct sctp_status *)optval;
+      oai_sctp_status_t o;
+      memset(&o, 0, sizeof o);
+      o.assoc_id = (uint32_t)st->sstat_assoc_id;
+      if (oai_sctp_usr_getopt(sd, OAI_SCTP_OPT_STATUS, &o) < 0)
+        return -1;
+      memset(st, 0, sizeof *st);
+      st->sstat_assoc_id = (sctp_assoc_t)o.assoc_id;
+      st->sstat_state = o.state;
+      st->sstat_instrms = o.instrms;
+      st->sstat_outstrms = o.outstrms;
+      st->sstat_fragmentation_point = o.fragmentation_point;
+      st->sstat_penddata = o.penddata;
+      if (optlen)
+        *optlen = sizeof *st;
+      return 0;
+    }
+    SCTP_ERROR("usrsctp backend: no translation for getsockopt(level=%d, optname=%d)\n",
+               level, optname);
+    errno = ENOPROTOOPT;
+    return -1;
+  }
+#endif
   return getsockopt(sd, level, optname, optval, optlen);
 }
 

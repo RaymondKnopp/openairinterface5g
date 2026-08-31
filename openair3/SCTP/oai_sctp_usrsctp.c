@@ -355,16 +355,109 @@ int oai_sctp_usr_peeloff(int sd, uint32_t assoc_id)
   return slot_new(ns, false);
 }
 
-int oai_sctp_usr_setsockopt(int sd, int level, int optname, const void *optval, socklen_t optlen)
+/* Socket options are TRANSLATED, never passed through: the constants and the
+ * payload structs both differ between the stacks (SCTP_INITMSG 2 vs 3,
+ * SCTP_NODELAY 3 vs 4, SCTP_STATUS 14 vs 0x100), and usrsctp has no SCTP_EVENTS
+ * at all. The names below resolve against usrsctp's headers, which are the ones
+ * in scope in this file. */
+int oai_sctp_usr_setopt(int sd, oai_sctp_opt_t opt, const void *val)
 {
   SLOT_OR_FAIL(sd, s);
-  return usrsctp_setsockopt(s->so, level, optname, optval, optlen);
+
+  switch (opt) {
+    case OAI_SCTP_OPT_INITMSG: {
+      const oai_sctp_initmsg_t *m = (const oai_sctp_initmsg_t *)val;
+      struct sctp_initmsg im;
+      memset(&im, 0, sizeof im);
+      im.sinit_num_ostreams = m->num_ostreams;
+      im.sinit_max_instreams = m->max_instreams;
+      im.sinit_max_attempts = m->max_attempts;
+      im.sinit_max_init_timeo = m->max_init_timeo;
+      return usrsctp_setsockopt(s->so, IPPROTO_SCTP, SCTP_INITMSG, &im, sizeof im);
+    }
+
+    case OAI_SCTP_OPT_NODELAY: {
+      const int on = *(const int *)val;
+      return usrsctp_setsockopt(s->so, IPPROTO_SCTP, SCTP_NODELAY, &on, sizeof on);
+    }
+
+    case OAI_SCTP_OPT_REUSEADDR: {
+      /* Best effort. Address reuse is a convenience for restarts, not something
+       * F1-C needs to associate, so a stack that declines it must not abort the
+       * gNB the way a failed AssertFatal would. */
+      const int on = *(const int *)val;
+      if (usrsctp_setsockopt(s->so, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0)
+        SCTP_DEBUG("usrsctp: SO_REUSEADDR declined (%s), continuing\n", strerror(errno));
+      return 0;
+    }
+
+    case OAI_SCTP_OPT_EVENTS: {
+      const oai_sctp_events_t *e = (const oai_sctp_events_t *)val;
+      /* No SCTP_EVENTS here: subscribe per notification type with SCTP_EVENT. */
+      const struct {
+        uint16_t type;
+        bool on;
+      } wanted[] = {
+          {SCTP_ASSOC_CHANGE, e->association},
+          {SCTP_PEER_ADDR_CHANGE, e->address},
+          {SCTP_REMOTE_ERROR, e->peer_error},
+          {SCTP_SEND_FAILED_EVENT, e->send_failure},
+          {SCTP_SHUTDOWN_EVENT, e->shutdown},
+          {SCTP_PARTIAL_DELIVERY_EVENT, e->partial_delivery},
+      };
+      for (unsigned i = 0; i < sizeof wanted / sizeof wanted[0]; i++) {
+        struct sctp_event ev;
+        memset(&ev, 0, sizeof ev);
+        ev.se_assoc_id = SCTP_FUTURE_ASSOC; /* applies to the association to come */
+        ev.se_type = wanted[i].type;
+        ev.se_on = wanted[i].on ? 1 : 0;
+        if (usrsctp_setsockopt(s->so, IPPROTO_SCTP, SCTP_EVENT, &ev, sizeof ev) < 0)
+          SCTP_WARN("usrsctp: SCTP_EVENT type 0x%x: %s\n", wanted[i].type, strerror(errno));
+      }
+      /* sctp_data_io_event asks for per-message metadata. usrsctp delivers that
+       * through recvv's rcvinfo, which SCTP_RECVRCVINFO enables -- without it
+       * usrsctp_recvv reports no infotype and sinfo_assoc_id/stream/ppid would
+       * all read back as zero. */
+      if (e->data_io) {
+        const int on = 1;
+        if (usrsctp_setsockopt(s->so, IPPROTO_SCTP, SCTP_RECVRCVINFO, &on, sizeof on) < 0)
+          SCTP_WARN("usrsctp: SCTP_RECVRCVINFO: %s\n", strerror(errno));
+      }
+      return 0;
+    }
+
+    default:
+      SCTP_ERROR("usrsctp: unsupported set option %d\n", (int)opt);
+      errno = ENOPROTOOPT;
+      return -1;
+  }
 }
 
-int oai_sctp_usr_getsockopt(int sd, int level, int optname, void *optval, socklen_t *optlen)
+int oai_sctp_usr_getopt(int sd, oai_sctp_opt_t opt, void *val)
 {
   SLOT_OR_FAIL(sd, s);
-  return usrsctp_getsockopt(s->so, level, optname, optval, optlen);
+
+  if (opt != OAI_SCTP_OPT_STATUS) {
+    SCTP_ERROR("usrsctp: unsupported get option %d\n", (int)opt);
+    errno = ENOPROTOOPT;
+    return -1;
+  }
+
+  oai_sctp_status_t *out = (oai_sctp_status_t *)val;
+  struct sctp_status st;
+  memset(&st, 0, sizeof st);
+  st.sstat_assoc_id = out->assoc_id;
+  socklen_t len = sizeof st;
+  if (usrsctp_getsockopt(s->so, IPPROTO_SCTP, SCTP_STATUS, &st, &len) < 0)
+    return -1;
+
+  out->assoc_id = st.sstat_assoc_id;
+  out->state = st.sstat_state;
+  out->instrms = st.sstat_instrms;
+  out->outstrms = st.sstat_outstrms;
+  out->fragmentation_point = st.sstat_fragmentation_point;
+  out->penddata = st.sstat_penddata;
+  return 0;
 }
 
 ssize_t oai_sctp_usr_recvmsg(int sd, void *buf, size_t len, struct sockaddr *from,

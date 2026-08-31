@@ -46,6 +46,38 @@ typedef struct {
   bool eor;          /* end of record: the message is complete */
 } oai_sctp_rcvinfo_t;
 
+/* Socket options, translated rather than passed through.
+ *
+ * The two stacks number them differently -- SCTP_INITMSG is 2 on Linux and 3 in
+ * usrsctp, SCTP_NODELAY 3 vs 4, SCTP_STATUS 14 vs 0x100 -- and usrsctp has no
+ * SCTP_EVENTS at all (it uses per-event SCTP_EVENT). The payload structs differ
+ * too: Linux's sctp_event_subscribe has 14 fields, usrsctp's has 11. So the
+ * option and its payload are both described neutrally here and re-encoded on
+ * each side. Passing the Linux optname and struct straight through is what made
+ * sctp_set_init_opt() fail. */
+typedef enum {
+  OAI_SCTP_OPT_INITMSG = 1,
+  OAI_SCTP_OPT_NODELAY,
+  OAI_SCTP_OPT_REUSEADDR,
+  OAI_SCTP_OPT_EVENTS,
+  OAI_SCTP_OPT_STATUS,
+} oai_sctp_opt_t;
+
+typedef struct {
+  uint16_t num_ostreams, max_instreams, max_attempts, max_init_timeo;
+} oai_sctp_initmsg_t;
+
+typedef struct {
+  bool data_io, association, address, send_failure, peer_error, shutdown, partial_delivery;
+} oai_sctp_events_t;
+
+typedef struct {
+  uint32_t assoc_id;
+  int32_t state;
+  uint16_t instrms, outstrms;
+  uint32_t fragmentation_point, penddata;
+} oai_sctp_status_t;
+
 #ifdef ENABLE_USRSCTP
 /* Brings up the userspace stack. Must be called from a thread with DEFAULT
  * scheduling and an unrestricted affinity mask: usrsctp's raw-socket mode
@@ -63,8 +95,8 @@ int oai_sctp_usr_listen(int sd, int backlog);
 int oai_sctp_usr_accept(int sd, struct sockaddr *addr, socklen_t *addrlen);
 int oai_sctp_usr_peeloff(int sd, uint32_t assoc_id);
 int oai_sctp_usr_close(int sd);
-int oai_sctp_usr_setsockopt(int sd, int level, int optname, const void *optval, socklen_t optlen);
-int oai_sctp_usr_getsockopt(int sd, int level, int optname, void *optval, socklen_t *optlen);
+int oai_sctp_usr_setopt(int sd, oai_sctp_opt_t opt, const void *val);
+int oai_sctp_usr_getopt(int sd, oai_sctp_opt_t opt, void *val);
 ssize_t oai_sctp_usr_recvmsg(int sd, void *buf, size_t len, struct sockaddr *from,
                              socklen_t *fromlen, oai_sctp_rcvinfo_t *rcv, int *msg_flags);
 ssize_t oai_sctp_usr_sendmsg(int sd, const void *buf, size_t len, const struct sockaddr *to,
