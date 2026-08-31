@@ -139,6 +139,38 @@ static void usr_upcall(struct socket *so, void *arg, int flags)
     memset(&m->rcv, 0, sizeof m->rcv);
     m->rcv.notification = (msg_flags & MSG_NOTIFICATION) != 0;
     m->rcv.eor = (msg_flags & MSG_EOR) != 0;
+
+    /* Classify the notification here, where usrsctp's constants are the ones in
+     * scope. oai_sctp.c rewrites the buffer with the Linux values, because the
+     * two numberings do not differ by a constant offset: usrsctp has
+     * REMOTE_ERROR 3 / PARTIAL_DELIVERY 7 against Linux's 0x8004 / 0x8006. */
+    if (m->rcv.notification && (size_t)n >= sizeof(uint16_t)) {
+      uint16_t t;
+      memcpy(&t, m->data, sizeof t);
+      switch (t) {
+        case SCTP_ASSOC_CHANGE: m->rcv.notif_type = OAI_SCTP_NOTIF_ASSOC_CHANGE; break;
+        case SCTP_PEER_ADDR_CHANGE: m->rcv.notif_type = OAI_SCTP_NOTIF_PEER_ADDR_CHANGE; break;
+        case SCTP_REMOTE_ERROR: m->rcv.notif_type = OAI_SCTP_NOTIF_REMOTE_ERROR; break;
+        case SCTP_SEND_FAILED_EVENT: m->rcv.notif_type = OAI_SCTP_NOTIF_SEND_FAILED; break;
+        case SCTP_SHUTDOWN_EVENT: m->rcv.notif_type = OAI_SCTP_NOTIF_SHUTDOWN; break;
+        case SCTP_PARTIAL_DELIVERY_EVENT: m->rcv.notif_type = OAI_SCTP_NOTIF_PARTIAL_DELIVERY; break;
+        case SCTP_ADAPTATION_INDICATION: m->rcv.notif_type = OAI_SCTP_NOTIF_ADAPTATION; break;
+        default: m->rcv.notif_type = OAI_SCTP_NOTIF_OTHER; break;
+      }
+      if (m->rcv.notif_type == OAI_SCTP_NOTIF_ASSOC_CHANGE
+          && (size_t)n >= sizeof(struct sctp_assoc_change)) {
+        struct sctp_assoc_change ac;
+        memcpy(&ac, m->data, sizeof ac);
+        switch (ac.sac_state) {
+          case SCTP_COMM_UP: m->rcv.sac_state = OAI_SCTP_SAC_COMM_UP; break;
+          case SCTP_COMM_LOST: m->rcv.sac_state = OAI_SCTP_SAC_COMM_LOST; break;
+          case SCTP_RESTART: m->rcv.sac_state = OAI_SCTP_SAC_RESTART; break;
+          case SCTP_SHUTDOWN_COMP: m->rcv.sac_state = OAI_SCTP_SAC_SHUTDOWN_COMP; break;
+          case SCTP_CANT_STR_ASSOC: m->rcv.sac_state = OAI_SCTP_SAC_CANT_STR_ASSOC; break;
+          default: m->rcv.sac_state = OAI_SCTP_SAC_OTHER; break;
+        }
+      }
+    }
     if (infotype == SCTP_RECVV_RCVINFO) {
       m->rcv.stream = rcv.rcv_sid;
       m->rcv.ssn = rcv.rcv_ssn;
@@ -318,7 +350,16 @@ int oai_sctp_usr_bind(int sd, const struct sockaddr *addr, socklen_t addrlen)
 int oai_sctp_usr_bindx(int sd, struct sockaddr *addrs, int addrcnt, int flags)
 {
   SLOT_OR_FAIL(sd, s);
-  return usrsctp_bindx(s->so, addrs, addrcnt, flags);
+  int usr_flags;
+  switch (flags) {
+    case OAI_SCTP_BINDX_ADD: usr_flags = SCTP_BINDX_ADD_ADDR; break;
+    case OAI_SCTP_BINDX_REM: usr_flags = SCTP_BINDX_REM_ADDR; break;
+    default:
+      SCTP_ERROR("usrsctp: unknown bindx flag %d\n", flags);
+      errno = EINVAL;
+      return -1;
+  }
+  return usrsctp_bindx(s->so, addrs, addrcnt, usr_flags);
 }
 
 int oai_sctp_usr_connectx(int sd, struct sockaddr *addrs, int addrcnt, uint32_t *assoc_id)

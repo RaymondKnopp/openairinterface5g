@@ -32,6 +32,35 @@
  * tests both: it would have missed every SCTP_ASSOC_CHANGE and rejected every
  * message as truncated. The backend reports what happened; oai_sctp.c re-encodes
  * it using the system constants. */
+/* Notification identity, neutral.
+ *
+ * The wire-visible sn_type inside a notification differs between the stacks and
+ * NOT by a constant offset: usrsctp numbers REMOTE_ERROR 3 and PARTIAL_DELIVERY
+ * 7, while Linux (whose types start at SCTP_SN_TYPE_BASE = 1<<15) numbers them
+ * 0x8004 and 0x8006. sac_state differs too -- usrsctp's SCTP_COMM_UP is 1,
+ * Linux's is 0. The task compares against the Linux constants, so the backend
+ * classifies and oai_sctp.c rewrites the buffer with the real Linux values. */
+typedef enum {
+  OAI_SCTP_NOTIF_NONE = 0,
+  OAI_SCTP_NOTIF_ASSOC_CHANGE,
+  OAI_SCTP_NOTIF_PEER_ADDR_CHANGE,
+  OAI_SCTP_NOTIF_SEND_FAILED,
+  OAI_SCTP_NOTIF_REMOTE_ERROR,
+  OAI_SCTP_NOTIF_SHUTDOWN,
+  OAI_SCTP_NOTIF_PARTIAL_DELIVERY,
+  OAI_SCTP_NOTIF_ADAPTATION,
+  OAI_SCTP_NOTIF_OTHER,
+} oai_sctp_notif_t;
+
+typedef enum {
+  OAI_SCTP_SAC_COMM_UP = 0,
+  OAI_SCTP_SAC_COMM_LOST,
+  OAI_SCTP_SAC_RESTART,
+  OAI_SCTP_SAC_SHUTDOWN_COMP,
+  OAI_SCTP_SAC_CANT_STR_ASSOC,
+  OAI_SCTP_SAC_OTHER,
+} oai_sctp_sac_t;
+
 typedef struct {
   uint16_t stream;
   uint16_t ssn;
@@ -44,6 +73,8 @@ typedef struct {
   uint32_t assoc_id;
   bool notification; /* this is an SCTP notification, not user data */
   bool eor;          /* end of record: the message is complete */
+  oai_sctp_notif_t notif_type; /* classified by the backend, rewritten by oai_sctp.c */
+  oai_sctp_sac_t sac_state;    /* only for OAI_SCTP_NOTIF_ASSOC_CHANGE */
 } oai_sctp_rcvinfo_t;
 
 /* Socket options, translated rather than passed through.
@@ -66,6 +97,14 @@ typedef enum {
 typedef struct {
   uint16_t num_ostreams, max_instreams, max_attempts, max_init_timeo;
 } oai_sctp_initmsg_t;
+
+/* bindx flags, neutral. Linux uses 0x01/0x02; usrsctp uses 0x8001/0x8002 AND
+ * feeds the value straight to setsockopt() as the option number, so passing
+ * Linux's value is not merely a different constant -- it names an option that
+ * does not exist. usrsctp validates the flag first and returns EFAULT, which is
+ * how this showed up: "sctp_bindx() SCTP_BINDX_ADD_ADDR failed: errno 14". */
+#define OAI_SCTP_BINDX_ADD 1
+#define OAI_SCTP_BINDX_REM 2
 
 typedef struct {
   bool data_io, association, address, send_failure, peer_error, shutdown, partial_delivery;

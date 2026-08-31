@@ -122,7 +122,21 @@ int oai_sctp_bind(int sd, const struct sockaddr *addr, socklen_t addrlen)
 
 int oai_sctp_bindx(int sd, struct sockaddr *addrs, int addrcnt, int flags)
 {
-  OAI_SCTP_DISPATCH(bindx, sd, addrs, addrcnt, flags);
+#ifdef ENABLE_USRSCTP
+  if (use_usr()) {
+    int neutral;
+    if (flags == SCTP_BINDX_ADD_ADDR)
+      neutral = OAI_SCTP_BINDX_ADD;
+    else if (flags == SCTP_BINDX_REM_ADDR)
+      neutral = OAI_SCTP_BINDX_REM;
+    else {
+      SCTP_ERROR("bindx: unknown flag %d\n", flags);
+      errno = EINVAL;
+      return -1;
+    }
+    return oai_sctp_usr_bindx(sd, addrs, addrcnt, neutral);
+  }
+#endif
   return sctp_bindx(sd, addrs, addrcnt, flags);
 }
 
@@ -253,6 +267,39 @@ ssize_t oai_sctp_recvmsg(int sd, void *buf, size_t len, struct sockaddr *from,
         *msg_flags |= MSG_NOTIFICATION;
       if (rcv.eor)
         *msg_flags |= MSG_EOR;
+    }
+    /* Rewrite the notification in place with the SYSTEM constants. The task
+     * compares snp->sn_header.sn_type against Linux's SCTP_ASSOC_CHANGE
+     * (0x8001) and reads sac_state against Linux's enum, neither of which
+     * matches what usrsctp puts on the wire. Without this the association comes
+     * up, heartbeats flow, and F1 Setup is never sent. */
+    if (n > 0 && rcv.notification && buf != NULL) {
+      uint16_t linux_type = 0;
+      switch (rcv.notif_type) {
+        case OAI_SCTP_NOTIF_ASSOC_CHANGE: linux_type = SCTP_ASSOC_CHANGE; break;
+        case OAI_SCTP_NOTIF_PEER_ADDR_CHANGE: linux_type = SCTP_PEER_ADDR_CHANGE; break;
+        case OAI_SCTP_NOTIF_SEND_FAILED: linux_type = SCTP_SEND_FAILED; break;
+        case OAI_SCTP_NOTIF_REMOTE_ERROR: linux_type = SCTP_REMOTE_ERROR; break;
+        case OAI_SCTP_NOTIF_SHUTDOWN: linux_type = SCTP_SHUTDOWN_EVENT; break;
+        case OAI_SCTP_NOTIF_PARTIAL_DELIVERY: linux_type = SCTP_PARTIAL_DELIVERY_EVENT; break;
+        case OAI_SCTP_NOTIF_ADAPTATION: linux_type = SCTP_ADAPTATION_INDICATION; break;
+        default: break;
+      }
+      if (linux_type != 0 && (size_t)n >= sizeof(uint16_t))
+        memcpy(buf, &linux_type, sizeof linux_type);
+
+      if (rcv.notif_type == OAI_SCTP_NOTIF_ASSOC_CHANGE
+          && (size_t)n >= sizeof(struct sctp_assoc_change)) {
+        struct sctp_assoc_change *ac = (struct sctp_assoc_change *)buf;
+        switch (rcv.sac_state) {
+          case OAI_SCTP_SAC_COMM_UP: ac->sac_state = SCTP_COMM_UP; break;
+          case OAI_SCTP_SAC_COMM_LOST: ac->sac_state = SCTP_COMM_LOST; break;
+          case OAI_SCTP_SAC_RESTART: ac->sac_state = SCTP_RESTART; break;
+          case OAI_SCTP_SAC_SHUTDOWN_COMP: ac->sac_state = SCTP_SHUTDOWN_COMP; break;
+          case OAI_SCTP_SAC_CANT_STR_ASSOC: ac->sac_state = SCTP_CANT_STR_ASSOC; break;
+          default: break;
+        }
+      }
     }
     if (n > 0 && sinfo != NULL) {
       memset(sinfo, 0, sizeof *sinfo);
