@@ -45,7 +45,9 @@
  * dspqueue_import(). The handshake also carries the granted clock, which is the
  * only way ARM can tell TURBO from the 19.2 MHz XO. */
 #define INNER_RX_QMSG_READY 4u
-#define INNER_RX_NUM_BUFS 5u /* rxFext, chFext, scramble, llr_out, diag */
+#define INNER_RX_NUM_BUFS 6u /* rxFext, chFext, scramble, llr_out, diag, ue_desc */
+#define INNER_RX_BUF_UEDESC 5u /* index of the per-UE descriptor array */
+#define INNER_RX_MAX_UE 8u     /* scheduled PUSCH PDUs per slot the batch accepts */
 
 /* Crash-surviving progress markers -- bufs[4], a dedicated UNCACHED page.
  *
@@ -73,7 +75,7 @@ enum {
 /* diag[0]=magic diag[1]=phase diag[2]=symbol index diag[3]=re count
  * diag[4]=bl diag[5]=maxlen diag[6]=nsym diag[7]=nb_rx_ant */
 
-#define INNER_RX_SKEL_VERSION 2u
+#define INNER_RX_SKEL_VERSION 3u /* v3: per-slot batch of N UEs (inner_rx_ue_desc_t) */
 /* invariant, MRC, LLR, demap-scatter, descramble, copy-out.
  * The last three were one "demap" bucket; splitting them was needed because that
  * bucket measured 4,922 us/slot on hardware against 120 us in the simulator, and
@@ -97,18 +99,27 @@ enum {
  * With chest_time == 0 that invariance does not hold and the DSP must fall back
  * to recomputing per symbol -- hence the flag, which is not decoration.
  */
+/* One scheduled UE's PUSCH within a slot.
+ *
+ * UEs on this path have DISJOINT PRB allocations -- MU-MIMO is refused by the
+ * caller's gate (group_size > 1 goes native) -- so their regions in the shared
+ * buffers never overlap, and the sum of their allocations cannot exceed a full
+ * band. The existing worst-case allocations, sized for ONE full-band UE,
+ * therefore hold all of them and nothing has to grow: each UE just gets an
+ * offset into buffers that already exist.
+ *
+ * Batching matters because the DSP round trip is a FIXED ~185 us whatever the
+ * allocation size. Dispatching per PDU pays it once per scheduled UE while the
+ * compute stays essentially invariant (disjoint PRBs partition one band's worth
+ * of REs), so N UEs cost compute + N * 185 us instead of compute + 185 us. */
 typedef struct __attribute__((packed)) {
-  uint32_t msg_type; /* INNER_RX_QMSG_SLOT */
+  uint32_t rxf_off; /* c16 offset into rxFext:  this UE's [nsym][ant][bl] block */
+  uint32_t chf_off; /* c16 offset into chFext:  [layout][layer][ant][bl]        */
+  uint32_t scr_off; /* int16 offset into scramble; unused when !has_scramble    */
+  uint32_t llr_off; /* int16 offset into llr_out; base for llr_off_per_sym      */
+  uint32_t nvar;
   uint16_t length; /* valid REs per symbol (nb_re_pusch) */
   uint16_t buffer_length; /* padded RE stride, ceil_mod(rb*12,16) */
-  uint8_t nb_rx_ant;
-  uint8_t nb_layer; /* 2 for the near-ML path */
-  uint8_t mod_order; /* 6 or 8 */
-  uint8_t nsym; /* PUSCH symbols in this slot */
-  int8_t output_shift; /* log2_maxh, computed on ARM */
-  uint8_t chest_time; /* 1 => slot-invariant hoist is valid */
-  uint8_t pattern; /* L-best candidate pattern (64QAM: 0; 256QAM: 1) */
-  uint8_t has_scramble; /* 0 => skip the descramble pass */
   /* Which symbols use the DMRS chFext layout: bit s set => symbol s.
    *
    * A DMRS symbol carries data on only a SUBSET of the subcarriers (6 of 12 per
@@ -119,14 +130,30 @@ typedef struct __attribute__((packed)) {
    * layout the DMRS symbol was decoded against a data symbol's subcarriers and
    * ~48% of its LLRs were wrong, carrying every sign error in the slot. */
   uint16_t dmrs_sym_mask;
-  uint32_t nvar;
-  uint32_t frame_slot; /* (frame << 8) | slot, for tracing only */
+  uint8_t nb_layer; /* 2 for the near-ML path */
+  uint8_t mod_order; /* 2, 4, 6 or 8 */
+  uint8_t nsym; /* PER UE: TDAs differ between co-scheduled UEs */
+  int8_t output_shift; /* log2_maxh, computed on ARM */
+  uint8_t pattern; /* L-best candidate pattern (64QAM: 0; 256QAM: 1) */
+  uint8_t has_scramble; /* 0 => skip the descramble pass */
   /* Per-symbol shape. The count of data REs is NOT uniform across a slot -- a
    * DMRS symbol carries fewer -- so it cannot be derived from `length`, which is
-   * only the maximum. 14 entries is 84 bytes, small enough to ride in the
-   * message rather than needing a fifth buffer. */
+   * only the maximum. */
   uint16_t re_per_sym[INNER_RX_MAX_SYM];
-  uint32_t llr_off_per_sym[INNER_RX_MAX_SYM]; /* offset into llr_out, int16 units */
+  uint32_t llr_off_per_sym[INNER_RX_MAX_SYM]; /* int16 units, RELATIVE to llr_off */
+} inner_rx_ue_desc_t;
+
+/* Slot request. Only what is genuinely common to every UE lives here; the rest
+ * is per-UE in the descriptor array, which rides in its own buffer rather than
+ * in this message -- at ~120 bytes each, eight UEs would not fit a dspqueue
+ * message, and the LDPC batch already established the separate-meta-buffer
+ * pattern. */
+typedef struct __attribute__((packed)) {
+  uint32_t msg_type; /* INNER_RX_QMSG_SLOT */
+  uint16_t n_ue; /* descriptors in INNER_RX_BUF_UEDESC, 1..INNER_RX_MAX_UE */
+  uint8_t nb_rx_ant; /* gNB-wide, identical for every UE */
+  uint8_t chest_time; /* gNB-wide: 1 => slot-invariant hoist is valid */
+  uint32_t frame_slot; /* (frame << 8) | slot, for tracing only */
 } inner_rx_q_req_t;
 
 /*

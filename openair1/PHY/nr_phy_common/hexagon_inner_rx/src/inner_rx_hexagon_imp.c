@@ -223,7 +223,12 @@ static void irx_progress(irx_ctx_t *c, int phase, int sym);
  */
 typedef struct {
   irx_ctx_t *c;
-  const inner_rx_q_req_t *r;
+  /* ONE UE's descriptor. UEs are iterated, not parallelised: the hoisted
+   * invariants (c->mag0/rho/scF) are per-UE and share one VTCM scratch, so a
+   * second UE's invariant pass would clobber the first's mid-flight. The pool
+   * parallelises SYMBOLS within a UE, which is where the work is. */
+  const inner_rx_ue_desc_t *d;
+  uint32_t nb_rx_ant; /* gNB-wide, from the slot request */
   const INNER_RX_C16 *rxFext, *chFext;
   const int16_t *scramble;
   int16_t *llr_out;
@@ -245,7 +250,8 @@ static void irx_symbol_work(unsigned wi)
 {
   irx_sym_job_t *j = &g_symjob;
   irx_ctx_t *c = j->c;
-  const inner_rx_q_req_t *r = j->r;
+  const inner_rx_ue_desc_t *r = j->d;
+  const uint32_t nb_rx_ant = j->nb_rx_ant;
   const INNER_RX_C16 *rxFext = j->rxFext, *chFext = j->chFext;
   const int16_t *scramble = j->scramble;
   int16_t *llr_out = j->llr_out;
@@ -291,13 +297,13 @@ static void irx_symbol_work(unsigned wi)
       /* Not guarded by `hoist`: one layer has no monolithic fallback kernel, so the
        * param check above refuses chest_time != 1 outright and hoist is necessarily
        * true here. Reading c->scF[L] unconditionally is safe only because of that. */
-      inner_rx_stage1_sym_1layer_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
+      inner_rx_stage1_sym_1layer_hvx(len, bl, nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
                                      c->rxC0[wi]);
     else if (hoist)
-      inner_rx_stage1_sym_hvx(len, bl, r->nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
+      inner_rx_stage1_sym_hvx(len, bl, nb_rx_ant, rxf, chf, c->scF[L], r->output_shift,
                               c->rxC0[wi], c->rxC1[wi]);
     else /* no invariance: recompute everything per symbol */
-      inner_rx_stage1_hvx(len, bl, r->nb_rx_ant, rxf, chf, r->mod_order, r->output_shift,
+      inner_rx_stage1_hvx(len, bl, nb_rx_ant, rxf, chf, r->mod_order, r->output_shift,
                           c->rxC0[wi], c->rxC1[wi], c->mag0[L], c->mag1[L], c->rho01[L], c->rho10[L]);
     t1 = HAP_perf_get_time_us();
     mrc += (uint32_t)(t1 - t0);
@@ -394,7 +400,7 @@ static void irx_sym_pool_body(void *arg)
   (void)qurt_hvx_lock(QURT_HVX_MODE_128B);
   for (;;) {
     qurt_sem_down(&g_sym_go[wi]);
-    if (!g_symjob.r) /* shutdown */
+    if (!g_symjob.d) /* shutdown */
       break;
     irx_symbol_work(wi);
     qurt_sem_up(&g_sym_done);
@@ -482,18 +488,32 @@ static void irx_progress(irx_ctx_t *c, int phase, int sym)
 #endif
 }
 
-static uint32_t irx_run_slot(irx_ctx_t *c,
-                             const inner_rx_q_req_t *r,
-                             const INNER_RX_C16 *rxFext,
-                             const INNER_RX_C16 *chFext,
-                             const int16_t *scramble,
-                             int16_t *llr_out,
-                             int16_t *dg,
-                             uint32_t phase_us[INNER_RX_NUM_PHASES])
+/* One UE's PUSCH. Returns the number of int16 LLRs it wrote.
+ *
+ * Buffer arguments are the SHARED bases; this applies the descriptor's offsets.
+ * With disjoint PRB allocations no two UEs' regions overlap, so the whole slot
+ * fits the buffers that already sized one full-band UE. */
+static uint32_t irx_run_ue(irx_ctx_t *c,
+                           const inner_rx_q_req_t *sl,
+                           const inner_rx_ue_desc_t *r,
+                           const INNER_RX_C16 *rxFext_base,
+                           const INNER_RX_C16 *chFext_base,
+                           const int16_t *scramble_base,
+                           int16_t *llr_out_base,
+                           int16_t *dg,
+                           uint32_t phase_us[INNER_RX_NUM_PHASES])
 {
   const uint32_t maxlen = r->length, bl = r->buffer_length;
-  const uint32_t per_sym_rxf = (uint32_t)r->nb_rx_ant * bl;
-  const int hoist = (r->chest_time == 1);
+  const uint32_t per_sym_rxf = (uint32_t)sl->nb_rx_ant * bl;
+  const int hoist = (sl->chest_time == 1);
+  const INNER_RX_C16 *rxFext = rxFext_base + r->rxf_off;
+  const INNER_RX_C16 *chFext = chFext_base + r->chf_off;
+  /* Pre-offset both, so the per-symbol code below keeps indexing with the
+   * descriptor's RELATIVE llr_off_per_sym[] and needs no per-UE arithmetic in
+   * the inner loop. The scramble sequence is indexed by the same per-symbol LLR
+   * offsets as the output, from this UE's own base. */
+  const int16_t *scramble = scramble_base + r->scr_off;
+  int16_t *llr_out = llr_out_base + r->llr_off;
   uint64_t t0, t1;
 
   /* Progress markers in the uncached diag page; see INNER_RX_DIAG_BYTES. */
@@ -504,7 +524,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
   dg[4] = (int16_t)bl;
   dg[5] = (int16_t)maxlen;
   dg[6] = (int16_t)r->nsym;
-  dg[7] = (int16_t)r->nb_rx_ant;
+  dg[7] = (int16_t)sl->nb_rx_ant;
 
   /* --- slot-invariant pass: rho, mag, swapconj(chFext), ONCE PER LAYOUT. Within
    *     a layout the estimate is the same for every symbol using it, which is
@@ -512,7 +532,7 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
    *     symbol's estimate is packed from different subcarriers. Run only the
    *     layouts this slot actually uses, so a slot with no DMRS data symbol pays
    *     exactly what it did before. --- */
-  const uint32_t chf_stride = inner_rx_chf_layout_stride(r->nb_layer, r->nb_rx_ant, bl);
+  const uint32_t chf_stride = inner_rx_chf_layout_stride(r->nb_layer, sl->nb_rx_ant, bl);
   uint32_t layout_len[IRX_CHF_LAYOUTS] = {0};
   for (uint32_t s = 0; s < r->nsym; s++) {
     const unsigned L = (r->dmrs_sym_mask >> s) & 1u ? IRX_CHF_DMRS : IRX_CHF_DATA;
@@ -530,22 +550,23 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
         /* No interferer, so no rho at all: the invariants are just the n1-scaled
          * magnitudes. mag0/mag1/rho01 carry maga/magb/magc -- same VTCM, one
          * fewer array, and rho10 goes unused. */
-        inner_rx_stage1_slot_1layer_hvx(layout_len[L], bl, r->nb_rx_ant,
+        inner_rx_stage1_slot_1layer_hvx(layout_len[L], bl, sl->nb_rx_ant,
                                         chFext + (size_t)L * chf_stride, r->mod_order,
                                         r->output_shift, c->mag0[L], c->mag1[L], c->rho01[L],
                                         c->scF[L]);
       else
-        inner_rx_stage1_slot_inv_hvx(layout_len[L], bl, r->nb_rx_ant,
+        inner_rx_stage1_slot_inv_hvx(layout_len[L], bl, sl->nb_rx_ant,
                                      chFext + (size_t)L * chf_stride, r->mod_order,
                                      r->output_shift, c->mag0[L], c->mag1[L], c->rho01[L],
                                      c->rho10[L], c->scF[L]);
     }
   }
   t1 = HAP_perf_get_time_us();
-  phase_us[0] = (uint32_t)(t1 - t0);
+  phase_us[0] += (uint32_t)(t1 - t0);
 
   g_symjob = (irx_sym_job_t){.c = c,
-                             .r = r,
+                             .d = r,
+                             .nb_rx_ant = sl->nb_rx_ant,
                              .rxFext = rxFext,
                              .chFext = chFext,
                              .scramble = scramble,
@@ -557,16 +578,43 @@ static uint32_t irx_run_slot(irx_ctx_t *c,
                              .hoist = hoist,
                              .next_sym = 0};
   irx_run_symbols();
-  const uint32_t mrc = g_symjob.mrc, llr = g_symjob.llr, dem = g_symjob.dem;
-  const uint32_t descr = g_symjob.descr, cpy = 0, written = g_symjob.written;
-  phase_us[1] = mrc;
-  phase_us[2] = llr;
-  phase_us[3] = dem;
-  phase_us[4] = descr;
-  phase_us[5] = cpy;
+  phase_us[1] += g_symjob.mrc;
+  phase_us[2] += g_symjob.llr;
+  phase_us[3] += g_symjob.dem;
+  phase_us[4] += g_symjob.descr;
+  /* phase_us[5] was the separate VTCM copy-out; fused into the descramble. */
   irx_progress(c, IRX_PHASE_DONE, -1);
   dg[1] = IRX_PHASE_DONE;
-  return written;
+  return g_symjob.written;
+}
+
+/*
+ * One slot: every scheduled UE in it. Returns the END of the written llr_out
+ * region in int16 elements, which is what the response has to flush.
+ *
+ * UEs run one after another. The compute barely notices -- disjoint PRBs
+ * partition one band's worth of REs between them, so N UEs is close to the same
+ * total work as one full-band UE -- and what batching actually saves is the
+ * FIXED ~185 us FastRPC round trip, which per-PDU dispatch would pay N times.
+ */
+static uint32_t irx_run_slot(irx_ctx_t *c,
+                             const inner_rx_q_req_t *sl,
+                             const inner_rx_ue_desc_t *desc,
+                             const INNER_RX_C16 *rxFext,
+                             const INNER_RX_C16 *chFext,
+                             const int16_t *scramble,
+                             int16_t *llr_out,
+                             int16_t *dg,
+                             uint32_t phase_us[INNER_RX_NUM_PHASES])
+{
+  uint32_t end = 0;
+  for (uint32_t u = 0; u < sl->n_ue; u++) {
+    const inner_rx_ue_desc_t *d = &desc[u];
+    const uint32_t w = irx_run_ue(c, sl, d, rxFext, chFext, scramble, llr_out, dg, phase_us);
+    if (d->llr_off + w > end)
+      end = d->llr_off + w;
+  }
+  return end;
 }
 
 /*
@@ -741,6 +789,11 @@ static void irx_worker_body(void *argp)
     if (err == AEE_EWOULDBLOCK) {
       /* Idle watchdog -- see the note in ldpc_hexagon_imp.c. Without it an ARM-side death
        * that skips STOP leaves this spinning forever and leaks the PD. */
+      /* Liveness, in the uncached diag page: a PD that has died silently and a
+       * PD that is alive but never sees the packet look identical from ARM
+       * otherwise -- both are just "no response". dg[8] separates them. */
+      if (num_bufs > 4 && bufs[4].ptr && (wd_spins & 0x3FFu) == 0)
+        ((volatile int16_t *)bufs[4].ptr)[8]++;
       if (++wd_spins >= IRX_IDLE_SPIN_CHECK) {
         wd_spins = 0;
         if (HAP_perf_get_time_us() - wd_last > IRX_IDLE_TIMEOUT_US) {
@@ -760,21 +813,70 @@ static void irx_worker_body(void *argp)
     if (r->msg_type == INNER_RX_QMSG_STOP)
       break;
 
+    /* Stamp the diag page BEFORE touching anything the packet points at, so a
+     * fault in validation or in the run is distinguishable from a packet that
+     * never arrived. ARM reads this page uncached when no response comes back. */
+    if (num_bufs > 4 && bufs[4].ptr) {
+      int16_t *dgp = (int16_t *)bufs[4].ptr;
+      dgp[0] = (int16_t)INNER_RX_DIAG_MAGIC;
+      dgp[1] = IRX_PHASE_ENTER;
+      dgp[2] = (int16_t)r->n_ue;
+      dgp[3] = (int16_t)num_bufs;
+    }
+
     inner_rx_q_resp_t resp;
     memset(&resp, 0, sizeof resp);
     resp.msg_type = INNER_RX_QMSG_DONE;
     resp.skel_version = INNER_RX_SKEL_VERSION;
 
-    if (r->msg_type != INNER_RX_QMSG_SLOT || num_bufs < INNER_RX_NUM_BUFS || r->buffer_length > IRX_MAX_BL
-        || r->nb_rx_ant > IRX_MAX_RX || r->nb_layer < 1u || r->nb_layer > IRX_MAX_LAYER
-        /* One layer has only the hoisted split kernels -- there is no monolithic
-         * 1-layer stage-1 to fall back on when the estimate is not slot-invariant.
-         * The ARM gate already demands chest_time == 1; refuse rather than apply
-         * one symbol's channel to the whole slot. */
-        || (r->nb_layer == 1u && r->chest_time != 1)) {
+    /* Per-UE parameters moved into the descriptor buffer at v3, so validation
+     * splits: what is gNB-wide is checked once, the rest once per descriptor.
+     * The bounds are checked against the buffers ARM actually mapped rather than
+     * against compile-time maxima -- a descriptor with a bad offset would
+     * otherwise read or write outside them, which is exactly the class of bug
+     * the LDPC prep_e overrun was. */
+    int bad = (r->msg_type != INNER_RX_QMSG_SLOT) || num_bufs < INNER_RX_NUM_BUFS
+              || r->nb_rx_ant > IRX_MAX_RX || r->n_ue < 1u || r->n_ue > INNER_RX_MAX_UE;
+    /* Only after num_bufs is known good: below that count the entry is uninitialised. */
+    const inner_rx_ue_desc_t *desc = bad ? NULL : (const inner_rx_ue_desc_t *)bufs[INNER_RX_BUF_UEDESC].ptr;
+    if (!bad && bufs[INNER_RX_BUF_UEDESC].size < (uint32_t)r->n_ue * sizeof(inner_rx_ue_desc_t))
+      bad = 1;
+    for (uint32_t u = 0; !bad && u < r->n_ue; u++) {
+      const inner_rx_ue_desc_t *d = &desc[u];
+      const uint32_t nsym = d->nsym;
+      if (d->buffer_length > IRX_MAX_BL || d->nb_layer < 1u || d->nb_layer > IRX_MAX_LAYER
+          || nsym > INNER_RX_MAX_SYM || d->length > d->buffer_length
+          /* One layer has only the hoisted split kernels -- there is no monolithic
+           * 1-layer stage-1 to fall back on when the estimate is not slot-invariant.
+           * The ARM gate already demands chest_time == 1; refuse rather than apply
+           * one symbol's channel to the whole slot. */
+          || (d->nb_layer == 1u && r->chest_time != 1)) {
+        bad = 1;
+        break;
+      }
+      const uint64_t rxf_end = (uint64_t)d->rxf_off + (uint64_t)nsym * r->nb_rx_ant * d->buffer_length;
+      const uint64_t chf_end = (uint64_t)d->chf_off
+                               + (uint64_t)IRX_CHF_LAYOUTS
+                                     * inner_rx_chf_layout_stride(d->nb_layer, r->nb_rx_ant, d->buffer_length);
+      if (rxf_end * sizeof(INNER_RX_C16) > bufs[0].size || chf_end * sizeof(INNER_RX_C16) > bufs[1].size) {
+        bad = 1;
+        break;
+      }
+      for (uint32_t sy = 0; sy < nsym; sy++) {
+        const uint64_t n = (uint64_t)d->re_per_sym[sy] * d->nb_layer * d->mod_order;
+        const uint64_t off = (uint64_t)d->llr_off + d->llr_off_per_sym[sy];
+        if (d->re_per_sym[sy] > d->length || (off + n) * sizeof(int16_t) > bufs[3].size
+            || (d->has_scramble && (off + n) * sizeof(int16_t) > bufs[2].size)) {
+          bad = 1;
+          break;
+        }
+      }
+    }
+
+    if (bad) {
       resp.status = AEE_EBADPARM;
     } else {
-      resp.n_llr = irx_run_slot(c, r, (const INNER_RX_C16 *)bufs[0].ptr,
+      resp.n_llr = irx_run_slot(c, r, desc, (const INNER_RX_C16 *)bufs[0].ptr,
                                 (const INNER_RX_C16 *)bufs[1].ptr,
                                 (const int16_t *)bufs[2].ptr, (int16_t *)bufs[3].ptr,
                                 (int16_t *)bufs[4].ptr, resp.phase_us);

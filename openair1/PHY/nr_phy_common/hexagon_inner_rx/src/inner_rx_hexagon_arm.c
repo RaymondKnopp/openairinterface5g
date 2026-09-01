@@ -77,8 +77,12 @@ static void irx_error_cb(dspqueue_t q, AEEResult error, void *ctx)
           (unsigned)error);
 }
 static inner_rx_hex_bufs_t g_bufs;
-static int g_fd_rxf = -1, g_fd_chf = -1, g_fd_scr = -1, g_fd_llr = -1, g_fd_dg = -1;
+static int g_fd_rxf = -1, g_fd_chf = -1, g_fd_scr = -1, g_fd_llr = -1, g_fd_dg = -1, g_fd_ud = -1;
 static int16_t *g_diag;
+/* Per-UE descriptors, one shared page for the whole batch. Sized for the maximum
+ * a slot may carry; ~1 kB, so there is no reason to size it per call. */
+static inner_rx_ue_desc_t *g_udesc;
+#define IRX_UDESC_BYTES ((uint32_t)(INNER_RX_MAX_UE * sizeof(inner_rx_ue_desc_t)))
 static uint32_t g_sz_rxf, g_sz_chf, g_sz_scr, g_sz_llr;
 
 /* Read back the DSP's progress markers. Valid even after the PD has died,
@@ -90,7 +94,9 @@ static void irx_dump_diag(void)
   const volatile int16_t *dg = g_diag;
   if ((uint16_t)dg[0] != INNER_RX_DIAG_MAGIC) {
     fprintf(stderr, "inner_rx_hexagon: no DSP progress marker (magic 0x%04x) -- the DSP never"
-                    " entered the slot\n", (uint16_t)dg[0]);
+                    " entered the slot (idle spins %d: nonzero and rising means the PD is"
+                    " alive and the packet never arrived; 0 means the PD is gone)\n",
+            (uint16_t)dg[0], dg[8]);
     return;
   }
   static const char *pn[] = {"?", "enter", "slot_inv", "sym_loop", "llr", "demap", "descramble", "done"};
@@ -110,6 +116,7 @@ static void irx_unmap_all(void)
   fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_scr, NULL, 0);
   fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_llr, NULL, 0);
   fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_dg, NULL, 0);
+  fastrpc_munmap(CDSP_DOMAIN_ID, g_fd_ud, NULL, 0);
   g_mapped = 0;
 }
 
@@ -208,6 +215,14 @@ static int inner_rx_hex_init_body(const char *uri)
   memset(g_diag, 0, INNER_RX_DIAG_BYTES);
   g_fd_dg = rpcmem_to_fd(g_diag);
 
+  g_udesc = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, IRX_UDESC_BYTES);
+  if (!g_udesc) {
+    fprintf(stderr, "inner_rx_hexagon: descriptor page alloc failed\n");
+    goto fail_bufs;
+  }
+  memset(g_udesc, 0, IRX_UDESC_BYTES);
+  g_fd_ud = rpcmem_to_fd(g_udesc);
+
   g_fd_rxf = rpcmem_to_fd(g_bufs.rxFext);
   g_fd_chf = rpcmem_to_fd(g_bufs.chFext);
   g_fd_scr = rpcmem_to_fd(g_bufs.scramble);
@@ -221,12 +236,13 @@ static int inner_rx_hex_init_body(const char *uri)
     int fd;
     void *va;
     uint32_t len;
-  } maps[5] = {{g_fd_rxf, g_bufs.rxFext, g_sz_rxf},
-               {g_fd_chf, g_bufs.chFext, g_sz_chf},
-               {g_fd_scr, g_bufs.scramble, g_sz_scr},
-               {g_fd_llr, g_bufs.llr, g_sz_llr},
-               {g_fd_dg, g_diag, INNER_RX_DIAG_BYTES}};
-  for (int i = 0; i < 5; i++) {
+  } maps[INNER_RX_NUM_BUFS] = {{g_fd_rxf, g_bufs.rxFext, g_sz_rxf},
+                               {g_fd_chf, g_bufs.chFext, g_sz_chf},
+                               {g_fd_scr, g_bufs.scramble, g_sz_scr},
+                               {g_fd_llr, g_bufs.llr, g_sz_llr},
+                               {g_fd_dg, g_diag, INNER_RX_DIAG_BYTES},
+                               {g_fd_ud, g_udesc, IRX_UDESC_BYTES}};
+  for (int i = 0; i < (int)INNER_RX_NUM_BUFS; i++) {
     err = fastrpc_mmap(CDSP_DOMAIN_ID, maps[i].fd, maps[i].va, 0, maps[i].len, FASTRPC_MAP_FD);
     if (err) {
       fprintf(stderr, "inner_rx_hexagon: fastrpc_mmap buffer %d (%u bytes) failed 0x%x\n", i,
@@ -330,6 +346,7 @@ fail_bufs:
   if (g_bufs.scramble) rpcmem_free(g_bufs.scramble);
   if (g_bufs.llr) rpcmem_free(g_bufs.llr);
   if (g_diag) { rpcmem_free(g_diag); g_diag = NULL; }
+  if (g_udesc) { rpcmem_free(g_udesc); g_udesc = NULL; }
   memset(&g_bufs, 0, sizeof g_bufs);
   inner_rx_hexagon_close(g_hdl);
   g_hdl = (remote_handle64)-1;
@@ -409,21 +426,97 @@ int inner_rx_hex_init(const char *uri)
 }
 
 
+int inner_rx_hex_slot_batch(const inner_rx_hex_params_t *ue, unsigned n_ue, inner_rx_hex_stats_t *st);
+
+/* OAI_INNERRX_DUP=1 -- self-test for the multi-UE batch.
+ *
+ * OAI still dispatches one PUSCH PDU at a time (batching across co-scheduled UEs
+ * needs the caller split into prepare/dispatch halves), so without this the
+ * n_ue > 1 path would ship untested. This submits the SAME UE twice in one
+ * batch, the second copy placed at offsets past the first, and checks the two
+ * LLR regions come back identical -- which exercises exactly what is new: the
+ * descriptor offsets and the DSP's per-UE loop.
+ *
+ * Needs room for two copies, so run it with a HALF-BAND allocation or smaller
+ * (nr_ulsim -r 106); at full band one UE already fills the buffers, which is the
+ * design point and not a failure. */
+static int irx_dup_selftest(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
+{
+  uint32_t n_llr = 0;
+  for (unsigned i = 0; i < pp->nsym; i++) {
+    const uint32_t end = pp->llr_off_per_sym[i] + pp->re_per_sym[i] * pp->nb_layer * pp->mod_order;
+    if (end > n_llr)
+      n_llr = end;
+  }
+  const uint32_t rxf_el = inner_rx_rxf_bytes(pp->nsym, pp->nb_rx_ant, pp->buffer_length) / 4u;
+  const uint32_t chf_el = inner_rx_chf_bytes(pp->nb_layer, pp->nb_rx_ant, pp->buffer_length) / 4u;
+  static int warned = 0;
+  if (2u * rxf_el * 4u > g_sz_rxf || 2u * chf_el * 4u > g_sz_chf
+      || 2u * n_llr * sizeof(int16_t) > g_sz_llr) {
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "inner_rx_hexagon: OAI_INNERRX_DUP needs room for two copies;"
+                      " this allocation fills the buffers -- use a smaller one (e.g. -r 106)."
+                      " Running single-UE.\n");
+    }
+    return inner_rx_hex_slot_batch(pp, 1, st);
+  }
+
+  memcpy(g_bufs.rxFext + 2u * rxf_el, g_bufs.rxFext, rxf_el * 4u);
+  memcpy(g_bufs.chFext + 2u * chf_el, g_bufs.chFext, chf_el * 4u);
+  if (pp->has_scramble)
+    memcpy(g_bufs.scramble + n_llr, g_bufs.scramble, n_llr * sizeof(int16_t));
+
+  inner_rx_hex_params_t ue[2] = {*pp, *pp};
+  ue[1].rxf_off = rxf_el;
+  ue[1].chf_off = chf_el;
+  ue[1].scr_off = pp->has_scramble ? n_llr : 0;
+  ue[1].llr_off = n_llr;
+  /* The second copy's sequence was just written, so it must be flushed even when
+   * the caller left the first copy alone. */
+  ue[1].scramble_refilled = pp->has_scramble;
+
+  const int rc = inner_rx_hex_slot_batch(ue, 2, st);
+  if (rc != 0)
+    return rc;
+
+  static int reported = 0;
+  if (!reported) {
+    reported = 1;
+    const int same = memcmp(g_bufs.llr, g_bufs.llr + n_llr, n_llr * sizeof(int16_t)) == 0;
+    fprintf(stderr, "inner_rx_hexagon: DUP self-test, 2 UEs x %u LLRs: %s\n", n_llr,
+            same ? "IDENTICAL (multi-UE batch ok)" : "*** MISMATCH ***");
+  }
+  return 0;
+}
+
 int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
+{
+  static int dup = -1;
+  if (dup < 0) {
+    const char *e = getenv("OAI_INNERRX_DUP");
+    dup = (e && e[0] && e[0] != '0') ? 1 : 0;
+  }
+  if (dup && g_worker_up)
+    return irx_dup_selftest(pp, st);
+  return inner_rx_hex_slot_batch(pp, 1, st);
+}
+
+int inner_rx_hex_slot_batch(const inner_rx_hex_params_t *ue, unsigned n_ue, inner_rx_hex_stats_t *st)
 {
   if (!g_worker_up)
     return -1;
+  if (n_ue < 1u || n_ue > INNER_RX_MAX_UE)
+    return -1;
+
+  const inner_rx_hex_params_t *pp0 = &ue[0];
 
   inner_rx_q_req_t req;
   memset(&req, 0, sizeof req);
   req.msg_type = INNER_RX_QMSG_SLOT;
-  req.length = pp->length;
-  req.buffer_length = pp->buffer_length;
-  req.nb_rx_ant = pp->nb_rx_ant;
-  req.nb_layer = pp->nb_layer;
-  req.mod_order = pp->mod_order;
-  req.nsym = pp->nsym;
-  req.output_shift = pp->output_shift;
+  req.n_ue = (uint16_t)n_ue;
+  /* gNB-wide, identical for every co-scheduled UE. */
+  req.nb_rx_ant = pp0->nb_rx_ant;
   /* OAI_INNERRX_NOHOIST=1 tells the DSP to recompute rho/mag/swapconj per symbol
    * instead of hoisting them out of the symbol loop. Slower, same arithmetic --
    * a bisection for the slot-2 nondeterminism: if determinism returns, the fault
@@ -434,27 +527,63 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
       const char *e = getenv("OAI_INNERRX_NOHOIST");
       nohoist = (e && e[0] && e[0] != '0') ? 1 : 0;
     }
-    req.chest_time = nohoist ? 0 : pp->chest_time;
+    req.chest_time = nohoist ? 0 : pp0->chest_time;
   }
-  req.pattern = pp->pattern;
-  req.has_scramble = pp->has_scramble;
-  req.dmrs_sym_mask = pp->dmrs_sym_mask;
-  req.nvar = pp->nvar;
-  req.frame_slot = pp->frame_slot;
-  if (pp->nsym > INNER_RX_MAX_SYM)
-    return -1;
-  memcpy(req.re_per_sym, pp->re_per_sym, pp->nsym * sizeof(req.re_per_sym[0]));
-  memcpy(req.llr_off_per_sym, pp->llr_off_per_sym, pp->nsym * sizeof(req.llr_off_per_sym[0]));
+  req.frame_slot = pp0->frame_slot;
 
-  const uint32_t rxf = inner_rx_rxf_bytes(pp->nsym, pp->nb_rx_ant, pp->buffer_length);
-  const uint32_t chf = inner_rx_chf_bytes(pp->nb_layer, pp->nb_rx_ant, pp->buffer_length);
-  /* total LLRs = last symbol's offset + its own count */
-  uint32_t nll = 0;
-  for (unsigned i = 0; i < pp->nsym; i++) {
-    const uint32_t end = pp->llr_off_per_sym[i] + pp->re_per_sym[i] * pp->nb_layer * pp->mod_order;
-    if (end > nll)
-      nll = end;
+  /* Fill the descriptor page and, along the way, work out how much of each
+   * shared buffer this slot actually touches -- the sizes below drive the cache
+   * maintenance, so over-stating them costs real time every slot. */
+  uint32_t rxf = 0, chf = 0, nll = 0;
+  int scramble_refilled = 0, has_scramble = 0;
+  for (unsigned u = 0; u < n_ue; u++) {
+    const inner_rx_hex_params_t *pp = &ue[u];
+    if (pp->nsym > INNER_RX_MAX_SYM)
+      return -1;
+    /* Every UE must agree on what the request declares gNB-wide; a mismatch
+     * would silently decode one of them against the wrong antenna count. */
+    if (pp->nb_rx_ant != pp0->nb_rx_ant || pp->chest_time != pp0->chest_time)
+      return -1;
+
+    inner_rx_ue_desc_t *d = &g_udesc[u];
+    memset(d, 0, sizeof *d);
+    d->rxf_off = pp->rxf_off;
+    d->chf_off = pp->chf_off;
+    d->scr_off = pp->scr_off;
+    d->llr_off = pp->llr_off;
+    d->nvar = pp->nvar;
+    d->length = pp->length;
+    d->buffer_length = pp->buffer_length;
+    d->dmrs_sym_mask = pp->dmrs_sym_mask;
+    d->nb_layer = pp->nb_layer;
+    d->mod_order = pp->mod_order;
+    d->nsym = pp->nsym;
+    d->output_shift = pp->output_shift;
+    d->pattern = pp->pattern;
+    d->has_scramble = pp->has_scramble;
+    memcpy(d->re_per_sym, pp->re_per_sym, pp->nsym * sizeof(d->re_per_sym[0]));
+    memcpy(d->llr_off_per_sym, pp->llr_off_per_sym, pp->nsym * sizeof(d->llr_off_per_sym[0]));
+
+    const uint32_t u_rxf = pp->rxf_off * (uint32_t)sizeof(int16_t) * 2u
+                           + inner_rx_rxf_bytes(pp->nsym, pp->nb_rx_ant, pp->buffer_length);
+    const uint32_t u_chf = pp->chf_off * (uint32_t)sizeof(int16_t) * 2u
+                           + inner_rx_chf_bytes(pp->nb_layer, pp->nb_rx_ant, pp->buffer_length);
+    if (u_rxf > rxf)
+      rxf = u_rxf;
+    if (u_chf > chf)
+      chf = u_chf;
+    /* total LLRs = last symbol's offset + its own count */
+    for (unsigned i = 0; i < pp->nsym; i++) {
+      const uint32_t end = pp->llr_off + pp->llr_off_per_sym[i]
+                           + pp->re_per_sym[i] * pp->nb_layer * pp->mod_order;
+      if (end > nll)
+        nll = end;
+    }
+    scramble_refilled |= pp->scramble_refilled;
+    has_scramble |= pp->has_scramble;
   }
+  if (rxf > g_sz_rxf || chf > g_sz_chf || nll * sizeof(int16_t) > g_sz_llr)
+    return -1;
 
   struct dspqueue_buffer bufs[INNER_RX_NUM_BUFS];
   memset(bufs, 0, sizeof bufs);
@@ -474,11 +603,11 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   bufs[1].fd = g_fd_chf; bufs[1].ptr = g_bufs.chFext; bufs[1].size = chf;
   bufs[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
   bufs[2].fd = g_fd_scr; bufs[2].ptr = g_bufs.scramble;
-  bufs[2].size = pp->has_scramble ? nll * sizeof(int16_t) : 0;
+  bufs[2].size = has_scramble ? nll * sizeof(int16_t) : 0;
   /* Flush only when the caller actually rewrote the sequence. It is slot-
    * invariant, so in steady state this is a ~904 kB cache flush per slot that
    * buys nothing. */
-  bufs[2].flags = pp->scramble_refilled ? (DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
+  bufs[2].flags = scramble_refilled ? (DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
                                            | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT)
                                         : 0;
   /* output: no flush needed on the way in, the DSP overwrites it */
@@ -492,6 +621,13 @@ int inner_rx_hex_slot(const inner_rx_hex_params_t *pp, inner_rx_hex_stats_t *st)
   bufs[3].flags = 0;
   bufs[4].fd = g_fd_dg; bufs[4].ptr = g_diag; bufs[4].size = INNER_RX_DIAG_BYTES;
   bufs[4].flags = 0; /* uncached diag page: no cache maintenance, no refcount */
+  /* Descriptors: rewritten every slot, so they always need flushing out and
+   * invalidating on the DSP -- same reasoning as rxFext, and the same failure if
+   * omitted (the DSP would decode this slot against the previous slot's
+   * descriptors, which is how the offload's nondeterminism looked). */
+  bufs[5].fd = g_fd_ud; bufs[5].ptr = g_udesc;
+  bufs[5].size = (uint32_t)(n_ue * sizeof(inner_rx_ue_desc_t));
+  bufs[5].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
 
   int err = dspqueue_write_noblock(g_queue, 0, INNER_RX_NUM_BUFS, bufs, sizeof req,
                                    (const uint8_t *)&req);
@@ -620,6 +756,7 @@ void inner_rx_hex_shutdown(void)
   rpcmem_free(g_bufs.scramble);
   rpcmem_free(g_bufs.llr);
   if (g_diag) { rpcmem_free(g_diag); g_diag = NULL; }
+  if (g_udesc) { rpcmem_free(g_udesc); g_udesc = NULL; }
   memset(&g_bufs, 0, sizeof g_bufs);
   inner_rx_hexagon_close(g_hdl);
   g_hdl = (remote_handle64)-1;

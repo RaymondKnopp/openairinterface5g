@@ -38,7 +38,19 @@ typedef struct {
   int16_t *llr;
 } inner_rx_hex_bufs_t;
 
+/* One scheduled UE. A slot may carry several (see inner_rx_hex_slot_batch); the
+ * offsets below say where in the shared buffers this one lives. */
 typedef struct {
+  /* Placement within the shared buffers, in ELEMENTS (complex int16 for
+   * rxf/chf, int16 for scr/llr). Zero for the single-UE case.
+   *
+   * Co-scheduled UEs have DISJOINT PRB allocations, so their regions never
+   * overlap and their total cannot exceed one full band -- the buffers, already
+   * sized for one full-band UE, hold the whole slot without growing. */
+  uint32_t rxf_off;
+  uint32_t chf_off;
+  uint32_t scr_off;
+  uint32_t llr_off; /* llr_off_per_sym[] below is RELATIVE to this */
   /* Per-symbol data-RE counts and LLR offsets, [nsym] each. NOT uniform across a
    * slot -- DMRS symbols carry fewer data REs -- so `length` below is only the
    * maximum, used for sizing. */
@@ -73,8 +85,23 @@ int inner_rx_hex_init(const char *uri);
 /* Valid only after a successful init; NULL otherwise. */
 const inner_rx_hex_bufs_t *inner_rx_hex_buffers(void);
 
-/* Submits one slot and blocks until the DSP has written the LLRs.
- * Returns 0 on success. `st` may be NULL. */
+/* Submits every UE scheduled in one slot and blocks until the DSP has written
+ * all their LLRs. Returns 0 on success. `st` may be NULL.
+ *
+ * WHY BATCH. The DSP round trip costs a FIXED ~185 us -- submit, wake, respond --
+ * regardless of how big the allocation is. Dispatching per PUSCH PDU pays it once
+ * per scheduled UE, while the compute barely moves: disjoint PRB allocations
+ * partition one band's worth of REs, so the arithmetic for N UEs is close to that
+ * of a single full-band UE. Batching therefore turns N * (compute + 185 us) into
+ * compute + 185 us, which is the difference between fitting a 2.5 ms DDDSU budget
+ * with several UEs and not.
+ *
+ * nb_rx_ant, chest_time and frame_slot are gNB-wide and are taken from ue[0];
+ * everything else is per UE. At most INNER_RX_MAX_UE UEs. */
+int inner_rx_hex_slot_batch(const inner_rx_hex_params_t *ue, unsigned n_ue,
+                            inner_rx_hex_stats_t *st);
+
+/* Single UE: inner_rx_hex_slot_batch(params, 1, st). */
 int inner_rx_hex_slot(const inner_rx_hex_params_t *params, inner_rx_hex_stats_t *st);
 
 void inner_rx_hex_shutdown(void);
