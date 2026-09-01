@@ -2365,6 +2365,11 @@ static int ldpc_batch_prep(ldpc_worker_t *w, const ldpc_q_batch_req_t *br,
                                        + ((uint32_t)r - br->first_rE2) * br->E2;
     if (E > NR_LDPC_MAX_NUM_LLR) return -1;
 
+    /* Defensive: prep_e holds NR_LDPC_MAX_NUM_LLR int16 and ldpc_deinterleave
+     * writes E of them. The ARM will not ask when E does not fit, but refuse
+     * rather than overrun into the neighbouring prep buffers if it ever does. */
+    if (E > NR_LDPC_MAX_NUM_LLR)
+        return -1;
     ldpc_deinterleave(w, E, br->Qm, w->prep_e, cw_llr + llr_off);
 
     const uint32_t Kprime_z = (uint32_t)br->K - br->F; /* the z layout's K', not the CRC one */

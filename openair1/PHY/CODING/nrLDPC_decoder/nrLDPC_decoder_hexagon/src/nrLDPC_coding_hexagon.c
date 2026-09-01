@@ -214,10 +214,15 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
       const char *e = getenv("OAI_LDPC_DSPPREP");
       dsp_prep = (e && e[0] == '0') ? 0 : 1;
     }
+    /* The DSP deinterleaves E int16 per segment into a fixed prep_e buffer, so a
+     * block whose E exceeds that capacity has to be prepped here instead. It is
+     * not a rare corner: any single-segment low-rate TB can exceed it, and
+     * BG2 Z=384 C=1 (E = 31800 vs 27000) overran prep_e and decoded to noise. */
+    const bool prep_fits = tb->E <= LDPC_HEX_PREP_E_MAX && tb->E2 <= LDPC_HEX_PREP_E_MAX;
     bool prep_ok[NR_LDPC_MAX_NUM_CB];
     bool prepped_on_dsp = false;
 
-    if (dsp_prep) {
+    if (dsp_prep && prep_fits) {
       int16_t *cw = NULL;
       uint32_t max_g = 0;
       if (ldpc_hex_batch_cw(&cw, &max_g) == 0 && tb->G <= max_g) {

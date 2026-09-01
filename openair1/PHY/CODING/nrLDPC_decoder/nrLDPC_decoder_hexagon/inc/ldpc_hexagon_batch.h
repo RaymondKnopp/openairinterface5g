@@ -71,6 +71,15 @@ void ldpc_hex_batch_caps(uint32_t *max_cb, uint32_t *max_llr_stride);
 /* Submits one transport block and blocks until the DSP has decoded all of it.
  * `iters` receives C iteration counts; numMaxIter means "did not converge",
  * exactly as the per-segment return value did. Returns 0 on success. */
+/* Capacity of the DSP's per-worker deinterleave buffer (prep_e), in int16
+ * entries. The DSP writes E entries per segment, so a transport block whose E
+ * exceeds this MUST be prepped on the ARM instead. A single-segment low-rate
+ * block can easily exceed it -- BG2 Z=384 C=1 has E = 31800 against a 27000
+ * capacity, which silently overran prep_e into the neighbouring prep buffers
+ * and decoded to noise. Multi-segment BG1 never hits it because E is per
+ * segment. Keep in step with w->prep_e in ldpc_hexagon_imp.c. */
+#define LDPC_HEX_PREP_E_MAX 27000u
+
 int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters);
 
 #endif /* LDPC_HEXAGON_BATCH_H */
