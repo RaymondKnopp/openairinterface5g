@@ -19,6 +19,29 @@
 /* NULL slot => native. Set by load_nr_innerrx_lib(). */
 nr_innerrx_interface_t nr_innerrx_itf = {0};
 
+/* One-shot backend selection, safe to call from anywhere and as often as you
+ * like. OAI_INNERRX names the library version suffix, e.g. OAI_INNERRX=_hexagon
+ * loads libinnerrx_hexagon.so; unset means the compiled-in native path.
+ *
+ * CALL THIS AT STARTUP, NOT FROM THE SLOT PATH. It ends in the backend's init(),
+ * which for the Hexagon backend is a full FastRPC session bring-up -- opening
+ * the remote handle, DMA-ing the ~1.26 MB fastrpc shell, creating the dspqueue
+ * and blocking on the DSP's READY handshake. That is tens of milliseconds, and
+ * it used to run inline on L1_rx_thread during whichever slot happened to carry
+ * the first PUSCH. On a live UE that slot is Msg3, so the stall consumed the
+ * random-access HARQ budget and attach failed. Doing it during L1 init costs
+ * the same time somewhere harmless. */
+void nr_innerrx_init_once(void)
+{
+  static int loaded = 0;
+  if (loaded)
+    return;
+  loaded = 1;
+  const char *v = getenv("OAI_INNERRX");
+  if (v && v[0])
+    load_nr_innerrx_lib(v, &nr_innerrx_itf);
+}
+
 int load_nr_innerrx_lib(const char *version, nr_innerrx_interface_t *itf)
 {
   if (version == NULL || version[0] == '\0') {

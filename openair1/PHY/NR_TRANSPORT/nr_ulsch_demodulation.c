@@ -1330,18 +1330,11 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
    * hoist it relies on only exists at slot scope. A non-zero return means we run
    * the native path below, so a backend refusing an unsupported configuration
    * degrades rather than fails. */
-  /* Lazy one-shot backend selection. OAI_INNERRX names the library version
-   * suffix, e.g. OAI_INNERRX=_hexagon loads libinnerrx_hexagon.so. Unset means
-   * the compiled-in native path. Env rather than a config option so the phy
-   * simulators can select it too; a proper --loader.innerrx.shlibversion option
-   * should replace this once it is past bring-up. */
-  static int innerrx_loaded = 0;
-  if (!innerrx_loaded) {
-    innerrx_loaded = 1;
-    const char *v = getenv("OAI_INNERRX");
-    if (v && v[0])
-      load_nr_innerrx_lib(v, &nr_innerrx_itf);
-  }
+  /* Backend selection normally happened in phy_init_nr_gNB(); this is only a
+   * safety net for callers that never run it. Idempotent, so it is a predictable
+   * branch here rather than the multi-millisecond FastRPC bring-up it used to be
+   * -- which landed on whichever slot carried the first PUSCH, i.e. Msg3. */
+  nr_innerrx_init_once();
 
   /* used by the scope copy after the gate, so it must outlive it */
   int total_res = 0;

@@ -146,6 +146,10 @@ typedef struct {
 /* Loads libinnerrx<version>.so and binds the interface. version may be NULL or
  * "" for "stay on the compiled-in native path". Returns 0 on success. */
 int load_nr_innerrx_lib(const char *version, nr_innerrx_interface_t *itf);
+
+/* One-shot, idempotent. Call at L1 init; see the comment on the definition for
+ * why this must not be reached first from the slot path. */
+void nr_innerrx_init_once(void);
 int free_nr_innerrx_lib(nr_innerrx_interface_t *itf);
 
 /* The active backend. NULL `slot` means the native path. */

@@ -26,6 +26,7 @@
 #include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
 #include <string.h>
 #include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
+#include "PHY/NR_TRANSPORT/nr_innerrx_if.h"
 
 static void init_DLSCH_struct(PHY_VARS_gNB *gNB);
 static void destroy_DLSCH_struct(const PHY_VARS_gNB *gNB);
@@ -142,6 +143,14 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
 
   int ret_loader = load_nrLDPC_coding_interface(NULL, &gNB->nrLDPC_coding_interface, 16 * gNB->max_nb_pusch);
   AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+
+  /* Bring the inner-RX backend up here, alongside the LDPC one, rather than on
+   * first use. Its init is a full FastRPC session bring-up for the Hexagon
+   * backend -- tens of milliseconds -- and it used to run inline on
+   * L1_rx_thread during whichever slot carried the first PUSCH. With a live UE
+   * that slot is Msg3, so the stall ate the random-access HARQ budget and the
+   * attach failed at WAIT_Msg3. No-op when OAI_INNERRX is unset. */
+  nr_innerrx_init_once();
 
   init_DLSCH_struct(gNB);
 
