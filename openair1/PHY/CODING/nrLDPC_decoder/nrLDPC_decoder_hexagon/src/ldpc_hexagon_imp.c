@@ -550,9 +550,17 @@ typedef struct {
 
 static ldpc_addr_cache_t g_addr_cache[LDPC_ADDR_CACHE_N];
 
-/* Write-back BN count per CN group: mirrors bn2cn's BNs[] array.
- * BG1: {2,3,4,5,6,7,8,9,19} = numBN[g]-1 for g=0..7, numBN[8] for g=8. */
-static const int LDPC_BNS_WRITE[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
+/* Write-back BN count per CN group: mirrors bn2cn's BNs[] array in
+ * nrLDPC_mPass.h. There is one table PER BASE GRAPH and they are NOT prefixes of
+ * each other -- BG2 diverges from BG1 at groups 4 and 5 (8,10 against 6,7).
+ *
+ * Using the BG1 table for BG2 wrote too few BNs for those groups, so every edge
+ * address from group 4 on was wrong and BG2 decoded to noise: BLER 1.0 at any Z
+ * and any rate. Msg3 is always BG2, so random access could never complete with
+ * the offload enabled, while BG1 data traffic was unaffected -- which is why
+ * every --phy-test benchmark looked clean and only a live UE exposed it. */
+static const int LDPC_BNS_WRITE_BG1[NR_LDPC_NUM_CN_GROUPS_BG1] = {2, 3, 4, 5, 6, 7, 8, 9, 19};
+static const int LDPC_BNS_WRITE_BG2[NR_LDPC_NUM_CN_GROUPS_BG2] = {2, 3, 4, 5, 8, 10};
 
 /* Fill the slot -> BN-group map. sa_bn[] and lut_sb[] are always ZMAX-relative (multiples
  * of NR_LDPC_ZMAX) whatever Z is, so dividing by NR_LDPC_ZMAX gives the exact slot index. */
@@ -584,11 +592,17 @@ static void ldpc_addr_cache_build(ldpc_addr_cache_t *ac, t_nrLDPC_lut *p_lut,
 
     ldpc_build_slot_map(p_lut, ac->slot_to_bngrp);
 
+    /* Both the group count and the table are per-BG. numCnInCnGroups for BG2 is
+     * declared [NR_LDPC_NUM_CN_GROUPS_BG2] = 6 and is NOT zero-padded to the BG1
+     * length, so walking 9 groups also read three entries off the end of it. */
+    const int n_cn_groups = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1 : NR_LDPC_NUM_CN_GROUPS_BG2;
+    const int *bns_write  = (BG == 1) ? LDPC_BNS_WRITE_BG1 : LDPC_BNS_WRITE_BG2;
+
     uint32_t e = 0;
-    for (int g = 0; g < NR_LDPC_NUM_CN_GROUPS_BG1; g++) {
+    for (int g = 0; g < n_cn_groups; g++) {
         int nc = (int)numCn[g];
         if (!nc) continue;
-        for (int j = 0; j < LDPC_BNS_WRITE[g]; j++) {
+        for (int j = 0; j < bns_write[g]; j++) {
             const uint32_t *lut_sb = arrPos(p_lut->startAddrBnProcBuf[g], j);
             const uint8_t  *lut_bp = arrPos(p_lut->bnPosBnProcBuf[g], j);
             for (int i = 0; i < nc; i++) {
@@ -1393,6 +1407,20 @@ LDPC_KERNEL static int32_t cnProcPc_fused(const int8_t *llrRes,
 // int16 sums in two register-pair halves, then saturates and packs to int8.
 // All accesses within a group are sequential — no cache-miss-latency issue.
 
+/* FNV-1a, matching the sim harness so hashes are comparable across both. */
+/* Stage checksums for bisecting a divergence between the batch and per-segment
+ * paths. Build with -DLDPC_HEX_DBG_HASH; hashing 121 kB three times per decode is
+ * far too expensive to leave enabled. There is no working FARF channel on this
+ * platform, so the response struct is the only way to get DSP state out. */
+__attribute__((unused))
+static uint64_t ldpc_fnv64(const void *p, uint32_t n)
+{
+    const uint8_t *q = (const uint8_t *)p;
+    uint64_t h = 1469598103934665603ULL;
+    for (uint32_t i = 0; i < n; i++) { h ^= q[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
 LDPC_KERNEL static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
                           const int8_t *bn_msg,
                           const int8_t *llrProcBuf, int8_t *llrRes,
@@ -1473,7 +1501,8 @@ LDPC_KERNEL static void hvx_bnProcPc(t_nrLDPC_lut *p_lut,
 // LLR written by llr2CnProcBuf_BG1 during initialisation.
 
 LDPC_KERNEL static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes, int8_t *cn_msg,
-                          t_nrLDPC_lut *p_lut, uint16_t Z, const ldpc_addr_cache_t *ac)
+                          t_nrLDPC_lut *p_lut, uint16_t Z, uint8_t BG,
+                          const ldpc_addr_cache_t *ac)
 {
     const uint8_t  *numCn  = p_lut->numCnInCnGroups;
     const uint32_t *sa_cn  = p_lut->startAddrCnGroups;
@@ -1488,8 +1517,9 @@ LDPC_KERNEL static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes,
     int32_t padded = (int32_t)(((uint32_t)Z + HVX_VLEN - 1u) / HVX_VLEN) * HVX_VLEN;
 
     /* Write-back BN count per CN group, shared with ldpc_addr_cache_build so the two
-     * cannot disagree about the edge order. */
-    const int *BNs_write = LDPC_BNS_WRITE;
+     * cannot disagree about the edge order. Per-BG: see the tables' comment. */
+    const int  n_cn_groups = (BG == 1) ? NR_LDPC_NUM_CN_GROUPS_BG1 : NR_LDPC_NUM_CN_GROUPS_BG2;
+    const int *BNs_write   = (BG == 1) ? LDPC_BNS_WRITE_BG1 : LDPC_BNS_WRITE_BG2;
 
     // Flat slot→bnGrp table: sa_bn[] and lut_sb[] are always ZMAX-relative (multiples of
     // NR_LDPC_ZMAX=384) regardless of the actual Z.  Dividing by NR_LDPC_ZMAX gives the
@@ -1503,7 +1533,7 @@ LDPC_KERNEL static void bnProc_fused(const int8_t *bn_msg, const int8_t *llrRes,
     uint32_t llrPos_loc[LDPC_HEX_MAX_NC];
     uint32_t bn_addr_loc[LDPC_HEX_MAX_NC];
 
-    for (int g = 0; g < NR_LDPC_NUM_CN_GROUPS_BG1; g++) {
+    for (int g = 0; g < n_cn_groups; g++) {
         int nc = (int)numCn[g];
         if (!nc) continue;
         int32_t bitOff = nc * NR_LDPC_ZMAX;
@@ -1670,6 +1700,13 @@ typedef struct {
     int8_t  *prep_out;   // saturated decoder input
     int16_t *gv_f;       // VTCM gather staging: source
     int16_t *gv_e;       // VTCM gather staging: one deinterleaved row
+    /* Stage checksums, filled by ldpc_scalar_core and returned to the ARM:
+     *   [0] cn_msg after the LLR scatter   -- input staging
+     *   [1] bn_msg after the first cnProc  -- check-node pass
+     *   [2] cn_msg after the first bnProc  -- bit-node pass
+     * Whichever first differs between the batch and per-segment paths names the
+     * stage that is wrong for BG2. */
+    uint64_t dbg_hash[3];
 } ldpc_worker_t;
 
 typedef struct {
@@ -2408,19 +2445,28 @@ static int32_t ldpc_scalar_core(
     else
         hvx_llr2CnProcBuf_BG2(p_lut, llrRes, cn_msg, Z);
     phase_us[LDPC_PHASE_SCATTER] += (uint32_t)(HAP_perf_get_time_us() - _t);
+#ifdef LDPC_HEX_DBG_HASH
+    w->dbg_hash[0] = ldpc_fnv64(cn_msg, NR_LDPC_SIZE_CN_PROC_BUF);
+#endif
 
     // First iteration without parity check
     _t = HAP_perf_get_time_us();
     cnProc_fused(cn_msg, bn_msg, p_lut, Z, BG);
     phase_us[LDPC_PHASE_CNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+#ifdef LDPC_HEX_DBG_HASH
+    w->dbg_hash[1] = ldpc_fnv64(bn_msg, NR_LDPC_SIZE_BN_PROC_BUF);
+#endif
 
     _t = HAP_perf_get_time_us();
     hvx_bnProcPc(p_lut, bn_msg, llrProcBuf, llrRes, Z);
     phase_us[LDPC_PHASE_BNPROCPC] += (uint32_t)(HAP_perf_get_time_us() - _t);
 
     _t = HAP_perf_get_time_us();
-    bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z, ac);
+    bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z, BG, ac);
     phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
+#ifdef LDPC_HEX_DBG_HASH
+    w->dbg_hash[2] = ldpc_fnv64(cn_msg, NR_LDPC_SIZE_CN_PROC_BUF);
+#endif
 
     // BP iteration loop with parity check.
     // cnProcPc runs immediately after bnProcPc so llrRes is still hot in L1.
@@ -2431,7 +2477,21 @@ static int32_t ldpc_scalar_core(
      * it is only a termination test, BP does not need it, and it costs 2-9% of
      * the decode. With no CRC available (the legacy ldpctest path) fall back to
      * parity exactly as before. */
-    const int use_crc = (Kprime > 0u) && (Kprime <= numLLR);
+    /* Only CRC24_A (0) and CRC24_B (1) are implemented here -- ldpc_check_crc24()
+     * treats any non-zero crc_type as CRC24_B. OAI's crcType() returns CRC16 (2)
+     * for every single-segment transport block under NR_MAX_PDSCH_TBS, which is
+     * every Msg3. Checking 24 bits of a CRC16-protected block never matches, so
+     * the decoder burned all numMaxIter iterations and returned numMaxIter --
+     * and OAI's success test is `numIter < numMaxIter`, so a PERFECTLY DECODED
+     * codeword was discarded. Random access could therefore never complete with
+     * the offload on, while BG1 data traffic (CRC24) was unaffected.
+     *
+     * Fall back to the parity check for CRC types we do not implement: it is the
+     * pre-CRC behaviour, it is correct, and the iteration saving it gives up is
+     * negligible on blocks this small. Implementing CRC16 here would restore the
+     * early exit and is the better long-term fix. */
+    const int crc_supported = (crc_type == 0u) || (crc_type == 1u);
+    const int use_crc = (Kprime > 0u) && (Kprime <= numLLR) && crc_supported;
     if (use_crc)
         ldpc_crc_tabs_init();
 
@@ -2481,7 +2541,7 @@ static int32_t ldpc_scalar_core(
         // not consumed again, and llrRes stays warm for gather.
         if (!done && numIter < (int32_t)numMaxIter) {
             _t = HAP_perf_get_time_us();
-            bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z, ac);
+            bnProc_fused(bn_msg, llrRes, cn_msg, p_lut, Z, BG, ac);
             phase_us[LDPC_PHASE_BNPROC] += (uint32_t)(HAP_perf_get_time_us() - _t);
         }
     }
@@ -2597,7 +2657,14 @@ static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
                          * segments differed. So decide it here, where the packed
                          * bits already are, and report a count OAI can read:
                          * below numMaxIter iff the CRC actually passes. */
-                        if (br->Kprime > 0u) {
+                        /* Only CRC24_A/B are implemented; crcType() gives CRC16 (2)
+                         * for every single-segment TB under NR_MAX_PDSCH_TBS, i.e.
+                         * every Msg3. Running that through ldpc_check_crc24() can
+                         * never pass, and the else-branch below then FORCES
+                         * it = numMaxIter, marking a correctly decoded codeword as
+                         * failed. Skip the verdict for CRC types we cannot check and
+                         * keep the decoder's own convergence result. */
+                        if (br->Kprime > 0u && (br->crc_type == 0u || br->crc_type == 1u)) {
                             ldpc_crc_tabs_init();
                             const int ok = ldpc_check_crc24(op, br->Kprime, br->crc_type);
                             if (ok) {
@@ -2691,7 +2758,7 @@ static int ldpc_pool_start(int n)
 
 // Increment this counter any time you need to confirm a fresh skel is loaded.
 // Returned in every dspqueue response so the ARM can print it without FARF/logcat.
-#define LDPC_SKEL_VERSION 6 /* v6: seg_first/seg_count, for the dual-CDSP split */
+#define LDPC_SKEL_VERSION 7 /* v7: BG2 write-back table + CN group count in bnProc_fused/addr cache */
 
 // =============================================================================
 // dspqueue spinning worker — tight DSP polling loop, zero-interrupt decode path.
@@ -2901,6 +2968,10 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
             bresp.C = done;
             bresp.dsp_clk_hz = ctx->dsp_clk_hz;
             bresp.skel_version = LDPC_SKEL_VERSION;
+            /* Segment 0 only: enough to bisect, and every TB we debug has C>=1. */
+            bresp.dbg_hash[0] = g_workers[0].dbg_hash[0];
+            bresp.dbg_hash[1] = g_workers[0].dbg_hash[1];
+            bresp.dbg_hash[2] = g_workers[0].dbg_hash[2];
             bresp.status = status;
             bresp.nworkers = (uint32_t)nw;
             bresp.hvx_units = (uint32_t)qurt_hvx_get_units();
@@ -2965,6 +3036,9 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
         resp.numIter     = (uint32_t)numIter;
         resp.dsp_clk_hz  = ctx->dsp_clk_hz;
         resp.skel_version = LDPC_SKEL_VERSION;
+        resp.dbg_hash[0] = g_workers[0].dbg_hash[0];
+        resp.dbg_hash[1] = g_workers[0].dbg_hash[1];
+        resp.dbg_hash[2] = g_workers[0].dbg_hash[2];
         memcpy(resp.phase_us, phase_us, sizeof(phase_us));
 
         err = dspqueue_write(ctx->dq, 0, 2, resp_bufs,

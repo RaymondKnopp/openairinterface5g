@@ -119,6 +119,13 @@ typedef struct __attribute__((packed)) {
     uint32_t claims;        // blocks claimed per worker, one byte each
     uint32_t vtcm_ok;       // 1 = VTCM acquired (needs signed PD), 0 = heap fallback
     uint32_t phase_us[8];
+    /* Stage checksums for segment 0, sampled inside ldpc_scalar_core. The batch
+     * and per-segment paths run the SAME core on the SAME input yet disagree for
+     * BG2, and everything reachable by inspection has been eliminated -- so
+     * compare these to find the first stage that diverges. There is no working
+     * FARF channel on this platform, so the response struct is the only way to
+     * get DSP-side state out. See dbg_hash[] in ldpc_worker_t. */
+    uint64_t dbg_hash[3];
 } ldpc_q_batch_resp_t;
 
 /* Per-segment iteration counts, in bufs[2]. numMaxIter means "did not converge",
@@ -155,6 +162,7 @@ typedef struct __attribute__((packed)) {
     uint32_t dsp_clk_hz;
     uint32_t skel_version;  // LDPC_SKEL_VERSION — visible to ARM without FARF/logcat
     uint32_t phase_us[8];   // per-phase timing (LDPC_NUM_PHASES = 8)
+    uint64_t dbg_hash[3];   // same stage checksums as the batch response
 } ldpc_q_resp_t;
 
 #endif // LDPC_HEXAGON_QUEUE_H

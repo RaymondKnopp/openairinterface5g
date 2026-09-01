@@ -297,6 +297,10 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
                   tb->C, tb->Z, tb->BG, tb->R, tb->R2, tb->first_rE2, tb->K,
                   lenWithCrc(tb->C, tb->A), crcType(tb->C, tb->A), bad_seg, tb->C, first_bad,
                   first_byte);
+        /* TEMP: iters distinguishes "never converged" (== numMaxIter) from
+         * "converged to the wrong answer / bad extraction" (< numMaxIter). */
+        fprintf(stderr, "ldpc batch shadow: iters[0]=%u of maxIter=%d\n",
+                (unsigned)iters[0], tb->max_ldpc_iterations);
       }
     }
 

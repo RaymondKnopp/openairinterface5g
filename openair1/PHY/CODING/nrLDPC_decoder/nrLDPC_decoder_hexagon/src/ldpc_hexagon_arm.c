@@ -916,6 +916,16 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
         }
 
         numIter = resp.numIter;
+        if (getenv("OAI_LDPC_BATCH_SHADOW")) {
+            static int nprint = 0;
+            if (nprint < 6) {
+                nprint++;
+                fprintf(stderr, "ldpc PERSEG stage hashes: scatter=%016llx cnProc=%016llx bnProc=%016llx\n",
+                        (unsigned long long)resp.dbg_hash[0],
+                        (unsigned long long)resp.dbg_hash[1],
+                        (unsigned long long)resp.dbg_hash[2]);
+            }
+        }
         ret = (int32_t)numIter;
         for (int i = 0; i < 8; i++)
             g_phase_us_total[i] += resp.phase_us[i];
@@ -1292,6 +1302,16 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
                     (unsigned)sizeof(ldpc_q_batch_resp_t));
         }
         resp_d[d] = rmsg.r;
+        if (getenv("OAI_LDPC_BATCH_SHADOW")) {
+            static int nprint = 0;
+            if (nprint < 6) {
+                nprint++;
+                fprintf(stderr, "ldpc BATCH stage hashes: scatter=%016llx cnProc=%016llx bnProc=%016llx\n",
+                        (unsigned long long)rmsg.r.dbg_hash[0],
+                        (unsigned long long)rmsg.r.dbg_hash[1],
+                        (unsigned long long)rmsg.r.dbg_hash[2]);
+            }
+        }
         if (qerr) {
             fprintf(stderr, "ldpc_hexagon: batch dspqueue_read dev%d failed: 0x%08x\n",
                     d, (unsigned)qerr);
