@@ -595,7 +595,9 @@ static uint32_t irx_run_ue(irx_ctx_t *c,
  * UEs run one after another. The compute barely notices -- disjoint PRBs
  * partition one band's worth of REs between them, so N UEs is close to the same
  * total work as one full-band UE -- and what batching actually saves is the
- * FIXED ~185 us FastRPC round trip, which per-PDU dispatch would pay N times.
+ * per-dispatch FastRPC overhead, which per-PDU dispatch would pay N times. That
+ * overhead is ~40 us of signalling plus DSP-side invalidation proportional to
+ * rxFext (~155 us at 4 Rx / 254 PRB) -- see inner_rx_hexagon_queue.h.
  */
 static uint32_t irx_run_slot(irx_ctx_t *c,
                              const inner_rx_q_req_t *sl,
@@ -876,10 +878,12 @@ static void irx_worker_body(void *argp)
     if (bad) {
       resp.status = AEE_EBADPARM;
     } else {
+      const uint64_t t_slot0 = HAP_perf_get_time_us();
       resp.n_llr = irx_run_slot(c, r, desc, (const INNER_RX_C16 *)bufs[0].ptr,
                                 (const INNER_RX_C16 *)bufs[1].ptr,
                                 (const int16_t *)bufs[2].ptr, (int16_t *)bufs[3].ptr,
                                 (int16_t *)bufs[4].ptr, resp.phase_us);
+      resp.wall_us = (uint32_t)(HAP_perf_get_time_us() - t_slot0);
     }
 
     struct dspqueue_buffer rb;

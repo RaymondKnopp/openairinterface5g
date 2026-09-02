@@ -108,10 +108,23 @@ enum {
  * therefore hold all of them and nothing has to grow: each UE just gets an
  * offset into buffers that already exist.
  *
- * Batching matters because the DSP round trip is a FIXED ~185 us whatever the
+ * Batching matters because the DSP round trip is per-DISPATCH overhead the
  * allocation size. Dispatching per PDU pays it once per scheduled UE while the
  * compute stays essentially invariant (disjoint PRBs partition one band's worth
- * of REs), so N UEs cost compute + N * 185 us instead of compute + 185 us. */
+ * of REs), so N UEs cost compute + N * overhead instead of compute + overhead.
+ *
+ * MEASURED, and it is NOT a constant (an earlier comment here claimed a fixed
+ * ~185 us; that was wrong). It is roughly a 40 us signalling floor plus a term
+ * proportional to rxFext, which the DSP must invalidate before reading:
+ *
+ *     4 Rx, 254 PRB   rxFext 587 kB   round trip ~155 us
+ *     2 Rx, 254 PRB   rxFext 293 kB   round trip  ~88 us
+ *     1 Rx, 254 PRB   rxFext 147 kB   round trip  ~68 us
+ *
+ * It scales with ANTENNAS AND ALLOCATION, not with layers or LLR count. Batching
+ * still wins -- co-scheduled UEs share one band, so one dispatch invalidates
+ * roughly what N dispatches would have between them -- but size the benefit from
+ * the real curve, not from a constant. */
 typedef struct __attribute__((packed)) {
   uint32_t rxf_off; /* c16 offset into rxFext:  this UE's [nsym][ant][bl] block */
   uint32_t chf_off; /* c16 offset into chFext:  [layout][layer][ant][bl]        */
@@ -169,6 +182,12 @@ typedef struct __attribute__((packed)) {
   uint32_t skel_version; /* visible to ARM without FARF/logcat */
   uint32_t status; /* 0 = ok */
   uint32_t phase_us[INNER_RX_NUM_PHASES];
+  /* WALL time on the DSP for the whole slot, as opposed to phase_us, which the
+   * symbol workers ACCUMULATE and which is therefore a CPU sum across them. The
+   * two are only equal when the pool is serial; comparing a CPU sum against the
+   * ARM's wait made the pool look far more effective than it is. With this,
+   * ARM-side wait minus wall is the true round-trip and wake cost. */
+  uint32_t wall_us;
 } inner_rx_q_resp_t;
 
 /* Per-slot buffer sizes, so both sides agree on allocation. */

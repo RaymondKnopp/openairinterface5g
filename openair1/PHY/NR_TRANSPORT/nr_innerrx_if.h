@@ -124,6 +124,14 @@ typedef struct {
 typedef struct {
   uint32_t phase_us[NR_INNERRX_NUM_PHASES];
   uint32_t backend_version;
+  /* Dispatch cost split in two, because they have different causes and different
+   * fixes: `submit_us` is ARM-side work in the submit call itself (dominated by
+   * cache maintenance on the input buffers, so it scales with the ALLOCATION),
+   * while `wait_us` is the DSP's own time plus wake latency. A backend with no
+   * device leaves both zero. */
+  uint32_t submit_us;
+  uint32_t wait_us;
+  uint32_t dsp_wall_us;
 } nr_innerrx_stats_t;
 
 typedef int(nr_innerrx_initfunc_t)(void);

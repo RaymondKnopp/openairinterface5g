@@ -105,6 +105,9 @@ int nr_innerrx_slot(const nr_innerrx_slot_t *r, nr_innerrx_stats_t *st)
     for (int i = 0; i < NR_INNERRX_NUM_PHASES && i < INNER_RX_HEX_NUM_PHASES; i++)
       st->phase_us[i] = s.phase_us[i];
     st->backend_version = s.skel_version;
+    st->submit_us = s.submit_us;
+    st->wait_us = s.wait_us;
+    st->dsp_wall_us = s.dsp_wall_us;
   }
   return 0;
 }

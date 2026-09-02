@@ -76,6 +76,16 @@ typedef struct {
   uint32_t n_llr;
   uint32_t skel_version;
   uint32_t phase_us[INNER_RX_HEX_NUM_PHASES];
+  /* The submit call and the wait, separately. They answer different questions:
+   * `wait_us` is how long the DSP took plus wake latency, while `submit_us` is
+   * pure ARM-side cost -- overwhelmingly the cache maintenance dspqueue performs
+   * on the input buffers, which is proportional to BYTES and therefore to the
+   * allocation. At two layers it is amortised against a large compute win; at one
+   * layer it is most of the reason the offload loses. Measure them apart or the
+   * two get blamed for each other. */
+  uint32_t submit_us;
+  uint32_t wait_us;
+  uint32_t dsp_wall_us; /* DSP-side wall for the slot; wait_us - this = round trip */
 } inner_rx_hex_stats_t;
 
 /* Opens the DSP session, allocates the shared buffers and starts the worker.
@@ -88,13 +98,15 @@ const inner_rx_hex_bufs_t *inner_rx_hex_buffers(void);
 /* Submits every UE scheduled in one slot and blocks until the DSP has written
  * all their LLRs. Returns 0 on success. `st` may be NULL.
  *
- * WHY BATCH. The DSP round trip costs a FIXED ~185 us -- submit, wake, respond --
- * regardless of how big the allocation is. Dispatching per PUSCH PDU pays it once
- * per scheduled UE, while the compute barely moves: disjoint PRB allocations
- * partition one band's worth of REs, so the arithmetic for N UEs is close to that
- * of a single full-band UE. Batching therefore turns N * (compute + 185 us) into
- * compute + 185 us, which is the difference between fitting a 2.5 ms DDDSU budget
- * with several UEs and not.
+ * WHY BATCH. Each dispatch costs a round trip -- submit, wake, respond -- paid
+ * once per CALL rather than once per unit of work. Dispatching per PUSCH PDU pays
+ * it once per scheduled UE, while the compute barely moves: disjoint PRB
+ * allocations partition one band's worth of REs, so the arithmetic for N UEs is
+ * close to that of a single full-band UE.
+ *
+ * The round trip is ~40 us of signalling plus DSP-side cache invalidation
+ * proportional to rxFext -- ~155 us at 4 Rx / 254 PRB, ~68 us at 1 Rx. It is NOT
+ * the constant an earlier version of this comment claimed.
  *
  * nb_rx_ant, chest_time and frame_slot are gNB-wide and are taken from ue[0];
  * everything else is per UE. At most INNER_RX_MAX_UE UEs. */

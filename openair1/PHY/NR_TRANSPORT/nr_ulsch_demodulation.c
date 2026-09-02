@@ -776,8 +776,9 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
    *
    * The 1-layer kernels are bit-exact against native (shadow mode, diff=0 at
    * qm 2 and 4), but at one layer the offload COSTS wall-clock time: there is
-   * barely any work to move, and the fixed ~185 us round trip is more than the
-   * whole native symbol loop. Measured, nr_ulsim, 254 PRB, RX PUSCH time:
+   * barely any work to move, and the round trip (~155 us at 4 Rx / 254 PRB: ~40 us
+   * of signalling plus DSP-side invalidation of rxFext) exceeds the saving.
+   * Measured, nr_ulsim, RX PUSCH wall time:
    *
    *     layers  alloc     native    offload    delta
    *     1       30 PRB     234 us    332 us    +98
@@ -790,6 +791,20 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
    * There is no crossover at one layer -- it loses at every allocation size and
    * every modulation order -- and no small-allocation regime where two layers
    * loses. So the split is exactly by layer count.
+   *
+   * The deficit is STRUCTURAL, not a tuning problem -- limiting MCS or PRB does
+   * not recover it. At 254 PRB / 4 Rx the DSP does the symbol work in 219 us
+   * against the ARM's ~346 us, so it is only ~1.6x ahead; one layer is
+   * memory-bound streaming with little arithmetic per byte, which is exactly the
+   * regime where HVX does not pull away. Against that ~127 us saving sits ~155 us
+   * of round trip, and even overlapping the invalidation entirely (worth ~79 us,
+   * priced with OAI_INNERRX_NOINV) would leave it roughly at parity.
+   *
+   * What one layer DOES buy is ARM CYCLES: the offloaded path costs the core
+   * ~86 us (extract + submit + copyout, the wait being a sleep) against ~346 us
+   * native, so ~260 us per UL slot comes back for TX. That is a latency-for-CPU
+   * trade, and it is only worth taking where the RX path has latency headroom.
+   * On the live DU it did not -- which is what the DTX was.
    *
    * This matters beyond the microseconds. A live UE sits at 1-layer QPSK for
    * most of an attach, so the widened gate put every real UE on the SLOWER path
@@ -1027,13 +1042,19 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
     add_meas_us(&gNB->rx_pusch_offl_dsp,
                 (double)(st.phase_us[0] + st.phase_us[1] + st.phase_us[2] + st.phase_us[3]
                          + st.phase_us[4] + st.phase_us[5]));
-    static bool t_logged = false;
-    if (!t_logged) {
-      t_logged = true;
+    /* First few slots, not just the first: one sample cannot show slot-to-slot
+     * variance, and the first call has historically been the unrepresentative
+     * one. Submit and wait are reported apart -- submit is ARM-side cache
+     * maintenance that scales with the allocation, wait is the DSP plus its wake
+     * latency, and lumping them hides which one to attack. */
+    static int t_logged = 0;
+    if (t_logged < 8) {
+      t_logged++;
       LOG_W(PHY,
-            "inner RX offload ARM side: extract=%u us, submit+wait=%u us, llr copyout=%u us"
-            " (of which the DSP reports %u us of compute)\n",
-            IRX_US(ta, tb), IRX_US(tb, tc), IRX_US(tc, td),
+            "inner RX offload ARM side: extract=%u submit=%u wait=%u copyout=%u us"
+            " | DSP wall=%u us, round trip=%d us (compute sum %u us over its workers)\n",
+            IRX_US(ta, tb), st.submit_us, st.wait_us, IRX_US(tc, td), st.dsp_wall_us,
+            (int)st.wait_us - (int)st.dsp_wall_us,
             st.phase_us[0] + st.phase_us[1] + st.phase_us[2] + st.phase_us[3] + st.phase_us[4]
                 + st.phase_us[5]);
     }

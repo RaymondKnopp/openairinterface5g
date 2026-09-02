@@ -598,10 +598,28 @@ int inner_rx_hex_slot_batch(const inner_rx_hex_params_t *ue, unsigned n_ue, inne
    * buffers on the ARM side did not help, because the DSP was not reading them.
    * The LDPC skel, which is deterministic, has always passed both flags on its
    * input -- that was the control that pointed here. */
+  /* OAI_INNERRX_NOINV=1 -- MEASUREMENT ONLY, PRODUCES WRONG LLRs.
+   *
+   * Drops INVALIDATE_RECIPIENT from the input buffers so the DSP reads whatever
+   * it still has cached. That is precisely the bug that caused the offload's
+   * original nondeterminism, so this must never be set in a real run; it exists
+   * to price the invalidation, which is the dominant term in the round trip and
+   * scales with rxFext (i.e. with antennas and allocation, NOT with layers).
+   * Compare round-trip figures with and without, then put it back. */
+  static int noinv = -1;
+  if (noinv < 0) {
+    const char *e = getenv("OAI_INNERRX_NOINV");
+    noinv = (e && e[0] && e[0] != '0') ? 1 : 0;
+    if (noinv)
+      fprintf(stderr, "inner_rx_hexagon: *** OAI_INNERRX_NOINV set -- input buffers are NOT"
+                      " invalidated on the DSP. LLRs WILL BE WRONG. Timing measurement only.\n");
+  }
+  const uint32_t in_flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER
+                            | (noinv ? 0u : DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT);
   bufs[0].fd = g_fd_rxf; bufs[0].ptr = g_bufs.rxFext; bufs[0].size = rxf;
-  bufs[0].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+  bufs[0].flags = in_flags;
   bufs[1].fd = g_fd_chf; bufs[1].ptr = g_bufs.chFext; bufs[1].size = chf;
-  bufs[1].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+  bufs[1].flags = in_flags;
   bufs[2].fd = g_fd_scr; bufs[2].ptr = g_bufs.scramble;
   bufs[2].size = has_scramble ? nll * sizeof(int16_t) : 0;
   /* Flush only when the caller actually rewrote the sequence. It is slot-
@@ -629,8 +647,11 @@ int inner_rx_hex_slot_batch(const inner_rx_hex_params_t *ue, unsigned n_ue, inne
   bufs[5].size = (uint32_t)(n_ue * sizeof(inner_rx_ue_desc_t));
   bufs[5].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
 
+  struct timespec t_sub0, t_sub1, t_done;
+  clock_gettime(CLOCK_MONOTONIC, &t_sub0);
   int err = dspqueue_write_noblock(g_queue, 0, INNER_RX_NUM_BUFS, bufs, sizeof req,
                                    (const uint8_t *)&req);
+  clock_gettime(CLOCK_MONOTONIC, &t_sub1);
   if (err) {
     fprintf(stderr, "inner_rx_hexagon: write_noblock 0x%x\n", err);
     return -1;
@@ -726,7 +747,14 @@ int inner_rx_hex_slot_batch(const inner_rx_hex_params_t *ue, unsigned n_ue, inne
     }
   }
 
+  clock_gettime(CLOCK_MONOTONIC, &t_done);
   if (st) {
+#define IRX_DUS(a, b) \
+  ((uint32_t)((uint64_t)((b).tv_sec - (a).tv_sec) * 1000000u + ((b).tv_nsec - (a).tv_nsec) / 1000))
+    st->submit_us = IRX_DUS(t_sub0, t_sub1);
+    st->wait_us = IRX_DUS(t_sub1, t_done);
+#undef IRX_DUS
+    st->dsp_wall_us = resp.wall_us;
     st->n_llr = resp.n_llr;
     st->skel_version = resp.skel_version;
     for (int i = 0; i < INNER_RX_NUM_PHASES; i++)
