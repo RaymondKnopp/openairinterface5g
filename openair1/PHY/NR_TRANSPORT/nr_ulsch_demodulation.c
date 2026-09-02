@@ -806,12 +806,17 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
    * trade, and it is only worth taking where the RX path has latency headroom.
    * On the live DU it did not -- which is what the DTX was.
    *
-   * This matters beyond the microseconds. A live UE sits at 1-layer QPSK for
-   * most of an attach, so the widened gate put every real UE on the SLOWER path
-   * while every 2-layer phy-test benchmark showed a large win. On a live
-   * fronthaul the extra wall-clock time in L1_rx is not free: it shows up as
-   * late slots and DTX, which reads as a receiver fault rather than as a
-   * scheduling cost.
+   * A live UE sits at 1-layer QPSK for most of an attach, so the widened gate put
+   * every real UE on the slower path while every 2-layer phy-test benchmark
+   * showed a large win. That is reason enough to refuse it.
+   *
+   * It is NOT established that this explains the live UL BLER. rx_func returns
+   * immediately unless the slot is UL or MIXED, so L1_rx_thread does real work in
+   * 2 of 5 DDDSU slots and has the whole 2.5 ms period for roughly 1 ms of work.
+   * ~126 us into ~1.5 ms of headroom cannot be a blockage, and the DTX-heavy log
+   * once cited here was from an OAI_L1_RX_DEFER run, not from this path. Refuse
+   * one layer because it costs more than it saves; do not claim it as the cure
+   * for anything else until a run says so.
    *
    * OAI_INNERRX_1LAYER=1 forces it back on for A/B measurement. */
   static int allow_1layer = -1;
