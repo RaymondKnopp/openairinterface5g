@@ -769,21 +769,64 @@ static int nr_innerrx_try_offload(PHY_VARS_gNB *gNB,
    *               no Hexagon counterpart yet, so they must keep falling through
    *               to native. Do not collapse this into one qm test.
    */
-  const bool ok_layer_qm = (nb_layer == 1 && (qm == 2 || qm == 4 || qm == 6 || qm == 8))
+  const bool have_kernel = (nb_layer == 1 && (qm == 2 || qm == 4 || qm == 6 || qm == 8))
                            || (nb_layer == 2 && (qm == 6 || qm == 8));
+
+  /* ONE LAYER IS REFUSED ON PERFORMANCE, NOT CORRECTNESS.
+   *
+   * The 1-layer kernels are bit-exact against native (shadow mode, diff=0 at
+   * qm 2 and 4), but at one layer the offload COSTS wall-clock time: there is
+   * barely any work to move, and the fixed ~185 us round trip is more than the
+   * whole native symbol loop. Measured, nr_ulsim, 254 PRB, RX PUSCH time:
+   *
+   *     layers  alloc     native    offload    delta
+   *     1       30 PRB     234 us    332 us    +98
+   *     1       60 PRB     295 us    362 us    +66
+   *     1      128 PRB     419 us    491 us    +72
+   *     1      254 PRB     678 us    804 us   +126
+   *     2       30 PRB     870 us    656 us    -214
+   *     2      254 PRB    4981 us   1752 us  -3228
+   *
+   * There is no crossover at one layer -- it loses at every allocation size and
+   * every modulation order -- and no small-allocation regime where two layers
+   * loses. So the split is exactly by layer count.
+   *
+   * This matters beyond the microseconds. A live UE sits at 1-layer QPSK for
+   * most of an attach, so the widened gate put every real UE on the SLOWER path
+   * while every 2-layer phy-test benchmark showed a large win. On a live
+   * fronthaul the extra wall-clock time in L1_rx is not free: it shows up as
+   * late slots and DTX, which reads as a receiver fault rather than as a
+   * scheduling cost.
+   *
+   * OAI_INNERRX_1LAYER=1 forces it back on for A/B measurement. */
+  static int allow_1layer = -1;
+  if (allow_1layer < 0) {
+    const char *e = getenv("OAI_INNERRX_1LAYER");
+    allow_1layer = (e && e[0] && e[0] != '0') ? 1 : 0;
+  }
+  const bool ok_layer_qm = have_kernel && (nb_layer == 2 || allow_1layer);
+  /* Intra-slot frequency hopping moves the allocation to a different set of PRBs
+   * part-way through the slot. The backend is handed one contiguous rb_start/
+   * rb_size and computes every symbol against it, so a hopped PDU would have its
+   * second hop demodulated from the wrong subcarriers -- plausible-looking LLRs
+   * that decode to nothing. Msg3 is the common case, which is why this only
+   * showed up against a real UE: the phy simulators never hop, and the offload
+   * was bit-exact there on the very same geometry (8 RB, start symbol 10,
+   * length 3, QPSK, 1 layer). Refuse and let the native path take it. */
   const bool ok_cfg = group_size == 1 && ok_layer_qm
                       && !(pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS)
                       && pdu->transform_precoding != transformPrecoder_enabled
+                      && pdu->frequency_hopping == 0
                       && gNB->chest_time == 1;
   static bool cfg_logged = false;
   if (!cfg_logged) {
     cfg_logged = true;
     LOG_W(PHY,
           "inner RX offload: %s (group_size=%d nb_layer=%d nb_rx=%d qm=%d ptrs=%d "
-          "transform_precoding=%d chest_time=%d)\n",
+          "transform_precoding=%d freq_hopping=%d chest_time=%d)\n",
           ok_cfg ? "config accepted" : "config REFUSED, using native", group_size, nb_layer, nb_rx,
           qm, (pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) ? 1 : 0, pdu->transform_precoding,
-          gNB->chest_time);
+          pdu->frequency_hopping, gNB->chest_time);
   }
   if (!ok_cfg)
     return -1;
