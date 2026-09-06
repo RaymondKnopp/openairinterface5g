@@ -161,29 +161,29 @@ typedef struct {
 } feptx_cmd_t;
 
 /* Depth of the rxdataF ring, in slots.  Sets how far L1_rx may fall behind ru_thread
-   before ru_thread overwrites samples L1 has not read yet -- which destroys them silently
-   (the fronthaul delivered fine, so no rx_err_* counter moves) and surfaces only as an L1
-   DTX on a strong signal.  See wait_free_rx_tti(), which detects but cannot prevent this
-   on a real radio: ru_thread drives fronthaul timing and must not stall.
-
-   4 slots = 2 ms was not enough.  Measured on a DragonWing DU at 273 PRB / 4x4, six of the
-   eight UL-bearing slots of a 2.5 ms TDD period had worst-case RX processing ABOVE 2 ms at
-   500 Mbps DL (up to 3578 us on the mixed slot), so overwrites were structurally
-   unavoidable rather than a marginal race: 2020 of them, with pucch0_DTX at 2542.  Note
-   only every RU_RX_SLOT_DEPTH-th slot shares a ring index, so with 4 the UL-bearing slots
-   paired up just 4 slots apart.  8 slots = 4 ms clears the worst case with margin.
-
-   Every indexer derives its offset from this macro; three sites used to hardcode
-   (slot & 3), one of them in the PUCCH format 0 receiver. */
-/* 8 slots (4 ms) was tried and made things WORSE on the DragonWing DU: overwrites only
-   fell 707 -> 505 (so L1_rx lags by more than 4 ms; the lag accumulates rather than being
-   a per-slot excursion), while the RX tails GREW -- slot 4 went 746 -> 2274 us, because a
-   deeper ring lets L1_rx run later before anything forces the issue.  Goodput halved
-   (412 -> 200 Mbps) and MCS collapsed to 5, since HARQ feedback has its own MAC deadline
-   and late feedback is as fatal as corrupted feedback.  Buffering cannot fix a receiver
-   that does not keep up, it only changes how it fails.  Now that every indexer derives
-   from this macro, changing it is a one-line experiment again. */
-#define RU_RX_SLOT_DEPTH 4
+ * before ru_thread overwrites samples L1 has not read yet -- which destroys them silently
+ * (the fronthaul delivered fine, so no rx_err_* counter moves) and surfaces only as an L1
+ * DTX on a strong signal.  See wait_free_rx_tti(), which detects but cannot prevent this
+ * on a real radio: ru_thread drives fronthaul timing and must not stall.
+ *
+ * MUST DIVIDE slots_per_frame, otherwise the index aliases across the frame boundary and
+ * the effective reuse distance collapses: with a DDDSU pattern at mu=1 only UL/mixed slots
+ * {3,4,8,9,13,14,18,19} touch the ring, and depth 4 gives idx {3,0,0,1,1,2,2,3} -- a
+ * minimum reuse of 4 slots (2 ms), which is less than a loaded rx_func() plus its queueing
+ * on a slow part.  20 makes every slot of the frame unique, for 10 ms.  Costs
+ * symbols_per_slot * ofdm_symbol_size * depth per antenna: ~9 MB at 273 PRB / 2 antennas.
+ *
+ * THIS IS WHY DEPTH 8 FAILED ON THE DRAGONWING.  It was measured there and looked like
+ * evidence that buffering cannot help: overwrites fell only 707 -> 505, RX tails GREW
+ * (slot 4: 746 -> 2274 us), goodput halved (412 -> 200 Mbps) and MCS collapsed to 5.  The
+ * rule above explains it -- 20 % 8 = 4, so slot 19 still collided with the next frame's
+ * slot 3 and the minimum reuse distance was unchanged at 2 ms.  Depth 8 bought no reuse
+ * distance at all while still letting L1_rx run later.  Do not read that result as
+ * "deeper cannot work"; read it as "a depth that does not divide the frame is not deeper".
+ *
+ * Every indexer derives its offset from this macro; four sites used to hardcode
+ * (slot & 3), one in the PUCCH format 0 receiver and one at the fhi_72 WRITE site. */
+#define RU_RX_SLOT_DEPTH 20
 typedef struct RU_proc_t_s {
   /// Pointer to associated RU descriptor
   struct RU_t_s *ru;
