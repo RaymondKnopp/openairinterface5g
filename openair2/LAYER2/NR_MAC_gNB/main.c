@@ -59,6 +59,30 @@ void *nrmac_stats_thread(void *arg) {
     NR_SCHED_LOCK(&gNB->sched_lock);
     p += dump_mac_stats(gNB, p, end - p, false);
     p += snprintf(p, end - p, "\n");
+    /* Per-slot-of-frame UL outcome.  Only slots that actually carry PUSCH appear, so the
+       table doubles as a map of where the scheduler puts UL in the TDD pattern. */
+    {
+      bool any = false;
+      for (int sl = 0; sl < NR_MAX_SLOTS_PER_FRAME && !any; sl++)
+        any = gNB->ul_slot_stats[sl].n > 0;
+      if (any) {
+        p += snprintf(p, end - p, "UL per slot [slot: n dtx crc]:\n");
+        for (int sl = 0; sl < NR_MAX_SLOTS_PER_FRAME && p < end; sl++) {
+          const nr_ul_slot_stat_t *u = &gNB->ul_slot_stats[sl];
+          if (u->n == 0)
+            continue;
+          p += snprintf(p,
+                        end - p,
+                        "  %3d: %9llu  dtx %8llu (%5.2f%%)  crc %8llu (%5.2f%%)\n",
+                        sl,
+                        (unsigned long long)u->n,
+                        (unsigned long long)u->dtx,
+                        100.0 * u->dtx / u->n,
+                        (unsigned long long)u->crc,
+                        100.0 * u->crc / u->n);
+        }
+      }
+    }
     p += print_meas_log(&gNB->gNB_scheduler, "gNB_scheduler", NULL, NULL, p, end - p);
     p += print_meas_log(&gNB->rx_ulsch_sdu, "rx_ulsch_sdu", NULL, NULL, p, end - p);
     p += print_meas_log(&gNB->schedule_dlsch, "dlsch scheduler", NULL, NULL, p, end - p);
