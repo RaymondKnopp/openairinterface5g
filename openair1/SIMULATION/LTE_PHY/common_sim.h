@@ -66,6 +66,64 @@ void printDistribution(time_stats_t *ptr, varArray_t *sortedList, char *txt) {
          squareRoot(ptr), median(sortedList),q1(sortedList),q3(sortedList), sortedList->size);
 }
 
+/* The mean and the standard deviation of a time_stats_t come out of the counter
+   itself (diff, diff_square), but the tail does not: a mean plus a lifetime max
+   cannot say whether a 400 us worst case happens once a minute or once every ten
+   slots.  sampleStat() keeps the individual durations so the quantiles below can
+   be computed, which is what matters when the question is whether a per-slot
+   deadline is met. */
+int cmpTimeSample(const void *p1, const void *p2)
+{
+  const double d1 = *(const double *)p1;
+  const double d2 = *(const double *)p2;
+  return (d1 > d2) - (d1 < d2);
+}
+
+/* record the duration of the last start/stop_meas() pair on ptr, in us */
+void sampleStat(varArray_t **table, time_stats_t *ptr)
+{
+  if (!cpu_meas_enabled)
+    return;
+  double us = (double)ptr->p_time / (1000 * get_cpu_freq_GHz());
+  appendVarArray(table, &us);
+}
+
+/* nearest-rank quantile of an already sorted sample list */
+double quantile(varArray_t *sorted, double p)
+{
+  if (sorted->size == 0)
+    return 0;
+  size_t i = (size_t)(p * (sorted->size - 1) + 0.5);
+  return ((double *)dataArray(sorted))[i];
+}
+
+/* mean, spread and tail all derived from the same sample list, so that a warmup
+   trial excluded from the list cannot inflate the mean while leaving the
+   quantiles clean.  Sorts table in place. */
+void printTail(varArray_t *table, char *txt)
+{
+  if (table->size == 0)
+    return;
+  qsort(dataArray(table), table->size, table->atomSize, cmpTimeSample);
+  const double *v = dataArray(table);
+  double sum = 0, sumsq = 0;
+  for (size_t i = 0; i < table->size; i++) {
+    sum += v[i];
+    sumsq += v[i] * v[i];
+  }
+  const double mean = sum / table->size;
+  printf("%-26s mean %7.1f  std %6.1f | p50 %7.1f  p90 %7.1f  p99 %7.1f  p99.9 %7.1f  max %7.1f us (%ld samples)\n",
+         txt,
+         mean,
+         sqrt(sumsq / table->size - mean * mean),
+         quantile(table, 0.5),
+         quantile(table, 0.9),
+         quantile(table, 0.99),
+         quantile(table, 0.999),
+         v[table->size - 1],
+         table->size);
+}
+
 void printStatIndent(time_stats_t *ptr, char *txt) {
   printf("|__ %-38s %6.2f us (%3d trials)\t\t(%6.2f total [ms])\n",
          txt,

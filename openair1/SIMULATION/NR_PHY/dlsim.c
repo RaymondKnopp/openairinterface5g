@@ -175,6 +175,8 @@ void update_dmrs_config(NR_BWP_Downlink_t *bwp, int8_t *dmrs_arg);
 int g_mcsIndex = 9, g_mcsTableIdx = 0, g_rbStart = 0, g_rbSize = 0, g_nrOfLayers = 1, g_pmi = 0, g_nb_rb_ranges = 0, N_RB_DL = 106;
 nr_pdsch_allocation_type_t alloc_type = PDSCH_TYPE1;
 #define MAX_RB_RANGES 16
+/* trials excluded from the timing distributions printed by -P */
+#define DLSIM_TAIL_WARMUP 10
 typedef struct {
   int start;
   int size;
@@ -1070,6 +1072,8 @@ int main(int argc, char **argv)
   for (SNR = snr0; SNR < snr1 && !stop; SNR += .2) {
 
     varArray_t *table_tx=initVarArray(1000,sizeof(double));
+    varArray_t *table_enc = initVarArray(1000, sizeof(double));
+    varArray_t *table_gen = initVarArray(1000, sizeof(double));
     reset_meas(&gNB->phy_proc_tx);
     reset_meas(&gNB->dlsch_scrambling_stats);
     reset_meas(&gNB->dlsch_layer_clear_stats);
@@ -1161,6 +1165,15 @@ int main(int argc, char **argv)
         start_meas(&gNB->phy_proc_tx);
         phy_procedures_gNB_TX(gNB, &Sched_INFO->DL_req, &Sched_INFO->TX_req, &Sched_INFO->UL_dci_req, frame, slot);
         stop_meas(&gNB->phy_proc_tx);
+        /* One PDSCH per slot here, so each counter was stopped exactly once above
+           and p_time holds this slot's duration.  The first trials fault in the
+           output/tx_layers pages and are several ms; they say nothing about a
+           steady-state DU, so keep them out of the distribution. */
+        if (trial >= DLSIM_TAIL_WARMUP) {
+          sampleStat(&table_tx, &gNB->phy_proc_tx);
+          sampleStat(&table_enc, &gNB->dlsch_encoding_stats);
+          sampleStat(&table_gen, &gNB->dlsch_pdsch_generation_stats);
+        }
 
         if (n_trials==1) {
           LOG_M("txsigF0.m",
@@ -1467,7 +1480,9 @@ int main(int argc, char **argv)
              g_mcsIndex,
              UE->dl_harq_processes[0][slot].C,
              8 * pdsch_pdu_rel15->TBSize[0]);
-      printDistribution(&gNB->phy_proc_tx,table_tx,"PHY proc tx");
+      printTail(table_tx, "PHY proc tx");
+      printTail(table_enc, "DLSCH encoding");
+      printTail(table_gen, "DLSCH PDSCH generation");
       printStatIndent2(&gNB->dci_generation_stats, "DCI encoding time");
       printStatIndent2(&gNB->dlsch_encoding_stats,"DLSCH encoding time");
       printStatIndent3(&gNB->dlsch_crc_stats,"DLSCH Outer CRC time");
