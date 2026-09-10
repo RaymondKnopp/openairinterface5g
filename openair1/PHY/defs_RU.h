@@ -200,10 +200,57 @@ typedef struct {
  *   - nr_ulsim does NOT reproduce it at either depth (it uses a fixed slot, so
  *     the ring index never varies) -- the mechanism needs live fronthaul
  *
- * The mechanism is NOT understood. Until it is, this stays at 4 here, which the
- * divide rule permits (4 divides 20) at the cost of the short 2 ms reuse. If you
- * raise it, re-run a live attach -- phy-test CANNOT catch this, it never performs
- * a random access. */
+ * 4 IS TOO SHORT, and it is measurable. Only UL/mixed slots touch the ring, so
+ * with DDDSU at mu=1 `slot % 4` maps them:
+ *
+ *     slot   3(S)  4(U)  8(S)  9(U) 13(S) 14(U) 18(S) 19(U)
+ *     index    3     0     0     1     1     2     2     3
+ *
+ * so EVERY U slot shares its index with the S slot four slots (2 ms) later,
+ * while each S slot survives until the next frame's U slot (8 ms). Measured live
+ * on a loaded uplink: the DU logs 165-176 "RX slot overwrite" events per run,
+ * naming exactly those collisions (50 x slot 8 over ring 0, i.e. over slot 4's
+ * samples; 26 x slot 3 over ring 3, over slot 19's). The consequence is a clean
+ * split by slot type -- full-slot PUSCH in the U slots fails 60-67% CRC while
+ * short S-slot transmissions decode at 0.1% -- which drives first-round BLER to
+ * 20-24% EVEN AT MCS 0, leaving the outer loop nowhere to retreat and pinning
+ * uplink throughput at ~5 Mbps. nr_ulsim decodes the same shape (BG2 Z=320 C=3,
+ * 13-symbol PUSCH) cleanly at 0 dB, so this is not a receiver or SNR effect: the
+ * samples are destroyed in our own buffer after arriving perfectly, which is why
+ * every fronthaul counter stays at zero.
+ *
+ * BUT ANY DEPTH ABOVE 4 BREAKS THE ATTACH ON THIS BOARD, and the mechanism is
+ * NOT understood. Measured live, strong preambles throughout (52-55 dB):
+ *
+ *     depth   PRACH detections   attaches   rate
+ *       4            4               3      75%
+ *      10          108               2       2%
+ *      20          144               0       0%
+ *
+ * Failures are at WAIT_Msg3, i.e. Msg3 is not being decoded. RULED OUT:
+ *  - a leftover mask that is only right at depth 4: no `slot & 3` or `% 4`
+ *    remains anywhere, every site derives from this macro
+ *  - the rx_tti_busy[] bookkeeping: for real radios it only REPORTS, and
+ *    wait_free_rx_tti() returns true regardless
+ *  - allocation: nr_init_ru.c sizes with this macro and fhi_72's
+ *    slot_size * depth matches it exactly
+ *  - PRACH: it uses its own buffer, not the ring, which is why detection keeps
+ *    working at every depth while Msg3 does not
+ *  - pure slowdown: phy-test at 273 PRB shows L1 Rx processing 919 -> 1088 -> 1081 us
+ *    and dispatch lag 693 -> 1081 -> 1014 us for depths 4/10/20 -- a STEP from 4
+ *    to 10 and then FLAT, while attach degrades monotonically. Timing alone does
+ *    not explain 10 vs 20.
+ *
+ * So 4 stays, and its cost is real and measured: U slots get 2 ms and are
+ * clobbered by the following S slot (165-176 "RX slot overwrite" events per
+ * loaded run, naming exactly those collisions), giving 60-67% CRC on full-slot
+ * PUSCH against 0.1% on short S-slot transmissions, first-round BLER 20-24%
+ * EVEN AT MCS 0, and an uplink ceiling near 5 Mbps.
+ *
+ * Whoever picks this up: the prize is real (uplink is currently capped by this),
+ * and the question is narrow -- why does Msg3 stop decoding when the ring gets
+ * deeper, given everything above is eliminated? phy-test CANNOT reproduce it; it
+ * never performs a random access. */
 #define RU_RX_SLOT_DEPTH 4
 typedef struct RU_proc_t_s {
   /// Pointer to associated RU descriptor
