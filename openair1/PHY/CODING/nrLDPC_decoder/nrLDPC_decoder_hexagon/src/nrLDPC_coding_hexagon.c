@@ -119,8 +119,28 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
   int8_t *batch_llr = NULL;
   uint8_t *batch_out = NULL;
   uint32_t llr_stride = 0, out_stride = 0, max_cb = 0, max_llr = 0;
-  const bool batch_ok = (ldpc_hex_batch_bufs(&batch_llr, &llr_stride, &batch_out, &out_stride) == 0);
+  bool batch_ok = (ldpc_hex_batch_bufs(&batch_llr, &llr_stride, &batch_out, &out_stride) == 0);
   ldpc_hex_batch_caps(&max_cb, &max_llr);
+
+  /* OAI_LDPC_NOBATCH=1 forces the per-segment path.  Slower by design, but it is
+   * the ONLY path carrying the OAI_LDPC_SHADOW comparison against the CPU
+   * reference decoder -- with the batch active, setting OAI_LDPC_SHADOW does
+   * nothing at all and looks like a clean result.  (OAI_LDPC_BATCH_SHADOW is not
+   * a substitute: it compares two DSP paths, so when both are wrong it reports
+   * zero differences.)  Use this to answer "is the DSP decoder bit-exact for
+   * this codeword shape", then take it back off. */
+  {
+    static int nobatch = -1;
+    if (nobatch < 0) {
+      const char *e = getenv("OAI_LDPC_NOBATCH");
+      nobatch = (e && e[0] && e[0] != '0') ? 1 : 0;
+      if (nobatch)
+        LOG_W(PHY, "hexagon: OAI_LDPC_NOBATCH set -- per-segment path, slower;"
+                   " this is what makes OAI_LDPC_SHADOW reachable\n");
+    }
+    if (nobatch)
+      batch_ok = false;
+  }
 
   for (int tb_id = 0; tb_id < slot->nb_TBs; tb_id++) {
     nrLDPC_TB_decoding_parameters_t *tb = &slot->TBs[tb_id];
