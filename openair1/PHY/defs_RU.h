@@ -182,8 +182,29 @@ typedef struct {
  * "deeper cannot work"; read it as "a depth that does not divide the frame is not deeper".
  *
  * Every indexer derives its offset from this macro; four sites used to hardcode
- * (slot & 3), one in the PUCCH format 0 receiver and one at the fhi_72 WRITE site. */
-#define RU_RX_SLOT_DEPTH 20
+ * (slot & 3), one in the PUCCH format 0 receiver and one at the fhi_72 WRITE site.
+ *
+ * BUT 20 BREAKS THIS BOARD, and 4 does not. Measured 2026-09-10 on the DragonWing
+ * DU against a live UE over 7.2 fronthaul, everything else identical:
+ *
+ *     depth 20   144 RA attempts, 0 connected (28 failed at WAIT_Msg3, 4 at Msg4)
+ *     depth  4     3 RA attempts, 3 connected, UL BLER 0.00000, DL BLER 0.00042
+ *
+ * Everything that failed was UPLINK: Msg3 is PUSCH, and the Msg4 "NACK" is a
+ * PUCCH ACK misread. Both read rxdataF. Ruled out by measurement, do not redo:
+ *   - index/allocation mismatch: every consumer uses slot % RU_RX_SLOT_DEPTH and
+ *     nr_init_ru.c allocates with the same macro; slot_size * 20 matches exactly
+ *   - timing: RX overruns 0 and dispatch lag 22 us in BOTH runs
+ *   - memory: 18 MB at 4 antennas, against 15 GB free
+ *   - the other 14 commits merged with it: all fine at depth 4
+ *   - nr_ulsim does NOT reproduce it at either depth (it uses a fixed slot, so
+ *     the ring index never varies) -- the mechanism needs live fronthaul
+ *
+ * The mechanism is NOT understood. Until it is, this stays at 4 here, which the
+ * divide rule permits (4 divides 20) at the cost of the short 2 ms reuse. If you
+ * raise it, re-run a live attach -- phy-test CANNOT catch this, it never performs
+ * a random access. */
+#define RU_RX_SLOT_DEPTH 4
 typedef struct RU_proc_t_s {
   /// Pointer to associated RU descriptor
   struct RU_t_s *ru;
