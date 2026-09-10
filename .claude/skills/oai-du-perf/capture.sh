@@ -14,6 +14,11 @@
 #   CONF   gNB configuration file   (no default; must be set or passed as $1)
 #   POOL   --thread-pool core list
 #   OUT    directory to write runs into
+#   EXTRA  extra nr-softmodem arguments, word-split (e.g. phy-test flags)
+#   DUR    seconds to run before SIGINT; unset means run until it exits
+#   LIBS   directories to prepend to LD_LIBRARY_PATH.  A cross-built DU often ships its
+#          shared libraries beside itself rather than in the system path; without this
+#          the run dies as a bare rc=127 with one loader line in gnb.log.
 #
 #   CONF=/path/gnb.conf POOL=10,11 ./capture.sh
 set -u
@@ -44,6 +49,7 @@ mkdir -p "$RUN" || exit 1
 echo "$RUN"
 
 cd "$BUILD" || exit 1
+[ -n "${LIBS:-}" ] && export LD_LIBRARY_PATH="${LIBS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 { echo "conf=$CONF"; echo "pool=$POOL"; echo "build=$BUILD"; echo "start=$(date -Is)";
   uname -a; echo "cmdline=$(cat /proc/cmdline)";
   echo "git=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null) $(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null)";
@@ -82,7 +88,16 @@ trap 'kill "$sampler" 2>/dev/null' EXIT
 # no timing tables at all.
 set -- -q -O "$CONF"
 [ -n "$POOL" ] && set -- "$@" --thread-pool "$POOL"
-stdbuf -oL -eL ./nr-softmodem "$@" > "$RUN/gnb.log" 2>&1
+# Deliberately unquoted: EXTRA is a flag list, not a single argument.
+[ -n "${EXTRA:-}" ] && set -- "$@" ${EXTRA}
+echo "argv=$*" >> "$RUN/meta.txt"
+# SIGINT rather than SIGKILL: the DU must run its shutdown so the stats files are
+# complete and the O-RU is released instead of being left streaming to nobody.
+if [ -n "${DUR:-}" ]; then
+  stdbuf -oL -eL timeout -s INT "$DUR" ./nr-softmodem "$@" > "$RUN/gnb.log" 2>&1
+else
+  stdbuf -oL -eL ./nr-softmodem "$@" > "$RUN/gnb.log" 2>&1
+fi
 rc=$?
 
 kill "$sampler" 2>/dev/null
