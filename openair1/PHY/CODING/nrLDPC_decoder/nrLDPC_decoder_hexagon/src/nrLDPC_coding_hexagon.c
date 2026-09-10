@@ -35,6 +35,7 @@
  * to avoid.
  */
 
+#include <dlfcn.h>
 #include "nr_rate_matching.h"
 #include "PHY/CODING/coding_extern.h"
 #include "PHY/CODING/coding_defs.h"
@@ -114,6 +115,65 @@ static bool prep_segment(const nrLDPC_TB_decoding_parameters_t *tb,
   return true;
 }
 
+/* Smallest transport block worth sending to the DSP, in CODE BLOCKS.
+ *
+ * The dispatch costs a fixed round trip whatever the payload, so below some size
+ * the ARM simply finishes first. Measured, nr_ulsim, ULSCH segments decoding:
+ *
+ *     RB    shape        ARM        CDSP       delta
+ *      8    Z=160 C=1     57.5 us    356.7 us   +299
+ *     20    Z=384 C=1     90.9 us    346.1 us   +255
+ *     50    Z=224 C=2    126.2 us    209.1 us    +83
+ *    100    Z=288 C=3    466.5 us    383.8 us    -83
+ *    200    Z=352 C=5    904.8 us    774.0 us   -131
+ *    273    Z=384 C=6   1133.7 us    661.2 us   -472
+ *
+ * The crossover is between C=2 and C=3, so three code blocks is the gate. It is
+ * expressed in code blocks rather than bytes because that is what the batch
+ * dispatches and what the cost scales with.
+ *
+ * This matters beyond the microseconds: Msg3 is C=1, so every random access was
+ * paying ~300 us to be decoded MORE SLOWLY than the ARM would have done it, on
+ * the one exchange in an attach that has a hard deadline.
+ *
+ * OAI_LDPC_MIN_C overrides it; 0 disables the gate and sends everything to the
+ * DSP, which is how the table above was measured. */
+#define LDPC_HEX_MIN_C_DEFAULT 3
+
+static int ldpc_hex_min_c(void)
+{
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("OAI_LDPC_MIN_C");
+    v = (e && e[0]) ? atoi(e) : LDPC_HEX_MIN_C_DEFAULT;
+    if (v < 0)
+      v = 0;
+  }
+  return v;
+}
+
+/* The CPU reference decoder, for transport blocks below the gate. Same symbol
+ * the shadow comparison uses, from the in-tree libldpc.so. If it cannot be
+ * loaded we fall through to the DSP rather than failing the block: slower is
+ * better than dropped. */
+typedef int32_t (*ldpc_ref_dec_t)(t_nrLDPC_dec_params *, int8_t *, uint8_t *,
+                                  t_nrLDPC_time_stats *, decode_abort_t *);
+
+static ldpc_ref_dec_t ldpc_hex_cpu_decoder(void)
+{
+  static ldpc_ref_dec_t ref = NULL;
+  static int tried = 0;
+  if (!tried) {
+    tried = 1;
+    void *h = dlopen("libldpc.so", RTLD_NOW | RTLD_LOCAL);
+    if (h)
+      ref = (ldpc_ref_dec_t)dlsym(h, "LDPCdecoder");
+    LOG_W(PHY, "hexagon: CPU decoder for small TBs (C < %d) %s\n",
+          ldpc_hex_min_c(), ref ? "loaded" : "NOT FOUND -- small TBs stay on the DSP");
+  }
+  return ref;
+}
+
 int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
 {
   int8_t *batch_llr = NULL;
@@ -149,21 +209,35 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
 
     *tb->processedSegments = 0;
 
-    if (!batch_ok || tb->C > max_cb || need > llr_stride) {
+    /* Below the gate the ARM finishes first, so use it. Reuses the per-segment
+     * loop below, with the CPU decoder swapped in for the DSP one. */
+    ldpc_ref_dec_t cpu_dec = NULL;
+    if (ldpc_hex_min_c() > 0 && tb->C < ldpc_hex_min_c())
+      cpu_dec = ldpc_hex_cpu_decoder();
+
+    if (cpu_dec || !batch_ok || tb->C > max_cb || need > llr_stride) {
       /* Fall back to one dispatch per code block. Slower, and it holds an ARM
        * core for the whole decode (that is why the batch exists), but correct --
        * far better than failing the TB, which is what a transport block larger
        * than the batch buffers used to get. */
       static bool warned = false;
-      if (!warned) {
+      if (!warned && !cpu_dec) {
         warned = true;
         LOG_W(PHY,
               "hexagon: batch unavailable (mapped %d, C %d vs max %u, need %u vs stride %u)"
               " -- per-segment path for this and any similar TB\n",
               (int)batch_ok, tb->C, max_cb, need, llr_stride);
       }
-      int8_t *seg = malloc(need + 64);
-      uint8_t *bits = malloc((size_t)(tb->K >> 3) + 64);
+      /* NR_LDPC_MAX_NUM_LLR, not need: the decoder uses its INPUT buffer as scratch
+       * and writes well past numLLR. Sizing this to the codeword (need + 64) let it
+       * run thousands of bytes off the end -- "malloc(): corrupted top size" AFTER an
+       * otherwise clean decode, at Z 16, 26, 28, 32 and 48 but not 12, 14, 22 or 40,
+       * which is why it read as a lifting-size bug and not an allocation one. Bisected:
+       * +2048 still corrupts, +8192 does not. */
+      int8_t *seg = malloc(NR_LDPC_MAX_NUM_LLR + 64);
+      /* Same reasoning as seg: the decoder writes its output at a fixed stride
+       * rather than K/8, so size this to the maximum codeword too. */
+      uint8_t *bits = malloc((NR_LDPC_MAX_NUM_LLR >> 3) + 64);
       if (!seg || !bits) {
         free(seg);
         free(bits);
@@ -186,7 +260,9 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
           dp.Kprime = lenWithCrc(tb->C, tb->A);
           dp.crc_type = crcType(tb->C, tb->A);
           t_nrLDPC_time_stats ts = {0};
-          ok = LDPCdecoder(&dp, seg, bits, &ts, tb->abort_decode) < dp.numMaxIter;
+          ok = (cpu_dec ? cpu_dec(&dp, seg, bits, &ts, tb->abort_decode)
+                        : LDPCdecoder(&dp, seg, bits, &ts, tb->abort_decode))
+               < dp.numMaxIter;
         }
         tb->decodeSuccess[r] = ok;
         if (ok) {
