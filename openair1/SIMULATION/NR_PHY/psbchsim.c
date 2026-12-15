@@ -10,14 +10,10 @@
 #include <sys/mman.h>
 #include "common/config/config_userapi.h"
 #include "common/ran_context.h"
-#include "PHY/types.h"
 #include "PHY/defs_nr_common.h"
 #include "PHY/defs_nr_UE.h"
 #include "PHY/defs_gNB.h"
-#include "PHY/phy_vars.h"
 #include "NR_MasterInformationBlockSidelink.h"
-#include "PHY/INIT/phy_init.h"
-#include "openair2/LAYER2/NR_MAC_COMMON/nr_mac_common.h"
 #include "openair1/SIMULATION/TOOLS/sim.h"
 #include "common/utils/nr/nr_common.h"
 #include "openair2/RRC/LTE/rrc_vars.h"
@@ -30,67 +26,29 @@
 #include "nr-uesoftmodem.h"
 #include "nr_unitary_defs.h"
 
-void e1_bearer_context_setup(const e1ap_bearer_setup_req_t *req)
+NR_IF_Module_t *NR_IF_Module_init(int Mod_id) { return (NULL); }
+
+void free_gNB_ulsch(NR_gNB_ULSCH_t *ulsch, uint16_t N_RB_UL)
 {
-  abort();
+  // intentionally not abort()ed: function required but unused.
 }
-void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req)
+NR_gNB_ULSCH_t new_gNB_ulsch(uint8_t max_ldpc_iterations, uint16_t N_RB_UL)
 {
-  abort();
-}
-void e1_bearer_release_cmd(const e1ap_bearer_release_cmd_t *cmd)
-{
-  abort();
-}
-int8_t nr_rrc_RA_succeeded(const module_id_t mod_id, const uint8_t gNB_index)
-{
-  return 1;
-}
-// to solve link errors
-double cpuf;
-// void init_downlink_harq_status(NR_DL_UE_HARQ_t *dl_harq) {}
-void get_num_re_dmrs(nfapi_nr_ue_pusch_pdu_t *pusch_pdu, uint8_t *nb_dmrs_re_per_rb, uint16_t *number_dmrs_symbols)
-{
+  // intentionally not abort()ed: function required but unused.
+  return (NR_gNB_ULSCH_t) {0};
 }
 
+RAN_CONTEXT_t RC;
 uint64_t downlink_frequency[MAX_NUM_CCs][4];
 int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
 THREAD_STRUCT thread_struct;
 openair0_config_t openair0_cfg_g[MAX_CARDS] = {};
-
-RAN_CONTEXT_t RC;
-char *uecap_file;
-
-void nr_rrc_ue_generate_RRCSetupRequest(module_id_t module_id, const uint8_t gNB_index)
-{
-  return;
-}
-
-int8_t nr_mac_rrc_data_req_ue(const module_id_t Mod_idP,
-                              const int CC_id,
-                              const uint8_t gNB_id,
-                              const frame_t frameP,
-                              const rb_id_t Srb_id,
-                              uint8_t *buffer_pP)
-{
-  return 0;
-}
 
 nrUE_params_t nrUE_params = {0};
 
 nrUE_params_t *get_nrUE_params(void)
 {
   return &nrUE_params;
-}
-uint8_t check_if_ue_is_sl_syncsource()
-{
-  return 0;
-}
-void nr_rrc_mac_config_req_sl_mib(module_id_t module_id,
-                                  NR_SL_SSB_TimeAllocation_r16_t *ssb_ta,
-                                  uint16_t rx_slss_id,
-                                  uint8_t *sl_mib)
-{
 }
 //////////////////////////////////////////////////////////////////////////
 static void prepare_mib_bits(uint8_t *buf, uint32_t frame_tx, uint32_t slot_tx)
@@ -213,7 +171,11 @@ static void configure_SL_UE(PHY_VARS_NR_UE *UE, int mu, int N_RB, int ssb_offset
                           fp->numerology_index,
                           fp->sl_CarrierFreq,
                           fp->symbol_rotation[link_type_sl]);
-  init_timeshift_rotation(fp->ofdm_symbol_size, fp->nb_prefix_samples, fp->ofdm_offset_divisor, fp->timeshift_symbol_rotation);
+  init_timeshift_rotation(fp->ofdm_symbol_size,
+                          fp->N_RB_SL * NR_NB_SC_PER_RB,
+                          fp->nb_prefix_samples,
+                          fp->ofdm_offset_divisor,
+                          fp->timeshift_symbol_rotation);
   LOG_I(PHY, "Dumping Sidelink Frame Parameters\n");
   nr_dump_frame_parms(fp);
 }
@@ -246,6 +208,7 @@ static int freq_domain_loopback(PHY_VARS_NR_UE *UE_tx, PHY_VARS_NR_UE *UE_rx, in
   uint8_t decoded_output[4] = {0};
 
   int psbch_e_rx_offset = 0;
+  uint8_t log2_maxh = 0;
   int16_t psbch_e_rx[SL_NR_POLAR_PSBCH_E_NORMAL_CP + 2];
   int16_t psbch_unClipped[SL_NR_POLAR_PSBCH_E_NORMAL_CP + 2];
   LOG_I(PHY, "DEBUG: HIJACKING DL CHANNEL ESTIMATES.\n");
@@ -261,7 +224,7 @@ static int freq_domain_loopback(PHY_VARS_NR_UE *UE_tx, PHY_VARS_NR_UE *UE_rx, in
       dlch[j].i = 0;
     }
     /* Extract and produce LLRs */
-    nr_generate_psbch_llr(fp, rxdataF, dl_ch_estimates, s, &psbch_e_rx_offset, psbch_e_rx, psbch_unClipped);
+    nr_generate_psbch_llr(fp, rxdataF, dl_ch_estimates, s, &log2_maxh, &psbch_e_rx_offset, psbch_e_rx, psbch_unClipped);
     s = (s == 0) ? 5 : s + 1;
   }
 
@@ -286,7 +249,6 @@ static int freq_domain_loopback(PHY_VARS_NR_UE *UE_tx, PHY_VARS_NR_UE *UE_rx, in
 
 PHY_VARS_NR_UE *UE_TX; // for tx
 PHY_VARS_NR_UE *UE_RX; // for rx
-double cpuf;
 
 configmodule_interface_t *uniqCfg = NULL;
 int main(int argc, char **argv)
@@ -309,13 +271,11 @@ int main(int argc, char **argv)
   uint16_t errors = 0, n_trials = 1;
 
   int frame_length_complex_samples;
-  // int frame_length_complex_samples_no_prefix;
   NR_DL_FRAME_PARMS *frame_parms;
 
-  cpuf = get_cpu_freq_GHz();
-
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_PSBCHSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
@@ -328,7 +288,6 @@ int main(int argc, char **argv)
     if (c == 1 || c == '-' || c == 'O')
       continue;
 
-    printf("SIDELINK PSBCH SIM: handling optarg %c\n", c);
     switch (c) {
       case 'c':
         cfo = atof(optarg);
@@ -422,19 +381,21 @@ int main(int argc, char **argv)
         printf("PSBCH SIM: frame timing- %d:%d\n", frame, slot);
         break;
 
+      case '?':
+        printf("Unknown option or missing argument: -%c\n", optopt);
       case 'h':
       default:
         printf("\n\nSIDELINK PSBCH SIM OPTIONS LIST - hus:FL:T:\n");
-        printf("-h: HELP\n");
         printf("-c Carrier frequency offset in Hz\n");
-        printf("-n Number of trials\n");
-        printf("-o ssb offset from PointA - indicates ssb_start subcarrier\n");
-        printf("-s: set Sidelink sync id slss_id. ex -s 100\n");
         printf("-F: Run PSBCH frequency domain loopback test of the samples\n");
+        printf("-h: HELP\n");
         printf("-I: Sidelink SLSS search will be tested.\n");
         printf("-L: Set Log Level.\n");
+        printf("-n Number of trials\n");
         printf("-N: Test with Noise. target SNR0 eg -N 10\n");
+        printf("-o ssb offset from PointA - indicates ssb_start subcarrier\n");
         printf("-R N_RB_DL\n");
+        printf("-s: set Sidelink sync id slss_id. ex -s 100\n");
         printf("-S Ending SNR, runs from SNR0 to SNR1\n");
         printf("-T: Frame,Slot to be sent in sl-MIB eg -T 4 2\n");
         return 1;
@@ -502,8 +463,8 @@ int main(int argc, char **argv)
   }
 
   /*****configure UE *************************/
-  UE_TX = calloc(1, sizeof(PHY_VARS_NR_UE));
-  UE_RX = calloc(1, sizeof(PHY_VARS_NR_UE));
+  UE_TX = calloc_or_fail(1, sizeof(PHY_VARS_NR_UE));
+  UE_RX = calloc_or_fail(1, sizeof(PHY_VARS_NR_UE));
   LOG_I(PHY, "Configure UE-TX and sidelink UE-TX.\n");
   configure_NR_UE(UE_TX, mu, N_RB_DL);
   configure_SL_UE(UE_TX, mu, N_RB_DL, ssb_offset, 0xFFFF);
@@ -520,13 +481,12 @@ int main(int argc, char **argv)
   slot_tx = slot % frame_parms->slots_per_frame;
 
   frame_length_complex_samples = frame_parms->samples_per_subframe * NR_NUMBER_OF_SUBFRAMES_PER_FRAME;
-  // frame_length_complex_samples_no_prefix = frame_parms->samples_per_subframe_wCP;
 
   double **s_re, **s_im, **r_re, **r_im;
-  s_re = malloc(2 * sizeof(double *));
-  s_im = malloc(2 * sizeof(double *));
-  r_re = malloc(2 * sizeof(double *));
-  r_im = malloc(2 * sizeof(double *));
+  s_re = malloc_or_fail(2 * sizeof(double *));
+  s_im = malloc_or_fail(2 * sizeof(double *));
+  r_re = malloc_or_fail(2 * sizeof(double *));
+  r_im = malloc_or_fail(2 * sizeof(double *));
 
   s_re[0] = malloc16_clear(frame_length_complex_samples * sizeof(double));
   s_im[0] = malloc16_clear(frame_length_complex_samples * sizeof(double));
@@ -582,7 +542,6 @@ int main(int argc, char **argv)
       // AWGN
       sigma2_dB = 20 * log10((double)AMP / 4) - SNR;
       sigma2 = pow(10, sigma2_dB / 10);
-      // printf("sigma2 %f (%f dB), tx_lev %f (%f dB)\n",sigma2,sigma2_dB,txlev,10*log10((double)txlev));
 
       if (eps != 0.0) {
         rf_rx(r_re, // real part of txdata
@@ -617,7 +576,7 @@ int main(int argc, char **argv)
         UE_nr_rxtx_proc_t proc = {0};
         // Should not have SLSS id configured. Search should find SLSS id from TX UE
         UE_RX->SL_UE_PHY_PARAMS.sl_config.sl_sync_source.rx_slss_id = 0xFFFF;
-        ret = sl_nr_slss_search(UE_RX, &proc, 1);
+        ret = sl_nr_slss_search(UE_RX, &proc, 1, frame_length_complex_samples, UE_RX->common_vars.rxdata);
         printf("Sidelink SLSS search returns status:%d, rx_offset:%d\n", ret.cell_detected, ret.rx_offset);
         if (!ret.cell_detected)
           sl_uerx->psbch.rx_errors = 1;
@@ -628,7 +587,7 @@ int main(int argc, char **argv)
           sl_uerx->psbch.rx_ok = 1;
         }
       } else
-        psbch_pscch_processing(UE_RX, &proc, &phy_data_rx);
+        psbch_processing(UE_RX, &proc, &phy_data_rx);
 
     } // noise trials
 

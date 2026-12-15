@@ -64,7 +64,7 @@ int encode_fgs_service_accept(byte_array_t *buffer, const fgs_service_accept_msg
 int decode_fgs_service_accept(fgs_service_accept_msg_t *msg, const byte_array_t *buffer)
 {
   if (buffer->len < 1)
-    return -1; // nothing to decode
+    return 0; // nothing to decode
 
   byte_array_t ba = *buffer; // Local copy of buffer (to be used in the decoding sub-functions)
   uint32_t decoded = 0;
@@ -76,29 +76,44 @@ int decode_fgs_service_accept(fgs_service_accept_msg_t *msg, const byte_array_t 
   msg->t3448 = NULL;
 
   // Decode Optional IEs
+  bool seen_psi_status = false;
+  bool seen_psi_res = false;
   while (decoded < buffer->len) {
     uint8_t iei = buffer->buf[decoded++];
     UPDATE_BYTE_ARRAY(ba, 1);
 
     switch (iei) {
       case IEI_PDU_SESSION_STATUS:
-        msg->has_psi_status = true;
-        DECODE_NAS_IE(ba, decode_pdu_session_ie(msg->psi_status, &ba), decoded);
-      break;
+        if (seen_psi_status) {
+          DECODE_NAS_IE(ba, skip_pdu_session_ie(ba.buf, ba.len), decoded);
+          break;
+        }
+        seen_psi_status = true;
+        DECODE_NAS_IE(ba, decode_pdu_session_ie(msg->psi_status, &ba, &msg->has_psi_status), decoded);
+        break;
 
       case IEI_PDU_SESSION_REACT_RESULT:
-        msg->has_psi_res = true;
-        DECODE_NAS_IE(ba, decode_pdu_session_ie(msg->psi_res, &ba), decoded);
-      break;
+        if (seen_psi_res) {
+          DECODE_NAS_IE(ba, skip_pdu_session_ie(ba.buf, ba.len), decoded);
+          break;
+        }
+        seen_psi_res = true;
+        DECODE_NAS_IE(ba, decode_pdu_session_ie(msg->psi_res, &ba, &msg->has_psi_res), decoded);
+        break;
 
       case IEI_PDU_SESSION_REACT_RESULT_ERROR_CAUSE: {
         int start = decoded;
         // Decode the length of the IE
         uint16_t tmp;
+        if (buffer->len - decoded < sizeof(tmp)) {
+          PRINT_ERROR("IEI_PDU_SESSION_REACT_RESULT_ERROR_CAUSE: missing length\n");
+          return -1;
+        }
         memcpy(&tmp, &buffer->buf[decoded], sizeof(tmp));
         uint16_t error_len = ntohs(tmp);
         decoded += sizeof(error_len);
-        if (error_len > MAX_NUM_PDU_ERRORS * sizeof(msg->cause[0])) {
+        // pairs of PDU session ID and cause, which must fit in the message and in msg->cause
+        if (error_len % 2 != 0 || error_len > buffer->len - decoded || msg->num_errors + error_len / 2 > MAX_NUM_PDU_ERRORS) {
           PRINT_ERROR("IEI_PDU_SESSION_REACT_RESULT_ERROR_CAUSE: decoded length is out of bound\n");
           return -1;
         }
@@ -116,9 +131,13 @@ int decode_fgs_service_accept(fgs_service_accept_msg_t *msg, const byte_array_t 
         DECODE_NAS_IE(ba, decode_gprs_timer_ie(msg->t3448, &ba), decoded);
         break;
 
-      case IEI_EAPMSG:
-        DECODE_NAS_IE(ba, decode_eap_msg_ie(&msg->eap_msg, &ba), decoded);
-        break;
+      case IEI_EAPMSG: {
+        // decode_eap_msg_ie() copies the contents into eap.buf
+        uint8_t eap_buf[MAX_EAP_CONTENTS_LEN];
+        byte_array_t eap = {.buf = eap_buf};
+        DECODE_NAS_IE(ba, decode_eap_msg_ie(&eap, &ba), decoded);
+        msg->eap_msg = create_byte_array(eap.len, eap.buf);
+      } break;
 
       default:
         PRINT_ERROR("Unkwown or invalid IEI %d\n", iei);
@@ -165,4 +184,5 @@ bool eq_service_accept(const fgs_service_accept_msg_t *a, const fgs_service_acce
 void free_fgs_service_accept(fgs_service_accept_msg_t *msg)
 {
   free(msg->t3448);
+  free_byte_array(msg->eap_msg);
 }

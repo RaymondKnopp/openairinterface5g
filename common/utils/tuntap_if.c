@@ -5,12 +5,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <linux/ipv6.h>
 #include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/if_link.h>
 
 #include "tuntap_if.h"
 #include "common/platform_constants.h"
@@ -57,6 +60,18 @@ int tuntap_alloc(int flag, const char *dev)
   return fd;
 }
 
+void tuntap_reblock(int fd)
+{
+  int f = fcntl(fd, F_GETFL, 0);
+  if (f == -1) {
+    LOG_E(UTIL, "fcntl(F_GETFL) failed on fd %d: errno %d, %s\n", fd, errno, strerror(errno));
+    return;
+  }
+  f &= ~O_NONBLOCK;
+  if (fcntl(fd, F_SETFL, f) == -1)
+    LOG_E(UTIL, "fcntl(F_SETFL) failed on fd %d: errno %d, %s\n", fd, errno, strerror(errno));
+}
+
 int tun_init_mbms(char *ifname)
 {
   nas_sock_mbms_fd = tuntap_alloc(IFF_TUN, ifname);
@@ -88,6 +103,73 @@ int tun_init(const char *ifname, int instance_id)
 
   LOG_I(UTIL, "Opened socket %s with fd nas_sock_fd[%d]=%d\n", ifname, instance_id, nas_sock_fd[instance_id]);
   return 1;
+}
+
+/*
+ * \brief Do not generate IPv6 addresses (incl. link-local) on an interface.
+ * Without a link-local address, the kernel sends no IPv6 Router Solicitation,
+ * which would wake up an idle UE (MO Service Request) on an IPv4-only PDU
+ * session. Uses netlink, as /proc/sys is read-only in containers.
+ * Must be called before the interface is set up.
+ * \param ifn the name of the interface to modify
+ * \return true on success, false otherwise
+ */
+static bool disable_ipv6_addr_gen(const char *ifn)
+{
+  const size_t ifn_len = strlen(ifn) + 1;
+  if (ifn_len > IFNAMSIZ) {
+    LOG_W(OIP, "interface name %s too long\n", ifn);
+    return false;
+  }
+
+  struct {
+    struct nlmsghdr nh;
+    struct ifinfomsg ifi;
+    char attrs[64];
+  } req = {0};
+  req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi));
+  req.nh.nlmsg_type = RTM_SETLINK;
+  req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.ifi.ifi_family = AF_UNSPEC;
+  // ifi_index 0: the kernel looks up the interface by IFLA_IFNAME
+  req.ifi.ifi_index = 0;
+
+  struct rtattr *name = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+  name->rta_type = IFLA_IFNAME;
+  name->rta_len = RTA_LENGTH(ifn_len);
+  memcpy(RTA_DATA(name), ifn, ifn_len);
+  req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(name->rta_len);
+
+  // IFLA_AF_SPEC { AF_INET6 { IFLA_INET6_ADDR_GEN_MODE = IN6_ADDR_GEN_MODE_NONE } }
+  struct rtattr *af_spec = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+  af_spec->rta_type = IFLA_AF_SPEC;
+  struct rtattr *inet6 = RTA_DATA(af_spec);
+  inet6->rta_type = AF_INET6;
+  struct rtattr *mode = RTA_DATA(inet6);
+  mode->rta_type = IFLA_INET6_ADDR_GEN_MODE;
+  mode->rta_len = RTA_LENGTH(sizeof(uint8_t));
+  *(uint8_t *)RTA_DATA(mode) = IN6_ADDR_GEN_MODE_NONE;
+  inet6->rta_len = RTA_LENGTH(RTA_ALIGN(mode->rta_len));
+  af_spec->rta_len = RTA_LENGTH(inet6->rta_len);
+  req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(af_spec->rta_len);
+
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0) {
+    LOG_W(OIP, "netlink socket() failed: %d, %s\n", errno, strerror(errno));
+    return false;
+  }
+  bool success = send(fd, &req, req.nh.nlmsg_len, 0) == req.nh.nlmsg_len;
+  struct {
+    struct nlmsghdr nh;
+    struct nlmsgerr err;
+  } ack = {0};
+  success = success && recv(fd, &ack, sizeof(ack), 0) >= (ssize_t)sizeof(ack) && ack.nh.nlmsg_type == NLMSG_ERROR;
+  if (success && ack.err.error != 0) {
+    LOG_W(OIP, "disabling IPv6 address generation on %s failed: %s\n", ifn, strerror(-ack.err.error));
+    success = false;
+  }
+  close(fd);
+  return success;
 }
 
 /*
@@ -197,7 +279,12 @@ short tuntap_set_up(const char *ifname, int sock_fd)
   return flags;
 }
 
-bool tun_config(const char* ifname, const char *ipv4, const char *ipv6)
+bool tun_config(const char *ifname, const char *ipv4, const char *ipv6)
+{
+  return tun_config_netmask(ifname, ipv4, "255.255.255.0", ipv6);
+}
+
+bool tun_config_netmask(const char *ifname, const char *ipv4, const char *ipv4_netmask, const char *ipv6)
 {
   AssertFatal(ipv4 != NULL || ipv6 != NULL, "need to have IP address, but none given\n");
 
@@ -212,7 +299,7 @@ bool tun_config(const char* ifname, const char *ipv4, const char *ipv6)
     success = setInterfaceParameter(sock_fd, ifname, AF_INET, ipv4, SIOCSIFADDR);
   // set the machine network mask for IPv4
   if (success && ipv4 != NULL)
-    success = setInterfaceParameter(sock_fd, ifname, AF_INET, "255.255.255.0", SIOCSIFNETMASK);
+    success = setInterfaceParameter(sock_fd, ifname, AF_INET, ipv4_netmask, SIOCSIFNETMASK);
 
   if (ipv6 != NULL) {
     // for setting the IPv6 address, we need an IPv6 socket. For setting IPv4,
@@ -225,6 +312,11 @@ bool tun_config(const char* ifname, const char *ipv4, const char *ipv6)
     }
     success = success && setInterfaceParameter(sock_fd, ifname, AF_INET6, ipv6, SIOCSIFADDR);
     close(sock_fd);
+  } else {
+    // no IPv6 address: no IPv6 traffic (e.g., Router Solicitation) from the
+    // kernel. Best effort: the interface works without it (e.g., IPv6 disabled)
+    if (!disable_ipv6_addr_gen(ifname))
+      LOG_W(OIP, "%s: IPv6 address generation not disabled, continuing\n", ifname);
   }
 
   if (success) {
@@ -263,25 +355,39 @@ bool tap_config(const char* ifname)
   return success;
 }
 
-void setup_ue_ipv4_route(const char* ifname, int instance_id, int pdu_session_id, const char *ipv4)
+void setup_ue_ipv4_route(const char *ifname, const char *ipv4)
 {
-  /* This needs to be unique per (instance_id, pdu_session_id) */
-  // UE0, PDU1 = 10001, UE1, PDU1 = 10101, UE15, PDU15 = 11515 ...
-  int table_id = 10000 + instance_id * 100 + pdu_session_id;
+  /* One table per interface, numbered from its index: the index is unique on the host, while the UE instance and the
+     PDU session ID are unique in one UE process only, and several UE processes can run on one host */
+  const unsigned int ifindex = if_nametoindex(ifname);
+  if (ifindex == 0) {
+    LOG_E(UTIL, "No interface %s for the IPv4 policy routing of %s\n", ifname, ipv4);
+    return;
+  }
+  const int table_id = 100000 + ifindex;
 
-  char command_line[500];
-  int res = sprintf(command_line,
-                    "ip rule add from %s/32 table %d && "
-                    "ip rule add to %s/32 table %d && "
-                    "ip route add default dev %s table %d",
-                    ipv4,
-                    table_id,
-                    ipv4,
-                    table_id,
-                    ifname,
-                    table_id);
+  /* the rules of a previous UE with this address or this table (a process killed, a new PDU session) are removed
+     first: they are never deleted otherwise, and every packet of the host walks the rule list */
+  char command_line[1000];
+  int res = snprintf(command_line,
+                     sizeof(command_line),
+                     "while ip rule del from %s/32 2>/dev/null; do :; done; "
+                     "while ip rule del to %s/32 2>/dev/null; do :; done; "
+                     "while ip rule del table %d 2>/dev/null; do :; done; "
+                     "ip rule add from %s/32 table %d && "
+                     "ip rule add to %s/32 table %d && "
+                     "ip route replace default dev %s table %d",
+                     ipv4,
+                     ipv4,
+                     table_id,
+                     ipv4,
+                     table_id,
+                     ipv4,
+                     table_id,
+                     ifname,
+                     table_id);
 
-  if (res < 0) {
+  if (res < 0 || res >= sizeof(command_line)) {
     LOG_E(UTIL, "Could not create ip rule/route commands string\n");
     return;
   }

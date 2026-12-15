@@ -26,20 +26,16 @@
 #include "executables/softmodem-common.h"
 #include "LAYER2/NR_MAC_gNB/gNB_scheduler_dlsch_default_policies.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
+#include "LAYER2/NR_MAC_gNB/nr_mac_cell.h"
 #include "LAYER2/NR_MAC_gNB/mac_rrc_dl_handler.h"
 #include "LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
 #include "LAYER2/NR_MAC_gNB/nr_radio_config.h"
 #include "NR_CellGroupConfig.h"
-#include "NR_MAC_COMMON/nr_mac.h"
-#include "NR_MAC_COMMON/nr_mac_common.h"
-#include "NR_PHY_INTERFACE/NR_IF_Module.h"
 #include "NR_ReconfigurationWithSync.h"
 #include "NR_RLC-BearerConfig.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/INIT/nr_phy_init.h"
-#include "PHY/MODULATION/modulation_common.h"
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "PHY/defs_gNB.h"
 #include "PHY/defs_nr_common.h"
@@ -62,7 +58,6 @@
 PHY_VARS_gNB *gNB;
 RAN_CONTEXT_t RC;
 int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
-double cpuf;
 char *uecap_file;
 uint64_t downlink_frequency[MAX_NUM_CCs][4];
 THREAD_STRUCT thread_struct;
@@ -83,6 +78,8 @@ void signal_ue_id(void) { abort(); }
 /* E1AP stubs (pulled in by cucp_cuup_direct.c in libe1_if) */
 void e1_bearer_context_setup(const e1ap_bearer_setup_req_t *req) { abort(); }
 void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req) { abort(); }
+struct e1ap_bearer_mod_confirm_s;
+void e1_bearer_context_mod_confirm(const struct e1ap_bearer_mod_confirm_s *conf) { abort(); }
 struct e1ap_bearer_release_cmd_s;
 void e1_bearer_release_cmd(const struct e1ap_bearer_release_cmd_s *cmd) { abort(); }
 
@@ -117,22 +114,22 @@ static int cmp_double(const void *a, const void *b)
  * Shows: total time across all slots, per-trial average, max, and trial count. */
 static void print_meas_row(const char *name, time_stats_t *ts, int n_slots)
 {
-  double cpu_ghz = get_cpu_freq_GHz();
   if (ts->trials == 0) {
     printf("  %-34s       -           -           -       0\n", name);
     return;
   }
-  double total_us = (double)ts->diff / cpu_ghz / 1000.0;
+  double total_us = (double)ts->diff / 1000.0;
   double per_slot_us = total_us / n_slots;
   double avg_us = total_us / ts->trials;
-  double max_us = (double)ts->max / cpu_ghz / 1000.0;
+  double max_us = (double)ts->max / 1000.0;
   printf("  %-34s %7.1f   %7.1f   %7.1f   %5d\n", name, per_slot_us, avg_us, max_us, ts->trials);
 }
 
 /* No-op UL preprocessor: we only benchmark DL */
-static void bench_ul_preprocessor_noop(gNB_MAC_INST *mac, post_process_pusch_t *pp_pusch)
+static void bench_ul_preprocessor_noop(gNB_MAC_INST *mac, nr_cell_sched_t *cell, post_process_pusch_t *pp_pusch)
 {
   (void)mac;
+  (void)cell;
   (void)pp_pusch;
 }
 
@@ -140,7 +137,7 @@ static void bench_ul_preprocessor_noop(gNB_MAC_INST *mac, post_process_pusch_t *
  * sees loaded buffers via nr_mac_rlc_status_ind(). */
 static void refill_rlc_buffers(gNB_MAC_INST *mac, int bytes_per_ue)
 {
-  UE_iterator(mac->UE_info.connected_ue_list, UE) {
+  FOR_EACH_CONNECTED_UE(&mac->UE_info, UE) {
     uint8_t *sdu = malloc(bytes_per_ue);
     AssertFatal(sdu, "malloc failed\n");
     memset(sdu, 0xAB, bytes_per_ue);
@@ -215,7 +212,6 @@ int main(int argc, char **argv)
   sigaction(SIGINT, &sigint_action, &oldaction);
 
   setbuf(stdout, NULL);
-  cpuf = get_cpu_freq_GHz();
 
   /* defaults */
   int N_RB_DL = 106;
@@ -347,11 +343,13 @@ int main(int argc, char **argv)
   const nr_mac_config_t conf = {
       .pdsch_AntennaPorts = pdsch_AntennaPorts,
       .pusch_AntennaPorts = 1,
-      .minRXTXTIME = 6,
+      .min_k1 = 6,
+      .min_k2 = 6,
       .do_CSIRS = 0,
       .do_SRS = 0,
       .num_dlharq = 16,
       .num_ulharq = 16,
+      .max_num_rsrp = 1,
       .maxMIMO_layers = bench_target_layers,
       .force_256qam_off = false,
       .timer_config.sr_ProhibitTimer = 0,
@@ -359,12 +357,14 @@ int main(int argc, char **argv)
       .timer_config.sr_ProhibitTimer_v1700 = 0,
       .timer_config.t300 = 400,
       .timer_config.t301 = 400,
+      .timer_config.t304 = 2000,
       .timer_config.t310 = 2000,
       .timer_config.n310 = 10,
       .timer_config.t311 = 3000,
       .timer_config.n311 = 1,
       .timer_config.t319 = 400,
       .num_agg_level_candidates = {0, 4, 4, 2, 0},
+      .beam_config.beams_per_period = 1,
   };
   const nr_rlc_configuration_t rlc_config = {
       .srb = {.t_poll_retransmit = 45, .t_reassembly = 35, .t_status_prohibit = 0,
@@ -378,13 +378,13 @@ int main(int argc, char **argv)
   };
 
   RC.nb_nr_macrlc_inst = 1;
-  mac_top_init_gNB(ngran_gNB, scc, &conf, &rlc_config);
-  gNB_MAC_INST *gNB_mac = RC.nrmac[0];
-  gNB_mac->beam_info = (NR_beam_info_t){.beams_per_period = 1};
-  nr_mac_config_scc(gNB_mac, scc, &conf);
+  gNB_MAC_INST *gNB_mac = mac_top_init_gNB(ngran_gNB, &rlc_config);
+  nr_cell_sched_t *cell = nr_mac_cell_alloc(gNB_mac, scc);
+  nr_mac_cell_config_scc(cell, scc, &conf);
+  nr_mac_send_config_req(gNB_mac, &cell->config, nr_mac_get_cell_phy_id(gNB_mac, cell));
 
-  gNB_mac->dl_bler.harq_round_max = 4;
-  gNB_mac->ul_bler.harq_round_max = 4;
+  cell->dl_bler.harq_round_max = 4;
+  cell->ul_bler.harq_round_max = 4;
   gNB->frame_parms.nb_antennas_tx = pdsch_AntennaPorts.N1 * pdsch_AntennaPorts.N2 * pdsch_AntennaPorts.XP;
 
   /* ── 4. Use the real DL scheduler instead of the phytest one ── */
@@ -405,8 +405,9 @@ int main(int argc, char **argv)
   printf("Creating %d test UEs...\n", num_ues);
   for (int u = 0; u < num_ues; u++) {
     rnti_t rnti = 0x1234 + u;
-    NR_CellGroupConfig_t *cg = get_default_secondaryCellGroup(scc, NULL, 0, 1, &conf, u, 0);
-    cg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, u, scc, 0);
+    NR_feature_set_ids_t ids = {0};
+    NR_CellGroupConfig_t *cg = get_default_secondaryCellGroup(scc, NULL, &ids, 0, 1, &conf, cell, u, 0);
+    cg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, u, cell, 0);
 
     /* Add DRB 1 to CellGroup so nr_mac_add_test_ue registers LCID 4. Default is
      * RLC UM (no real UE to ACK an AM TX). In AM mode (-A) we use AM and inject
@@ -419,12 +420,12 @@ int main(int argc, char **argv)
     cg->rlc_BearerToAddModList = calloc(1, sizeof(*cg->rlc_BearerToAddModList));
     asn1cSeqAdd(&cg->rlc_BearerToAddModList->list, drb1_rlc_cfg);
 
-    bool ok = nr_mac_add_test_ue(gNB_mac, rnti, cg);
+    bool ok = nr_mac_add_test_ue(gNB_mac, cell, rnti, cg);
     AssertFatal(ok, "Failed to add test UE %d (rnti=%04x)\n", u, rnti);
 
-    NR_UE_info_t *UE_info = gNB_mac->UE_info.connected_ue_list[u];
+    NR_UE_info_t *UE_info = find_connected_nr_ue(&gNB_mac->UE_info, rnti);
     AssertFatal(UE_info != NULL, "UE %d not found in connected list\n", u);
-    configure_UE_BWP(gNB_mac, scc, UE_info, false, NR_SearchSpace__searchSpaceType_PR_ue_Specific, -1, -1);
+    configure_UE_BWP(cell, scc, UE_info, false, NR_SearchSpace__searchSpaceType_PR_ue_Specific, -1, -1);
 
     /* Create DRB 1 RLC entity (nr_mac_add_test_ue registers the LCID
      * but does not create the RLC entity). */
@@ -495,23 +496,23 @@ int main(int argc, char **argv)
     /* ── Pre-slot: inject synthetic UE state (every slot) ── */
 
     /* 1) Simulate HARQ feedback: ACK or NACK based on target_bler */
-    UE_iterator(gNB_mac->UE_info.connected_ue_list, UE) {
+    FOR_EACH_CONNECTED_UE(&gNB_mac->UE_info, UE) {
       NR_UE_sched_ctrl_t *sc = &UE->UE_sched_ctrl;
       while (sc->feedback_dl_harq.head >= 0) {
         int pid = sc->feedback_dl_harq.head;
-        remove_front_nr_list(&sc->feedback_dl_harq);
+        id_list_pop_front(&sc->feedback_dl_harq);
         bool nack = (target_bler > 0.0) && (uniformrandom() < target_bler);
-        if (nack && sc->harq_processes[pid].round < gNB_mac->dl_bler.harq_round_max - 1) {
+        if (nack && sc->harq_processes[pid].round < cell->dl_bler.harq_round_max - 1) {
           /* NACK: bump round, send to retransmission */
           sc->harq_processes[pid].round++;
           sc->harq_processes[pid].is_waiting = false;
-          add_tail_nr_list(&sc->retrans_dl_harq, pid);
+          id_list_push_back(&sc->retrans_dl_harq, pid);
         } else {
           /* ACK (or max rounds reached): recycle */
           sc->harq_processes[pid].round = 0;
           sc->harq_processes[pid].ndi ^= 1;
           sc->harq_processes[pid].is_waiting = false;
-          add_tail_nr_list(&sc->available_dl_harq, pid);
+          id_list_push_back(&sc->available_dl_harq, pid);
         }
       }
     }
@@ -528,7 +529,7 @@ int main(int argc, char **argv)
      * region — only the scheduler's resulting status_size walk is measured. */
     if (bench_am_backlog > 0) {
       nr_rlc_ms_tick();
-      UE_iterator(gNB_mac->UE_info.connected_ue_list, UE)
+      FOR_EACH_CONNECTED_UE(&gNB_mac->UE_info, UE)
         retrigger_am_status(UE->rnti, bench_drb_lcid);
     }
 
@@ -537,7 +538,9 @@ int main(int argc, char **argv)
     reset_sched_response(sched_rsp, frame, slot, 0, 0);
 
     clock_gettime(CLOCK_MONOTONIC, &ts0);
-    gNB_dlsch_ulsch_scheduler(0, frame, slot, sched_rsp);
+    NR_SCHED_LOCK(&gNB_mac->sched_lock);
+    gNB_dlsch_ulsch_scheduler(gNB_mac, cell, frame, slot, sched_rsp);
+    NR_SCHED_UNLOCK(&gNB_mac->sched_lock);
     clock_gettime(CLOCK_MONOTONIC, &ts1);
 
     /* Only measure and run PHY TX for DL slots */
@@ -548,7 +551,9 @@ int main(int argc, char **argv)
           n_pdsch++;
       }
 
+      start_meas(&gNB->gnb_tx_procedures_stats);
       phy_procedures_gNB_TX(gNB, &sched_rsp->DL_req, &sched_rsp->TX_req, &sched_rsp->UL_dci_req, frame, slot);
+      stop_meas(&gNB->gnb_tx_procedures_stats);
 
       clock_gettime(CLOCK_MONOTONIC, &ts2);
 
@@ -647,24 +652,19 @@ int main(int argc, char **argv)
     printf("  ---------------------------------------------------------------------------\n");
 
     printf("  Scheduler:\n");
-    print_meas_row("  Total", &gNB_mac->gNB_scheduler, count);
-    print_meas_row("    RA scheduling", &gNB_mac->schedule_ra, count);
-    print_meas_row("    UL scheduling", &gNB_mac->schedule_ulsch, count);
-    print_meas_row("    DL scheduling (PDCCH+PDSCH)", &gNB_mac->schedule_dlsch, count);
-    print_meas_row("      RLC data req", &gNB_mac->rlc_data_req, count);
+    print_meas_row("  Total", &cell->gNB_scheduler, count);
+    print_meas_row("    RA scheduling", &cell->schedule_ra, count);
+    print_meas_row("    UL scheduling", &cell->schedule_ulsch, count);
+    print_meas_row("    DL scheduling (PDCCH+PDSCH)", &cell->schedule_dlsch, count);
+    print_meas_row("      RLC data req", &cell->rlc_data_req, count);
 
     printf("  PHY TX:\n");
-    print_meas_row("  Total", &gNB->phy_proc_tx, count);
-    print_meas_row("    DCI generation", &gNB->dci_generation_stats, count);
+    print_meas_row("  Total", &gNB->gnb_tx_procedures_stats, count);
     print_meas_row("    DLSCH encoding", &gNB->dlsch_encoding_stats, count);
-    print_meas_row("      segmentation", &gNB->dlsch_segmentation_stats, count);
-    print_meas_row("      rate matching", &gNB->dlsch_rate_matching_stats, count);
-    print_meas_row("      scrambling", &gNB->dlsch_scrambling_stats, count);
-    print_meas_row("    DLSCH modulation", &gNB->dlsch_modulation_stats, count);
-    print_meas_row("    layer mapping", &gNB->dlsch_layer_mapping_stats, count);
+    print_meas_row("      LDPC encoding", &gNB->dlsch_ldpc_encode_stats, count);
+    print_meas_row("    DLSCH scrambling+modulation", &gNB->dlsch_modulation_stats, count);
     print_meas_row("    precoding", &gNB->dlsch_precoding_stats, count);
     print_meas_row("    resource mapping", &gNB->dlsch_resource_mapping_stats, count);
-    print_meas_row("    phase compensation", &gNB->phase_comp_stats, count);
     printf("  ---------------------------------------------------------------------------\n");
   }
 

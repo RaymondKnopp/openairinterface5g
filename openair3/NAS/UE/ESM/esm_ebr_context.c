@@ -31,7 +31,6 @@ Description Defines functions used to handle EPS bearer contexts.
 #include "emm_sap.h"
 #include "system.h"
 #include "assertions.h"
-#include "pdcp.h"
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "executables/softmodem-common.h"
 
@@ -191,7 +190,7 @@ int esm_ebr_context_create(
               char ifname[IFNAMSIZ];
               tun_generate_ifname(ifname, ifn, 0);
               tun_config(ifname, ip, NULL);
-              setup_ue_ipv4_route(ifname, 0, pid, ip);
+              setup_ue_ipv4_route(ifname, ip);
             } break;
 
             case NET_PDN_TYPE_IPV6:

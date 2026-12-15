@@ -217,9 +217,9 @@ static void ldpc8blocks(void *p)
   macro_segment_end = (impp->n_segments > impp->first_seg + 8) ? impp->first_seg + 8 : impp->n_segments;
   for (int r = 0; r < nrLDPC_TB_encoding_parameters->C; r++)
     c[r] = nrLDPC_TB_encoding_parameters->segments[r].c;
-  start_meas(&nrLDPC_TB_encoding_parameters->segments[impp->first_seg].ts_ldpc_encode);
+  start_single_meas(&nrLDPC_TB_encoding_parameters->segments[impp->first_seg].ts_ldpc_encode);
   LDPCencoder(c, d, impp);
-  stop_meas(&nrLDPC_TB_encoding_parameters->segments[impp->first_seg].ts_ldpc_encode);
+  stop_single_meas(&nrLDPC_TB_encoding_parameters->segments[impp->first_seg].ts_ldpc_encode);
   // Compute where to place in output buffer that is concatenation of all segments
 
 #ifdef DEBUG_LDPC_ENCODING
@@ -277,43 +277,30 @@ static void ldpc8blocks(void *p)
   if (Eshift) {
     bzero(f2, ceil_mod(E2, 64));
   }
-  start_meas(&nrLDPC_TB_encoding_parameters->segments[macro_segment].ts_rate_match);
-  nr_rate_matching_ldpc(Tbslbrm,
-                        impp->BG,
-                        impp->Zc,
-                        d,
-                        e,
-                        impp->n_segments,
-                        impp->F,
-                        impp->K - impp->F - 2 * impp->Zc,
-                        nrLDPC_TB_encoding_parameters->rv_index,
-                        Emax);
-
-  stop_meas(&nrLDPC_TB_encoding_parameters->segments[macro_segment].ts_rate_match);
-  if (impp->K - impp->F - 2 * impp->Zc > E) {
-    LOG_E(PHY,
-          "dlsch coding A %d  Kr %d G %d (nb_rb %d, mod_order %d)\n",
-          A,
-          impp->K,
-          G,
-          nb_rb,
-          (int)mod_order);
-
+  if (nr_rate_matching_ldpc(Tbslbrm,
+                            impp->BG,
+                            impp->Zc,
+                            d,
+                            e,
+                            impp->n_segments,
+                            impp->F,
+                            impp->K - impp->F - 2 * impp->Zc,
+                            nrLDPC_TB_encoding_parameters->rv_index,
+                            Emax)
+      < 0)
     LOG_E(NR_PHY,
-          "Rate Matching, Code segments %d...%d/%d (coded bits (G) %u, E %d, Kr %d, Filler bits %d, Filler offset %d mod_order %d, "
-          "nb_rb %d)...\n",
+          "Rate matching failed, code segments %d...%d/%d (A %d, G %u, E %u, Kr %d, F %d, Zc %d, rv %d), sending zeroed block\n",
           macro_segment,
-	  macro_segment_end,
+          macro_segment_end,
           impp->n_segments,
+          A,
           G,
-          E,
+          Emax,
           impp->K,
           impp->F,
-          impp->K - impp->F - 2 * impp->Zc,
-          mod_order,
-          nb_rb);
-  }
-  start_meas(&nrLDPC_TB_encoding_parameters->segments[macro_segment].ts_interleave);
+          impp->Zc,
+          nrLDPC_TB_encoding_parameters->rv_index);
+
   nr_interleaving_ldpc(E,
                        mod_order,
                        e,
@@ -323,7 +310,6 @@ static void ldpc8blocks(void *p)
                          mod_order,
                          e,
                          f2);
-  stop_meas(&nrLDPC_TB_encoding_parameters->segments[macro_segment].ts_interleave);
 
   completed_task_ans(impp->ans);
 }
@@ -338,12 +324,6 @@ static int nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_s
 
   encoder_implemparams_t common_segment_params = {
     .n_segments = nrLDPC_TB_encoding_parameters->C,
-    .tinput = nrLDPC_slot_encoding_parameters->tinput,
-    .tinput_memcpy = nrLDPC_slot_encoding_parameters->tinput_memcpy,
-    .tprep = nrLDPC_slot_encoding_parameters->tprep,
-    .tparity = nrLDPC_slot_encoding_parameters->tparity,
-    .toutput = nrLDPC_slot_encoding_parameters->toutput,
-    .tconcat = nrLDPC_slot_encoding_parameters->tconcat,
     .Kb = nrLDPC_TB_encoding_parameters->Kb,
     .Zc = nrLDPC_TB_encoding_parameters->Z,
     .BG = nrLDPC_TB_encoding_parameters->BG,
@@ -426,9 +406,6 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
   join_task_ans(&ans);
 
   // Write output
-  time_stats_t *tconcat = nrLDPC_slot_encoding_parameters->tconcat;
-  if (tconcat != NULL)
-    start_meas(tconcat);
   nbTasks = 0;
   for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
     nrLDPC_TB_encoding_parameters_t *nrLDPC_TB_encoding_parameters = &nrLDPC_slot_encoding_parameters->TBs[dlsch_id];
@@ -464,11 +441,11 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
                         macro_segment_end - macro_segment,
                         nrLDPC_TB_encoding_parameters->output,
                         Eoffset);
+
+
     }
     nbTasks += n_seg;
   }
-  if (tconcat != NULL)
-    stop_meas(tconcat);
 
   return 0;
 }

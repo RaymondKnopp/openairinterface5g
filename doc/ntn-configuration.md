@@ -83,7 +83,69 @@ Step of 1.3 m. Actual value = field value * 1.3.
 X, Y, Z coordinate of satellite velocity state vector in ECEF. Unit is meter/second.
 Step of 0.06 m/s. Actual value = field value * 0.06.
 
+### Dynamic Keplerian orbital parameters (`orbital-r17`) for LEO satellite
+  
+As an alternative to the `positionVelocity-r17` state-vector representation  
+above, `EphemerisInfo-r17` also supports the `orbital-r17` CHOICE, which  
+describes the satellite orbit using classical Keplerian elements instead of  
+a Cartesian position/velocity pair (see 3GPP TS 38.331, `Orbital-r17`).  
+  
+`semiMajorAxis-r17`:  
+Semi-major axis of the orbit. Unit is meter. Offset 6500000 m, step 4.249e-3 m.  
+Actual value = 6500000 + field value * 4.249e-3.  
+  
+`eccentricity-r17`:  
+Orbit eccentricity (dimensionless). Step 1.431e-8.  
+Actual value = field value * 1.431e-8.  
+  
+`periapsis-r17`:  
+Argument of periapsis. Unit is radian. Step 2.341e-8 rad.  
+Actual value = field value * 2.341e-8.  
+  
+`longitude-r17`:  
+Longitude of ascending node (RAAN). Unit is radian. Step 2.341e-8 rad.  
+Actual value = field value * 2.341e-8.  
+  
+`inclination-r17`:  
+Orbit inclination. Unit is radian. Step 2.341e-8 rad. Signed field.  
+Actual value = field value * 2.341e-8.  
+  
+`meanAnomaly-r17`:  
+Mean anomaly at epoch. Unit is radian. Step 2.341e-8 rad. Unsigned field  
+(range 0..2*pi); negative angles must be wrapped into [0, 2*pi) before  
+conversion to the raw field value.  
+  
+These parameters are provided through the same `ephemerisInfo-r17` CHOICE  
+as `positionVelocity-r17`; only one of the two representations can be  
+active for a given cell at a time. Selection between the two is controlled  
+at runtime rather than statically in the `.conf` file: when the rfsimulator  
+channel model computes the satellite orbit itself (see the  
+`--channelmod.use_orbital` option below), it fills in `orbital-r17` instead  
+of `positionVelocity-r17`, and the gNB allocates/frees the corresponding  
+ASN.1 CHOICE member accordingly.  
+  
+To exercise this path with the RFsimulator LEO channel model, add the new  
+boolean option to the `channelmod` configuration on the gNB command line:
+--channelmod.use_orbital 1
+
+If the option is omitted, it defaults to `false`, and the existing  
+`positionVelocity-r17` behaviour is unchanged.  
+  
+Note: on the UE side, the timing-advance/Doppler computation currently  
+reduces any received ephemeris (whether `positionVelocity-r17` or  
+`orbital-r17`) to a constant-angular-velocity circular-orbit approximation.  
+This matches the channel model for `eccentricity-r17 = 0` under its non-rotating-Earth assumption, but is only an approximation for
+a genuinely elliptical orbit (`eccentricity-r17 > 0`) which is for future development. 
+
 These parameters can be provided to the gNB in the conf file in the section `servingCellConfigCommon`:
+
+Note:
+This new Keplerian orbit feature currently only supports dynamic calculation during channel model simulation.
+So .conf does not currently support adding Keplerian static parameters. The .conf can be left as-is.
+To instead report it using the `orbital-r17` (Keplerian elements) representation, pass:
+--channelmod.use_orbital 1 as part of the run gnb command.
+This Keplerian orbit feature is only currently available in LEO satellite with circular orbit scenario.
+
 ```
 ...
 # GEO satellite
@@ -195,10 +257,66 @@ For LEO satellite scenario we assume the LO to be very accurate and the main FO 
 Therefore, we use the command line parameter `--cont-fo-comp 2` to continuously compensate the DL Doppler and pre-compensate the UL Doppler.
 The initial Doppler frequency offset must be provided via command line with the parameter `--initial-fo`.
 
-For other information on optional NR UE command line options, please refer [here](#optional-nr-ue-command-line-options).
+For other information on optional NR UE command line options, please refer [here](./runmodem-nrue.md#optional-nr-ue-command-line-options).
 
 So an example NR UE command for FDD, 5MHz BW, 15 kHz SCS, transparent LEO satellite 5G NR NTN is this:
 ```
 cd cmake_targets
 sudo ./ran_build/build/nr-uesoftmodem -O ../targets/PROJECTS/GENERIC-NR-5GC/CONF/ue.conf --band 254 -C 2488400000 --CO -873500000 -r 25 --numerology 0 --ssb 60 --rfsim --rfsimulator.[0].prop_delay 20 --rfsimulator.[0].options chanmod --time-sync-I 0.1 --ntn-initial-time-drift -46 --initial-fo 57340 --cont-fo-comp 2
+```
+
+
+### Interoperability testing with OCUDU gNB
+> Follow the [OCUDU documentation](https://docs.ocudu.org/tutorials/ntn/) to build gNB and install the external GNU radio emulator
+
+1. GNU Radio Emulator
+  - [geo_ntn_channel_emulator.py](https://gitlab.com/ocudu/ocudu_docs/-/blob/main/docs/tutorials/ntn/assets/geo_ntn_channel_emulator.py)
+```bash
+python3 geo_ntn_channel_emulator.py --channel-delay-us=119680 --samp-rate=7.68e6
+```
+
+2. OCUDU gNB
+   - [gnb_zmq.yml](https://gitlab.com/ocudu/ocudu_docs/-/blob/main/docs/tutorials/ntn/assets/gnb_zmq.yml)
+       <details>
+       <summary>modify the following value </summary>
+    
+       ```bash
+       # Update amf and zmq related IP address based on your setup
+    
+       # Set the exchanged samples with the GNU Radio emulator 
+       ru_sdr:
+         srate: 7.68
+       ```
+    
+       </details>
+
+   - [geo_ntn.yml](https://gitlab.com/ocudu/ocudu_docs/-/blob/main/docs/tutorials/ntn/assets/geo_ntn.yml)
+       <details>
+       <summary>modify the following value </summary>
+    
+       ```bash
+       # Set Preamble Format 
+       prach:
+         prach_config_index: 27
+       ```
+    
+       </details>
+
+```bash
+sudo ./apps/gnb/gnb -c gnb_zmq.yml -c geo_ntn.yml
+```
+
+3. OAI nrUE
+- We calculated the value for `position0` in `ue.conf` based on the geodetic position used
+when testing this same OCUDU gNB against an [Amarisoft UE](https://gitlab.com/ocudu/ocudu_docs/-/blob/main/docs/tutorials/ntn/assets/ue-nr-ntn-geo.cfg?ref_type=heads#L38),
+converted to ECEF via the standard WGS84 geodetic-to-ECEF formula:
+  ```bash
+  position0 = {
+    x = -4242224.3;
+    y =  4755940.1;
+    z =  -253924.6;
+  };
+  ```
+```bash
+sudo ./nr-uesoftmodem -O ../targets/PROJECTS/GENERIC-NR-5GC/CONF/ue.conf --band 256 -C 2185000000 --CO -190000000 -r 25 --numerology 0 --ssb 60 --uecap_file ../targets/PROJECTS/GENERIC-NR-5GC/CONF/uecap_ports1.xml --device.name oai_zmqdevif --zmq.[0].tx_channels tcp://127.0.0.1:2101 --zmq.[0].rx_channels tcp://127.0.0.1:2100
 ```

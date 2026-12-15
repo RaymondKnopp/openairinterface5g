@@ -22,10 +22,11 @@ For all platforms, the strategy for building docker/podman images is the same:
 *  Then from the `ran-build` shared image, we can build target images for:
    -  eNB
    -  gNB/DU (with UHD)
-   -  gNB/DU (with AW2S), only on RHEL9
+   -  gNB/DU (with AW2S), only on CentOS Stream 10
    -  lte-UE
    -  nr-UE
    -  nr-cuup
+   -  nr-oru
    These target images will only contain:
    -  the generated executable (for example `lte-softmodem`)
    -  the generated shared libraries (for example `liboai_usrpdevif.so`)
@@ -35,14 +36,20 @@ For all platforms, the strategy for building docker/podman images is the same:
 * From the `ran-build-fhi72` image, we can build target image for:
    -  gNB/DU (with FHI 7.2)
 
-Note that on every push to develop (i.e., typically after integrating merge
-requests), we build all images and push them to [Docker Hub](https://hub.docker.com/u/oaisoftwarealliance). To pull them, do
+Note that on every push to develop (i.e., typically when integration branch is merged),
+we build all images and push them to [Docker Hub](https://hub.docker.com/u/oaisoftwarealliance)
+in [RAN-DockerHub-Push](https://jenkins-oai.eurecom.fr/job/RAN-DockerHub-Push/) pipeline. Images
+tagged develop are overwritten, and new images are published with the corresponding integration
+week tag.
+To pull them, do:
 
 ```bash
 docker pull oaisoftwarealliance/oai-gnb:develop
 docker pull oaisoftwarealliance/oai-nr-ue:develop
 docker pull oaisoftwarealliance/oai-enb:develop
 docker pull oaisoftwarealliance/oai-lte-ue:develop
+docker pull oaisoftwarealliance/oai-gnb-fhi72:develop
+docker pull oaisoftwarealliance/oai-nr-cuup:develop
 ```
 Have a look at [this README](../ci-scripts/yaml_files/5g_rfsimulator/README.md) to get some information on how to use the images.
 
@@ -62,22 +69,22 @@ Targets can be:
 -  `gNB.fhi` for an image named `oai-gnb-fhi72`
 -  `lteUE` for an image named `oai-lte-ue`
 -  `nrUE` for an image named `oai-nr-ue`
+-  `nrORU` for an image named `oai-nr-oru`
 
 The currently-supported OS are:
 
-- `rhel9` for Red Hat Enterprise Linux and Openshift Universal Base Image
+- `centos` for CentOS Stream 10
 - `ubuntu` for Ubuntu 24.04 LTS
-- `rocky` for Rocky-Linux 9
 
 For more details regarding the build on an Openshift Cluster, see [OpenShift README](../openshift/README.md).
 
-# 3. Building using `docker` under Ubuntu 22.04 #
+# 3. Building using `docker` under Ubuntu 24.04 #
 
 ## 3.1. Pre-requisites ##
 
 * `git` installed
 * `docker-ce` installed
-* Pulling `ubuntu:jammy` from DockerHub
+* Pulling `ubuntu:noble` from DockerHub
 
 The docker files in this directory rely on [automatic Docker platform
 arguments](https://docs.docker.com/reference/dockerfile/#automatic-platform-args-in-the-global-scope)
@@ -122,8 +129,6 @@ ran-base            latest              5c9c02a5b4a8        1 minute ago        
 ran-build-fhi72     latest              5190c06dbb4d        1 minute ago    6.86GB
 ...
 ```
-
-Note that the steps are identical for `rocky-linux`.
 
 ### 3.2.1. Additional build options
 
@@ -183,8 +188,6 @@ Do not forget to remove the temporary image:
 docker image prune --force
 ```
 
-Note that the steps are identical for `rocky-linux`.
-
 If you have used the sanitizer option, then you should also pass it when building the target image:
 
 ```bash
@@ -193,16 +196,16 @@ docker build --target oai-gnb --tag oai-gnb:latest --file docker/Dockerfile.gNB.
 
 Normally the target image will be around 200 Mbytes bigger.
 
-# 4. Building using `podman` under Red Hat Entreprise Linux 9.X #
+# 4. Building using `podman` under CentOS Stream 10 #
 
 Analogous to the above steps:
 
 ```bash
-podman build --target ran-base --tag ran-base:latest --file docker/Dockerfile.base.rhel9 .
+podman build --target ran-base --tag ran-base:latest --file docker/Dockerfile.base.centos .
 # if you want use USRP, AW2S and RFSimulator radios
-podman build --target ran-build --tag ran-build:latest --file docker/Dockerfile.build.rhel9 .
+podman build --target ran-build --tag ran-build:latest --file docker/Dockerfile.build.centos .
 # if you want to use front-haul 7.2 and RFSimulator radios
-podman build --tag ran-build-fhi72:latest --file docker/Dockerfile.build.fhi72.rhel9 .
+podman build --tag ran-build-fhi72:latest --file docker/Dockerfile.build.fhi72.centos .
 ```
 
 ## 4.1 Building target images
@@ -210,13 +213,13 @@ podman build --tag ran-build-fhi72:latest --file docker/Dockerfile.build.fhi72.r
 For example, the eNB:
 
 ```bash
-podman build --target oai-enb --tag oai-gnb:latest --file docker/Dockerfile.eNB.rhel9 .
+podman build --target oai-enb --tag oai-enb:latest --file docker/Dockerfile.eNB.centos .
 ```
 
 To build gNB/DU with 7.2 fronthaul support:
 
 ```bash
-podman build --target oai-gnb-fhi72 --tag oai-gnb-fhi72:latest --file docker/Dockerfile.gNB.fhi72.rhel9  .
+podman build --target oai-gnb-fhi72 --tag oai-gnb-fhi72:latest --file docker/Dockerfile.gNB.fhi72.centos  .
 ```
 
 # 5. Running modems using `docker` under Ubuntu #

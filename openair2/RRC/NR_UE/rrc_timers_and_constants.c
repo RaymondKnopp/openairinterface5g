@@ -107,11 +107,15 @@ void nr_rrc_SI_timers(NR_UE_RRC_SI_INFO *SInfo)
 
 void handle_meas_timers(NR_UE_RRC_INST_t *rrc)
 {
+  // Defer pending reports until re-establishment restores SRB1 security and submits Complete.
+  if (nr_timer_is_active(&rrc->timers_and_constants.T311) || rrc->ra_trigger == RRC_CONNECTION_REESTABLISHMENT)
+    return;
+
   for (int i = 0; i < NB_CNX_UE; i++) {
     rrcPerNB_t *nb = &rrc->perNB[i];
     l3_measurements_t *l3_measurements = &nb->l3_measurements;
 
-    for (int meas_id = 0; meas_id < MAX_MEAS_ID; meas_id++) {
+    for (int meas_id = 0; meas_id < NR_MAX_MEAS_ID; meas_id++) {
       meas_report_params_t *params = &l3_measurements->meas_report[meas_id];
 
       // Check if this measId is configured
@@ -196,9 +200,9 @@ void nr_rrc_handle_timers(NR_UE_RRC_INST_t *rrc)
   bool t304_expired = nr_timer_tick(&timers->T304);
   if(t304_expired) {
     RRCLOG_W("Timer T304 expired\n");
-    // TODO
     // For T304 of MCG, in case of the handover from NR or intra-NR
     // handover, initiate the RRC re-establishment procedure;
+    handle_t304_expiry(rrc);
     // In case of handover to NR, perform the actions defined in the
     // specifications applicable for the source RAT.
   }

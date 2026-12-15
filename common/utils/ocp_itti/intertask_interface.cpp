@@ -311,7 +311,8 @@ typedef struct timer_elm_s {
                  parms ? parms->args_to_start_routine : NULL,
                  (char *)itti_get_task_name(task_id),
                  -1,
-                 OAI_PRIORITY_RT);
+                 // rfsim runs as fast as possible, the upper layer tasks need equal priority
+                 IS_SOFTMODEM_RFSIM ? OAI_PRIORITY_RT_MAX : OAI_PRIORITY_RT);
     LOG_D(ITTI,"Created Posix thread %s\n",  itti_get_task_name(task_id) );
     return 0;
   }
@@ -436,10 +437,28 @@ typedef struct timer_elm_s {
     AssertFatal(rc == 0, "error in sem_post(): %d %s\n", errno, strerror(errno));
   }
 
-  static void catch_sigterm(int) {
-    static const char msg[] = "\n** Caught SIGTERM, shutting down\n";
-    __attribute__((unused))
-    int unused = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+  static void catch_signal(int signal_number)
+  {
+    static const char msg_int[] = "\n** Caught SIGINT, shutting down\n";
+    static const char msg_term[] = "\n** Caught SIGTERM, shutting down\n";
+    static const char msg_unknown[] = "\n** Caught UNKNOWN, shutting down\n";
+    const char *msg;
+    size_t msg_len;
+    switch (signal_number) {
+      case SIGINT:
+        msg = msg_int;
+        msg_len = sizeof(msg_int) - 1;
+        break;
+      case SIGTERM:
+        msg = msg_term;
+        msg_len = sizeof(msg_term) - 1;
+        break;
+      default:
+        msg = msg_unknown;
+        msg_len = sizeof(msg_unknown) - 1;
+        break;
+    }
+    __attribute__((unused)) ssize_t ret = write(STDERR_FILENO, msg, msg_len);
     itti_wait_tasks_unblock();
   }
 
@@ -449,11 +468,14 @@ typedef struct timer_elm_s {
     AssertFatal(rc == 0, "error in sem_init(): %d %s\n", errno, strerror(errno));
 
     if (handler == NULL) /* no handler given: install default */
-      handler = catch_sigterm;
+      handler = catch_signal;
     signal(SIGTERM, handler);
     signal(SIGINT, handler);
 
-    rc = sem_wait(&itti_sem_block);
+    // POSIX sem_wait(), ERRORS: EINTR does not mean the semaphore was acquired.
+    do {
+      rc = sem_wait(&itti_sem_block);
+    } while (rc == -1 && errno == EINTR);
     AssertFatal(rc == 0, "error in sem_wait(): %d %s\n", errno, strerror(errno));
   }
 

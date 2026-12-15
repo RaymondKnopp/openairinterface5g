@@ -20,7 +20,6 @@
 
 #include "common/utils/assertions.h"
 #include "common/utils/utils.h"
-#include "common/utils/LOG/log.h"
 
 #if defined(__x86_64__) || defined(__i386__)
 // Pull in only the specific AVX512 intrinsics used by rotate_cpx_vector_avx512() below, rather
@@ -37,6 +36,7 @@
 #include <simde/x86/avx512/srai.h>
 #include <simde/x86/avx512/packs.h>
 #include <simde/x86/avx512/shuffle.h>
+#include <simde/x86/avx512/adds.h>
 #endif
 
 #define simd_q15_t simde__m128i
@@ -87,7 +87,6 @@ extern "C" {
   else {                                                                                                                   \
     if ((resizeAllowed)                                                                                                    \
         && ((diM1) != (ArraY)->dim1 || (diM2) != (ArraY)->dim2 || (diM3) != (ArraY)->dim3 || (diM4) != (ArraY)->dim4)) {   \
-      LOG_I(PHY, "resizing %s to %d/%d/%d/%d\n", #ArraY, (diM1), (diM2), (diM3), (diM4));                                  \
       free(ArraY);                                                                                                         \
       ArraY = allocateFourDimArray(sizeof(elementType), diM1, diM2, diM3, diM4);                                           \
     } else                                                                                                                 \
@@ -220,6 +219,11 @@ extern "C" {
     };
   }
 
+  __attribute__((always_inline)) inline c32_t c32x16mulConj(const c16_t a, const c16_t b)
+  {
+    return (c32_t){.r = a.r * b.r + a.i * b.i, .i = a.r * b.i - a.i * b.r};
+  }
+
   __attribute__((always_inline)) inline c16_t c16xmulConstShift(const c16_t a, const int b, const int Shift)
   {
     return (c16_t){.r = (int16_t)((a.r * b) >> Shift), .i = (int16_t)((a.i * b) >> Shift)};
@@ -246,12 +250,75 @@ extern "C" {
     };
   }
 
+__attribute__((always_inline)) static inline c16_t c32x16cumulVectVectWithSteps(c16_t *in1,
+                                                                         int *offset1,
+                                                                         const int step1,
+                                                                         c16_t *in2,
+                                                                         int *offset2,
+                                                                         const int step2,
+                                                                         const int modulo2,
+                                                                         const int N)
+{
+  int localOffset1 = *offset1;
+  int localOffset2 = *offset2;
+  c32_t cumul = {0};
+  for (int i = 0; i < N; i++) {
+    cumul = c32x16maddShift(in1[localOffset1], in2[localOffset2], cumul, 15);
+    localOffset1 += step1;
+    localOffset2 = (localOffset2 + step2) % modulo2;
+  }
+  *offset1 = localOffset1;
+  *offset2 = localOffset2;
+  return c16x32div(cumul, N);
+}
+
   __attribute__((always_inline)) inline cd_t cdMul(const cd_t a, const cd_t b)
   {
-    return (cd_t) {
-        .r = a.r * b.r - a.i * b.i,
-        .i = a.r * b.i + a.i * b.r
-    };
+    return (cd_t){.r = a.r * b.r - a.i * b.i, .i = a.r * b.i + a.i * b.r};
+  }
+
+  static __attribute__((always_inline)) inline void c16adds(const c16_t *in1, const c16_t *in2, c16_t *out, int sz)
+  {
+    int i = 0;
+#ifdef __AVX512BW__
+    for (; i < (sz & ~15); i += 16)
+      _mm512_storeu_si512((__m512i *)(out + i),
+                          _mm512_adds_epi16(_mm512_loadu_si512((__m512i *)(in1 + i)), _mm512_loadu_si512((__m512i *)(in2 + i))));
+#endif
+    for (; i < (sz & ~7); i += 8)
+      simde_mm256_storeu_si256((simde__m256i *)(out + i),
+                               simde_mm256_adds_epi16(simde_mm256_loadu_si256((simde__m256i *)(in1 + i)),
+                                                      simde_mm256_loadu_si256((simde__m256i *)(in2 + i))));
+    for (; i < sz; i++) { // saturate like the SIMD loops
+      const int r = in1[i].r + in2[i].r, im = in1[i].i + in2[i].i;
+      out[i].r = r > INT16_MAX ? INT16_MAX : r < INT16_MIN ? INT16_MIN : r;
+      out[i].i = im > INT16_MAX ? INT16_MAX : im < INT16_MIN ? INT16_MIN : im;
+    }
+  }
+
+  /**
+   * @brief Complex doulbe conjugate product.
+   *
+   * @param a
+   * @param b
+   * @return = conj(a) * b
+   */
+  __attribute__((always_inline)) inline cd_t cdMulConj(const cd_t a, const cd_t b)
+  {
+    return (cd_t){.r = a.r * b.r + a.i * b.i, .i = a.r * b.i - a.i * b.r};
+  }
+
+  __attribute__((always_inline)) inline cd_t cdNorm(const cd_t a)
+  {
+    const double abs = sqrt(a.r * a.r + a.i * a.i);
+    DevAssert(abs != 0);
+    return (cd_t){.r = a.r / abs, .i = a.i / abs};
+  }
+
+  __attribute__((always_inline)) inline c16_t cd2c16(const cd_t a, const int16_t amp)
+  {
+    const cd_t n = cdNorm(a);
+    return (c16_t){.r = (int16_t)(n.r * amp), .i = (int16_t)(n.i * amp)};
   }
 
   // On N complex numbers
@@ -263,6 +330,7 @@ extern "C" {
                                                                               c16_t *y,
                                                                               const int N)
   {
+#ifdef __AVX2__
     // Default implementation for x86
     const int8_t makePairs[32] __attribute__((aligned(32)))={
       0,1,0+16,1+16,
@@ -290,6 +358,22 @@ extern "C" {
       y128++;
       x128++;
     }
+#else
+    // Without AVX2, SIMDE implements simde_mm256_mulhrs_epi16() with a C loop, which clang doesn't vectorize on Arm.
+    // The 128-bit simde_mm_mulhrs_epi16() maps to NEON.
+    const simde__m128i alpha128 = simde_mm_set1_epi32(*(int32_t *)alpha);
+    const simde__m128i *x128 = (const simde__m128i *)x;
+    simde__m128i *y128 = (simde__m128i *)y;
+    AssertFatal(N % 8 == 0, "Not implemented\n");
+    for (int i = 0; i < N / 8; i++) {
+      // x0 x0 x1 x1 x2 x2 x3 x3 and x4 x4 ... x7 x7, times alpha.r alpha.i alpha.r alpha.i ...
+      const simde__m128i lo = simde_mm_mulhrs_epi16(alpha128, simde_mm_unpacklo_epi16(x128[i], x128[i]));
+      const simde__m128i hi = simde_mm_mulhrs_epi16(alpha128, simde_mm_unpackhi_epi16(x128[i], x128[i]));
+      // doubled, as above
+      y128[2 * i] = simde_mm_adds_epi16(simde_mm_adds_epi16(lo, lo), y128[2 * i]);
+      y128[2 * i + 1] = simde_mm_adds_epi16(simde_mm_adds_epi16(hi, hi), y128[2 * i + 1]);
+    }
+#endif
   }
 
 /*!\fn void multadd_real_vector_complex_scalar(int16_t *x,int16_t *alpha,int16_t *y,uint32_t N)
@@ -380,20 +464,24 @@ static __attribute__((always_inline)) inline void mult_complex_vectors(const c16
                                                                3,
                                                                2);
   const simde__m256i conj256 = simde_mm256_set_epi16(-1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1);
-  int i;
+  // shift count in a register: on Arm, slli maps to vshlq_n, which clang only accepts with a constant count
+  const simde__m128i shift_im = simde_mm_cvtsi32_si128(16 - shift);
+  int i = 0;
+#ifdef __AVX2__
   // do 8 multiplications at a time
-  for (i = 0; i < size - 7; i += 8) {
+  for (; i < size - 7; i += 8) {
     const simde__m256i i1 = simde_mm256_loadu_si256((simde__m256i *)(in1 + i));
     const simde__m256i i2 = simde_mm256_loadu_si256((simde__m256i *)(in2 + i));
     const simde__m256i i2swap = simde_mm256_shuffle_epi8(i2, complex_shuffle256);
     const simde__m256i i2conj = simde_mm256_sign_epi16(i2, conj256);
     const simde__m256i re = simde_mm256_madd_epi16(i1, i2conj);
     const simde__m256i im = simde_mm256_madd_epi16(i1, i2swap);
-    simde_mm256_storeu_si256(
-        (simde__m256i *)(out + i),
-        simde_mm256_blend_epi16(simde_mm256_srai_epi32(re, shift), simde_mm256_slli_epi32(im, 16 - shift), 0xAA));
+    simde_mm256_storeu_si256((simde__m256i *)(out + i),
+                             simde_mm256_blend_epi16(simde_mm256_srai_epi32(re, shift), simde_mm256_sll_epi32(im, shift_im), 0xAA));
   }
-  if (size - i > 4) {
+#endif
+  // 4 at a time, for all of them without AVX2: simde_mm256_sign_epi16() is then a C loop, which clang doesn't vectorize
+  for (; i < size - 3; i += 4) {
     const simde__m128i i1 = simde_mm_loadu_si128((simde__m128i *)(in1 + i));
     const simde__m128i i2 = simde_mm_loadu_si128((simde__m128i *)(in2 + i));
     const simde__m128i i2swap = simde_mm_shuffle_epi8(i2, *(simde__m128i *)&complex_shuffle256);
@@ -401,8 +489,7 @@ static __attribute__((always_inline)) inline void mult_complex_vectors(const c16
     const simde__m128i re = simde_mm_madd_epi16(i1, i2conj);
     const simde__m128i im = simde_mm_madd_epi16(i1, i2swap);
     simde_mm_storeu_si128((simde__m128i *)(out + i),
-                          simde_mm_blend_epi16(simde_mm_srai_epi32(re, shift), simde_mm_slli_epi32(im, 16 - shift), 0xAA));
-    i += 4;
+                          simde_mm_blend_epi16(simde_mm_srai_epi32(re, shift), simde_mm_sll_epi32(im, shift_im), 0xAA));
   }
   for (; i < size; i++)
     out[i] = c16mulShift(in1[i], in2[i], shift);
@@ -518,6 +605,29 @@ static inline void multadd_cpx_vector(const c16_t *x1, const c16_t *x2, c16_t *y
   }
 }
 
+/*!
+  Element-wise saturating accumulation of one complex vector into another: y = sat16(y + x).
+  @param x - input, added into y   in the format  |Re0 Im0 Re1 Im1|,......,|Re(N-2)  Im(N-2) Re(N-1) Im(N-1)|
+  @param y - accumulator, updated in place, same format
+  @param N - the number of complex numbers (any N; the remainder past the last full 128-bit
+             register is handled by a scalar tail, unlike multadd_cpx_vector() above)
+*/
+static inline void add_cpx_vector(const c16_t *x, c16_t *y, const uint32_t N)
+{
+  const simd_q15_t *x_128 = (const simd_q15_t *)x;
+  simd_q15_t *y_128 = (simd_q15_t *)y;
+  const uint32_t n_simd = N / 4; // 4 complex (8 int16 lanes) per 128-bit register
+  for (uint32_t i = 0; i < n_simd; i++) {
+    y_128[i] = adds_int16(y_128[i], x_128[i]);
+  }
+  for (uint32_t i = n_simd * 4; i < N; i++) {
+    int32_t r = (int32_t)y[i].r + x[i].r;
+    int32_t im = (int32_t)y[i].i + x[i].i;
+    y[i].r = r > INT16_MAX ? INT16_MAX : r < INT16_MIN ? INT16_MIN : (int16_t)r;
+    y[i].i = im > INT16_MAX ? INT16_MAX : im < INT16_MIN ? INT16_MIN : (int16_t)im;
+  }
+}
+
 static const int16_t ones_epi16[16] __attribute__((aligned(32))) = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 static inline simde__m256i protected_abs256(const simde__m256i in)
 {
@@ -536,112 +646,6 @@ static inline simde__m128i protected_abs128(const simde__m128i in)
 void init_fft(uint16_t size,
               uint8_t logsize,
               uint16_t *rev);
-
-
-#ifdef __aarch64__
-
-/*
- * Legacy DFT/IDFT sizes for AArch64.
- *
- * Keep the previous implementation on ARM64 because some of the newly
- * generated DFT/IDFT functions are not implemented for this
- * architecture.
- */
-
-#define FOREACH_DFTSZ(SZ_DEF) \
-  SZ_DEF(12)                  \
-  SZ_DEF(24)                  \
-  SZ_DEF(36)                  \
-  SZ_DEF(48)                  \
-  SZ_DEF(60)                  \
-  SZ_DEF(64)                  \
-  SZ_DEF(72)                  \
-  SZ_DEF(96)                  \
-  SZ_DEF(108)                 \
-  SZ_DEF(120)                 \
-  SZ_DEF(128)                 \
-  SZ_DEF(144)                 \
-  SZ_DEF(180)                 \
-  SZ_DEF(192)                 \
-  SZ_DEF(216)                 \
-  SZ_DEF(240)                 \
-  SZ_DEF(256)                 \
-  SZ_DEF(288)                 \
-  SZ_DEF(300)                 \
-  SZ_DEF(324)                 \
-  SZ_DEF(360)                 \
-  SZ_DEF(384)                 \
-  SZ_DEF(432)                 \
-  SZ_DEF(480)                 \
-  SZ_DEF(512)                 \
-  SZ_DEF(540)                 \
-  SZ_DEF(576)                 \
-  SZ_DEF(600)                 \
-  SZ_DEF(648)                 \
-  SZ_DEF(720)                 \
-  SZ_DEF(768)                 \
-  SZ_DEF(864)                 \
-  SZ_DEF(900)                 \
-  SZ_DEF(960)                 \
-  SZ_DEF(972)                 \
-  SZ_DEF(1024)                \
-  SZ_DEF(1080)                \
-  SZ_DEF(1152)                \
-  SZ_DEF(1200)                \
-  SZ_DEF(1296)                \
-  SZ_DEF(1440)                \
-  SZ_DEF(1500)                \
-  SZ_DEF(1536)                \
-  SZ_DEF(1620)                \
-  SZ_DEF(1728)                \
-  SZ_DEF(1800)                \
-  SZ_DEF(1920)                \
-  SZ_DEF(1944)                \
-  SZ_DEF(2048)                \
-  SZ_DEF(2160)                \
-  SZ_DEF(2304)                \
-  SZ_DEF(2400)                \
-  SZ_DEF(2592)                \
-  SZ_DEF(2700)                \
-  SZ_DEF(2880)                \
-  SZ_DEF(2916)                \
-  SZ_DEF(3000)                \
-  SZ_DEF(3072)                \
-  SZ_DEF(3240)                \
-  SZ_DEF(4096)                \
-  SZ_DEF(6144)                \
-  SZ_DEF(8192)                \
-  SZ_DEF(12288)               \
-  SZ_DEF(18432)               \
-  SZ_DEF(24576)               \
-  SZ_DEF(36864)               \
-  SZ_DEF(49152)               \
-  SZ_DEF(98304)
-
-#define FOREACH_IDFTSZ(SZ_DEF) \
-  SZ_DEF(64)                   \
-  SZ_DEF(128)                  \
-  SZ_DEF(256)                  \
-  SZ_DEF(512)                  \
-  SZ_DEF(768)                  \
-  SZ_DEF(1024)                 \
-  SZ_DEF(1536)                 \
-  SZ_DEF(2048)                 \
-  SZ_DEF(3072)                 \
-  SZ_DEF(4096)                 \
-  SZ_DEF(6144)                 \
-  SZ_DEF(8192)                 \
-  SZ_DEF(12288)                \
-  SZ_DEF(16384)                \
-  SZ_DEF(18432)                \
-  SZ_DEF(24576)                \
-  SZ_DEF(32768)                \
-  SZ_DEF(36864)                \
-  SZ_DEF(49152)                \
-  SZ_DEF(65536)                \
-  SZ_DEF(98304)
-
-#else
 
 #define FOREACH_DFTSZ(SZ_DEF) \
   SZ_DEF(12)                  \
@@ -716,8 +720,6 @@ void init_fft(uint16_t size,
   SZ_DEF(36864)               \
   SZ_DEF(49152)               \
   SZ_DEF(65536)               \
-  SZ_DEF(1048576)             \
-  SZ_DEF(1572864)             \
   SZ_DEF(98304)
 
 #define FOREACH_IDFTSZ(SZ_DEF) \
@@ -793,16 +795,33 @@ void init_fft(uint16_t size,
   SZ_DEF(36864)                \
   SZ_DEF(49152)                \
   SZ_DEF(65536)                \
-  SZ_DEF(1048576)              \
-  SZ_DEF(1572864)              \
   SZ_DEF(98304)
-
-#endif
 
 typedef  void(*dftfunc_t)(uint8_t sizeidx,int16_t *sigF,int16_t *sig,unsigned char scale_flag);
 typedef void (*idftfunc_t)(uint8_t sizeidx, int16_t *sigF, int16_t *sig, unsigned char scale_flag);
 extern dftfunc_t dft;
 extern idftfunc_t idft;
+
+/* Pruned DFT/IDFT: only one band of subcarriers is used. The band is num_used bins starting at
+ * first_used in natural FFT order, wrapping modulo N: bins (first_used + j) % N, j = 0 .. num_used - 1.
+ * The frequency-domain buffer (N samples) has one of two layouts:
+ *  - DFT_PRUNE_NATURAL: bin k at index k (as dft()/idft());
+ *  - DFT_PRUNE_PACKED: bin (first_used + j) % N at index j. With first_used = N - nb_sc / 2 and
+ *    num_used = nb_sc this is the fftshifted layout of the NR PHY (what fftshift_inplace() produces).
+ * dft_pruned: all N output bins are written and bit-identical to dft(): NATURAL is dft(), PACKED is the
+ *   dft() output rotated by first_used, i.e. exactly dft() + fftshift_inplace() for an NR band. The
+ *   rotation is done by the output stores of the transform at almost no cost. Input: N samples, any
+ *   alignment; output: 32-byte aligned for NATURAL, any alignment for PACKED.
+ * idft_pruned: the output is bit-identical to idft() of the input with all guard bins set to zero. For an
+ *   NR band (PACKED, first_used = N - num_used / 2) the guard entries of the N-sample input are read and
+ *   must be zero; otherwise they are not used. Output 32-byte aligned. */
+#define DFT_PRUNE_NATURAL 0
+#define DFT_PRUNE_PACKED 1
+typedef void (*dftprunedfunc_t)(uint8_t sizeidx, int16_t *input, int16_t *output, int first_used, int num_used, int layout);
+extern dftprunedfunc_t dft_pruned;
+extern dftprunedfunc_t idft_pruned;
+void dft_pruned_implementation(uint8_t sizeidx, int16_t *input, int16_t *output, int first_used, int num_used, int layout);
+void idft_pruned_implementation(uint8_t sizeidx, int16_t *input, int16_t *output, int first_used, int num_used, int layout);
 int load_dftslib(void);
 
 #define SZ_ENUM(Sz) DFT_##Sz,
@@ -831,7 +850,7 @@ static inline dft_size_idx_t get_dft(int size)
   switch (size) {
     FOREACH_DFTSZ(FIND_ENUM)
     default:
-      LOG_E(UTIL, "function get_dft : unsupported DFT size %d\n", size);
+      fprintf(stderr, "function get_dft : unsupported DFT size %d\n", size);
       break;
   }
   return DFT_SIZE_IDXTABLESIZE;
@@ -893,6 +912,26 @@ static inline idft_size_idx_t get_idft(int size)
       break;
   }
   return IDFT_SIZE_IDXTABLESIZE; // never reached and will trigger assertion in idft function
+}
+
+// Saturates a shifted 32-bit re/im product to Q1.15, matching what the SIMD tiers' packs_epi32
+// does - the scalar tail must agree with them instead of narrowing via c16mulShift(), which wraps.
+static inline c16_t c16mulShiftSat(const c16_t a, const c16_t b, const int shift)
+{
+  int32_t r = ((int32_t)a.r * b.r - (int32_t)a.i * b.i) >> shift;
+  int32_t im = ((int32_t)a.r * b.i + (int32_t)a.i * b.r) >> shift;
+  return (c16_t){.r = (int16_t)(r > INT16_MAX ? INT16_MAX : r < INT16_MIN ? INT16_MIN : r),
+                 .i = (int16_t)(im > INT16_MAX ? INT16_MAX : im < INT16_MIN ? INT16_MIN : im)};
+}
+
+// Narrows a wide value to int16_t by clamping to [INT16_MIN, INT16_MAX]
+static inline int16_t saturate_int16(int64_t v)
+{
+  if (v > INT16_MAX)
+    return INT16_MAX;
+  if (v < INT16_MIN)
+    return INT16_MIN;
+  return (int16_t)v;
 }
 
 /*!\fn int32_t rotate_cpx_vector(c16_t *x,c16_t alpha,c16_t *y,uint32_t N,uint16_t output_shift)
@@ -991,16 +1030,22 @@ static inline void rotate_cpx_vector(const c16_t *const x, const c16_t alpha, c1
 
 #ifdef __aarch64__
   if (output_shift == 15) { // allows specific NEON instruction
+#ifdef __ARM_FEATURE_QRDMX
+    // ARMv8.1-A: the rounding doubling multiply-accumulate covers a whole Q register, so
+    // splitting the interleaved input into two IDENTICAL halves costs nothing -- one
+    // vqrdmlah does 8 lanes whether or not half of them are duplicates -- while ldr q /
+    // str q are cheaper than the ld2/st2 or uzp/zip a deinterleaved form needs. Measured
+    // on a Cortex-X925, 273 PRB / 2 layers / 4 ports, median of 5 runs of the Precoding
+    // counter (which contains this rotation): 262.2 us here against 292.7 us for the
+    // deinterleaved form below. So keep interleaved arithmetic on these cores.
     int16x8_t ar = (int16x8_t)vdupq_n_s16(alpha.r);
     int16x8_t ai = (int16x8_t)vdupq_n_s16(alpha.i);
     for (; i < (N & ~3u); i += 4) {
-      const int16x8_t x_128 = *(const int16x8_t *)(x + i);
+      const int16x8_t x_128 = vld1q_s16((const int16_t *)(x + i));
       // Split interleaved -> separate real/imag
       int16x8_t br = vuzp1q_s16(x_128, x_128);
       int16x8_t bi = vuzp2q_s16(x_128, x_128);
-#ifdef __ARM_FEATURE_QRDMX
-      // ARMv8.1-A: Use RDM instructions (rounding doubling multiply)
-      // Start with the two “diagonal” products using high-half, doubling, sat:
+      // Start with the two "diagonal" products using high-half, doubling, sat:
       // x = round( (2*ar*br) / 2^16 ), y = round( (2*ar*bi) / 2^16 )
       int16x8_t real = vqdmulhq_s16(ar, br);
       int16x8_t imag = vqdmulhq_s16(ar, bi);
@@ -1010,25 +1055,41 @@ static inline void rotate_cpx_vector(const c16_t *const x, const c16_t alpha, c1
 
       // imag += round( (2*ai*br) / 2^16 )
       imag = vqrdmlahq_s16(imag, ai, br);
-#else
-      // ARMv8.0-A fallback: Use standard 32-bit multiply
-      int32x4_t real_lo = vmull_s16(vget_low_s16(ar), vget_low_s16(br));
-      int32x4_t real_hi = vmull_s16(vget_high_s16(ar), vget_high_s16(br));
-      real_lo = vmlsl_s16(real_lo, vget_low_s16(ai), vget_low_s16(bi));
-      real_hi = vmlsl_s16(real_hi, vget_high_s16(ai), vget_high_s16(bi));
 
-      int32x4_t imag_lo = vmull_s16(vget_low_s16(ar), vget_low_s16(bi));
-      int32x4_t imag_hi = vmull_s16(vget_high_s16(ar), vget_high_s16(bi));
-      imag_lo = vmlal_s16(imag_lo, vget_low_s16(ai), vget_low_s16(br));
-      imag_hi = vmlal_s16(imag_hi, vget_high_s16(ai), vget_high_s16(br));
-
-      int16x8_t real = vcombine_s16(vqrshrn_n_s32(real_lo, 15), vqrshrn_n_s32(real_hi, 15));
-      int16x8_t imag = vcombine_s16(vqrshrn_n_s32(imag_lo, 15), vqrshrn_n_s32(imag_hi, 15));
-#endif
       // Re-interleave [real, imag]
       int16x8x2_t z = vzipq_s16(real, imag);
-      *(int16x8_t *)(y + i) = z.val[0];
+      vst1q_s16((int16_t *)(y + i), z.val[0]);
     }
+#else
+    /* ARMv8.0-A: there is no fused rounding MAC, so the duplicated halves of
+       br = vuzp1q_s16(x, x) / bi = vuzp2q_s16(x, x) are not free -- multiplying the full Q
+       registers issues 8 multiply-longs and 4 narrowing shifts per 4 REs and throws half of
+       each away, computing every product twice. Split into 4-lane (D) registers and multiply
+       each lane once instead: 4 multiply-longs and 2 shifts per 4 REs, same Q15 rounding,
+       same results. Keep the plain ldr q load and vzip/str q store rather than ld2/st2,
+       which is multi-cycle on a Cortex-A72 and loses in this one-multiply-per-element loop
+       (635.7 us here, against 683.2 us unchanged and 718.4 us with ld2/st2). */
+    const int16x4_t ar = vdup_n_s16(alpha.r);
+    const int16x4_t ai = vdup_n_s16(alpha.i);
+    for (; i < (N & ~3u); i += 4) {
+      const int16x8_t x_128 = vld1q_s16((const int16_t *)(x + i));
+      // split interleaved -> separate real/imag, 4 lanes each (D form: no duplicated half)
+      const int16x4_t br = vuzp1_s16(vget_low_s16(x_128), vget_high_s16(x_128));
+      const int16x4_t bi = vuzp2_s16(vget_low_s16(x_128), vget_high_s16(x_128));
+      int32x4_t real_prod = vmull_s16(ar, br);
+      real_prod = vmlsl_s16(real_prod, ai, bi);
+
+      int32x4_t imag_prod = vmull_s16(ar, bi);
+      imag_prod = vmlal_s16(imag_prod, ai, br);
+
+      const int16x4_t real = vqrshrn_n_s32(real_prod, 15);
+      const int16x4_t imag = vqrshrn_n_s32(imag_prod, 15);
+
+      // Re-interleave [real, imag]
+      const int16x4x2_t z = vzip_s16(real, imag);
+      vst1q_s16((int16_t *)(y + i), vcombine_s16(z.val[0], z.val[1]));
+    }
+#endif
   } else {
 #endif
     // Multiply elementwise two complex vectors of N elements
@@ -1072,7 +1133,120 @@ static inline void rotate_cpx_vector(const c16_t *const x, const c16_t alpha, c1
 
   // scalar tail: catches any remainder the SIMD tiers above (each width-gated on N) left behind
   for (; i < N; i++)
-    y[i] = c16mulShift(x[i], alpha, output_shift);
+    y[i] = c16mulShiftSat(x[i], alpha, output_shift);
+}
+
+/*
+Fused variant of rotate_cpx_vector() above that saturating-accumulates into y instead of
+overwriting it: y = sat16(y + alpha*x).
+
+@param x Vector input (Q1.15) in the format |Re0 Im0|,......,|Re(N-1) Im(N-1)|
+@param alpha Scalar input (Q1.15) in the format |Re0 Im0|
+@param y Accumulator, updated in place: y = sat16(y + alpha*x)
+@param N Length of x (any N; a scalar tail handles the remainder past the last full-width register)
+@param output_shift Number of bits to shift the product down to Q1.15
+*/
+static inline void rotate_add_cpx_vector(const c16_t *const x, const c16_t alpha, c16_t *y, uint32_t N, int output_shift)
+{
+  uint32_t i = 0;
+
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  {
+    const c16_t for_re = {alpha.r, (int16_t)-alpha.i};
+    const simde__m512i alpha_for_real = simde_mm512_set1_epi32(*(uint32_t *)&for_re);
+    const c16_t for_im = {alpha.i, alpha.r};
+    const simde__m512i alpha_for_im = simde_mm512_set1_epi32(*(uint32_t *)&for_im);
+    const simde__m512i perm_mask = simde_mm512_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0,
+                                                         15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0,
+                                                         15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0,
+                                                         15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
+    for (; i < (N & ~15u); i += 16) {
+      const simde__m512i x512 = simde_mm512_loadu_si512((const simde__m512i *)(x + i));
+      const simde__m512i xre = simde_mm512_srai_epi32(simde_mm512_madd_epi16(x512, alpha_for_real), output_shift);
+      const simde__m512i xim = simde_mm512_srai_epi32(simde_mm512_madd_epi16(x512, alpha_for_im), output_shift);
+      const simde__m512i term = simde_mm512_shuffle_epi8(simde_mm512_packs_epi32(xre, xim), perm_mask);
+      const simde__m512i y512 = simde_mm512_loadu_si512((const simde__m512i *)(y + i));
+      simde_mm512_storeu_si512((simde__m512i *)(y + i), simde_mm512_adds_epi16(y512, term));
+    }
+  }
+#endif
+#ifdef __AVX2__
+  {
+    const c16_t for_re = {alpha.r, (int16_t)-alpha.i};
+    const simde__m256i alpha_for_real = simde_mm256_set1_epi32(*(uint32_t *)&for_re);
+    const c16_t for_im = {alpha.i, alpha.r};
+    const simde__m256i alpha_for_im = simde_mm256_set1_epi32(*(uint32_t *)&for_im);
+    const simde__m256i perm_mask = simde_mm256_set_epi8(31,
+                                                        30,
+                                                        23,
+                                                        22,
+                                                        29,
+                                                        28,
+                                                        21,
+                                                        20,
+                                                        27,
+                                                        26,
+                                                        19,
+                                                        18,
+                                                        25,
+                                                        24,
+                                                        17,
+                                                        16,
+                                                        15,
+                                                        14,
+                                                        7,
+                                                        6,
+                                                        13,
+                                                        12,
+                                                        5,
+                                                        4,
+                                                        11,
+                                                        10,
+                                                        3,
+                                                        2,
+                                                        9,
+                                                        8,
+                                                        1,
+                                                        0);
+    for (; i < (N & ~7u); i += 8) {
+      const simde__m256i x256 = simde_mm256_lddqu_si256((const simde__m256i *)(x + i));
+      const simde__m256i xre = simde_mm256_srai_epi32(simde_mm256_madd_epi16(x256, alpha_for_real), output_shift);
+      const simde__m256i xim = simde_mm256_srai_epi32(simde_mm256_madd_epi16(x256, alpha_for_im), output_shift);
+      const simde__m256i term = simde_mm256_shuffle_epi8(simde_mm256_packs_epi32(xre, xim), perm_mask);
+      const simde__m256i y256 = simde_mm256_lddqu_si256((const simde__m256i *)(y + i));
+      simde_mm256_storeu_si256((simde__m256i *)(y + i), simde_mm256_adds_epi16(y256, term));
+    }
+  }
+#endif
+#endif // defined(__x86_64__) || defined(__i386__)
+
+  // portable 128-bit tier: SSE2 on x86 (remainder handler for the AVX512/AVX2 tiers above),
+  // transparently portable elsewhere (including aarch64) via SIMDe.
+  {
+    const int32_t *xd = (const int32_t *)x;
+    const simde__m128i shift = simde_mm_cvtsi32_si128(output_shift);
+    const simde__m128i alpha_128 =
+        simde_mm_setr_epi16(alpha.r, (int16_t)-alpha.i, alpha.i, alpha.r, alpha.r, (int16_t)-alpha.i, alpha.i, alpha.r);
+
+    for (; i < (N & ~3u); i += 4) {
+      simde__m128i term = simde_mm_packs_epi32( // pack in 16bit integers with saturation [re im re im re im re im]
+          simde_mm_sra_epi32(simde_mm_madd_epi16(simde_mm_setr_epi32(xd[i], xd[i], xd[i + 1], xd[i + 1]), alpha_128), shift),
+          simde_mm_sra_epi32(simde_mm_madd_epi16(simde_mm_setr_epi32(xd[i + 2], xd[i + 2], xd[i + 3], xd[i + 3]), alpha_128), shift));
+      // unaligned: y may start at any sample (e.g. a PRB range inside an FFT window)
+      const simde__m128i y128 = simde_mm_loadu_si128((const simde__m128i *)(y + i));
+      simde_mm_storeu_si128((simde__m128i *)(y + i), simde_mm_adds_epi16(y128, term)); // saturating accumulate into y
+    }
+  }
+
+  // scalar tail: catches any remainder the SIMD tiers above (each width-gated on N) left behind
+  for (; i < N; i++) {
+    c16_t term = c16mulShiftSat(x[i], alpha, output_shift);
+    int32_t r = (int32_t)y[i].r + term.r;
+    int32_t im = (int32_t)y[i].i + term.i;
+    y[i].r = r > INT16_MAX ? INT16_MAX : r < INT16_MIN ? INT16_MIN : (int16_t)r;
+    y[i].i = im > INT16_MAX ? INT16_MAX : im < INT16_MIN ? INT16_MIN : (int16_t)im;
+  }
 }
 
 /*!\fn int32_t sub_cpx_vector16(c16_t *x,c16_t *y, c16_t z, uint32_t N)
@@ -1104,6 +1278,8 @@ int32_t signal_energy(int32_t *,uint32_t);
 \brief Computes the signal energy per subcarrier, without DC removal
 */
 uint32_t signal_energy_nodc(const c16_t *input, uint32_t length);
+/// sum (not average) of |x|^2 over the NR_NB_SC_PER_RB samples of one PRB
+float signal_energy_prb_sum(const c16_t *input);
 
 int32_t signal_power(int32_t *,uint32_t);
 int32_t interference_power(int32_t *,uint32_t);
@@ -1130,8 +1306,6 @@ double compute_noise_variance(double txlev_sum,
 int32_t iSqrt(int32_t value);
 uint8_t log2_approx(uint32_t);
 uint8_t log2_approx64(unsigned long long int x);
-int16_t invSqrt(int16_t x);
-uint32_t angle(struct complex16 perrror);
 
 /// computes the number of factors 2 in x
 unsigned char factor2(unsigned int x);

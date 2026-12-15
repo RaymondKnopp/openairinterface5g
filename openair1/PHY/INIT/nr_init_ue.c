@@ -9,6 +9,7 @@
 #include "PHY/MODULATION/nr_modulation.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
+#include "PHY/NR_TRANSPORT/nr_ulsch.h"
 #include "PHY/NR_REFSIG/pss_nr.h"
 #include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
 #include "PHY/NR_REFSIG/sl_refsig_defs.h"
@@ -18,8 +19,10 @@
 #include "SCHED_NR_UE/harq_nr.h"
 #include "nr-uesoftmodem.h"
 #include "common/config/config_userapi.h"
+#include "nr_phy_common.h"
 #ifdef LDPC_CUDA
-#include <cuda_runtime.h>
+#include "PHY/gpu_compat.h"
+#include "PHY/gpu_alloc.h"
 #endif
 
 void RCconfig_nrUE_prs(void *cfg)
@@ -236,7 +239,7 @@ int init_nr_ue_signal(PHY_VARS_NR_UE *ue, int nb_connected_gNB)
   common_vars->rxdata = malloc16(fp->nb_antennas_rx * sizeof(c16_t *));
 
   int num_samples = 2 * fp->samples_per_frame + fp->ofdm_symbol_size;
-  if (ue->sl_mode == 2)
+  if (ue->sl_mode == SL_MODE2_SUPPORTED)
     num_samples = (SL_NR_PSBCH_REPETITION_IN_FRAMES * fp->samples_per_frame) + fp->ofdm_symbol_size;
 
   for (int i = 0; i < fp->nb_antennas_rx; i++) {
@@ -257,8 +260,13 @@ int init_nr_ue_signal(PHY_VARS_NR_UE *ue, int nb_connected_gNB)
   }
 
   ue->init_averaging = 1;
+
   init_symbol_rotation(fp);
-  init_timeshift_rotation(fp->ofdm_symbol_size, fp->nb_prefix_samples, fp->ofdm_offset_divisor, fp->timeshift_symbol_rotation);
+  init_timeshift_rotation(fp->ofdm_symbol_size,
+                          fp->N_RB_DL * NR_NB_SC_PER_RB,
+                          fp->nb_prefix_samples,
+                          fp->ofdm_offset_divisor,
+                          fp->timeshift_symbol_rotation);
 
   // initialize to false only for SA since in do-ra and phy-test it is already set to true before getting here
   if (IS_SA_MODE(get_softmodem_params()))
@@ -269,6 +277,30 @@ int init_nr_ue_signal(PHY_VARS_NR_UE *ue, int nb_connected_gNB)
 
 static void sl_ue_free(PHY_VARS_NR_UE *UE)
 {
+  const NR_DL_FRAME_PARMS *sl_fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
+  if (UE->slsch) {
+    for (int i = 0; i < UE->max_nb_slsch; i++)
+      free_gNB_ulsch(&UE->slsch[i], sl_fp->N_RB_UL);
+    free_and_zero(UE->slsch);
+  }
+  UE->max_nb_slsch = 0;
+
+  if (UE->pssch_vars) {
+    for (int actor = 0; actor < UE->pssch_num_actors; actor++) {
+      NR_gNB_PUSCH *pssch = &UE->pssch_vars[actor];
+      for (int i = 0; i < 2 * sl_fp->nb_antennas_rx; i++) {
+        free_and_zero(pssch->ul_ch_estimates[i]);
+        free_and_zero(pssch->rxdataF_comp[i]);
+      }
+      free_and_zero(pssch->ul_ch_estimates);
+      free_and_zero(pssch->rxdataF_comp);
+      free_and_zero(pssch->ulsch_llrs);
+      free_and_zero(pssch->ul_valid_re_per_slot);
+    }
+    free_and_zero(UE->pssch_vars);
+  }
+  UE->pssch_num_actors = 0;
+
   if (UE->SL_UE_PHY_PARAMS.init_params.sl_pss_for_correlation) {
     free_and_zero(UE->SL_UE_PHY_PARAMS.init_params.sl_pss_for_correlation[0]);
     free_and_zero(UE->SL_UE_PHY_PARAMS.init_params.sl_pss_for_correlation[1]);
@@ -280,6 +312,9 @@ void term_nr_ue_signal(PHY_VARS_NR_UE *ue)
 {
   const NR_DL_FRAME_PARMS* fp = &ue->frame_parms;
   phy_term_nr_top();
+
+  free_and_zero(ue->measurements.rx_spatial_power);
+  free_and_zero(ue->measurements.rx_spatial_power_dB);
 
   NR_UE_COMMON* common_vars = &ue->common_vars;
 
@@ -311,6 +346,8 @@ void term_nr_ue_signal(PHY_VARS_NR_UE *ue)
     {
       for (int j=0; j<fp->nb_antennas_rx; j++)
       {
+        int ret = pthread_mutex_destroy(&ue->prs_vars[idx]->prs_resource[k].prs_meas[j]->dl_toa_mtx);
+        AssertFatal(ret == 0, "mutex destroy failed with %d\n", ret);
         free_and_zero(ue->prs_vars[idx]->prs_resource[k].prs_meas[j]);
       }
       free_and_zero(ue->prs_vars[idx]->prs_resource[k].prs_meas);
@@ -319,25 +356,22 @@ void term_nr_ue_signal(PHY_VARS_NR_UE *ue)
     free_and_zero(ue->prs_vars[idx]);
   }
 
+  if (ue->sl_mode)
+    term_nr_ue_sl_transport(ue);
+
   sl_ue_free(ue);
 }
 
 void free_nr_ue_dl_harq(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES], int number_of_processes, int num_rb)
 {
-  uint16_t a_segments = MAX_NUM_NR_DLSCH_SEGMENTS;
-  if (num_rb != 273) {
-    a_segments = a_segments*num_rb;
-    a_segments = (a_segments/273)+1;
-  }
-
   for (int j=0; j < 2; j++) {
     for (int i = 0; i < number_of_processes; i++) {
 #ifdef LDPC_CUDA
-      cudaFreeHost(harq_list[j][i].c);
-#else
-      free_and_zero(harq_list[j][i].c);
+      gpuFreeHost(harq_list[j][i].c);
 #endif
       free_and_zero(harq_list[j][i].d);
+      int ret = pthread_mutex_destroy(&harq_list[j][i].abort_decode.mutex_failure);
+      AssertFatal(ret == 0, "mutex destroy failed with %d\n", ret);
     }
   }
 }
@@ -345,7 +379,7 @@ void free_nr_ue_dl_harq(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES], int
 void free_nr_ue_ul_harq(NR_UL_UE_HARQ_t harq_list[NR_MAX_HARQ_PROCESSES], int number_of_processes, int num_rb, int num_ant_tx)
 {
   int max_layers = min(num_ant_tx, NR_MAX_NB_LAYERS);
-  uint16_t a_segments = MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER*max_layers;  //number of segments to be allocated
+  uint16_t a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * max_layers;  //number of segments to be allocated
 
   if (num_rb != 273) {
     a_segments = a_segments*num_rb;
@@ -357,18 +391,14 @@ void free_nr_ue_ul_harq(NR_UL_UE_HARQ_t harq_list[NR_MAX_HARQ_PROCESSES], int nu
 #ifdef LDPC_CUDA
     {
       // nr_init_ul_harq_processes() makes single allocation(!)
-      cudaFreeHost(harq_list[i].c[0]);
-      cudaFreeHost(harq_list[i].d[0]);
+      gpuFreeHost(harq_list[i].c[0]);
     }
 #else
     for (int r = 0; r < a_segments; r++) {
       free_and_zero(harq_list[i].c[r]);
-      free_and_zero(harq_list[i].d[r]);
     }
     free_and_zero(harq_list[i].c);
-    free_and_zero(harq_list[i].d);
 #endif
-    free_and_zero(harq_list[i].e);
     free_and_zero(harq_list[i].f);
   }
 }
@@ -384,8 +414,8 @@ void free_nr_ue_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors)
     free_and_zero(buffers[i].pdsch_dl_ch_estimates);
     for (int c = 0; c < 2; c++) {
 #ifdef LDPC_CUDA
-      cudaFreeHost(buffers[i].llr[c]);
-      cudaFreeHost(buffers[i].llr_dev[c]);
+      // llr_dev[c] is the device alias of llr[c], not a separate allocation
+      gpuFreeHost(buffers[i].llr[c]);
 #else
       free_and_zero(buffers[i].llr[c]);
 #endif
@@ -403,28 +433,53 @@ void term_nr_ue_transport(PHY_VARS_NR_UE *ue)
   free_and_zero(ue->pdsch_scratch);
 }
 
-void nr_init_dl_harq_processes(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES], int number_of_processes, int num_rb)
+void init_nr_ue_sl_transport(PHY_VARS_NR_UE *ue)
 {
-  int a_segments = MAX_NUM_NR_DLSCH_SEGMENTS; // number of segments to be allocated
-  if (num_rb != 273) {
-    a_segments = a_segments*num_rb;
-    a_segments = (a_segments/273)+1;
-  }
+  NR_DL_FRAME_PARMS *sl_fp = &ue->SL_UE_PHY_PARAMS.sl_frame_params;
+  nr_init_ul_harq_processes(ue->sl_harq_processes, NR_MAX_HARQ_PROCESSES, sl_fp->N_RB_SL, sl_fp->nb_antennas_tx);
+}
 
-  for (int j=0; j<2; j++) {
+void term_nr_ue_sl_transport(PHY_VARS_NR_UE *ue)
+{
+  NR_DL_FRAME_PARMS *sl_fp = &ue->SL_UE_PHY_PARAMS.sl_frame_params;
+  free_nr_ue_ul_harq(ue->sl_harq_processes, NR_MAX_HARQ_PROCESSES, sl_fp->N_RB_SL, sl_fp->nb_antennas_tx);
+}
+
+/* Upper bound of the LDPC code blocks of a TB on num_rb PRB and layers, from TS 38.214 5.1.3.2 and 38.212 5.2.2, without
+ * the MAC TBS tables: at most 156 RE per PRB, 256QAM and code rate 948/1024 give N_info; the quantized N' exceeds N_info
+ * by less than N_info / 64, and the TBS with its CRC fits in ceil((N' + 24) / 8424) code blocks of BG1. */
+static int nr_max_ldpc_segments(int num_rb, int layers)
+{
+  int64_t n_info = (int64_t)156 * num_rb * NR_MAX_QM * layers * 948 / 1024;
+  n_info += n_info / 64;
+  return (n_info + 24 + 8423) / 8424;
+}
+
+void nr_init_dl_harq_processes(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES],
+                               int number_of_processes,
+                               int num_rb,
+                               int max_layers)
+{
+  // UL-only simulators have no RX antennas, but CUDA still needs a nonempty mapped buffer.
+  int a_segments = 1;
+  if (max_layers > 0) {
+    // Keep the existing decoder limit; larger TBs are rejected by nr_dlsch_decoding().
+    a_segments = min(nr_max_ldpc_segments(num_rb, max_layers), MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * max_layers);
+  }
+  // the second codeword only exists above 4 layers (TS 38.211 Table 7.3.1.3-1)
+  const int num_cw = NR_MAX_NB_LAYERS > 4 ? 2 : 1;
+
+  for (int j = 0; j < num_cw; j++) {
     for (int i=0; i<number_of_processes; i++) {
       memset(harq_list[j] + i, 0, sizeof(NR_DL_UE_HARQ_t));
       init_downlink_harq_status(harq_list[j] + i);
 
 #ifdef LDPC_CUDA
-      cudaError_t err = cudaHostAlloc((void **)&harq_list[j][i].c, a_segments * sizeof(uint8_t *) * 1056, cudaHostAllocMapped);
-      AssertFatal(err == cudaSuccess, "CUDA Error (harq.c): %s\n", cudaGetErrorString(err));
-      err = cudaHostGetDevicePointer((void **)&harq_list[j][i].cdev, (void *)harq_list[j][i].c, 0);
-      AssertFatal(err == cudaSuccess, "CUDA Error (harq.cdev): %s\n", cudaGetErrorString(err));
-#else
-      harq_list[j][i].c = malloc16(a_segments * sizeof(*harq_list[j][i].c) * 1056);
+      harq_list[j][i].c = gpuHostAlloc_or_fail(a_segments * sizeof(uint8_t *) * 1056, gpuHostAllocMapped);
+      harq_list[j][i].cdev = gpuHostGetDevicePointer_or_fail(harq_list[j][i].c);
 #endif
-      harq_list[j][i].d = malloc16(a_segments * sizeof(*harq_list[j][i].d) * 3 * 8448);
+      // segment r of d starts at r * Kc * Z (nrLDPC_coding_segment_decoder.c): Kc * Z is at most 68 * 384 (BG1)
+      harq_list[j][i].d = malloc16(a_segments * sizeof(*harq_list[j][i].d) * 68 * 384);
       init_abort(&harq_list[j][i].abort_decode);
       harq_list[j][i].status  = 0;
       harq_list[j][i].DLround = 0;
@@ -434,56 +489,46 @@ void nr_init_dl_harq_processes(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSE
 
 void nr_init_ul_harq_processes(NR_UL_UE_HARQ_t harq_list[NR_MAX_HARQ_PROCESSES], int number_of_processes, int num_rb, int num_ant_tx)
 {
-  int max_layers = min(num_ant_tx, NR_MAX_NB_LAYERS);
-  uint16_t a_segments = MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER*max_layers;  //number of segments to be allocated
+  const int max_layers = max(1, min(num_ant_tx, NR_MAX_NB_LAYERS));
+  // the largest TB with its 24-bit CRC fits in these code blocks of 1056 bytes; keep the existing encoder limit,
+  // nr_ulsch_pre_encoding() rejects larger TBs
+  uint16_t a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * max_layers;
+  const int ulsch_bytes = min(nr_max_ldpc_segments(num_rb, max_layers), a_segments) * 1056;
 
   if (num_rb != 273) {
-    a_segments = a_segments * num_rb;
-    a_segments = a_segments / 273 + 1;
+    a_segments = a_segments*num_rb;
+    a_segments = a_segments/273 +1;
   }
-
-  uint32_t ulsch_bytes = a_segments * 1056;
 
   for (int i = 0; i < number_of_processes; i++) {
     memset(&harq_list[i], 0, sizeof(NR_UL_UE_HARQ_t));
 
     harq_list[i].payload_AB = malloc16_clear(ulsch_bytes);
+    harq_list[i].payload_AB_size = ulsch_bytes;
 
 #ifdef LDPC_CUDA
-    uint8_t *tmp_c, *tmp_d;
-    size_t total_c_size = a_segments * 8448;
-    size_t total_d_size = a_segments * 68 * 384 * sizeof(uint32_t);
+    size_t total_c_size = a_segments * NR_MAX_BLOCK_LENGTH;
 
-    cudaError_t err = cudaHostAlloc((void **)&tmp_c, total_c_size, cudaHostAllocMapped);
-    AssertFatal(err == cudaSuccess, "cudaHostAlloc() tmp_c: %s\n", cudaGetErrorString(err));
-    err = cudaHostAlloc((void **)&tmp_d, total_d_size, cudaHostAllocMapped);
-    AssertFatal(err == cudaSuccess, "cudaHostAlloc() tmp_d: %s\n", cudaGetErrorString(err));
+    uint8_t *tmp_c = gpuHostAlloc_or_fail(total_c_size, gpuHostAllocMapped);
     memset(tmp_c, 0, total_c_size);
-    memset(tmp_d, 0, total_d_size);
 
-    err = cudaHostAlloc((void **)&harq_list[i].c, a_segments * sizeof(uint8_t *), cudaHostAllocMapped);
-    AssertFatal(err == cudaSuccess, "cudaHostAlloc() harq.c: %s\n", cudaGetErrorString(err));
-    err = cudaHostAlloc((void **)&harq_list[i].d, a_segments * sizeof(uint8_t *), cudaHostAllocMapped);
-    AssertFatal(err == cudaSuccess, "cudaHostAlloc() harq.d: %s\n", cudaGetErrorString(err));
+    harq_list[i].c = gpuHostAlloc_or_fail(a_segments * sizeof(uint8_t *), gpuHostAllocMapped);
 
     for (int r = 0; r < a_segments; r++) {
-      harq_list[i].c[r] = tmp_c + (r * 8448);
-      harq_list[i].d[r] = (uint8_t *)(tmp_d + (r * 68 * 384 * sizeof(uint32_t)));
+      harq_list[i].c[r] = tmp_c + (r * NR_MAX_BLOCK_LENGTH);
     }
 
 #else
     harq_list[i].c = malloc16(a_segments * sizeof(uint8_t *));
-    harq_list[i].d = malloc16(a_segments * sizeof(uint8_t *));
 
     for (int r = 0; r < a_segments; r++) {
-      harq_list[i].c[r] = malloc16_clear(8448);
-      harq_list[i].d[r] = malloc16_clear(68 * 384);
+      harq_list[i].c[r] = malloc16_clear(NR_MAX_BLOCK_LENGTH);
     }
 #endif
 
-    uint32_t ef_size = 14 * num_rb * 12 * 16;
-    harq_list[i].e = malloc16_clear(ef_size);
-    harq_list[i].f = malloc16_clear(ef_size);
+    // coded bits, packed 8 per byte: G_max / 8 bytes
+    int f_size = nr_max_coded_bits(num_rb, NR_SYMBOLS_PER_SLOT, max_layers) / 8 + 8;
+    harq_list[i].f = malloc16_clear(f_size);
     harq_list[i].round = 0;
   }
 }
@@ -492,10 +537,22 @@ void nr_init_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors, const NR_DL
 {
   const uint32_t pdsch_buf_size_max = (fp->N_RB_DL * NR_NB_SC_PER_RB + 15) & ~15;
   const uint32_t pdsch_est_size = fp->symbols_per_slot * fp->ofdm_symbol_size;
-  const uint32_t llr_buf_max = NR_NB_SC_PER_RB * NR_SYMBOLS_PER_SLOT * fp->N_RB_DL * 8 * NR_MAX_NB_LAYERS;
-  const size_t comp_elems = (size_t)NR_SYMBOLS_PER_SLOT * NR_MAX_NB_LAYERS * pdsch_buf_size_max;
-  const size_t rho_elems  = (size_t)NR_SYMBOLS_PER_SLOT * NR_MAX_NB_LAYERS * NR_MAX_NB_LAYERS * pdsch_buf_size_max;
-  const size_t ch_est_elems = (size_t)fp->nb_antennas_rx * NR_MAX_NB_LAYERS * pdsch_est_size;
+
+  /* Cap layer dimension at nb_antennas_rx instead of NR_MAX_NB_LAYERS to
+   * right-size all per-actor scratch buffers, reducing the PDSCH working
+   * set and easing L2 cache pressure. */
+  const int max_layers = min(fp->nb_antennas_rx, NR_MAX_NB_LAYERS);
+  const uint32_t llr_buf_max = nr_max_coded_bits(fp->N_RB_DL, NR_SYMBOLS_PER_SLOT, max_layers);
+  /* Buffers are now 1-symbol-wide: channel compensation writes into them and
+   * LLR+demapping consumes them within the same nr_rx_pdsch() call, so there
+   * is no need to keep slot-wide storage. */
+  const size_t comp_elems = (size_t)max_layers * pdsch_buf_size_max;
+  const size_t ch_est_elems = (size_t)fp->nb_antennas_rx * max_layers * pdsch_est_size;
+
+  /* rho_dl (the nl x nl Gram H^H H) feeds the ML LLR kernels and the Gram-based linear MMSE, so it
+   * is needed for any multi-layer reception; skip it only when a single layer is possible. */
+  const size_t rho_elems = max_layers > 1 ? (size_t)max_layers * max_layers * pdsch_buf_size_max : 0;
+
   for (int i = 0; i < num_actors; i++) {
     buffers[i].pdsch_buf_size_max           = pdsch_buf_size_max;
     buffers[i].pdsch_est_size        = pdsch_est_size;
@@ -504,24 +561,28 @@ void nr_init_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors, const NR_DL
     buffers[i].dl_ch_mag             = malloc16_clear(comp_elems   * sizeof(c16_t));
     buffers[i].dl_ch_magb            = malloc16_clear(comp_elems   * sizeof(c16_t));
     buffers[i].dl_ch_magr            = malloc16_clear(comp_elems   * sizeof(c16_t));
-    buffers[i].rho_dl                = malloc16_clear(rho_elems    * sizeof(c16_t));
+    buffers[i].rho_dl                = rho_elems ? malloc16_clear(rho_elems * sizeof(c16_t)) : NULL;
     buffers[i].pdsch_dl_ch_estimates = malloc16_clear(ch_est_elems * sizeof(int32_t));
-    for (int c = 0; c < 2; c++) {
+    /* Per TS 38.211 Table 7.3.1.3-1, 1 codeword is used for 1-4 layers.
+     * NR_MAX_NB_LAYERS == 4, so llr[1] is never needed. */
+    for (int c = 0; c < 1; c++) {
 #ifdef LDPC_CUDA
-      cudaError_t err = cudaHostAlloc((void **)&buffers[i].llr[c], (66 * 3 * 8448) * sizeof(int16_t), cudaHostAllocMapped);
-      AssertFatal(err == cudaSuccess, "CUDA Error (pusch_llr): %s\n", cudaGetErrorString(err));
-      err = cudaHostGetDevicePointer((void **)&buffers[i].llr_dev[c], buffers[i].llr[c], 0);
-      AssertFatal(err == cudaSuccess, "CUDA Error (pusch_llr_dev): %s\n", cudaGetErrorString(err));
+      buffers[i].llr[c] = gpuHostAlloc_or_fail((66 * 3 * NR_MAX_BLOCK_LENGTH) * sizeof(int16_t), gpuHostAllocMapped);
+      buffers[i].llr_dev[c] = gpuHostGetDevicePointer_or_fail(buffers[i].llr[c]);
 #else
-      buffers[i].llr[c]              = malloc16(llr_buf_max * sizeof(int16_t));
+      buffers[i].llr[c] = malloc16(llr_buf_max * sizeof(int16_t));
 #endif
     }
+    buffers[i].llr[1] = NULL;
   }
 }
 
 void init_nr_ue_transport(PHY_VARS_NR_UE *ue)
 {
-  nr_init_dl_harq_processes(ue->dl_harq_processes, NR_MAX_HARQ_PROCESSES, ue->frame_parms.N_RB_DL);
+  nr_init_dl_harq_processes(ue->dl_harq_processes,
+                            NR_MAX_HARQ_PROCESSES,
+                            ue->frame_parms.N_RB_DL,
+                            min(ue->frame_parms.nb_antennas_rx, NR_MAX_NB_LAYERS));
   nr_init_ul_harq_processes(ue->ul_harq_processes, NR_MAX_HARQ_PROCESSES, ue->frame_parms.N_RB_UL, ue->frame_parms.nb_antennas_tx);
   const int num_actors = get_nrUE_params()->num_dl_actors > 0 ? get_nrUE_params()->num_dl_actors : 1;
   ue->pdsch_num_actors = num_actors;
@@ -536,6 +597,7 @@ void init_phy_nr_measurements(PHY_VARS_NR_UE *ue)
   measurements->search_new_cells_pending = false;
   measurements->last_blind_slot = -1;
   measurements->last_slot = -1;
+  measurements->last_meas_slot = -1;
 }
 
 void clean_UE_harq(PHY_VARS_NR_UE *UE)
@@ -618,4 +680,34 @@ void sl_ue_phy_init(PHY_VARS_NR_UE *UE)
   // Generate PSS time domain samples used for correlation during SLSS reception.
   sl_generate_pss_ifft_samples(&UE->SL_UE_PHY_PARAMS, &UE->SL_UE_PHY_PARAMS.init_params);
 
+  // SLSCH allocation
+  UE->max_nb_slsch = NR_SLSCH_RX_MAX;
+  UE->slsch = (NR_gNB_ULSCH_t *)malloc16(UE->max_nb_slsch * sizeof(NR_gNB_ULSCH_t));
+  for (int i = 0; i < UE->max_nb_slsch; i++) {
+    LOG_I(PHY, "Allocating Transport Channel Buffers for SLSCH %d/%d\n", i, UE->max_nb_slsch);
+    UE->slsch[i] = new_gNB_ulsch(UE->max_ldpc_iterations, sl_fp->N_RB_UL);
+  }
+
+  // PSSCH vars allocation
+  int Prx = sl_fp->nb_antennas_rx;
+  int N_RB_UL = sl_fp->N_RB_UL;
+  int n_buf = 2 * Prx;
+  int nb_re_pusch = N_RB_UL * NR_NB_SC_PER_RB;
+  int nb_re_pusch2 = nb_re_pusch + (nb_re_pusch & 7);
+  UE->pssch_thres = 10;
+  UE->pssch_num_actors = get_nrUE_params()->num_dl_actors > 0 ? get_nrUE_params()->num_dl_actors : 1;
+  UE->pssch_vars = (NR_gNB_PUSCH *)malloc16_clear(UE->pssch_num_actors * sizeof(NR_gNB_PUSCH));
+  for (int actor = 0; actor < UE->pssch_num_actors; actor++) {
+    NR_gNB_PUSCH *pssch = &UE->pssch_vars[actor];
+    pssch->ul_ch_estimates = malloc16(n_buf * sizeof(int32_t *));
+    pssch->rxdataF_comp = malloc16(n_buf * sizeof(int32_t *));
+    for (int i = 0; i < n_buf; i++) {
+      pssch->ul_ch_estimates[i] = malloc16_clear(sizeof(int32_t) * sl_fp->ofdm_symbol_size * sl_fp->symbols_per_slot);
+      pssch->rxdataF_comp[i] = malloc16_clear(sizeof(int32_t) * nb_re_pusch2 * sl_fp->symbols_per_slot);
+    }
+    pssch->ulsch_llrs = malloc16_clear(nr_max_coded_bits(N_RB_UL, sl_fp->symbols_per_slot, NR_MAX_NB_LAYERS) * sizeof(int16_t));
+    pssch->ul_valid_re_per_slot = malloc16_clear(sizeof(int16_t) * sl_fp->symbols_per_slot);
+  }
+
+  init_delay_table(sl_fp->ofdm_symbol_size, MAX_DELAY_COMP, NR_MAX_OFDM_SYMBOL_SIZE, sl_fp->delay_table);
 }

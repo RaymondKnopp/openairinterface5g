@@ -3,7 +3,10 @@
  */
 
 #include <stdio.h>
+#include "PHY/gpu_compat.h"
+#include "PHY/gpu_simd_intrin_compat.h"
 #include "openair1/PHY/CODING/nrLDPC_coding/nrLDPC_coding_segment/nr_rate_matching.h"
+#include "openair1/PHY/CODING/nrLDPC_decoder/nrLDPCdecoder_defs.h"
 
 __device__ __forceinline__ int clamp_i16_to_i8(int x)
 {
@@ -39,7 +42,12 @@ __device__ __forceinline__ uint16_t packs_2x16_to_2x8(uint32_t a)
   return (o0) | (o1 << 8);
 }
 
-__global__ void rm(int Ncb_4,
+// Both kernels run over the N positions of each segment's circular buffer, not just Ncb: with limited
+// buffer rate matching (Ncb < N) the positions [Ncb, N) carry no soft bits and get zero LLRs. llr_buffer
+// is shared by every TB, and Ncb shrinks as C grows, so leaving them untouched would feed the decoder
+// whatever an earlier TB with a larger Ncb wrote there.
+__global__ void rm(int N_4,
+                   int Ncb_4,
                    int ind0_4,
                    int E1,
                    int E2,
@@ -77,8 +85,11 @@ __global__ void rm(int Ncb_4,
     return;
   }
 
-  if (ind_4 >= Ncb_4)
+  if (ind_4 >= Ncb_4) {
+    if (ind_4 < N_4)
+      llr_bufferr[2 * Z_4 + ind_4] = 0;
     return;
+  }
   if (clear == 1) {
     dr[2 * ind_4] = 0;
     dr[(2 * ind_4) + 1] = 0;
@@ -105,8 +116,8 @@ __global__ void rm(int Ncb_4,
       printf("check 1b: ind %d ind1 %d ind2 %d\n", ind, ind1, ind2);
 #endif
     if (ind_4 >= ind1 && ind_4 < ind2) {
-      dr[2 * ind_4] = __vaddss2(dr[2 * ind_4], er[2 * (ind_4 - ind1)]);
-      dr[(2 * ind_4) + 1] = __vaddss2(dr[(2 * ind_4) + 1], er[2 * (ind_4 - ind1) + 1]);
+      dr[2 * ind_4] = gpu_vaddss2(dr[2 * ind_4], er[2 * (ind_4 - ind1)]);
+      dr[(2 * ind_4) + 1] = gpu_vaddss2(dr[(2 * ind_4) + 1], er[2 * (ind_4 - ind1) + 1]);
     }
 #ifdef DEBUG_RM
     if (r <= 1 && threadIdx.x == 0 && ind_4 >= ind1 && ind_4 < ind2)
@@ -138,8 +149,8 @@ __global__ void rm(int Ncb_4,
     printf("check 2b: ind %d ind1 %d ind2 %d\n", ind_4, ind1, ind2);
 #endif
   if (ind_4 >= ind1 && ind_4 < ind2) {
-    dr[2 * ind_4] = __vaddss2(dr[2 * ind_4], er[2 * (k + (ind_4 - ind1))]);
-    dr[(2 * ind_4) + 1] = __vaddss2(dr[(2 * ind_4) + 1], er[2 * (k + (ind_4 - ind1)) + 1]);
+    dr[2 * ind_4] = gpu_vaddss2(dr[2 * ind_4], er[2 * (k + (ind_4 - ind1))]);
+    dr[(2 * ind_4) + 1] = gpu_vaddss2(dr[(2 * ind_4) + 1], er[2 * (k + (ind_4 - ind1)) + 1]);
   }
 #ifdef DEBUG_RM
   if (r == 0 && threadIdx.x == 0 && ind >= ind1 && ind < ind2)
@@ -154,8 +165,8 @@ __global__ void rm(int Ncb_4,
   while (k < E_4) {
     ind2 = min(Foffset_4, E_4 - k);
     if (ind_4 < ind2) {
-      dr[2 * ind_4] = __vaddss2(dr[2 * ind_4], er[2 * (k + ind_4)]);
-      dr[(2 * ind_4) + 1] = __vaddss2(dr[(2 * ind_4) + 1], er[2 * (k + ind_4) + 1]);
+      dr[2 * ind_4] = gpu_vaddss2(dr[2 * ind_4], er[2 * (k + ind_4)]);
+      dr[(2 * ind_4) + 1] = gpu_vaddss2(dr[(2 * ind_4) + 1], er[2 * (k + ind_4) + 1]);
     }
 #ifdef DEBUG_RM
     if (r == 0 && threadIdx.x == 0 && ind < ind2 && ind >= ind1)
@@ -166,8 +177,8 @@ __global__ void rm(int Ncb_4,
     ind1 = Foffset_4 + F_4;
     ind2 = ind1 + min(Ncb_4 - ind1, E_4 - k);
     if (ind_4 >= ind1 && ind_4 < ind2 && k < E_4) {
-      dr[2 * ind_4] = __vaddss2(dr[2 * ind_4], er[2 * (k + ind_4 - ind1)]);
-      dr[(2 * ind_4) + 1] = __vaddss2(dr[(2 * ind_4) + 1], er[2 * (k + ind_4 - ind1) + 1]);
+      dr[2 * ind_4] = gpu_vaddss2(dr[2 * ind_4], er[2 * (k + ind_4 - ind1)]);
+      dr[(2 * ind_4) + 1] = gpu_vaddss2(dr[(2 * ind_4) + 1], er[2 * (k + ind_4 - ind1) + 1]);
     }
 #ifdef DEBUG_RM
     if (r == 0 && threadIdx.x == 0 && ind < ind && ind >= ind1)
@@ -188,7 +199,8 @@ __global__ void rm(int Ncb_4,
 #endif
 }
 
-__global__ void rm2(int Ncb_2,
+__global__ void rm2(int N_2,
+                    int Ncb_2,
                     int ind0_2,
                     int E1,
                     int E2,
@@ -209,8 +221,11 @@ __global__ void rm2(int Ncb_2,
   uint32_t *dr = d + (r * seglen_2);
   uint16_t *llr_bufferr = llr_buffer + (r * seglen_2);
 
-  if (ind_2 >= Ncb_2)
+  if (ind_2 >= Ncb_2) {
+    if (ind_2 < N_2)
+      llr_bufferr[2 * Z_2 + ind_2] = 0;
     return;
+  }
 #ifdef RM_DEBUG
   if (r == 0)
     printf("Looking for ind %d...%d, Ncb %d\n", ind_2 * 2, 1 + ind_2 * 2, Ncb_2 * 2);
@@ -248,7 +263,7 @@ __global__ void rm2(int Ncb_2,
     //       if (r==0 && threadIdx.x == 0 && blockIdx.x == 0) printf("check RM1B: ind %d ind1 %d ind2 %d k %d/E
     //       %d\n",4*ind,4*ind1,4*ind2,4*k,4*E);
     if (ind_2 >= ind1 && ind_2 < ind2) {
-      dr[ind_2] = __vaddss2(dr[ind_2], er[ind_2 - ind1]);
+      dr[ind_2] = gpu_vaddss2(dr[ind_2], er[ind_2 - ind1]);
     }
 #ifdef RM_DEBUG
     if (r == 0 /*&& threadIdx.x == 0 && blockIdx.x == 0*/ && ind_2 >= ind1 && ind_2 < ind2)
@@ -267,7 +282,7 @@ __global__ void rm2(int Ncb_2,
   //     if (r==0 && threadIdx.x == 0 && blockIdx.x == 0) printf("check RM2B: ind %d ind1 %d ind2 %d k%d/E
   //     %d\n",4*ind,4*ind1,4*ind2,4*k,4*E);
   if (ind_2 >= ind1 && ind_2 < ind2) {
-    dr[ind_2] = __vaddss2(dr[ind_2], er[(k + (ind_2 - ind1))]);
+    dr[ind_2] = gpu_vaddss2(dr[ind_2], er[(k + (ind_2 - ind1))]);
   }
 #ifdef RM_DEBUG
   if (r == 0 /*&& threadIdx.x == 0 && blockIdx.x == 0*/ && ind_2 >= ind1 && ind_2 < ind2)
@@ -281,7 +296,7 @@ __global__ void rm2(int Ncb_2,
     //        if (r==0 && threadIdx.x == 0 && blockIdx.x == 0) printf("check RM3B: ind %d ind1 %d ind2 %d k %d/E
     //        %d\n",4*ind,0,4*ind2,4*k,4*E);
     if (ind_2 < ind2) {
-      dr[ind_2] = __vaddss2(dr[ind_2], er[(k + ind_2)]);
+      dr[ind_2] = gpu_vaddss2(dr[ind_2], er[(k + ind_2)]);
     }
 #ifdef RM_DEBUG
     if (r == 0 /*&& threadIdx.x == 0 && blockIdx.x == 0*/ && ind_2 < ind2)
@@ -294,7 +309,7 @@ __global__ void rm2(int Ncb_2,
     //        if (r==0 && threadIdx.x == 0 && blockIdx.x == 0) printf("check RM4B: ind %d ind1 %d ind2 %d k %d/E
     //        %d\n",4*ind,0,4*ind2,4*k,4*E);
     if (ind_2 >= ind1 && ind_2 < ind2 && k < E_2) {
-      dr[ind_2] = __vaddss2(dr[ind_2], er[(k + ind_2 - ind1)]);
+      dr[ind_2] = gpu_vaddss2(dr[ind_2], er[(k + ind_2 - ind1)]);
     }
 #ifdef RM_DEBUG
     if (r == 0 /*&& threadIdx.x == 0 && blockIdx.x == 0*/ && ind_2 < ind2 && ind_2 >= ind1)
@@ -325,10 +340,10 @@ extern "C" int nr_rate_matching_ldpc_rx_cuda(uint32_t Tbslbrm,
                                              uint32_t r_firstE2,
                                              uint32_t F,
                                              uint32_t Foffset,
-                                             cudaStream_t *s,
+                                             gpuStream_t *s,
                                              int8_t sidx)
 {
-  if (C == 0 || C > 132) {
+  if (C == 0 || C > NR_LDPC_MAX_NUM_CB) {
     printf("nr_rate_matching: invalid parameter C %d\n", C);
     exit(-1);
   }
@@ -362,8 +377,9 @@ extern "C" int nr_rate_matching_ldpc_rx_cuda(uint32_t Tbslbrm,
          clear);
 #endif
   if ((E1 & 3) == 0 && (E2 & 3) == 0) {
-    dim3 nblocks(((Ncb >> 2) + nthreads - 1) / nthreads, C);
-    rm<<<nblocks, nthreads, 0, s[sidx]>>>(Ncb / 4,
+    dim3 nblocks(((N >> 2) + nthreads - 1) / nthreads, C);
+    rm<<<nblocks, nthreads, 0, s[sidx]>>>(N / 4,
+                                          Ncb / 4,
                                           ind / 4,
                                           E1,
                                           E2,
@@ -378,8 +394,9 @@ extern "C" int nr_rate_matching_ldpc_rx_cuda(uint32_t Tbslbrm,
                                           (uint32_t *)soft_input,
                                           (uint32_t *)llr_buffer);
   } else {
-    dim3 nblocks2(((Ncb >> 1) + nthreads - 1) / nthreads, C);
-    rm2<<<nblocks2, nthreads, 0, s[sidx]>>>(Ncb / 2,
+    dim3 nblocks2(((N >> 1) + nthreads - 1) / nthreads, C);
+    rm2<<<nblocks2, nthreads, 0, s[sidx]>>>(N / 2,
+                                            Ncb / 2,
                                             ind / 2,
                                             E1,
                                             E2,
@@ -394,13 +411,13 @@ extern "C" int nr_rate_matching_ldpc_rx_cuda(uint32_t Tbslbrm,
                                             (uint32_t *)soft_input,
                                             (uint16_t *)llr_buffer);
   }
-  cudaError_t err = cudaPeekAtLastError();
+  gpuError_t err = gpuPeekAtLastError();
 
-  if (err != cudaSuccess) {
+  if (err != gpuSuccess) {
     printf(
         "cuda error (nr_rate_matching_ldpc_rx_cuda): %s  Ncb %d, ind %d, rvidx %d, E1 %d, E2 %d, Foffset %d, F %d, K %d, Z %d, "
         "clear %d\n",
-        cudaGetErrorString(err),
+        gpuGetErrorString(err),
         Ncb,
         ind,
         rvidx,

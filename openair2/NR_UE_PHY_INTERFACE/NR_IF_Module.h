@@ -75,10 +75,6 @@ typedef struct {
 typedef struct {
     /// module id
     module_id_t module_id;
-    /// gNB index
-    uint32_t gNB_index;
-    /// component carrier id
-    int cc_id;
     /// hyper frame number rx
     int hfn_rx;
     /// frame rx
@@ -178,16 +174,6 @@ typedef struct {
  * Non-negative return values indicate success, and ignored.
  */
 typedef int8_t (nr_ue_scheduled_response_f)(nr_scheduled_response_t *scheduled_response);
-
-/*
- * Generic type of an application-defined callback to return various
- * types of data to the application.
- * EXPECTED RETURN VALUES:
- *  -1: Failed to consume bytes. Abort the mission.
- * Non-negative return values indicate success, and ignored.
- */
-typedef void (nr_sl_ue_scheduled_response_f)(nr_scheduled_response_t *sl_scheduled_response);
-
 
 /*
  * Generic type of an application-defined callback to return various

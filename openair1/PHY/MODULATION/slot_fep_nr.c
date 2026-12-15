@@ -6,6 +6,7 @@
 #include "PHY/defs_nr_common.h"
 #include "modulation_UE.h"
 #include "nr_modulation.h"
+#include "executables/nr-ue-fd.h"
 #include "PHY/NR_UE_ESTIMATION/nr_estimation.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include <common/utils/LOG/log.h>
@@ -25,26 +26,36 @@ void nr_symbol_fep(const NR_DL_FRAME_PARMS *frame_parms,
   AssertFatal(slot < frame_parms->slots_per_frame, "slot_fep: Ns must be between 0 and %d\n", frame_parms->slots_per_frame - 1);
 
   dft_size_idx_t dftsize = get_dft(frame_parms->ofdm_symbol_size);
+  const bool is_sl = (link_type == link_type_sl);
+  const int nb_rb = is_sl ? frame_parms->N_RB_SL : frame_parms->N_RB_DL;
+  const int nbins = nb_rb * NR_NB_SC_PER_RB;
   for (unsigned char aa = 0; aa < frame_parms->nb_antennas_rx; aa++) {
+    // OFDM Demod + FFT-shift: the band-limited DFT stores its output fftshifted; the whole symbol
+    // buffer is bit-identical to dft() followed by fftshift_inplace(rxdataF[aa], nbins, N)
     if (dft_stats) start_meas(dft_stats);
-    dft(dftsize, (int16_t *)rxdata[aa], (int16_t *)rxdataF[aa], 1);
+    dft_pruned(dftsize,
+               (int16_t *)rxdata[aa],
+               (int16_t *)rxdataF[aa],
+               frame_parms->ofdm_symbol_size - nbins / 2,
+               nbins,
+               DFT_PRUNE_PACKED);
     if (dft_stats) stop_meas(dft_stats);
 
-    const bool is_sl = (link_type == link_type_sl);
-    apply_nr_rotation_symbol_RX(frame_parms->symbols_per_slot,
-                                frame_parms->slots_per_subframe,
-                                frame_parms->timeshift_symbol_rotation,
-                                frame_parms->first_carrier_offset,
-                                rxdataF[aa],
-                                frame_parms->symbol_rotation[link_type],
-                                is_sl ? frame_parms->N_RB_SL : frame_parms->N_RB_DL,
-                                slot,
-                                symbol);
+    // Phase compensation
+    apply_nr_rotation_symbol_fftshifted_RX(frame_parms->symbols_per_slot,
+                                           frame_parms->slots_per_subframe,
+                                           frame_parms->timeshift_symbol_rotation,
+                                           rxdataF[aa],
+                                           frame_parms->symbol_rotation[link_type],
+                                           nb_rb,
+                                           slot,
+                                           symbol);
   }
 }
 
 int nr_slot_fep(PHY_VARS_NR_UE *ue,
                 const NR_DL_FRAME_PARMS *frame_parms,
+                unsigned int frame,
                 unsigned int slot,
                 unsigned int symbol,
                 c16_t rxdataF[][frame_parms->samples_per_slot_wCP],
@@ -56,6 +67,19 @@ int nr_slot_fep(PHY_VARS_NR_UE *ue,
               "slot_fep: symbol must be between 0 and %d\n",
               frame_parms->symbols_per_slot - 1);
   AssertFatal(slot < frame_parms->slots_per_frame, "slot_fep: Ns must be between 0 and %d\n", frame_parms->slots_per_frame - 1);
+
+  // FD-UE: the Low-PHY demodulated the symbol already.
+  if (ue && ue->fd_ifdevice) {
+    c16_t *dst[frame_parms->nb_antennas_rx];
+    for (int aa = 0; aa < frame_parms->nb_antennas_rx; aa++)
+      dst[aa] = &rxdataF[aa][frame_parms->ofdm_symbol_size * symbol];
+    if (!ue->fd_ifdevice->read_symbol(ue->fd_ifdevice, frame, slot, symbol, dst)) {
+      for (int aa = 0; aa < frame_parms->nb_antennas_rx; aa++)
+        memset(dst[aa], 0, frame_parms->ofdm_symbol_size * sizeof(c16_t));
+      return -1;
+    }
+    return 0;
+  }
 
   bool is_sl = (linktype == link_type_sl);
   bool is_synchronized = (ue) ? ue->is_synchronized : false;
@@ -120,12 +144,12 @@ int nr_slot_fep(PHY_VARS_NR_UE *ue,
   return 0;
 }
 
-int nr_symbol_fep_ul(const NR_DL_FRAME_PARMS *fp,
-                     const c16_t *rxdata,
-                     c16_t *rxdataF,
-                     unsigned char symbol,
-                     unsigned char slot,
-                     int sample_offset)
+void nr_symbol_fep_ul_shifted(const NR_DL_FRAME_PARMS *fp,
+                              const c16_t *rxdata,
+                              c16_t *rxdataF,
+                              unsigned char symbol,
+                              unsigned char slot,
+                              int sample_offset)
 {
   dft_size_idx_t dftsize = get_dft(fp->ofdm_symbol_size);
   // This is for misalignment issues
@@ -157,47 +181,24 @@ int nr_symbol_fep_ul(const NR_DL_FRAME_PARMS *fp,
     rxdata_ptr = (int16_t *)&rxdata[rxdata_offset];
   }
 
-  dft(dftsize, rxdata_ptr, (int16_t *)rxdataF, 1);
-
-  return 0;
+  const int nbins = fp->N_RB_UL * NR_NB_SC_PER_RB;
+  dft_pruned(dftsize, rxdata_ptr, (int16_t *)rxdataF, fp->ofdm_symbol_size - nbins / 2, nbins, DFT_PRUNE_PACKED);
 }
 
-void apply_nr_rotation_symbol_RX(const int symbols_per_slot,
-                                 const int slots_per_subframe,
-                                 const c16_t *shift_rot,
-                                 const int first_carrier_offset,
-                                 c16_t *rxdataF,
-                                 const c16_t *rot,
-                                 int nb_rb,
-                                 int slot,
-                                 int symbol)
+void apply_nr_rotation_symbol_fftshifted_RX(const int symbols_per_slot,
+                                            const int slots_per_subframe,
+                                            const c16_t *shift_rot,
+                                            c16_t *rxdataF,
+                                            const c16_t *rot,
+                                            const int nb_rb,
+                                            const int slot,
+                                            const int symbol)
 {
   const int symb_offset = (slot % slots_per_subframe) * symbols_per_slot;
-
   c16_t rot2 = rot[symbol + symb_offset];
   rot2.i = -rot2.i;
-  LOG_D(PHY, "slot %d, symb_offset %d rotating by %d.%d\n", slot, symb_offset, rot2.r, rot2.i);
-  c16_t *this_symbol = rxdataF;
-
-  if (nb_rb & 1) {
-    rotate_cpx_vector(this_symbol, rot2, this_symbol, (nb_rb + 1) * 6, 15);
-    rotate_cpx_vector(this_symbol + first_carrier_offset - 6, rot2, this_symbol + first_carrier_offset - 6, (nb_rb + 1) * 6, 15);
-    mult_cpx_vector(this_symbol, shift_rot, this_symbol, (nb_rb + 1) * 6, 15);
-    mult_cpx_vector(this_symbol + first_carrier_offset - 6,
-                    shift_rot + first_carrier_offset - 6,
-                    this_symbol + first_carrier_offset - 6,
-                    (nb_rb + 1) * 6,
-                    15);
-  } else {
-    rotate_cpx_vector(this_symbol, rot2, this_symbol, nb_rb * 6, 15);
-    rotate_cpx_vector(this_symbol + first_carrier_offset, rot2, this_symbol + first_carrier_offset, nb_rb * 6, 15);
-    mult_cpx_vector(this_symbol, shift_rot, this_symbol, nb_rb * 6, 15);
-    mult_cpx_vector(this_symbol + first_carrier_offset,
-                    shift_rot + first_carrier_offset,
-                    this_symbol + first_carrier_offset,
-                    nb_rb * 6,
-                    15);
-  }
+  rotate_cpx_vector(rxdataF, rot2, rxdataF, nb_rb * NR_NB_SC_PER_RB, 15);
+  mult_cpx_vector(rxdataF, shift_rot, rxdataF, nb_rb * NR_NB_SC_PER_RB, 15);
 }
 
 void nr_ofdm_demod_and_rx_rotation(c16_t **rxdata,
@@ -212,16 +213,17 @@ void nr_ofdm_demod_and_rx_rotation(c16_t **rxdata,
   for (int aa = 0; aa < nb_antennas; aa++) {
     for (uint8_t symbol = 0; symbol < fp->symbols_per_slot; symbol++) {
       if (was_symbol_used[symbol] == true) {
-        nr_symbol_fep_ul(fp, &rxdata[aa][0], &rxdataF[aa][slot_offsetF + symbol * fp->ofdm_symbol_size], symbol, slot, 0);
-        apply_nr_rotation_symbol_RX(fp->symbols_per_slot,
-                                    fp->slots_per_subframe,
-                                    fp->timeshift_symbol_rotation,
-                                    fp->first_carrier_offset,
-                                    &rxdataF[aa][slot_offsetF + symbol * fp->ofdm_symbol_size],
-                                    fp->symbol_rotation[linktype],
-                                    fp->N_RB_UL,
-                                    slot,
-                                    symbol);
+        // OFDM Demod + FFT-shift
+        nr_symbol_fep_ul_shifted(fp, &rxdata[aa][0], &rxdataF[aa][slot_offsetF + symbol * fp->ofdm_symbol_size], symbol, slot, 0);
+        // Phase compensation
+        apply_nr_rotation_symbol_fftshifted_RX(fp->symbols_per_slot,
+                                               fp->slots_per_subframe,
+                                               fp->timeshift_symbol_rotation,
+                                               &rxdataF[aa][slot_offsetF + symbol * fp->ofdm_symbol_size],
+                                               fp->symbol_rotation[linktype],
+                                               fp->N_RB_UL,
+                                               slot,
+                                               symbol);
       }
     }
   }

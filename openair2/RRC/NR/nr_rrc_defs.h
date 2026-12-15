@@ -36,6 +36,7 @@
 #include "openair2/LAYER2/nr_pdcp/nr_pdcp_configuration.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_configuration.h"
 #include "openair2/SDAP/nr_sdap/nr_sdap_configuration.h"
+#include "openair2/RRC/NR/nrdc_configuration.h"
 
 typedef enum {
   NR_RRC_OK=0,
@@ -44,10 +45,6 @@ typedef enum {
   NR_RRC_Handover_failed,
   NR_RRC_HO_STARTED
 } NR_RRC_status_t;
-
-#define MAX_MEAS_OBJ                                  7
-#define MAX_MEAS_CONFIG                               7
-#define MAX_MEAS_ID                                   7
 
 #define UNDEF_SECURITY_MODE                           0xff
 #define NO_SECURITY_MODE                              0x20
@@ -73,7 +70,8 @@ typedef enum pdu_session_satus_e {
   PDU_SESSION_STATUS_ESTABLISHED,
   PDU_SESSION_STATUS_TOMODIFY, // ENDC NSA
   PDU_SESSION_STATUS_FAILED,
-  PDU_SESSION_STATUS_TORELEASE, // to release DRB between eNB and UE
+  PDU_SESSION_STATUS_TORELEASE, // PDU Session Release
+  PDU_SESSION_STATUS_NOTIFYONRELEASE, // N3 GTP-U Error Indication triggers Resource Notify
 } pdu_session_status_t;
 
 typedef struct pdusession_s {
@@ -100,6 +98,19 @@ typedef struct pdu_session_param_s {
   ngap_cause_t cause;
 } rrc_pdu_session_param_t;
 
+/* Protocol-neutral PDCP COUNT value — used by both N2 and Xn SN Status Transfer */
+typedef struct {
+  uint32_t sn;
+  uint32_t hfn;
+} rrc_pdcp_count_t;
+
+/* Protocol-neutral per-DRB PDCP status — used by both N2 and Xn SN Status Transfer */
+typedef struct {
+  uint8_t drb_id;
+  rrc_pdcp_count_t ul_count;
+  rrc_pdcp_count_t dl_count;
+} rrc_drb_pdcp_status_t;
+
 typedef struct drb_s {
   int status;
   int drb_id;
@@ -122,12 +133,15 @@ typedef enum {
   RRC_PDUSESSION_ESTABLISH,
   RRC_PDUSESSION_MODIFY,
   RRC_PDUSESSION_RELEASE,
+  RRC_PDUSESSION_RESOURCE_NOTIFY,
   RRC_UECAPABILITY_ENQUIRY,
+  RRC_F1_NRDC_IN_PROGRESS,
+  RRC_SECURITY_MODE_COMMAND,
 } rrc_action_t;
 
 typedef struct nr_rrc_config {
   uint32_t tac;
-  plmn_id_t plmn[PLMN_LIST_MAX_SIZE];
+  plmn_id_t plmn[NR_MAX_NB_PLMNS];
   uint8_t num_plmn;
 
   bool um_on_default_drb;
@@ -221,6 +235,9 @@ typedef struct gNB_RRC_UE_s {
 
   uint32_t                           rrc_ue_id;
   uint64_t amf_ue_ngap_id;
+  /* Serving AMF's NG-C transport address; populated from NGAP Initial Context
+   * Setup Request and forwarded in Xn HO Request as cp_tnl_ip_source. */
+  transport_layer_addr_t amf_ng_ip;
   // Globally Unique AMF Identifier
   nr_guami_t ue_guami;
   // Serving PLMN of the UE
@@ -249,6 +266,7 @@ typedef struct gNB_RRC_UE_s {
   uint32_t                           ue_reconfiguration_counter;
   bool ongoing_reconfiguration;
   bool an_release; // flag if core requested UE release
+  bool xn_released; // flag if the Xn handover target released the UE (UE Context Release)
 
   /* NGUEContextSetup might come with PDU sessions, but setup needs to be
    * delayed after security (and capability); PDU sessions are stored here */
@@ -261,10 +279,23 @@ typedef struct gNB_RRC_UE_s {
   /* Nas Pdu */
   byte_array_t nas_pdu;
 
+  /* TS 38.413 9.3.3.23 / 38.304 §7.1: 0..1023, or UINT16_MAX if absent */
+  uint16_t ue_identity_index;
+  /* TS 38.413 9.3.1.90 UE Specific DRX RF {32,64,128,256}, 0 = absent */
+  uint16_t ue_specific_drx_rf;
+
   /* hack, see rrc_gNB_process_NGAP_PDUSESSION_SETUP_REQ() for more info */
   delayed_action_state_t delayed_action;
 
   nr_redcap_ue_cap_t *redcap_cap;
+
+  /* measurement IDs */
+  uint64_t measurement_object_ids;       /* bitfield, 64 possible values */
+  uint64_t measurement_ids;              /* bitfield, 64 possible values */
+  uint64_t report_config_ids;            /* bitfield, 64 possible values */
+
+  /* opaque pointer to store NR-DC state (NULL when no NR-DC) */
+  void *nrdc;
 } gNB_RRC_UE_t;
 
 typedef struct rrc_gNB_ue_context_s {
@@ -378,6 +409,13 @@ typedef struct {
   nr_neighbour_cell_sib4_freq_t freq_cfg;
 } nr_inter_freq_cfg_t;
 
+typedef struct {
+  // Number of F1 and N2 handovers successfully completed to this neighbour cell
+  uint16_t ho_success_count;
+  // Shall be incremented with each neighbour information change
+  uint16_t version;
+} nr_neighbour_cell_stats_t;
+
 /** @brief Neighbor cell configuration structure
  * Single source of truth for neighbor cell information, used across multiple protocols/scopes:
  * - Handover (NGAP/XnAP): for target gNB (ID, plmn, tac, nrcell_id, physicalCellId)
@@ -408,6 +446,7 @@ typedef struct {
   nr_neighbour_cell_sib3_t sib3;
   // SIB4 (inter-frequency neighbor cell-specific parameters)
   nr_neighbour_cell_sib4_t sib4;
+  nr_neighbour_cell_stats_t stats;
 } nr_neighbour_cell_t;
 
 typedef struct neighbour_cell_configuration_s {
@@ -437,6 +476,7 @@ typedef struct nr_mac_rrc_dl_if_s {
 typedef struct cucp_cuup_if_s {
   cucp_cuup_bearer_context_setup_func_t bearer_context_setup;
   cucp_cuup_bearer_context_mod_func_t bearer_context_mod;
+  cucp_cuup_bearer_context_mod_confirm_func_t bearer_context_mod_confirm;
   cucp_cuup_bearer_context_release_func_t bearer_context_release;
 } cucp_cuup_if_t;
 
@@ -606,6 +646,18 @@ typedef struct sib2_config_s {
 /* MR.NRScSSSINR histogram dimension (3GPP TS 28.552 §5.1.1.32). */
 #define NR_KPM_SS_SINR_NB_LEVELS 128 /* SS-SINR report level: 0..127, TS 38.133 Table 10.1.16.1-1 */
 
+/** Peer gNB with an active Xn interface, used during measurement-report
+ *  processing to decide between Xn-HO and N2-HO. */
+typedef struct rrc_xn_candidate_s {
+  RB_ENTRY(rrc_xn_candidate_s) entry;
+  /* remote gNB identity (tree key) */
+  uint32_t gnb_id;
+  /* SCTP association to that gNB */
+  sctp_assoc_t assoc_id;
+} rrc_xn_candidate_t;
+
+int rrc_xn_candidate_cmp(struct rrc_xn_candidate_s *a, struct rrc_xn_candidate_s *b);
+
 //---NR---(completely change)---------------------
 typedef struct gNB_RRC_INST_s {
 
@@ -648,9 +700,15 @@ typedef struct gNB_RRC_INST_s {
   RB_HEAD(rrc_cuup_tree, nr_rrc_cuup_container_t) cuups; // CU-UPs, indexed by assoc_id
   size_t num_cuups;
 
+  /* Peer gNBs reachable over an active Xn interface, indexed by gnb_id.
+   * Populated by XNAP_SETUP_IND; consulted during measurement-report
+   * processing to prefer Xn-HO over N2-HO when a Xn link is available. */
+  RB_HEAD(rrc_xn_cand_tree, rrc_xn_candidate_s) xn_candidates;
+
   // PDCP configuration parameters loaded during startup
   nr_pdcp_configuration_t pdcp_config;
   nr_rlc_configuration_t rlc_config;
+  nrdc_configuration_t nrdc_config;
 
   /// cell-wide NR serving-cell SS-SINR distribution, see 28.552 5.1.1.32
   /// 0-127 SS-SINR report level (TS 38.133)

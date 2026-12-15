@@ -8,6 +8,7 @@
 #include "openair1/PHY/defs_RU.h"
 #include "openair1/PHY/defs_nr_common.h"
 #include "openair1/PHY/defs_gNB.h"
+#include "openair1/PHY/INIT/nr_phy_init.h"
 
 void nr_phy_init_RU(RU_t *ru)
 {
@@ -21,13 +22,15 @@ void nr_phy_init_RU(RU_t *ru)
   int nb_tx_streams = ru->nb_tx;
   int nb_rx_streams = ru->nb_rx;
   LOG_I(NR_PHY, "nb_tx_streams %d, nb_rx_streams %d\n", nb_tx_streams, nb_rx_streams);
-  const unsigned int num_symbols = fp->symbols_per_slot * fp->slots_per_frame;
-  ru->common.beam_id = malloc16_clear(num_symbols * sizeof(*ru->common.beam_id));
-  for (int i = 0; i < num_symbols; i++) {
-    ru->common.beam_id[i] = malloc16_clear(nb_tx_streams * sizeof(**ru->common.beam_id));
-  }
 
-  if ((nb_tx_streams > fp->nb_antennas_tx) || (nb_rx_streams > fp->nb_antennas_rx))
+  // with a digital beam table, L1 combines the TX logical ports onto every baseband port; RX is not beamformed
+  const nfapi_nr_dbt_pdu_t *dbt = &ru->config.dbt_config;
+  if (dbt->num_dig_beams > 0)
+    AssertFatal(dbt->num_txrus == nb_tx_streams,
+                "digital beam table has %d weights per beam, but the RU has %d TX antennas\n",
+                dbt->num_txrus,
+                nb_tx_streams);
+  if ((dbt->num_dig_beams == 0 && nb_tx_streams > fp->nb_antennas_tx) || (nb_rx_streams > fp->nb_antennas_rx))
     LOG_W(NR_PHY, "There could be unused baseband ports because of fewer logical ports.\n");
 
   if (ru->if_south <= REMOTE_IF5) { // this means REMOTE_IF5 or LOCAL_RF, so allocate memory for time-domain signals 
@@ -58,29 +61,10 @@ void nr_phy_init_RU(RU_t *ru)
   }
   if (ru->function != NGFI_RRU_IF5) { // we need to do RX/TX RU processing
     LOG_D(PHY, "nb_tx %d\n", ru->nb_tx);
-    ru->common.rxdata_7_5kHz = (int32_t**)malloc16(ru->nb_rx*sizeof(int32_t*) );
-    for (int i = 0; i < ru->nb_rx; i++) {
-      ru->common.rxdata_7_5kHz[i] = (int32_t*)malloc16_clear( 2*fp->samples_per_subframe*2*sizeof(int32_t) );
-      LOG_D(PHY, "rxdata_7_5kHz[%d] %p for RU %d\n", i, ru->common.rxdata_7_5kHz[i], ru->idx);
-    }
-
-    // allocate precoding input buffers (TX)
-    ru->common.txdataF = (int32_t **)malloc16(ru->nb_tx*sizeof(int32_t*));
-    // [hna] samples_per_frame without CP
-    for(int i = 0; i < ru->nb_tx; ++i)
-      ru->common.txdataF[i] = (int32_t *)malloc16_clear(fp->samples_per_slot_wCP * sizeof(int32_t));
-
-    // allocate IFFT input buffers (TX)
-    ru->common.txdataF_BF = (int32_t **)malloc16(nb_tx_streams * sizeof(int32_t*));
-    LOG_D(PHY, "[INIT] common.txdata_BF= %p (%lu bytes)\n", ru->common.txdataF_BF, nb_tx_streams * sizeof(int32_t *));
-    for (int i = 0; i < nb_tx_streams; i++) {
-      ru->common.txdataF_BF[i] =
-          (int32_t *)malloc16_clear(fp->samples_per_slot_wCP * sizeof(int32_t));
-      LOG_D(PHY, "txdataF_BF[%d] %p for RU %d\n", i, ru->common.txdataF_BF[i], ru->idx);
-    }
-    // allocate FFT output buffers (RX)
-    ru->common.rxdataF = (int32_t**)malloc16(nb_rx_streams * sizeof(int32_t*));
-    for (int i = 0; i < nb_rx_streams; i++) {
+    // allocate the L1 RX buffers (FFT output), one per L1 RX baseband port
+    const int num_rx_bb = nr_get_num_rx_bb(&ru->config);
+    ru->common.rxdataF = (int32_t**)malloc16(num_rx_bb * sizeof(int32_t*));
+    for (int i = 0; i < num_rx_bb; i++) {
       // allocate 4 slots of I/Q signal data (frequency)
       int size = RU_RX_SLOT_DEPTH * fp->symbols_per_slot * fp->ofdm_symbol_size;
       ru->common.rxdataF[i] = (int32_t*)malloc16_clear(sizeof(**ru->common.rxdataF) * size);
@@ -113,29 +97,10 @@ void nr_phy_free_RU(RU_t *ru)
   } // else: IF5 or local RF -> nothing to free()
 
   if (ru->function != NGFI_RRU_IF5) { // we need to do RX/TX RU processing
-    for (int i = 0; i < ru->nb_rx; i++)
-      free_and_zero(ru->common.rxdata_7_5kHz[i]);
-    free_and_zero(ru->common.rxdata_7_5kHz);
-
-    // free beamforming input buffers (TX)
-    for (int i = 0; i < ru->nb_tx; i++)
-      free_and_zero(ru->common.txdataF[i]);
-    free_and_zero(ru->common.txdataF);
-
-    // free IFFT input buffers (TX)
-    for (int i = 0; i < nb_tx_streams; i++)
-      free_and_zero(ru->common.txdataF_BF[i]);
-    free_and_zero(ru->common.txdataF_BF);
-
     // free FFT output buffers (RX)
-    for (int i = 0; i < nb_rx_streams; i++)
+    for (int i = 0; i < nr_get_num_rx_bb(&ru->config); i++)
       free_and_zero(ru->common.rxdataF[i]);
     free_and_zero(ru->common.rxdataF);
-
-    NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-    for (int i = 0; i < fp->symbols_per_slot * fp->slots_per_frame; ++i)
-      free_and_zero(ru->common.beam_id[i]);
-    free_and_zero(ru->common.beam_id);
   }
 
   PHY_VARS_gNB *gNB0 = ru->gNB_list[0];

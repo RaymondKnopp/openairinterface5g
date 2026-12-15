@@ -33,6 +33,7 @@
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/F1AP/f1ap_ids.h"
 #include "lib/f1ap_interface_management.h"
+#include "lib/f1ap_paging.h"
 #include "rrc_gNB_NGAP.h"
 #include "rrc_gNB_UE_context.h"
 #include "rrc_messages_types.h"
@@ -53,7 +54,7 @@ static int get_ssb_scs(const f1ap_served_cell_info_t *cell_info)
   return cell_info->mode == F1AP_MODE_TDD ? cell_info->tdd.tbw.scs : cell_info->fdd.dl_tbw.scs;
 }
 
-static NR_SSB_MTC_t *get_ssb_mtc(const NR_MeasurementTimingConfiguration_t *mtc)
+NR_SSB_MTC_t *get_ssb_mtc(const NR_MeasurementTimingConfiguration_t *mtc)
 {
   // TODO verify which element of the list to pick
   NR_MeasTimingList_t *mtlist = mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming;
@@ -656,8 +657,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
   DevAssert(rrc);
 
   LOG_I(NR_RRC, "Received F1 Setup Request from gNB_DU %lu (%s) on assoc_id %d\n", req->gNB_DU_id, req->gNB_DU_name, assoc_id);
-  // pre-fill F1 Setup Failure message
-  f1ap_setup_failure_t fail = {.transaction_id = F1AP_get_next_transaction_identifier(0, 0)};
+  // pre-fill F1 Setup Failure message: it answers the request, so it carries its Transaction ID (TS 38.473 §9.3.1.23)
+  f1ap_setup_failure_t fail = {.transaction_id = req->transaction_id};
 
   // check:
   // - PLMN and Cell ID matches
@@ -671,7 +672,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
             it->gNB_DU_name,
             it->assoc_id,
             it->gNB_DU_id);
-      fail.cause = F1AP_CauseMisc_unspecified;
+      fail.cause = F1AP_CAUSE_MISC;
+      fail.cause_value = F1AP_CauseMisc_unspecified;
       rrc->mac_rrc.f1_setup_failure(assoc_id, &fail);
       return;
     }
@@ -699,9 +701,6 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
   if (rrc->node_name != NULL)
     resp.gNB_CU_name = strdup(rrc->node_name);
 
-  if (req->num_cells_available > 1) {
-    LOG_W(NR_RRC, "Received F1 Setup Request with %u cells, only one cell is supported\n", req->num_cells_available);
-  }
   for (int i = 0; i < req->num_cells_available; i++) {
     f1ap_served_cell_info_t *cell_info = &req->cell[i].info;
     if (!rrc_gNB_plmn_matches(rrc, cell_info)) {
@@ -713,7 +712,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
             cell_info->plmn.mcc,
             cell_info->plmn.mnc_digit_length,
             cell_info->plmn.mnc);
-      fail.cause = F1AP_CauseRadioNetwork_plmn_not_served_by_the_gNB_CU;
+      fail.cause = F1AP_CAUSE_RADIO_NETWORK;
+      fail.cause_value = F1AP_CauseRadioNetwork_plmn_not_served_by_the_gNB_CU;
       rrc->mac_rrc.f1_setup_failure(assoc_id, &fail);
       free_f1ap_setup_response(&resp);
       return;
@@ -721,7 +721,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
 
     if (rrc->neighbour_cell_configuration && !valid_du_in_neighbour_configs(rrc->neighbour_cell_configuration, cell_info)) {
       LOG_E(NR_RRC, "problem with DU %ld in neighbor configuration, rejecting DU\n", req->gNB_DU_id);
-      f1ap_setup_failure_t fail = {.cause = F1AP_CauseMisc_unspecified};
+      fail.cause = F1AP_CAUSE_MISC;
+      fail.cause_value = F1AP_CauseMisc_unspecified;
       rrc->mac_rrc.f1_setup_failure(assoc_id, &fail);
       free_f1ap_setup_response(&resp);
       return;
@@ -733,7 +734,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
     if (sys_info != NULL && sys_info->mib != NULL && !(sys_info->sib1 == NULL && IS_SA_MODE(get_softmodem_params()))) {
       if (!extract_sys_info(sys_info, &mib, &sib1)) {
         LOG_W(NR_RRC, "rejecting DU ID %ld\n", req->gNB_DU_id);
-        fail.cause = F1AP_CauseProtocol_semantic_error;
+        fail.cause = F1AP_CAUSE_PROTOCOL;
+        fail.cause_value = F1AP_CauseProtocol_semantic_error;
         rrc->mac_rrc.f1_setup_failure(assoc_id, &fail);
         free_f1ap_setup_response(&resp);
         return;
@@ -757,7 +759,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
             du_name,
             collision->assoc_id);
       rrc_free_cell_container(new);
-      fail.cause = F1AP_CauseRadioNetwork_cell_not_available;
+      fail.cause = F1AP_CAUSE_RADIO_NETWORK;
+      fail.cause_value = F1AP_CauseRadioNetwork_cell_not_available;
       rrc->mac_rrc.f1_setup_failure(assoc_id, &fail);
       free_f1ap_setup_response(&resp);
       return;
@@ -1046,20 +1049,18 @@ void rrc_gNB_process_f1_du_configuration_update(f1ap_gnb_du_configuration_update
     const f1ap_gnb_du_system_info_t *sys_info = conf_up->cell_to_modify[0].sys_info;
 
     if (sys_info != NULL && sys_info->mib != NULL && !(sys_info->sib1 == NULL && IS_SA_MODE(get_softmodem_params()))) {
-      // MIB is mandatory, so will be overwritten. SIB1 is optional, so will
-      // only be overwritten if present in sys_info
-      ASN_STRUCT_FREE(asn_DEF_NR_MIB, cell->mib);
-      if (sys_info->sib1 != NULL) {
-        ASN_STRUCT_FREE(asn_DEF_NR_SIB1, cell->sib1);
-        cell->sib1 = NULL;
-      }
-
       NR_MIB_t *mib = NULL;
-      if (!extract_sys_info(sys_info, &mib, &cell->sib1)) {
+      NR_SIB1_t *sib1 = NULL;
+      if (!extract_sys_info(sys_info, &mib, &sib1)) {
         LOG_W(NR_RRC, "cannot update sys_info for DU %ld\n", du->gNB_DU_id);
       } else {
         DevAssert(mib != NULL);
+        ASN_STRUCT_FREE(asn_DEF_NR_MIB, cell->mib);
         cell->mib = mib;
+        if (sib1 != NULL) {
+          ASN_STRUCT_FREE(asn_DEF_NR_SIB1, cell->sib1);
+          cell->sib1 = sib1;
+        }
         LOG_I(NR_RRC, "update system information of DU %ld\n", du->gNB_DU_id);
       }
     }
@@ -1208,25 +1209,24 @@ void trigger_f1_reset(gNB_RRC_INST *rrc, sctp_assoc_t du_assoc_id)
  *  @param rrc RRC instance
  *  @param tais Array of TAIs (PLMN + TAC) to match against
  *  @param n_tai Number of TAIs in the array (must be > 0)
- *  @param msg Pre-filled F1AP paging message */
-void rrc_send_paging_to_dus(gNB_RRC_INST *rrc, const nr_tai_t tais[], uint8_t n_tai, f1ap_paging_t *msg)
+ *  @param paging Pre-filled F1AP paging message, without cells */
+void rrc_send_paging_to_dus(gNB_RRC_INST *rrc, const nr_tai_t tais[], uint8_t n_tai, const f1ap_paging_t *paging)
 {
-  DevAssert(msg && !msg->cells);
+  DevAssert(paging && !paging->cells);
   DevAssert(n_tai > 0);
+
+  // Message sent to each DU: a copy of paging with a cell list refilled for each DU, freed below
+  f1ap_paging_t msg = cp_f1ap_paging(paging);
+  msg.cells = calloc_or_fail(F1AP_MAX_NB_CELLS, sizeof(*msg.cells));
 
   nr_rrc_du_container_t *du = NULL;
   // Loop over DUs once, for each DU, collects matching cells
   RB_FOREACH (du, rrc_du_tree, &rrc->dus) {
-    RETURN_IF_INVALID_ASSOC_ID(du->assoc_id);
-
-    // Stack-allocated cell list for this DU iteration
-    f1ap_paging_cell_item_t cells[F1AP_MAX_NB_CELLS] = {0};
-    msg->cells = cells;
-    msg->n_cells = 0;
+    msg.n_cells = 0;
 
     // For each cell in this DU, check if it matches any of the matching TAIs
     FOR_EACH_SEQ_ARR (nr_rrc_cell_container_t **, cell, &du->cells) {
-      if (msg->n_cells >= F1AP_MAX_NB_CELLS) {
+      if (msg.n_cells >= F1AP_MAX_NB_CELLS) {
         LOG_W(F1AP,
               "[gNB] Paging: DU assoc_id %d has more than %d matching cells, skipping next cells\n",
               du->assoc_id,
@@ -1244,7 +1244,7 @@ void rrc_send_paging_to_dus(gNB_RRC_INST *rrc, const nr_tai_t tais[], uint8_t n_
         const uint16_t req_tac = req_tai->tac;
         if (cell_plmn->mcc == req_plmn->mcc && cell_plmn->mnc == req_plmn->mnc
             && cell_plmn->mnc_digit_length == req_plmn->mnc_digit_length && cell_tac == req_tac) {
-          f1ap_paging_cell_item_t *paging_cell = &msg->cells[msg->n_cells++];
+          f1ap_paging_cell_item_t *paging_cell = &msg.cells[msg.n_cells++];
           paging_cell->plmn = *cell_plmn;
           paging_cell->nr_cellid = info->cell_id;
           break; // Found match, no need to check other TAIs
@@ -1253,20 +1253,20 @@ void rrc_send_paging_to_dus(gNB_RRC_INST *rrc, const nr_tai_t tais[], uint8_t n_
     }
 
     // Skip DUs with no matching cells
-    if (msg->n_cells == 0)
+    if (msg.n_cells == 0)
       continue;
-    DevAssert(msg->n_cells <= F1AP_MAX_NB_CELLS);
+    DevAssert(msg.n_cells <= F1AP_MAX_NB_CELLS);
     LOG_I(F1AP,
           "[gNB] Paging transfer to DU assoc_id %d: ue_identity_index_value=%u, paging_identity=%lu, n_cells=%u\n",
           du->assoc_id,
-          msg->ue_identity_index_value,
-          msg->identity.cn_ue_paging_identity,
-          msg->n_cells);
+          msg.ue_identity_index_value,
+          msg.identity.cn_ue_paging_identity,
+          msg.n_cells);
     // Send one message to the DU with all matching cells
-    rrc->mac_rrc.paging_transfer(du->assoc_id, msg);
+    rrc->mac_rrc.paging_transfer(du->assoc_id, &msg);
   }
 
-  msg->cells = NULL; // Stack allocation, no need to free
+  free_f1ap_paging(&msg);
 }
 
 void rrc_send_trp_information_request_to_dus(gNB_RRC_INST *rrc, f1ap_trp_information_req_t *msg)

@@ -2,22 +2,21 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include "assertions.h"
 #include "nr_common.h"
+#include "platform_types.h"
+#include <stdint.h>
 #include <string.h>
-#include "SCHED_NR_UE/defs.h"
 #include "nr_estimation.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
-#include "PHY/NR_REFSIG/dmrs_nr.h"
-#include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_REFSIG/nr_mod_table.h"
-#include "PHY/NR_TRANSPORT/nr_sch_dmrs.h"
+#include "PHY/nr_phy_common/inc/nr_sch_dmrs.h"
 #include "nr_phy_common.h"
-#include "filt16a_32.h"
+#include "PHY/nr_phy_common/inc/filt16a_32.h"
 #include "T.h"
 #include <openair1/PHY/TOOLS/phy_scope_interface.h>
 #include "nfapi/open-nFAPI/nfapi/public_inc/nfapi_nr_interface.h"
 #include "instrumentation.h"
-#include "executables/nr-softmodem-common.h"
 // #define DEBUG_PDSCH
 // #define DEBUG_PDCCH
 // #define DEBUG_PBCH(a...) printf(a)
@@ -81,90 +80,83 @@ float get_prs_max_dl_toa(prs_meas_t *prs_meas)
 
 int nr_prs_channel_estimation(uint8_t gNB_id,
                               uint8_t rsc_id,
-                              uint8_t rep_num,
+                              int slot_prs,
+                              const fapi_nr_dl_config_prs_pdu_rel16_t *prs_pdu,
                               PHY_VARS_NR_UE *ue,
                               const UE_nr_rxtx_proc_t *proc,
                               c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP])
 {
   const NR_DL_FRAME_PARMS *frame_parms = &ue->frame_parms;
   const int symb_sz = frame_parms->ofdm_symbol_size;
-  prs_config_t *prs_cfg  = &ue->prs_vars[gNB_id]->prs_resource[rsc_id].prs_cfg;
-  const int CombSize = prs_cfg->CombSize;
-  prs_meas_t **prs_meas  = ue->prs_vars[gNB_id]->prs_resource[rsc_id].prs_meas;
-  c16_t ch_tmp_buf[symb_sz] __attribute__((aligned(32)));
-  memset(ch_tmp_buf, 0, sizeof(ch_tmp_buf));
-
-  int slot_prs =
-      (proc->nr_slot_rx - rep_num * prs_cfg->PRSResourceTimeGap + frame_parms->slots_per_frame) % frame_parms->slots_per_frame;
+  const int CombSize = prs_pdu->comb_size;
+  prs_meas_t **prs_meas = ue->prs_vars[gNB_id]->prs_resource[rsc_id].prs_meas;
 
   const int16_t *fl, *fm, *fmm, *fml, *fmr, *fr;
 #ifdef DEBUG_PRS_CHEST
   char filename[64] = {0}, varname[64] = {0};
 #endif
-  const int scale_factor = (1.0f / (float)(prs_cfg->NumPRSSymbols)) * (1 << 15);
-  const int num_pilots = (NR_NB_SC_PER_RB / CombSize) * prs_cfg->NumRB;
+  const int scale_factor = (1.0f / (float)(prs_pdu->num_symbols)) * (1 << 15);
+  const int num_pilots = (NR_NB_SC_PER_RB / CombSize) * prs_pdu->num_rbs;
 
-  for (int l = prs_cfg->SymbolStart; l < prs_cfg->SymbolStart + prs_cfg->NumPRSSymbols; l++) {
-    c16_t *ch_tmp = ch_tmp_buf;
-    uint32_t *gold_prs = nr_gold_prs(ue->prs_vars[gNB_id]->prs_resource[rsc_id].prs_cfg.NPRSID, slot_prs, l);
-    int symInd = l - prs_cfg->SymbolStart;
-    int16_t k_prime = 0;
-    switch (prs_cfg->CombSize) {
-      case 2:
-        k_prime = k_prime_table[0][symInd];
-        break;
-      case 4:
-        k_prime = k_prime_table[1][symInd];
-        break;
-      case 6:
-        k_prime = k_prime_table[2][symInd];
-        break;
-      case 12:
-        k_prime = k_prime_table[3][symInd];
-        break;
-      default:
-        AssertFatal(false, "prs_cfg->CombSize = %d\n", CombSize);
-    }
+  for (int rxAnt = 0; rxAnt < frame_parms->nb_antennas_rx; rxAnt++) {
+    c16_t ch_tmp_buf[symb_sz] __attribute__((aligned(32)));
+    memset(ch_tmp_buf, 0, sizeof(ch_tmp_buf));
+    double rsrp = 0;
+
+    for (int l = prs_pdu->first_symbol; l < prs_pdu->first_symbol + prs_pdu->num_symbols; l++) {
+      c16_t *ch_tmp = ch_tmp_buf;
+      uint32_t *gold_prs = nr_gold_prs(prs_pdu->nid_prs, frame_parms->symbols_per_slot, slot_prs, l);
+      int symInd = l - prs_pdu->first_symbol;
+      int16_t k_prime = 0;
+      switch (prs_pdu->comb_size) {
+        case 2:
+          k_prime = k_prime_table[0][symInd];
+          break;
+        case 4:
+          k_prime = k_prime_table[1][symInd];
+          break;
+        case 6:
+          k_prime = k_prime_table[2][symInd];
+          break;
+        case 12:
+          k_prime = k_prime_table[3][symInd];
+          break;
+        default:
+          AssertFatal(false, "prs_pdu->comb_size = %d\n", CombSize);
+      }
 
 #ifdef DEBUG_PRS_PRINTS
-    printf(
-        "[gNB %d][rsc %d] PRS config l %d k_prime %d:\nprs_cfg->SymbolStart %d\nprs_cfg->NumPRSSymbols %d\nprs_cfg->NumRB "
-        "%d\nprs_cfg->CombSize %d\n",
-        gNB_id,
-        rsc_id,
-        l,
-        k_prime,
-        prs_cfg->SymbolStart,
-        prs_cfg->NumPRSSymbols,
-        prs_cfg->NumRB,
-        CombSize);
+      printf(
+          "[gNB %d][rsc %d] PRS config l %d k_prime %d:\nprs_pdu->first_symbol %d\nprs_pdu->num_symbols %d\nprs_pdu->num_rbs "
+          "%d\nprs_pdu->comb_size %d\n",
+          gNB_id,
+          rsc_id,
+          l,
+          k_prime,
+          prs_pdu->first_symbol,
+          prs_pdu->num_symbols,
+          prs_pdu->num_rbs,
+          CombSize);
 #endif
-    // Pilots generation and modulation
+      // Pilots generation and modulation
 
-    AssertFatal(num_pilots > 0, "num_pilots needs to be gt 0 or mod_prs[0] UB");
-    c16_t mod_prs[NR_MAX_PRS_LENGTH];
-    for (int m = 0; m < num_pilots; m++) {
-      int idx = (((gold_prs[(m << 1) >> 5]) >> ((m << 1) & 0x1f)) & 3);
-      mod_prs[m] = nr_qpsk_mod_table[idx];
-    }
+      AssertFatal(num_pilots > 0, "num_pilots needs to be gt 0 or mod_prs[0] UB");
+      c16_t mod_prs[NR_MAX_PRS_LENGTH];
+      for (int m = 0; m < num_pilots; m++) {
+        int idx = (((gold_prs[(m << 1) >> 5]) >> ((m << 1) & 0x1f)) & 3);
+        mod_prs[m] = nr_qpsk_mod_table[idx];
+      }
 
-    for (int rxAnt = 0; rxAnt < frame_parms->nb_antennas_rx; rxAnt++) {
-      // we sum all antennas
-      ch_tmp = (c16_t *)ch_tmp_buf;
       int snr = 0;
-      int rsrp = 0;
 
       // calculate RE offset
-      int k = CIRCULAR_INC(frame_parms->first_carrier_offset,
-                           (prs_cfg->REOffset + k_prime) % CombSize + prs_cfg->RBOffset * NR_NB_SC_PER_RB,
-                           symb_sz);
+      int k = (prs_pdu->comb_offset + k_prime) % CombSize + prs_pdu->start_rb * NR_NB_SC_PER_RB;
 
       // Channel estimation and interpolation
       c16_t *pil = (c16_t *)mod_prs;
       c16_t *rxF = rxdataF[rxAnt] + l * symb_sz;
 
-      if(prs_cfg->CombSize == 2)
-      {
+      if (prs_pdu->comb_size == 2) {
         // Choose the interpolation filters
         switch (k_prime) {
           case 0:
@@ -203,7 +195,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
         printf("[Rx %d] pilot %3d, SNR %+2d dB: rxF - > (%+3d, %+3d) addr %p  ch -> (%+3d, %+3d), pil -> (%+d, %+d) \n", rxAnt, 0, snr, rxF[0],rxF[1],&rxF[0],ch[0],ch[1],pil[0],pil[1]);
 #endif
         pil++;
-        k = CIRCULAR_INC(k, CombSize, symb_sz);
+        k += CombSize;
         //Middle pilots
         for (int pIdx = 1; pIdx < num_pilots - 1; pIdx += 2) {
           c16_t ch = c16MulConjShift(*pil, rxF[k], 15);
@@ -214,7 +206,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
           c16_t noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
           snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
           pil++;
-          k = CIRCULAR_INC(k, CombSize, symb_sz);
+          k += CombSize;
           ch = c16MulConjShift(*pil, rxF[k], 15);
           multadd_real_vector_complex_scalar(pIdx == (num_pilots - 3) ? fmr : fmm, ch, ch_tmp, 8);
 
@@ -223,7 +215,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
           noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
           snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
           pil++;
-          k = CIRCULAR_INC(k, CombSize, symb_sz);
+          k += CombSize;
           ch_tmp += 4;
         }
 
@@ -235,9 +227,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
         rsrp += squaredMod(rxF[k]);
         noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
         snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
-      }
-      else if(prs_cfg->CombSize == 4)
-      {
+      } else if (prs_pdu->comb_size == 4) {
         // Choose the interpolation filters
         switch (k_prime) {
           case 0:
@@ -291,7 +281,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
         c16_t noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
         snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
         pil++;
-        k = CIRCULAR_INC(k, CombSize, symb_sz);
+        k += CombSize;
         ch = c16MulConjShift(*pil, rxF[k], 15);
         multadd_real_vector_complex_scalar(fml, ch, ch_tmp, 16);
 
@@ -300,7 +290,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
         noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
         snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
         pil++;
-        k = CIRCULAR_INC(k, CombSize, symb_sz);
+        k += CombSize;
         ch_tmp += 4;
 
         //Middle pilots
@@ -313,7 +303,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
           c16_t noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
           snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
           pil++;
-          k = CIRCULAR_INC(k, CombSize, symb_sz);
+          k += CombSize;
           ch_tmp += 4;
         }
 
@@ -326,7 +316,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
         noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
         snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
         pil++;
-        k = CIRCULAR_INC(k, CombSize, symb_sz);
+        k += CombSize;
         ch = c16MulConjShift(*pil, rxF[k], 15);
         multadd_real_vector_complex_scalar(fr, ch, ch_tmp, 16);
 
@@ -334,25 +324,24 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
         rsrp += squaredMod(rxF[k]);
         noiseFig = c16sub(rxF[k], c16mulShift(ch, *pil, 15));
         snr += 10 * log10(squaredMod(rxF[k]) - squaredMod(noiseFig)) - 10 * log10(squaredMod(noiseFig));
-      }
-      else
-      {
-        AssertFatal((prs_cfg->CombSize == 2)||(prs_cfg->CombSize == 4), "[%s] DL PRS CombSize other than 2 and 4 are NOT supported currently. Exiting!!!", __FUNCTION__);
+      } else {
+        AssertFatal((prs_pdu->comb_size == 2) || (prs_pdu->comb_size == 4),
+                    "[%s] DL PRS CombSize other than 2 and 4 are NOT supported currently. Exiting!!!",
+                    __FUNCTION__);
       }
 
-      // average out the SNR and RSRP computed
+      // average out the SNR computed
       prs_meas[rxAnt]->snr = snr / (float)num_pilots;
-      prs_meas[rxAnt]->rsrp = rsrp / (float)num_pilots;
-    } // for rxAnt
-  } // for l
+    } // for l
 
-  for (int rxAnt = 0; rxAnt < frame_parms->nb_antennas_rx; rxAnt++) {
+    // averaged over all pilots and symbols
+    prs_meas[rxAnt]->rsrp = rsrp / ((double)num_pilots * prs_pdu->num_symbols);
+
     // scale by averaging factor 1/NumPrsSymbols
     mult_complex_vector_real_scalar(ch_tmp_buf, scale_factor, ch_tmp_buf, symb_sz);
 
 #ifdef DEBUG_PRS_PRINTS
-    for (int rb = 0; rb < prs_cfg->NumRB; rb++)
-    {
+    for (int rb = 0; rb < prs_pdu->num_rbs; rb++) {
       printf("================================================================\n");
       printf("\t\t\t[gNB %d][Rx %d][RB %d]\n", gNB_id, rxAnt, rb);
       printf("================================================================\n");
@@ -365,12 +354,12 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
 
     const int dft_sz = NR_PRS_IDFT_OVERSAMP_FACTOR * symb_sz;
     c16_t chT_interpol[dft_sz] __attribute__((aligned(32)));
+    c16_t chF_interpol[dft_sz] __attribute__((aligned(32)));
     {
-      c16_t chF_interpol[dft_sz] __attribute__((aligned(32)));
       memset(chF_interpol, 0, sizeof(chF_interpol));
       // Place PRS channel estimates in FFT shifted format
       const int first_half = symb_sz - frame_parms->first_carrier_offset;
-      const int second_half = prs_cfg->NumRB * NR_NB_SC_PER_RB - first_half;
+      const int second_half = prs_pdu->num_rbs * NR_NB_SC_PER_RB - first_half;
       const int start_offset = NR_PRS_IDFT_OVERSAMP_FACTOR * symb_sz - first_half;
       LOG_D(PHY, "start_offset %d, first_half %d, second_half %d\n", start_offset, first_half, second_half);
       if (first_half > 0)
@@ -382,7 +371,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
       freq2time(NR_PRS_IDFT_OVERSAMP_FACTOR * symb_sz, (int16_t *)chF_interpol, (int16_t *)chT_interpol);
     }
     // peak estimator
-    int mean_val = squaredMod(ch_tmp_buf[(prs_cfg->NumRB * NR_NB_SC_PER_RB) >> 1]);
+    int mean_val = squaredMod(ch_tmp_buf[(prs_pdu->num_rbs * NR_NB_SC_PER_RB) >> 1]);
     int prs_toa, ch_pwr;
     peak_estimator(chT_interpol, NR_PRS_IDFT_OVERSAMP_FACTOR * symb_sz, &prs_toa, &ch_pwr, mean_val);
     openair0_config_t *cfg = &openair0_cfg_g[ue->rf_map.card];
@@ -423,7 +412,7 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
     LOG_M(filename, "prs_loc", mod_prs, num_pilots, 1, 1);
     sprintf(filename, "%s%i%s", "rxSigF_", rxAnt, ".m");
     sprintf(varname, "%s%i", "rxF_", rxAnt);
-    LOG_M(filename, varname, &rxdataF[rxAnt][0], prs_cfg->NumPRSSymbols * symb_sz, 1, 1);
+    LOG_M(filename, varname, &rxdataF[rxAnt][0], prs_pdu->num_symbols * symb_sz, 1, 1);
     sprintf(filename, "%s%i%s", "prsChestF_", rxAnt, ".m");
     sprintf(varname, "%s%i", "prsChF_", rxAnt);
     LOG_M(filename, varname, chF_interpol, symb_sz, 1, 1);
@@ -440,12 +429,13 @@ int nr_prs_channel_estimation(uint8_t gNB_id,
       T_INT(rxAnt),
       T_BUFFER(rxdataF[rxAnt], frame_parms->samples_per_slot_wCP * sizeof(c16_t)));
 
-    T(T_UE_PHY_DL_CHANNEL_ESTIMATE,
+    T(T_UE_PHY_PRS_CHANNEL_ESTIMATE,
       T_INT(gNB_id),
       T_INT(rsc_id),
       T_INT(proc->frame_rx),
       T_INT(proc->nr_slot_rx),
       T_INT(rxAnt),
+      T_BUFFER(chF_interpol, dft_sz * sizeof(c16_t)),
       T_BUFFER(chT_interpol, dft_sz * sizeof(c16_t)));
   }
 
@@ -461,12 +451,13 @@ c32_t nr_pbch_dmrs_correlation(const NR_DL_FRAME_PARMS *frame_parms,
                                const c16_t rxdataF[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size])
 {
   AssertFatal(dmrss >= 0 && dmrss < 3, "symbol %d is illegal for PBCH DM-RS \n", dmrss);
-  const int symb_sz = frame_parms->ofdm_symbol_size;
-
-  unsigned int ssb_offset = frame_parms->first_carrier_offset + ssb_start_subcarrier;
   unsigned int k = Nid_cell % 4;
 
-  DEBUG_PBCH("PBCH DMRS Correlation : OFDM size %d, Ncp=%d, k=%u symbol %d\n", symb_sz, frame_parms->Ncp, k, symbol);
+  DEBUG_PBCH("PBCH DMRS Correlation : OFDM size %d, Ncp=%d, k=%u symbol %d\n",
+             frame_parms->ofdm_symbol_size,
+             frame_parms->Ncp,
+             k,
+             symbol);
 
   // generate pilot
   // Note: pilot returned by the following function is already the complex conjugate of the transmitted DMRS
@@ -474,12 +465,12 @@ c32_t nr_pbch_dmrs_correlation(const NR_DL_FRAME_PARMS *frame_parms,
   nr_pbch_dmrs_rx(dmrss, (uint32_t *)nr_gold_pbch, pilot, false);
   c32_t computed_val = {0};
   for (int aarx = 0; aarx < frame_parms->nb_antennas_rx; aarx++) {
-    int re_offset = CIRCULAR_INC(ssb_offset, k, symb_sz);
+    int re_offset = ssb_start_subcarrier + k;
     c16_t *pil = pilot;
     const c16_t *rxF = rxdataF[aarx];
 
     DEBUG_PBCH("pbch ch est pilot RB_DL %d\n", frame_parms->N_RB_DL);
-    DEBUG_PBCH("k %u, first_carrier %d\n", k, frame_parms->first_carrier_offset);
+    DEBUG_PBCH("k %u\n", k);
 
     // Treat first 2 pilots specially (left edge)
     computed_val = c32x16maddShift(*pil, rxF[re_offset], computed_val, 15);
@@ -487,39 +478,39 @@ c32_t nr_pbch_dmrs_correlation(const NR_DL_FRAME_PARMS *frame_parms,
     DEBUG_PBCH("pilot 0 : rxF - > (%d,%d)  pil -> (%d,%d) \n", rxF[re_offset].r, rxF[re_offset].i, pil->r, pil->i);
 
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+    re_offset += 4;
     computed_val = c32x16maddShift(*pil, rxF[re_offset], computed_val, 15);
     DEBUG_PBCH("pilot 1 : rxF - > (%d,%d)  pil -> (%d,%d) \n", rxF[re_offset].r, rxF[re_offset].i, pil->r, pil->i);
 
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+    re_offset += 4;
     computed_val = c32x16maddShift(*pil, rxF[re_offset], computed_val, 15);
     DEBUG_PBCH("pilot 2 : rxF - > (%d,%d), pil -> (%d,%d) \n", rxF[re_offset].r, rxF[re_offset].i, pil->r, pil->i);
 
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+    re_offset += 4;
 
     for (int pilot_cnt = 3; pilot_cnt < (3 * 20); pilot_cnt += 3) {
-      // in 2nd symbol, skip middle  REs (48 with DMRS,  144 for SSS, and another 48 with DMRS) 
+      // in 2nd symbol, skip middle  REs (48 with DMRS,  144 for SSS, and another 48 with DMRS)
       if (dmrss == 1 && pilot_cnt == 12) {
 	pilot_cnt=48;
-  re_offset = CIRCULAR_INC(re_offset, 144, symb_sz);
+        re_offset += 144;
       }
       computed_val = c32x16maddShift(*pil, rxF[re_offset], computed_val, 15);
       DEBUG_PBCH("pilot %u : rxF= (%d,%d) pil= (%d,%d) \n", pilot_cnt, rxF[re_offset].r, rxF[re_offset].i, pil->r, pil->i);
 
       pil++;
-      re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+      re_offset += 4;
       computed_val = c32x16maddShift(*pil, rxF[re_offset], computed_val, 15);
       DEBUG_PBCH("pilot %u : rxF= (%d,%d) pil= (%d,%d) \n", pilot_cnt + 1, rxF[re_offset].r, rxF[re_offset].i, pil->r, pil->i);
 
       pil++;
-      re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+      re_offset += 4;
       computed_val = c32x16maddShift(*pil, rxF[re_offset], computed_val, 15);
       DEBUG_PBCH("pilot %u : rxF= (%d,%d)  pil= (%d,%d) \n", pilot_cnt + 2, rxF[re_offset].r, rxF[re_offset].i, pil->r, pil->i);
 
       pil++;
-      re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+      re_offset += 4;
     }
   }
   return computed_val;
@@ -601,15 +592,14 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
   // Note: pilot returned by the following function is already the complex conjugate of the transmitted DMRS
   nr_pbch_dmrs_rx(dmrss, gold_seq, pilot, sidelink);
 
-  unsigned int ssb_offset = frame_parms->first_carrier_offset + ssb_start_subcarrier;
-  int re_offset = CIRCULAR_INC(ssb_offset, k, symb_sz);
+  int re_offset = ssb_start_subcarrier + k;
   const c16_t *pil = pilot;
   const c16_t *rxF = rxdataF;
   c16_t *dl_ch = dl_ch_estimates;
   memset(dl_ch, 0, sizeof(c16_t) * symb_sz);
 
   DEBUG_PBCH("pbch ch est pilot RB_DL %d\n", frame_parms->N_RB_DL);
-  DEBUG_PBCH("k %d, first_carrier %d\n", k, frame_parms->first_carrier_offset);
+  DEBUG_PBCH("k %d\n", k);
 
   // Treat first 2 pilots specially (left edge)
   c16_t ch;
@@ -618,26 +608,26 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
   multadd_real_vector_complex_scalar(fl, ch, dl_ch, 16);
   pil++;
-  re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+  re_offset += 4;
   ch = c16mulShift(*pil, rxF[re_offset], 15);
   DEBUG_PBCH("pilot 1: rxF= (%d,%d), ch= (%d,%d), pil=(%d,%d)\n", rxF[re_offset].r, rxF[re_offset].i, ch.r, ch.i, pil->r, pil->i);
 
   multadd_real_vector_complex_scalar(fm, ch, dl_ch, 16);
   pil++;
-  re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+  re_offset += 4;
   ch = c16mulShift(*pil, rxF[re_offset], 15);
   DEBUG_PBCH("pilot 2: rxF= (%d,%d), ch= (%d,%d), pil=(%d,%d)\n", rxF[re_offset].r, rxF[re_offset].i, ch.r, ch.i, pil->r, pil->i);
 
   multadd_real_vector_complex_scalar(fr, ch, dl_ch, 16);
   pil++;
-  re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+  re_offset += 4;
   dl_ch += 12;
 
   for (int pilot_cnt = 3; pilot_cnt < (3 * num_rbs); pilot_cnt += 3) {
     // in 2nd symbol, skip middle  REs (48 with DMRS,  144 for SSS, and another 48 with DMRS)
     if (dmrss == 1 && pilot_cnt == 12) {
       pilot_cnt = 48;
-      re_offset = CIRCULAR_INC(re_offset, 144, symb_sz);
+      re_offset += 144;
       dl_ch += 144;
     }
     ch = c16mulShift(*pil, rxF[re_offset], 15);
@@ -652,7 +642,7 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
     multadd_real_vector_complex_scalar(fl, ch, dl_ch, 16);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+    re_offset += 4;
     ch = c16mulShift(*pil, rxF[re_offset], 15);
     DEBUG_PBCH("pilot %u: rxF=(%d,%d) ch=(%d,%d) pil=(%d,%d)\n",
                pilot_cnt + 1,
@@ -665,7 +655,7 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
     multadd_real_vector_complex_scalar(fm, ch, dl_ch, 16);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+    re_offset += 4;
     ch = c16mulShift(*pil, rxF[re_offset], 15);
     DEBUG_PBCH("pilot %u: rxF=(%d,%d) ch=(%d,%d) pil=(%d,%d)\n",
                pilot_cnt + 2,
@@ -678,7 +668,7 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
     multadd_real_vector_complex_scalar(fr, ch, dl_ch, 16);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 4, symb_sz);
+    re_offset += 4;
     dl_ch += 12;
   }
 
@@ -690,7 +680,6 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
                                  int nb_rb_coreset,
                                  int coreset_start_rb,
                                  int dmrs_ref,
-                                 uint16_t first_carrier_offset,
                                  uint16_t BWPStart,
                                  int32_t pdcch_est_size,
                                  c16_t pdcch_dl_ch_estimates[][pdcch_est_size],
@@ -700,12 +689,11 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
   const int symb_sz = frame_parms->ofdm_symbol_size;
 
 #ifdef DEBUG_PDCCH
-  printf("pdcch_channel_estimation: first_carrier_offset %d, BWPStart %d, coreset_start_rb %d, coreset_nb_rb %d\n",
-         first_carrier_offset, BWPStart, coreset_start_rb, nb_rb_coreset);
+  printf("pdcch_channel_estimation: BWPStart %d, coreset_start_rb %d, coreset_nb_rb %d\n",
+         BWPStart, coreset_start_rb, nb_rb_coreset);
 #endif
 
-  unsigned short coreset_start_subcarrier =
-      CIRCULAR_INC(first_carrier_offset, (BWPStart + coreset_start_rb) * NR_NB_SC_PER_RB, symb_sz);
+  const unsigned short coreset_start_subcarrier = (BWPStart + coreset_start_rb) * NR_NB_SC_PER_RB;
 
 #if CH_INTERP
   int16_t *fl = filt16a_l1;
@@ -714,7 +702,7 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 #endif
 
   for (int aarx = 0; aarx < frame_parms->nb_antennas_rx; aarx++) {
-    int k = CIRCULAR_INC(coreset_start_subcarrier, 1, symb_sz);
+    int k = coreset_start_subcarrier + 1;
     c16_t *pil = &pilot[(dmrs_ref + coreset_start_rb) * 3];
     c16_t *rxF = rxdataF[aarx];
     c16_t *dl_ch = pdcch_dl_ch_estimates[aarx];
@@ -723,7 +711,7 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
 #ifdef DEBUG_PDCCH
     printf("pdcch ch est pilot addr %p RB_DL %d\n", &pilot[dmrs_ref * 3], frame_parms->N_RB_DL);
-    printf("k %d, first_carrier %d\n", k, first_carrier_offset);
+    printf("k %d\n", k);
     printf("rxF addr %p\n", rxF);
 
     printf("dl_ch addr %p\n",dl_ch);
@@ -732,25 +720,25 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
     //    if ((frame_parms->N_RB_DL&1)==0) {
     // Treat first 2 pilots specially (left edge)
     multadd_real_vector_complex_scalar(fl, c16mulShift(*pil++, rxF[k], 15), dl_ch, 16);
-    k = CIRCULAR_INC(k, 2, symb_sz);
+    k += 2;
 
     multadd_real_vector_complex_scalar(fm, c16mulShift(*pil++, rxF[k], 15), dl_ch, 16);
-    k = CIRCULAR_INC(k, 4, symb_sz);
+    k += 4;
 
     multadd_real_vector_complex_scalar(fr, c16mulShift(*pil++, rxF[k], 15), dl_ch, 16);
     dl_ch += 12;
-    k = CIRCULAR_INC(k, 4, symb_sz);
+    k += 4;
 
     for (int pilot_cnt = 3; pilot_cnt < (3 * nb_rb_coreset); pilot_cnt += 3) {
       multadd_real_vector_complex_scalar(fl, c16mulShift(*pil++, rxF[k], 15), dl_ch, 16);
-      k = CIRCULAR_INC(k, 4, symb_sz);
+      k += 4;
 
       multadd_real_vector_complex_scalar(fm, c16mulShift(*pil++, rxF[k], 15), dl_ch, 16);
-      k = CIRCULAR_INC(k, 4, symb_sz);
+      k += 4;
 
       multadd_real_vector_complex_scalar(fr, c16mulShift(*pil++, rxF[k], 15), dl_ch, 16);
       dl_ch += 12;
-      k = CIRCULAR_INC(k, 4, symb_sz);
+      k += 4;
     }
 #else //ELSE CH_INTERP
     c32_t ch_sum = {0, 0};
@@ -759,18 +747,41 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
       c16_t ch = c16mulShift(*pil++, rxF[k], 15);
       ch_sum.r += ch.r;
       ch_sum.i += ch.i;
-      k = CIRCULAR_INC(k, 4, symb_sz);
+      k += 4;
 
       if (pilot_cnt % 3 == 2) {
         ch.r = ch_sum.r / 3;
         ch.i = ch_sum.i / 3;
-        multadd_real_vector_complex_scalar(filt16a_1, ch, dl_ch, 16);
+        // Replicate the RB average exactly, without the unity filter's fixed-point truncation.
+        for (int re = 0; re < NR_NB_SC_PER_RB; re++)
+          dl_ch[re] = ch;
         dl_ch += 12;
         ch_sum = (c32_t){0};
       }
     }
 #endif // END CH_INTERP
   }
+}
+
+static void revert_delay(c16_t *dl_ch, uint num_dl_ch, const delay_t *delay, const c16_t delay_table[][NR_MAX_OFDM_SYMBOL_SIZE])
+{
+  int inv_delay_idx = get_delay_idx(-delay->est_delay, MAX_DELAY_COMP);
+  const c16_t *dl_inv_delay_table = delay_table[inv_delay_idx];
+  mult_complex_vectors(dl_ch, dl_inv_delay_table, dl_ch, num_dl_ch, 8);
+}
+
+static inline uint32_t estimate_noise_var(const c16_t *dl_ls_est, const c16_t *dl_ch, uint num_dl_ch)
+{
+  if (num_dl_ch == 0) {
+    LOG_E(NR_PHY, "Couldn't estimate PDSCH N_0\n");
+    return 0;
+  }
+
+  uint64_t noise_amp2 = 0;
+  for (uint k = 0; k < num_dl_ch; k++)
+    noise_amp2 += c16amp2(c16sub(dl_ls_est[k], dl_ch[k]));
+
+  return (uint32_t)(noise_amp2 / num_dl_ch);
 }
 
 static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_parms,
@@ -784,7 +795,7 @@ static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_par
                                               uint32_t *nvar)
 {
   const int symb_sz = frame_parms->ofdm_symbol_size;
-  int re_offset = CIRCULAR_INC(delta, bwp_start_subcarrier, symb_sz);
+  int re_offset = delta + bwp_start_subcarrier;
   c16_t dl_ls_est[symb_sz] __attribute__((aligned(32)));
   memset(dl_ls_est, 0, sizeof(dl_ls_est));
   int idx = 0;
@@ -794,7 +805,7 @@ static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_par
   while (find_next_rb_block(freq_alloc->bitmap, bwpsize, &pos, &block_start, &block_end)) {
     int skipped_rbs = block_start - last_processed_rb;
     pil += skipped_rbs * 6;
-    re_offset = CIRCULAR_INC(re_offset, skipped_rbs * NR_NB_SC_PER_RB, symb_sz);
+    re_offset += skipped_rbs * NR_NB_SC_PER_RB;
     for (int rb = block_start; rb <= block_end; rb++) {
       for (int pilot_cnt = 0; pilot_cnt < 6; pilot_cnt += 2) {
         c16_t ch_l = c16mulShift(*pil, rxF[re_offset], 15);
@@ -802,14 +813,14 @@ static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_par
         printf("pilot %3d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d) \n", pilot_cnt, pil->r, pil->i, rxF[re_offset].r, rxF[re_offset].i, ch_l.r, ch_l.i);
 #endif
         pil++;
-        re_offset = CIRCULAR_INC(re_offset, 2, symb_sz);
+        re_offset += 2;
         c16_t ch_r = c16mulShift(*pil, rxF[re_offset], 15);
 #ifdef DEBUG_PDSCH
         printf("pilot %3d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d) \n", pilot_cnt + 1, pil->r, pil->i, rxF[re_offset].r, rxF[re_offset].i, ch_r.r, ch_r.i);
 #endif
         c16_t ch = c16addShift(ch_l, ch_r, 1);
         pil++;
-        re_offset = CIRCULAR_INC(re_offset, 2, symb_sz);
+        re_offset += 2;
         for (int k = 0; k < 4; k++) {
           dl_ls_est[idx] = ch;
           idx++;
@@ -842,20 +853,11 @@ static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_par
   }
 
   // Revert delay
-  dl_ch = dl_ch0;
-  int nest_count = 0;
-  uint64_t noise_amp2 = 0;
-  int inv_delay_idx = get_delay_idx(-delay.est_delay, MAX_DELAY_COMP);
-  const c16_t *dl_inv_delay_table = frame_parms->delay_table[inv_delay_idx];
-  for (int k = 0; k < idx; k++) {
-    dl_ch[k] = c16mulShift(dl_ch[k], dl_inv_delay_table[k], 8);
-    noise_amp2 += c16amp2(c16sub(dl_ls_est[k], dl_ch[k]));
-    nest_count++;
-  }
+  revert_delay(dl_ch0, idx, &delay, frame_parms->delay_table);
 
-  if (nvar && nest_count > 0) {
-    *nvar = (uint32_t)(noise_amp2 / (nest_count * frame_parms->nb_antennas_rx));
-  }
+  // Estimate noise var
+  if (nvar)
+    *nvar += estimate_noise_var(dl_ls_est, dl_ch0, idx);
 }
 
 static void NFAPI_NR_DMRS_TYPE1_average_prb(const int symb_sz,
@@ -866,14 +868,14 @@ static void NFAPI_NR_DMRS_TYPE1_average_prb(const int symb_sz,
                                             unsigned short bwp_start_subcarrier,
                                             unsigned short nb_rb_pdsch)
 {
-  int re_offset = CIRCULAR_INC(delta, bwp_start_subcarrier, symb_sz);
+  int re_offset = delta + bwp_start_subcarrier;
   const int P_average = 6;
 
   c32_t ch32 = {0};
   for (int p_av = 0; p_av < P_average; p_av++) {
     ch32 = c32x16maddShift(*pil, rxF[re_offset], ch32, 15);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 2, symb_sz);
+    re_offset += 2;
   }
   c16_t ch = c16x32div(ch32, P_average);
 
@@ -896,7 +898,7 @@ static void NFAPI_NR_DMRS_TYPE1_average_prb(const int symb_sz,
     for (int p_av = 0; p_av < P_average; p_av++) {
       val = c32x16maddShift(*pil, rxF[re_offset], val, 15);
       pil++;
-      re_offset = CIRCULAR_INC(re_offset, 2, symb_sz);
+      re_offset += 2;
     }
     ch = c16x32div(val, P_average);
 
@@ -922,7 +924,7 @@ static void NFAPI_NR_DMRS_TYPE1_average_prb(const int symb_sz,
   for (int p_av = 0; p_av < P_average; p_av++) {
     tmp = c32x16maddShift(*pil, rxF[re_offset], tmp, 15);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 2, symb_sz);
+    re_offset += 2;
   }
   ch = c16x32div(tmp, P_average);
 
@@ -951,7 +953,7 @@ static void NFAPI_NR_DMRS_TYPE2_linear_interp(const NR_DL_FRAME_PARMS *frame_par
                                               uint32_t *nvar)
 {
   const int symb_sz = frame_parms->ofdm_symbol_size;
-  int re_offset = CIRCULAR_INC(delta, bwp_start_subcarrier, symb_sz);
+  int re_offset = delta + bwp_start_subcarrier;
   c16_t dl_ls_est[symb_sz] __attribute__((aligned(32)));
   memset(dl_ls_est, 0, sizeof(dl_ls_est));
   int idx = 0;
@@ -961,7 +963,7 @@ static void NFAPI_NR_DMRS_TYPE2_linear_interp(const NR_DL_FRAME_PARMS *frame_par
   while (find_next_rb_block(freq_alloc->bitmap, bwpsize, &pos, &block_start, &block_end)) {
     int skipped_rbs = block_start - last_processed_rb;
     pil += skipped_rbs * 4;
-    re_offset = CIRCULAR_INC(re_offset, skipped_rbs * NR_NB_SC_PER_RB, symb_sz);
+    re_offset += skipped_rbs * NR_NB_SC_PER_RB;
     for (int rb = block_start; rb <= block_end; rb++) {
       for (int pilot_cnt = 0; pilot_cnt < 4; pilot_cnt += 2) {
         c16_t ch_l = c16mulShift(*pil, rxF[re_offset], 15);
@@ -969,14 +971,14 @@ static void NFAPI_NR_DMRS_TYPE2_linear_interp(const NR_DL_FRAME_PARMS *frame_par
         printf("pilot %3d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d) \n", pilot_cnt, pil->r, pil->i, rxF[re_offset].r, rxF[re_offset].i, ch_l.r, ch_l.i);
 #endif
         pil++;
-        re_offset = CIRCULAR_INC(re_offset, 1, symb_sz);
+        re_offset++;
         c16_t ch_r = c16mulShift(*pil, rxF[re_offset], 15);
 #ifdef DEBUG_PDSCH
         printf("pilot %3d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d) \n", pilot_cnt + 1, pil->r, pil->i, rxF[re_offset].r, rxF[re_offset].i, ch_r.r, ch_r.i);
 #endif
         c16_t ch = c16addShift(ch_l, ch_r, 1);
         pil++;
-        re_offset = CIRCULAR_INC(re_offset, 5, symb_sz);
+        re_offset += 5;
         for (int k = 0; k < 6; k++) {
           dl_ls_est[idx] = ch;
           idx++;
@@ -1011,20 +1013,11 @@ static void NFAPI_NR_DMRS_TYPE2_linear_interp(const NR_DL_FRAME_PARMS *frame_par
   }
 
   // Revert delay
-  dl_ch = dl_ch0;
-  int nest_count = 0;
-  uint64_t noise_amp2 = 0;
-  int inv_delay_idx = get_delay_idx(-delay.est_delay, MAX_DELAY_COMP);
-  const c16_t *dl_inv_delay_table = frame_parms->delay_table[inv_delay_idx];
-  for (int k = 0; k < idx; k++) {
-    dl_ch[k] = c16mulShift(dl_ch[k], dl_inv_delay_table[k], 8);
-    noise_amp2 += c16amp2(c16sub(dl_ls_est[k], dl_ch[k]));
-    nest_count++;
-  }
+  revert_delay(dl_ch0, idx, &delay, frame_parms->delay_table);
 
-  if (nvar && nest_count > 0) {
-    *nvar = (uint32_t)(noise_amp2 / (nest_count * frame_parms->nb_antennas_rx));
-  }
+  // Estimate noise var
+  if (nvar)
+    *nvar += estimate_noise_var(dl_ls_est, dl_ch0, idx);
 }
 
 static void NFAPI_NR_DMRS_TYPE2_average_prb(const int symb_sz,
@@ -1035,14 +1028,14 @@ static void NFAPI_NR_DMRS_TYPE2_average_prb(const int symb_sz,
                                             unsigned short bwp_start_subcarrier,
                                             unsigned short nb_rb_pdsch)
 {
-  int re_offset = CIRCULAR_INC(delta, bwp_start_subcarrier, symb_sz);
+  int re_offset = delta + bwp_start_subcarrier;
   const int P_average = 4;
 
   c32_t ch32 = {0};
   for (int p_av = 0; p_av < P_average; p_av++) {
     ch32 = c32x16maddShift(*pil, rxF[re_offset], ch32, 15);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 1, symb_sz);
+    re_offset++;
   }
   c16_t ch = c16x32div(ch32, P_average);
 
@@ -1065,7 +1058,7 @@ static void NFAPI_NR_DMRS_TYPE2_average_prb(const int symb_sz,
     for (int p_av = 0; p_av < P_average; p_av++) {
       val = c32x16maddShift(*pil, rxF[re_offset], val, 15);
       pil++;
-      re_offset = CIRCULAR_INC(re_offset, 5, symb_sz);
+      re_offset += 5;
     }
     ch = c16x32div(val, P_average);
 
@@ -1091,7 +1084,7 @@ static void NFAPI_NR_DMRS_TYPE2_average_prb(const int symb_sz,
   for (int p_av = 0; p_av < P_average; p_av++) {
     tmp = c32x16maddShift(*pil, rxF[re_offset], tmp, 15);
     pil++;
-    re_offset = CIRCULAR_INC(re_offset, 5, symb_sz);
+    re_offset += 5;
   }
   ch = c16x32div(tmp, P_average);
 
@@ -1127,7 +1120,7 @@ void nr_pdsch_channel_estimation(PHY_VARS_NR_UE *ue,
   const NR_DL_FRAME_PARMS *frame_parms = &ue->frame_parms;
   const int ch_offset = symb_sz * symbol;
   const int symbol_offset = symb_sz * symbol;
-  const int bwp_start_subcarrier = frame_parms->first_carrier_offset + (dlsch->BWPStart + freq_alloc->first_rb) * NR_NB_SC_PER_RB;
+  const int bwp_start_subcarrier = (dlsch->BWPStart + freq_alloc->first_rb) * NR_NB_SC_PER_RB;
 
 #ifdef DEBUG_PDSCH
   printf(
@@ -1208,132 +1201,3 @@ void nr_pdsch_channel_estimation(PHY_VARS_NR_UE *ue,
 #endif
   }
 }
-
-/*******************************************************************
- *
- * NAME :         nr_pdsch_ptrs_processing
- *
- * PARAMETERS :   PHY_VARS_NR_UE    : ue data structure
- *                c16_t             : ptrs_phase_per_slot array
- *                int32_t           : ptrs_re_per_slot array
- *                uint32_t          : rx_size,
- *                int32_t           : rxdataF_comp, array
- *                NR_DL_FRAME_PARMS : frame_parms pointer
- *                NR_DL_UE_HARQ_t   : dlsch0_harq pointer
- *                NR_DL_UE_HARQ_t   : dlsch1_harq pointer
- *                uint8_t           : gNB_id,
- *                uint8_t           : nr_slot_rx,
- *                unsigned char     : symbol,
- *                uint16_t          : rnti
- *                RX_type_t         : rx_type
- * RETURN : Nothing
- *
- * DESCRIPTION :
- *  If ptrs is enabled process the symbol accordingly
- *  1) Estimate common phase error per PTRS symbol
- *  2) Interpolate PTRS estimated value in TD after all PTRS symbols
- *  3) Compensate signal with PTRS estimation for slot
- *********************************************************************/
-void nr_pdsch_ptrs_processing(int nbRx,
-                              c16_t ptrs_phase_per_slot[][14],
-                              int32_t ptrs_re_per_slot[][14],
-                              uint32_t pdsch_buf_size_max,
-                              int nl,
-                              c16_t rxdataF_comp[][NR_MAX_NB_LAYERS][pdsch_buf_size_max],
-                              NR_DL_FRAME_PARMS *frame_parms,
-                              fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
-                              uint8_t nr_slot_rx,
-                              unsigned char symbol,
-                              int nb_rb,
-                              uint16_t rnti,
-                              uint16_t *ptrsSymbPos,
-                              uint8_t *ptrsSymbIdx)
-{
-  //#define DEBUG_DL_PTRS 1
-  const int symb_sz = frame_parms->ofdm_symbol_size;
-  int32_t *ptrs_re_symbol = NULL;
-  int8_t   ret = 0;
-  /* harq specific variables */
-  int symbInSlot = dlsch_config->start_symbol + dlsch_config->number_symbols;
-  int startSymbIndex = dlsch_config->start_symbol;
-  int nbSymb = dlsch_config->number_symbols;
-  int L_ptrs = dlsch_config->PTRSTimeDensity;
-  int K_ptrs = dlsch_config->PTRSFreqDensity;
-  int dmrsSymbPos = dlsch_config->dlDmrsSymbPos;
-  int ptrsReOffset = dlsch_config->PTRSReOffset;
-  int nscid = dlsch_config->nscid;
-
-  /* loop over antennas */
-  for (int aarx = 0; aarx < nbRx; aarx++) {
-    c16_t *phase_per_symbol = (c16_t*)ptrs_phase_per_slot[aarx];
-    ptrs_re_symbol = (int32_t*)ptrs_re_per_slot[aarx];
-    ptrs_re_symbol[symbol] = 0;
-    phase_per_symbol[symbol].i = 0; // Imag
-    /* set DMRS estimates to 0 angle with magnitude 1 */
-    if(is_dmrs_symbol(symbol, dmrsSymbPos)) {
-      /* set DMRS real estimation to 32767 */
-      phase_per_symbol[symbol].r=INT16_MAX; // 32767
-#ifdef DEBUG_DL_PTRS
-      printf("[PHY][PTRS]: DMRS Symbol %d -> %4d + j*%4d\n", symbol, phase_per_symbol[symbol].r,phase_per_symbol[symbol].i);
-#endif
-    } else { // real ptrs value is set to 0
-      phase_per_symbol[symbol].r = 0; // Real
-    }
-
-    if (symbol == startSymbIndex) {
-      *ptrsSymbPos = 0;
-      set_ptrs_symb_idx(ptrsSymbPos, nbSymb, startSymbIndex, 1 << L_ptrs, dmrsSymbPos);
-    }
-    /* if not PTRS symbol set current ptrs symbol index to zero*/
-    *ptrsSymbIdx = 0;
-    /* Check if current symbol contains PTRS */
-    if (is_ptrs_symbol(symbol, *ptrsSymbPos)) {
-      *ptrsSymbIdx = symbol;
-      /*------------------------------------------------------------------------------------------------------- */
-      /* 1) Estimate common phase error per PTRS symbol                                                                */
-      /*------------------------------------------------------------------------------------------------------- */
-      const uint32_t *gold =
-            nr_gold_pdsch(frame_parms->N_RB_DL, frame_parms->symbols_per_slot, frame_parms->Nid_cell, nscid, nr_slot_rx, symbol);
-      nr_ptrs_cpe_estimation(K_ptrs,
-                             ptrsReOffset,
-                             nb_rb,
-                             rnti,
-                             symb_sz,
-                             rxdataF_comp[symbol][aarx],
-                             gold,
-                             (int16_t *)&phase_per_symbol[symbol],
-                             &ptrs_re_symbol[symbol]);
-    }
-
-    /* For last OFDM symbol at each antenna perform interpolation and compensation for the slot*/
-    if (symbol == (symbInSlot -1)) {
-      /*------------------------------------------------------------------------------------------------------- */
-      /* 2) Interpolate PTRS estimated value in TD */
-      /*------------------------------------------------------------------------------------------------------- */
-      /* If L-PTRS is > 0 then we need interpolation */
-      if (L_ptrs > 0) {
-        ret = nr_ptrs_process_slot(dmrsSymbPos, *ptrsSymbPos, (int16_t*)phase_per_symbol, startSymbIndex, nbSymb);
-        if(ret != 0) {
-          LOG_W(PHY,"[PTRS] Compensation is skipped due to error in PTRS slot processing !!\n");
-        }
-      }
-#ifdef DEBUG_DL_PTRS
-      LOG_M("ptrsEst.m","est", ptrs_phase_per_slot[aarx], frame_parms->symbols_per_slot, 1, 1);
-      LOG_M("rxdataF_bf_ptrs_comp.m", "bf_ptrs_cmp", rxdataF_comp[0][aarx] + startSymbIndex * pdsch_buf_size_max, pdsch_buf_size_max * nbSymb, 1, 1);
-#endif
-      /*------------------------------------------------------------------------------------------------------- */
-      /* 3) Compensated DMRS based estimated signal with PTRS estimation                                        */
-      /*--------------------------------------------------------------------------------------------------------*/
-      for(uint8_t i = startSymbIndex; i < symbInSlot; i++) {
-        /* DMRS Symbol has 0 phase so no need to rotate the respective symbol */
-        /* Skip rotation if the slot processing is wrong */
-        if((!is_dmrs_symbol(i, dmrsSymbPos)) && (ret == 0)) {
-#ifdef DEBUG_DL_PTRS
-          printf("[PHY][DL][PTRS]: Rotate Symbol %2d with  %d + j* %d\n", i, phase_per_symbol[i].r, phase_per_symbol[i].i);
-#endif
-          rotate_cpx_vector(rxdataF_comp[i][aarx], phase_per_symbol[i], rxdataF_comp[i][aarx], nb_rb * NR_NB_SC_PER_RB, 15);
-        }// if not DMRS Symbol
-      }// symbol loop
-    }// last symbol check
-  } // Antenna loop
-}//main function

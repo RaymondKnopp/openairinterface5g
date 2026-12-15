@@ -10,7 +10,7 @@
 #include "RRC/NR_UE/L2_interface_ue.h"
 
 /* MAC */
-#include "NR_MAC_COMMON/nr_mac.h"
+#include "LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include <executables/softmodem-common.h>
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
@@ -166,89 +166,19 @@ static void select_preamble_group(NR_UE_MAC_INST_t *mac)
   // else if Msg3 is being retransmitted, we keep what used in first transmission of Msg3
 }
 
-ssb_ro_preambles_t get_ssb_ro_preambles_4step(struct NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB *config)
+// SSBs per RACH occasion and preambles per SSB, for contention-based and contention-free RA alike
+static void config_ssb_ro(NR_UE_MAC_INST_t *mac)
 {
-  ssb_ro_preambles_t ret = {0};
-  switch (config->present) {
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_oneEighth:
-      ret.ssb_per_ro = 0.125;
-      ret.preambles_per_ssb = (config->choice.oneEighth + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_oneFourth:
-      ret.ssb_per_ro = 0.25;
-      ret.preambles_per_ssb = (config->choice.oneFourth + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_oneHalf:
-      ret.ssb_per_ro = 0.5;
-      ret.preambles_per_ssb = (config->choice.oneHalf + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_one:
-      ret.ssb_per_ro = 1;
-      ret.preambles_per_ssb = (config->choice.one + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_two:
-      ret.ssb_per_ro = 2;
-      ret.preambles_per_ssb = (config->choice.two + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_four:
-      ret.ssb_per_ro = 4;
-      ret.preambles_per_ssb = config->choice.four;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_eight:
-      ret.ssb_per_ro = 8;
-      ret.preambles_per_ssb = config->choice.eight;
-      break;
-    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_sixteen:
-      ret.ssb_per_ro = 16;
-      ret.preambles_per_ssb = config->choice.sixteen;
-      break;
-    default:
-      AssertFatal(false, "Invalid ssb_perRACH_OccasionAndCB_PreamblesPerSSB\n");
+  RA_config_t *ra = &mac->ra;
+  ra->ssb_ro_config = mac->ssb_ro_preambles;
+  if (ra->ra_type == RA_2_STEP) {
+    NR_RACH_ConfigCommonTwoStepRA_r16_t *twostep = &mac->current_UL_BWP->msgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16;
+    // For Type-2 random access procedure with separate configuration of PRACH occasions with Type-1 random access procedure
+    // configuration by msgA-SSB-PerRACH-OccasionAndCB-PreamblesPerSSB when provided;
+    // otherwise, by ssb-perRACH-OccasionAndCB-PreamblesPerSSB
+    if (twostep->msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16)
+      ra->ssb_ro_config = get_ssb_ro_preambles_2step(twostep->msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16);
   }
-  LOG_D(NR_MAC, "SSB per RO %f preambles per SSB %d\n", ret.ssb_per_ro, ret.preambles_per_ssb);
-  return ret;
-}
-
-static ssb_ro_preambles_t get_ssb_ro_preambles_2step(struct NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16 *config)
-{
-  ssb_ro_preambles_t ret = {0};
-  switch (config->present) {
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_oneEighth :
-      ret.ssb_per_ro = 0.125;
-      ret.preambles_per_ssb = (config->choice.oneEighth + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_oneFourth :
-      ret.ssb_per_ro = 0.25;
-      ret.preambles_per_ssb = (config->choice.oneFourth + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_oneHalf :
-      ret.ssb_per_ro = 0.5;
-      ret.preambles_per_ssb = (config->choice.oneHalf + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_one :
-      ret.ssb_per_ro = 1;
-      ret.preambles_per_ssb = (config->choice.one + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_two :
-      ret.ssb_per_ro = 2;
-      ret.preambles_per_ssb = (config->choice.two + 1) << 2;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_four :
-      ret.ssb_per_ro = 4;
-      ret.preambles_per_ssb = config->choice.four;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_eight :
-      ret.ssb_per_ro = 8;
-      ret.preambles_per_ssb = config->choice.eight;
-      break;
-    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_sixteen :
-      ret.ssb_per_ro = 16;
-      ret.preambles_per_ssb = config->choice.sixteen;
-      break;
-    default :
-      AssertFatal(false, "Invalid msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16\n");
-  }
-  return ret;
 }
 
 static void config_preamble_index(NR_UE_MAC_INST_t *mac)
@@ -269,7 +199,6 @@ static void config_preamble_index(NR_UE_MAC_INST_t *mac)
   bool groupBconfigured = false;
   int preamb_ga = 0;
   if (ra->ra_type == RA_4_STEP) {
-    ra->ssb_ro_config = mac->ssb_ro_preambles;
     if (nr_rach_ConfigCommon->totalNumberOfRA_Preambles)
       nb_of_preambles = *nr_rach_ConfigCommon->totalNumberOfRA_Preambles;
     // Amongst the contention-based Random Access Preambles associated with an SSB the first numberOfRA-PreamblesGroupA
@@ -288,14 +217,6 @@ static void config_preamble_index(NR_UE_MAC_INST_t *mac)
     // otherwise the field is not present
     bool sharedROs = twostep->msgA_CB_PreamblesPerSSB_PerSharedRO_r16 != NULL;
     AssertFatal(sharedROs == false, "Shared ROs between 2- and 4-step RA not supported\n");
-
-    // For Type-2 random access procedure with separate configuration of PRACH occasions with Type-1 random access procedure
-    // configuration by msgA-SSB-PerRACH-OccasionAndCB-PreamblesPerSSB when provided;
-    // otherwise, by ssb-perRACH-OccasionAndCB-PreamblesPerSSB
-    if (twostep->msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16)
-      ra->ssb_ro_config = get_ssb_ro_preambles_2step(twostep->msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16);
-    else
-      ra->ssb_ro_config = mac->ssb_ro_preambles;
     if (twostep->msgA_TotalNumberOfRA_Preambles_r16)
       nb_of_preambles = *twostep->msgA_TotalNumberOfRA_Preambles_r16;
   }
@@ -326,6 +247,7 @@ static void configure_ra_preamble(NR_UE_MAC_INST_t *mac)
   int ssb = -1; // init as not selected
   ra->ro_mask_index = -1; // init as not selected
   NR_RACH_ConfigDedicated_t *rach_ConfigDedicated = ra->rach_ConfigDedicated;
+  config_ssb_ro(mac);
   if (ra->ra_type == RA_4_STEP) {
     // TODO if the Random Access procedure was initiated for SpCell beam failure recovery
     // TODO if the Random Access procedure was initiated for SI request
@@ -679,7 +601,7 @@ static int nr_get_RA_window_2Step_v16(long msgB_ResponseWindow)
       return 160;
       break;
     case NR_RACH_ConfigGenericTwoStepRA_r16__msgB_ResponseWindow_r16_sl320:
-      return 360;
+      return 320;
       break;
     default:
       AssertFatal(false, "illegal msgB_responseWindow value %ld\n", msgB_ResponseWindow);
@@ -1024,7 +946,7 @@ void nr_Msg3_transmitted(NR_UE_MAC_INST_t *mac)
   ra->ra_state = nrRA_WAIT_CONTENTION_RESOLUTION;
 }
 
-static uint8_t *fill_msg3_crnti_pdu(RA_config_t *ra, uint8_t *pdu, uint16_t crnti)
+static uint8_t *fill_msg3_crnti_pdu(uint8_t *pdu, uint16_t crnti)
 {
   // RA triggered by UE MAC with C-RNTI in MAC CE
   LOG_D(NR_MAC, "Generating MAC CE with C-RNTI for MSG3 %x\n", crnti);
@@ -1035,7 +957,6 @@ static uint8_t *fill_msg3_crnti_pdu(RA_config_t *ra, uint8_t *pdu, uint16_t crnt
   uint16_t rnti_pdu = ((crnti & 0xFF) << 8) | ((crnti >> 8) & 0xFF);
   memcpy(pdu, &rnti_pdu, sizeof(rnti_pdu));
   pdu += sizeof(rnti_pdu);
-  ra->t_crnti = crnti;
   return pdu;
 }
 
@@ -1073,7 +994,7 @@ void nr_get_Msg3_MsgA_PUSCH_payload(NR_UE_MAC_INST_t *mac, uint8_t *buf, int TBS
 
   uint8_t *pdu = buf;
   if (mac->msg3_C_RNTI)
-    pdu = fill_msg3_crnti_pdu(ra, pdu, mac->crnti);
+    pdu = fill_msg3_crnti_pdu(pdu, mac->crnti);
   else
     pdu = fill_msg3_pdu_from_rlc(mac, pdu, TBS_max);
 
@@ -1105,7 +1026,8 @@ void nr_ra_succeeded(NR_UE_MAC_INST_t *mac, const frame_t frame, const int slot)
           frame,
           slot,
           ra->ra_type == RA_2_STEP ? 2 : 4);
-    mac->crnti = ra->t_crnti;
+    if (!mac->msg3_C_RNTI)
+      mac->crnti = ra->t_crnti;
     ra->t_crnti = 0;
     nr_timer_stop(&ra->contention_resolution_timer);
   }
@@ -1157,12 +1079,15 @@ void nr_ra_contention_resolution_failed(NR_UE_MAC_INST_t *mac)
 
 void nr_rar_not_successful(NR_UE_MAC_INST_t *mac)
 {
-  LOG_W(MAC, "[UE %d] RAR reception failed\n", mac->ue_id);
   RA_config_t *ra = &mac->ra;
+  LOG_W(MAC, "[UE %d] Response window timer expired, %s reception failed\n", mac->ue_id, ra->ra_type == RA_2_STEP ? "MsgB" : "RAR");
   NR_PRACH_RESOURCES_t *prach_resources = &ra->prach_resources;
   prach_resources->preamble_tx_counter++;
   bool ra_completed = false;
   if (prach_resources->preamble_tx_counter == ra->preambleTransMax + 1) {
+    if (ra->ra_type == RA_2_STEP) {
+      AssertFatal(false, "Fallback to 4-Step RA not implemented\n");
+    }
     // if the Random Access Preamble is transmitted on the SpCell
     // TODO to be verified, this means SA if I'm not mistaken
     if (IS_SA_MODE(get_softmodem_params())) {
@@ -1206,8 +1131,10 @@ void prepare_msg4_msgb_feedback(NR_UE_MAC_INST_t *mac, int pid, int ack_nack)
                          .n_harq = 1};
   current_harq->active = false;
   current_harq->ack_received = false;
-  const NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
-  configure_initial_pucch(&pucch, current_harq->pucch_resource_indicator, current_UL_BWP->pucch_ConfigCommon->pucch_ResourceCommon);
+  // Msg4/MsgB HARQ set on TC-RNTI DCI:
+  // reuse Table 9.2.1-1 row frozen there, do not re-read active BWP ConfigCommon
+  DevAssert(current_harq->pucch_ResourceCommon >= 0);
+  configure_initial_pucch(&pucch, current_harq->pucch_resource_indicator, current_harq->pucch_ResourceCommon);
 
   RA_config_t *ra = &mac->ra;
   ra->ra_pucch = calloc_or_fail(1, sizeof(*ra->ra_pucch));

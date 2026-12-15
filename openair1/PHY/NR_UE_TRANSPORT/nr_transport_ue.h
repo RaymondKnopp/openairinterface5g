@@ -10,19 +10,18 @@
 #include <limits.h>
 #include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/fapi_nr_ue_interface.h"
-#include "../NR_TRANSPORT/nr_transport_common_proto.h"
 
 typedef struct {
   /// Index of current HARQ round for this ULSCH
   uint8_t round;
   /// pointer to pdu from MAC interface (TS 36.212 V15.4.0, Sec 5.1 p. 8)
   unsigned char *payload_AB;
+  /// allocated bytes of payload_AB: the largest TB of the carrier and its CRC
+  int payload_AB_size;
+  /// Number of bits of payload_AB with the CRC (B in TS 38.212 5.2.2)
+  uint32_t B;
   /// Pointers to transport block segments
   uint8_t **c;
-  /// LDPC-code outputs
-  uint8_t **d;
-  /// LDPC-code outputs (TS 36.212 V15.4.0, Sec 5.3.2 p. 17)
-  uint8_t *e;
   /// Rate matching (Interleaving) outputs (TS 36.212 V15.4.0, Sec 5.4.2.2 p. 30)
   uint8_t *f;
   /// Number of code segments
@@ -52,25 +51,18 @@ typedef struct {
   NR_SCH_status_t status;
   /// NDAPI struct for UE
   nfapi_nr_ue_pusch_pdu_t pusch_pdu;
-  // UL number of harq processes
-  uint8_t number_harq_processes_for_pusch;
-  /// RNTI type
-  nr_rnti_type_t rnti_type;
   /// Cell ID
   int     Nid_cell;
-  /// bit mask of PT-RS ofdm symbol indicies
-  uint16_t ptrs_symbols;
-  int n_ptrs;
 } NR_UE_ULSCH_t;
 
 typedef struct {
-  /// Indicator of first reception
+  /// Set on new data; cleared after nr_dlsch_decoding() segments the TB. Stays set if decode never ran.
   uint8_t first_rx;
   /// DLSCH status flag indicating
   NR_SCH_status_t status;
-  /// Pointer to transport block segments
-  uint8_t *c;
 #ifdef LDPC_CUDA
+  /// Decoded transport block segments, in GPU mapped memory (otherwise on the stack of nr_dlsch_decoding())
+  uint8_t *c;
   /// Pointer to transport block segments (GPU pointer for c when using shared memory, should be the same on Jetson
   uint8_t *cdev;
 #endif
@@ -97,6 +89,9 @@ typedef struct {
   /// Number of segments processed so far
   uint32_t processedSegments;
   decode_abort_t abort_decode;
+  /* Slot of the grant that armed this process. A late decode only retires if it still matches. */
+  int activated_frame;
+  int activated_slot;
 } NR_DL_UE_HARQ_t;
 
 typedef struct {
@@ -111,22 +106,5 @@ typedef struct {
   uint8_t max_ldpc_iterations;
   /// number of iterations used in last turbo decoding
   int8_t last_iteration_cnt;
-  /// bit mask of PT-RS ofdm symbol indicies
-  uint16_t ptrs_symbols;
-  // PTRS symbol index, to be updated every PTRS symbol within a slot.
-  uint8_t ptrs_symbol_index;
 } NR_UE_DLSCH_t;
-
-typedef struct {
-  uint16_t Q_dash_ACK; // number of coded HARQ-ACK symbols
-  uint16_t E_uci_ACK; // number of coded HARQ-ACK bits (including reserved ones)
-  uint16_t E_uci_ACK_actual; // actual number of coded HARQ-ACK bits
-  uint16_t Q_dash_CSI1; // number of coded CSI part 1 symbols
-  uint16_t E_uci_CSI1; // number of coded CSI part 1 bits
-  uint16_t Q_dash_CSI2; // number of coded CSI part 2 symbols
-  uint16_t E_uci_CSI2; // number of coded CSI part 2 bits
-  uint32_t G_ulsch; // bit capacity of ULSCH
-  int O_ack;
-} rate_match_info_uci_t;
-
 #endif

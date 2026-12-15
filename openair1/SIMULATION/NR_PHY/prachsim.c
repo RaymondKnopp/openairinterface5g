@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
-
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,11 +16,10 @@
 #include "PHY/defs_nr_UE.h"
 #include "PHY/INIT/nr_phy_init.h"
 #include "PHY/MODULATION/nr_modulation.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_prach.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "nr_unitary_defs.h"
-#include "openair2/RRC/LTE/rrc_vars.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "PHY/defs_RU.h"
@@ -33,12 +31,10 @@
 #include "SCHED_NR/phy_frame_config_nr.h"
 #include "SCHED_NR/sched_nr.h"
 #include "SIMULATION/TOOLS/sim.h"
-#include "T.h"
 #include "assertions.h"
 #include "common/config/config_load_configmodule.h"
 #include "common/ran_context.h"
 #include "common/utils/LOG/log.h"
-#include "common/utils/T/T.h"
 #include "common/utils/load_module_shlib.h"
 #include "defs.h"
 #include "executables/nr-uesoftmodem.h"
@@ -47,25 +43,17 @@
 #include "nfapi_interface.h"
 #include "nfapi_nr_interface_scf.h"
 #include "time_meas.h"
+#include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
 
 #define NR_PRACH_DEBUG 1
 #define PRACH_WRITE_OUTPUT_DEBUG 1
 
-THREAD_STRUCT thread_struct;
-
-char *uecap_file;
-PHY_VARS_gNB *gNB;
-PHY_VARS_NR_UE *UE;
 RAN_CONTEXT_t RC;
-RU_t *ru;
-double cpuf;
-//uint8_t nfapi_mode=0;
-uint64_t downlink_frequency[MAX_NUM_CCs][4];
-int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
-uint32_t N_RB_DL = 106;
 
-NR_IF_Module_t *NR_IF_Module_init(int Mod_id) { return (NULL); }
-nfapi_mode_t nfapi_getmode(void) { return NFAPI_MODE_UNKNOWN; }
+NR_IF_Module_t *NR_IF_Module_init(int Mod_id)
+{
+  return (NULL);
+}
 void init_downlink_harq_status(NR_DL_UE_HARQ_t *dl_harq) { }
 
 /* temporary dummy implem of get_softmodem_optmask, till basic simulators implemented as device */
@@ -74,33 +62,12 @@ softmodem_params_t *get_softmodem_params(void) {
   return &softmodem_params;
 }
 
-void inc_ref_sched_response(int _)
-{
-  LOG_E(PHY, "fatal\n");
-  exit(1);
-}
-void deref_sched_response(int _)
-{
-  LOG_E(PHY, "fatal\n");
-  exit(1);
-}
-
-void nr_derive_key_ng_ran_star(uint16_t pci, uint64_t nr_arfcn_dl, const uint8_t key[32], uint8_t *key_ng_ran_star)
-{
-}
-
-void nr_derive_key(int alg_type, uint8_t alg_id, const uint8_t key[32], uint8_t out[16])
-{
-  (void)alg_type;
-}
-
 nrUE_params_t nrUE_params;
 
 nrUE_params_t *get_nrUE_params(void) {
   return &nrUE_params;
 }
 
-void processSlotTX(void *arg) {}
 configmodule_interface_t *uniqCfg = NULL;
 int main(int argc, char **argv){
 
@@ -110,7 +77,7 @@ int main(int argc, char **argv){
 
   get_softmodem_params()->sl_mode = 0;
   double SNR, snr0 = -2.0, snr1 = 0.0, ue_speed0 = 0.0, ue_speed1 = 0.0;
-  double **s_re, **s_im, **r_re, **r_im, iqim = 0.0, delay_avg = 0, ue_speed = 0, fs=-1, bw;
+  double iqim = 0.0, delay_avg = 0, ue_speed = 0, fs=-1, bw;
   int i, l, aa, aarx, trial, n_frames = 1, rx_prach_start; //, ntrials=1;
   c16_t **txdata;
   int N_RB_UL = 106, delay = 0, NCS_config = 13, rootSequenceIndex = 1, threequarter_fs = 0, mu = 1, fd_occasion = 0,
@@ -118,7 +85,7 @@ int main(int argc, char **argv){
   uint8_t snr1set = 0, ue_speed1set = 0, transmission_mode = 1, n_tx = 1, n_rx = 1, awgn_flag = 0, msg1_frequencystart = 0, num_prach_fd_occasions = 1, prach_format=0;
   uint8_t config_index = 98, prach_sequence_length = 1, restrictedSetConfig = 0;
   uint16_t Nid_cell = 0, preamble_tx = 0, format0, format1;
-  uint32_t tx_lev = 10000, prach_errors = 0; //,tx_lev_dB;
+  uint32_t tx_lev = 10000, prach_errors = 0;
   uint64_t SSB_positions = 0x01;
   uint16_t RA_sfn_index;
   int prachOccasion = 0;
@@ -134,10 +101,10 @@ int main(int argc, char **argv){
 
   channel_desc_t *UE2gNB;
   SCM_t channel_model = Rayleigh1;
-  cpuf = get_cpu_freq_GHz();
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
@@ -150,13 +117,11 @@ int main(int argc, char **argv){
     if (c == 1 || c == '-' || c == 'O')
       continue;
 
-    printf("handling optarg %c\n",c);
     switch (c) {
     case 'a':
       printf("Running AWGN simulation\n");
       awgn_flag = 1;
       /* ntrials not used later, no need to set */
-      //ntrials=1;
       break;
 
     case 'c':
@@ -348,28 +313,32 @@ int main(int argc, char **argv){
       
       break;
 
-    default:
+    case '?':
+      printf("Unknown option or missing argument: -%c\n", optopt);
     case 'h':
-      printf("%s -h(elp) -a(wgn on) -p(extended_prefix) -N cell_id -f output_filename -F input_filename -g channel_model -n n_frames -s snr0 -S snr1 -x transmission_mode -y TXant -z RXant -i Intefrence0 -j Interference1 -A interpolation_file -C(alibration offset dB) -N CellId\n",
-             argv[0]);
-      printf("-h This message\n");
+    default:
+      printf(
+          "%s -h(elp) -a(wgn on) -p(extended_prefix) -N cell_id -f output_filename -F input_filename -g channel_model -n n_frames "
+          "-s snr0 -S snr1 -x transmission_mode -y TXant -z RXant -i Intefrence0 -j Interference1 -A interpolation_file "
+          "-C(alibration offset dB) -N CellId\n",
+          argv[0]);
       printf("-a Use AWGN channel and not multipath\n");
-      printf("-n Number of frames to simulate\n");
-      printf("-s Starting SNR, runs from SNR0 to SNR0 + 5 dB.  If n_frames is 1 then just SNR is simulated\n");
-      printf("-S Ending SNR, runs from SNR0 to SNR1\n");
+      printf("-d Channel delay \n");
+      printf("-F Input filename (.txt format) for RX conformance testing\n");
       printf("-g [A,B,C,D,E,F,G,I,N] Use 3GPP SCM (A,B,C,D) or 36-101 (E-EPA,F-EVA,G-ETU) or Rayleigh1 (I) or Rayleigh1_800 (N) models (ignores delay spread and Ricean factor)\n");
-      printf("-z Number of RX antennas used in gNB\n");
+      printf("-h This message\n");
+      printf("-H Run with High-Speed Flag enabled \n");
+      printf("-L rootSequenceIndex (0-837)\n");
+      printf("-n Number of frames to simulate\n");
       printf("-N Nid_cell\n");
       printf("-O oversampling factor (1,2,4,8,16)\n");
-      //    printf("-f PRACH format (0=1,1=2,2=3,3=4)\n");
-      printf("-d Channel delay \n");
+      printf("-R Number of PRB (6,15,25,50,75,100)\n");
+      printf("-s Starting SNR, runs from SNR0 to SNR0 + 5 dB.  If n_frames is 1 then just SNR is simulated\n");
+      printf("-S Ending SNR, runs from SNR0 to SNR1\n");
       printf("-v Starting UE velocity in km/h, runs from 'v' to 'v+50km/h'. If n_frames is 1 just 'v' is simulated \n");
       printf("-V Ending UE velocity in km/h, runs from 'v' to 'V'");
-      printf("-L rootSequenceIndex (0-837)\n");
+      printf("-z Number of RX antennas used in gNB\n");
       printf("-Z NCS_config (ZeroCorrelationZone) (0-15)\n");
-      printf("-H Run with High-Speed Flag enabled \n");
-      printf("-R Number of PRB (6,15,25,50,75,100)\n");
-      printf("-F Input filename (.txt format) for RX conformance testing\n");
       exit (-1);
       break;
     }
@@ -381,25 +350,17 @@ int main(int argc, char **argv){
   SET_LOG_DEBUG(DEBUG_PRACH);
 
   // Configure gNB and RU
-  RC.gNB = (PHY_VARS_gNB**) malloc(2*sizeof(PHY_VARS_gNB *));
-  RC.gNB[0] = malloc(sizeof(PHY_VARS_gNB));
-  memset(RC.gNB[0],0,sizeof(PHY_VARS_gNB));
+  RC.gNB = malloc_or_fail(sizeof(PHY_VARS_gNB *));
+  RC.gNB[0] = calloc_or_fail(1, sizeof(PHY_VARS_gNB));
 
-  RC.ru = (RU_t**) malloc(2*sizeof(RU_t *));
-  RC.ru[0] = (RU_t*) malloc(sizeof(RU_t ));
-  memset(RC.ru[0],0,sizeof(RU_t));
+  RC.ru = malloc_or_fail(sizeof(RU_t *));
+  RC.ru[0] = calloc_or_fail(1,sizeof(RU_t ));
   RC.nb_RU = 1;
-
-  gNB          = RC.gNB[0];
-  ru           = RC.ru[0];
+  PHY_VARS_gNB *gNB = RC.gNB[0];
+  RU_t *ru = RC.ru[0];
   frame_parms  = &gNB->frame_parms;
   prach_config = &gNB->gNB_config.prach_config;
   frame_parms  = &gNB->frame_parms; //to be initialized I suppose (maybe not necessary for PBCH)
-
-  s_re = malloc(2*sizeof(double*));
-  s_im = malloc(2*sizeof(double*));
-  r_re = malloc(2*sizeof(double*));
-  r_im = malloc(2*sizeof(double*));
 
   frame_parms->nb_antennas_tx   = n_tx;
   frame_parms->nb_antennas_rx   = n_rx;
@@ -422,7 +383,6 @@ int main(int argc, char **argv){
 
   printf("Config_index %d, prach_sequence_length %d\n",config_index,prach_sequence_length);
 
-
   printf("FFT Size %d, Extended Prefix %d, Samples per subframe %d, Frame type %s, Frequency Range %s\n",
          NUMBER_OF_OFDM_CARRIERS,
          frame_parms->Ncp,
@@ -430,6 +390,7 @@ int main(int argc, char **argv){
          frame_parms->frame_type == FDD ? "FDD" : "TDD",
          frame_parms->freq_range == FR1 ? "FR1" : "FR2");
 
+  ru->sl_ahead = 6;
   ru->nr_frame_parms = frame_parms;
   ru->if_south       = LOCAL_RF;
   ru->nb_tx          = n_tx;
@@ -451,7 +412,8 @@ int main(int argc, char **argv){
   }
 
   gNB->gNB_config.prach_config.num_prach_fd_occasions.value = num_prach_fd_occasions;
-  gNB->gNB_config.prach_config.num_prach_fd_occasions_list = (nfapi_nr_num_prach_fd_occasions_t *) malloc(num_prach_fd_occasions*sizeof(nfapi_nr_num_prach_fd_occasions_t));
+  gNB->gNB_config.prach_config.num_prach_fd_occasions_list =
+      calloc_or_fail(num_prach_fd_occasions, sizeof(nfapi_nr_num_prach_fd_occasions_t));
 
   gNB->proc.slot_rx = slot;
   frequency_range_t freq_range = get_freq_range_from_arfcn(absoluteFrequencyPointA);
@@ -545,17 +507,17 @@ int main(int argc, char **argv){
 
   nfapi_nr_prach_pdu_t prach_pdu = {0};
   prach_pdu.num_cs                                                                      = get_NCS(NCS_config, format0, restrictedSetConfig);
-  prach_config->num_prach_fd_occasions_list[fd_occasion].num_root_sequences.value        = 1+(64/(N_ZC/prach_pdu.num_cs));
+  prach_config->num_prach_fd_occasions_list[fd_occasion].num_root_sequences.value        = prach_pdu.num_cs == 0 ? 64 : (64 + N_ZC / prach_pdu.num_cs - 1) / (N_ZC / prach_pdu.num_cs);
   prach_pdu.prach_format                                                                = prach_format;
 
   // Configure UE
-  UE = malloc(sizeof(PHY_VARS_NR_UE));
-  memset((void*)UE,0,sizeof(PHY_VARS_NR_UE));
-  nrPHY_vars_UE_g = malloc(sizeof(PHY_VARS_NR_UE **));
-  nrPHY_vars_UE_g[0] = malloc(sizeof(PHY_VARS_NR_UE *));
+  PHY_VARS_NR_UE * UE = calloc_or_fail(1,sizeof(PHY_VARS_NR_UE));
+  nrPHY_vars_UE_g = calloc_or_fail(1,sizeof(PHY_VARS_NR_UE **));
+  nrPHY_vars_UE_g[0] = calloc_or_fail(1,sizeof(PHY_VARS_NR_UE *));
   nrPHY_vars_UE_g[0][0] = UE;
   memcpy(&UE->frame_parms,frame_parms,sizeof(NR_DL_FRAME_PARMS));
-  UE->nrUE_config.prach_config.num_prach_fd_occasions_list = (fapi_nr_num_prach_fd_occasions_t *) malloc(num_prach_fd_occasions*sizeof(fapi_nr_num_prach_fd_occasions_t));
+  UE->nrUE_config.prach_config.num_prach_fd_occasions_list =
+      malloc_or_fail(num_prach_fd_occasions * sizeof(fapi_nr_num_prach_fd_occasions_t));
 
   if (init_nr_ue_signal(UE, 1) != 0){
     printf("Error at UE NR initialisation\n");
@@ -614,17 +576,16 @@ int main(int argc, char **argv){
     exit(-1);
   }
 
+  double *s_re[2];
+  double *s_im[2];
+  double *r_re[2];
+  double *r_im[2];
   for (i=0; i<2; i++) {
 
-    s_re[i] = malloc(FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-    bzero(s_re[i],FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-    s_im[i] = malloc(FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-    bzero(s_im[i],FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-
-    r_re[i] = malloc(FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-    bzero(r_re[i],FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-    r_im[i] = malloc(FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
-    bzero(r_im[i],FRAME_LENGTH_COMPLEX_SAMPLES*sizeof(double));
+    s_re[i] = calloc_or_fail(FRAME_LENGTH_COMPLEX_SAMPLES,sizeof(double));
+    s_im[i] = calloc_or_fail(FRAME_LENGTH_COMPLEX_SAMPLES,sizeof(double));
+    r_re[i] = calloc_or_fail(FRAME_LENGTH_COMPLEX_SAMPLES,sizeof(double));
+    r_im[i] = calloc_or_fail(FRAME_LENGTH_COMPLEX_SAMPLES,sizeof(double));
   }
 
   // compute PRACH sequence
@@ -646,7 +607,6 @@ int main(int argc, char **argv){
   generate_nr_prach(UE, 0, frame, slot, AMP, tx);
 
   /* tx_lev_dB not used later, no need to set */
-  //tx_lev_dB = dB_fixed(tx_lev);
 
 #ifdef NR_PRACH_DEBUG
   LOG_M("txsig0.m", "txs0", &txdata[0][subframe*frame_parms->samples_per_subframe], frame_parms->samples_per_subframe, 1, 1);
@@ -732,21 +692,21 @@ int main(int argc, char **argv){
 
         for (l = 0; l < frame_parms->symbols_per_slot; l++) {
           for (aa = 0; aa < frame_parms->nb_antennas_rx; aa++) {
-            nr_symbol_fep_ul(frame_parms,
-                             (c16_t *)ru->common.rxdata[aa],
-                             (c16_t *)&ru->common.rxdataF[aa][frame_parms->ofdm_symbol_size * l],
-                             l,
-                             slot,
-                             ru->N_TA_offset);
+            nr_symbol_fep_ul_shifted(frame_parms,
+                                     (c16_t *)ru->common.rxdata[aa],
+                                     (c16_t *)&ru->common.rxdataF[aa][frame_parms->ofdm_symbol_size * l],
+                                     l,
+                                     slot,
+                                     ru->N_TA_offset);
           }
         }
 
         nfapi_nr_prach_config_t *cfg = &gNB->gNB_config.prach_config;
         nfapi_nr_num_prach_fd_occasions_t *occ = &cfg->num_prach_fd_occasions_list[prach_pdu.num_ra];
         prach_pdu.num_prach_ocas=1;
-        prach_item_t *in = malloc(sizeof(prach_item_t)
-                                  + sizeof(c16_t) * gNB->gNB_config.carrier_config.num_rx_ant.value
-                                        * NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX * NR_PRACH_SEQ_LEN_L);
+        prach_item_t *in = malloc_or_fail(sizeof(prach_item_t)
+                                          + sizeof(c16_t) * gNB->gNB_config.carrier_config.num_rx_ant.value
+                                                * NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX * NR_PRACH_SEQ_LEN_L);
         *in = (prach_item_t){.frame = frame,
                              .slot = slot,
                              .pdu = prach_pdu,
@@ -768,9 +728,6 @@ int main(int argc, char **argv){
                 prach_pdu.num_cs,
                 prach_config->num_prach_fd_occasions_list[fd_occasion].num_root_sequences.value);
         rx_prach_out_t out = rx_nr_prach(in, prachOccasion);
-
-        //        printf(" preamble_energy %d preamble_rx %d preamble_tx %d \n", out.max_preamble_energy, out.max_preamble,
-        //        preamble_tx);
 
         if (out.max_preamble != preamble_tx)
           prach_errors++;
@@ -817,12 +774,7 @@ int main(int argc, char **argv){
   free(RC.ru[0]);
   free(RC.ru);
   phy_free_nr_gNB(gNB);
-  // allocated in set_tdd_config_nr()
-  int nb_slots_to_set = (1<<mu)*NR_NUMBER_OF_SUBFRAMES_PER_FRAME;
-  free(gNB->gNB_config.prach_config.num_prach_fd_occasions_list);
-  for (int i = 0; i < nb_slots_to_set; ++i)
-    free(gNB->gNB_config.tdd_table.max_tdd_periodicity_list[i].max_num_of_symbol_per_slot_list);
-  free(gNB->gNB_config.tdd_table.max_tdd_periodicity_list);
+  free_config_request(&gNB->gNB_config);
   free(RC.gNB[0]);
   free(RC.gNB);
 
@@ -839,12 +791,8 @@ int main(int argc, char **argv){
     free(r_im[i]);
   }
 
-  free(s_re);
-  free(s_im);
-  free(r_re);
-  free(r_im);
-
-  if (input_fd) fclose(input_fd);
+  if (input_fd) 
+      fclose(input_fd);
 
   loader_reset();
   logTerm();

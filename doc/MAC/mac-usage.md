@@ -63,6 +63,20 @@ in aggregation level 2 which translates to `uess_agg_levels` set to `[0, 2, 0,
 0, 0]`. For example, to enable one candidate on aggregation levels 2 and 4 set
 `uess_agg_levels` to `[0, 1, 1, 0, 0]`.
 
+## Feedback time for ACK/NACK on PUCCH
+
+Feedback time for DLSCH ACK/NACK on PUCCH is selected by looping among the values on a list
+(either default one or defined by upper layers). If the given element of the list provides
+a feedback slot compatible with the frame configuration and the configured minimum feedback time,
+the scheduler checks if there is an already active PUCCH in the given slot.
+If there is no active PUCCH, it activates one and it increases by one the DAI counter to signal
+the presence of one HARQ process feedback in the given PUCCH occasion.
+If there is an already active PUCCH, it verifies if it can multiplex a HARQ feedback in the active
+PUCCH or to select a HARQ instance where to multiplex the other active channels, pending checks including
+* the possibility to schedule HARQ and CSI feedback simultaneously
+* the possibility to transition from a format with 2 bits limit to one without in case the limit is surpassed
+* resource availability in terms of beam, PRBs and PUCCH coderate
+
 ### Examples:
 #### Example 1:
 Say we have 90% PDCCH success rate at aggregation level 1, `pdcch_cl_adjust` will stay at 0
@@ -123,7 +137,7 @@ available in the the file `nrMAC-stats.log` in the same directory in which
 Example:
 
 ```
-UE RNTI 2460 CU-UE-ID 2 in-sync PH 28 dB PCMAX 24 dBm, average RSRP -74 (8 meas), average SINR 40.0 (32 meas)
+UE RNTI 2460 PCI 0 CellID 12345678 CU-UE-ID 2 in-sync PH 28 dB PCMAX 24 dBm, average RSRP -74 (8 meas), average SINR 40.0 (32 meas)
 UE 2460: CSI [CQI 15 RI 2 PMI (14,1)] SRS [UL-RI 2 TPMI 0]
 UE 2460: dlsch_rounds 32917/5113/1504/560, dlsch_errors 211, pucch0_DTX 1385 (SNR 19.8+0.2) RSSI -44.2, BLER 0.19557 MCS (1) 23 (Qm 8) CCE fail 3
 UE 2460: ulsch_rounds 3756/353/182/179, ulsch_errors 170, ulsch_DTX 285, BLER 0.33021 MCS (1) 27 (Qm 8 deltaMCS 0) NPRB 5 SNR 31.0 (-1.0) RSSI -39.8 CCE fail 0
@@ -134,6 +148,10 @@ In the first line,
 
 * `UE RNTI` (here `2460`): this is also used as the DU UE ID over F1; each line
   is prepended with the RNTI
+* `PCI` (`0`): Physical Cell ID, used to identify the cell the UE is served by,
+  unique among neighboring cells
+* `CellID` (`12345678`): NR Cell Identity for the cell read from the config,
+  used to globally identify the cell, unique per cell within the same PLMN
 * `CU UE ID` (`2`): separate identifier from the RNTI to handle multiple
   UEs across DUs (in which case RNTI conflicts are possible)
 * whether a UE is `in-sync` (actively being scheduled) or `out-of-sync` (the UE
@@ -276,12 +294,17 @@ In the `MACRLCs` section of the gNB/DU configuration file:
   (see `ulsch_max_frame_inactivity`) or after scheduling request (SR)
 * `identity_precoding_matrix` (default 0=false): flag to enable to use only
   the identity precoding matrix in DL precoding
-* `set_analog_beamforming` (default "none"): parameter to enable analog
-  beamforming (for more information [`analog_beamforming.md`](../analog_beamforming.md))
+* `bf_method` (default "straight-wire"): selects the beamforming method, one of
+  "straight-wire", "das", "predefined" or "dynamic" (for more information
+  [`beamforming.md`](../beamforming.md))
 * `beam_duration` (default 1): duration/number of consecutive slots for a given set of
   beams, depending on hardware switching performance
 * `beams_per_period` (default 1): set of beams that can be simultaneously allocated in a
   period (`beam_duration`)
+* `ssb_beams`: beam indices statically allocated to SSB/PRACH, one per transmitted SSB
+  (required for `bf_method = "predefined"`; with a digital beam table, each index
+  must name one of its beams)
+* `dbt_file`: path to a CSV file holding the digital beam table
 * `pusch_RSSI_Threshold`: Value between -1280 and 0 which maps to range
    from -128.0 dBm/dBFS to 0.0 dBm/dBFS. This limits PUSCH TPC commands in
    case RSSI reaches the threshold and prevents ADC railing. Unit depends on
@@ -313,6 +336,10 @@ configuration](../RRC/rrc-usage.md) as well for SIB configuration.
   Default setting of CSI reporting quantity is SSB-RSRP.
 * `min_rxtxtime` (default 2): minimum feedback time for UE to respond to
   transmissions (k1 and k2 in 3GPP spec)
+* `min_k1`: minimum feedback time for ACK of a PDSCH,
+  if not present defaulting to `min_rxtxtime`
+* `min_k2`: minimum feedback time from DCI to PUSCH,
+  if not present defaulting to `min_rxtxtime`
 * `ul_prbblacklist`: PRBs that should not be used for UL scheduling. Cf with
   parameter `ul_prbblack_SNR_threshold` that does a similar thing based on
   measurements

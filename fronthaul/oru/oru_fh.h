@@ -5,37 +5,35 @@
 #ifndef __OAIORAN_RU_H__
 #define __OAIORAN_RU_H__
 
-#include "oru_io.h"
+#include "fh_eal.h"
+#include "fh_io.h"
+#include "fh_symbol.h"
 #include <stdint.h>
 #include "fh_compression.h"
 #include "oru_packet_processor.h"
 
-typedef struct {
-  char *dpdk_devices[MAX_RU_PORTS];
-  int num_dpdk_devices;
-  char **extra_eal_args;
-  int num_extra_eal_args;
-} oru_fh_dpdk_config_t;
+// Presence of the udCompHdr in the U-Plane sections
+typedef enum {
+  FH_COMP_HDR_DYNAMIC = 0,
+  FH_COMP_HDR_STATIC = 1,
+} fh_comp_hdr_type_t;
 
 typedef struct {
-  uint32_t num_ul_slots;
-  uint32_t num_dl_slots;
-  uint32_t num_ul_symbols;
-  uint32_t num_dl_symbols;
-  uint32_t tdd_pattern_length_slots;
-} oru_fh_tdd_pattern_t;
-
-typedef struct {
-  fh_comp_method_t comp_type;
+  fh_comp_method_t comp_method;
+  fh_comp_hdr_type_t comp_hdr_type;
+  // static only: IQ width of comp_method in both directions
+  uint8_t iq_width;
+  // static only: PRACH IQ width; 0 = iq_width
+  uint8_t iq_width_prach;
   int numerology;
   uint16_t num_prbs;
   // MTU configuration
   uint16_t mtu;
   // DU mac addreses, used to prepare Ethernet headers
-  char *du_mac_addrs[MAX_RU_PORTS];
+  char *du_mac_addrs[FH_IO_MAX_PORTS];
   int num_du_mac_addrs;
   // DPDK configuration
-  oru_fh_dpdk_config_t dpdk_conf;
+  fh_dpdk_config_t dpdk_conf;
   // The main core for RX processing
   int rx_core;
   uint32_t T2a_up_min_uS;
@@ -44,8 +42,8 @@ typedef struct {
   uint32_t T2a_cp_max_uS;
   /* CLOCK_REALTIME timescale: FH_CLOCK_UTC (default) or FH_CLOCK_TAI. */
   fh_clock_timebase_t clock_timebase;
-  oru_fh_tdd_pattern_t tdd_pattern;
-  int prach_eaxc_offset;
+  fh_tdd_pattern_t tdd_pattern;
+  oru_eaxc_lists_t eaxc_lists; // the configured lists, or oru_eaxc_ru_port_lists(prach_eaxc_offset)
   int prach_kbar;
 } oru_fh_config_t;
 
@@ -73,18 +71,32 @@ void oru_fh_cleanup(void *handle);
 int oru_fh_get_ready_jobs(void *handle);
 
 /**
- * @brief Read downlink symbol data (IQ samples) from the Fronthaul interface.
+ * @brief Read downlink symbol data from the Fronthaul interface as raw, unassembled IQ streams.
+ *
+ * Each returned stream is one continuous, decompressed PRB run - see dl_iq_stream_t in
+ * oru_packet_processor.h for the full contract. Placing/summing them into the final per-antenna
+ * buffer is the caller's job, not this function's.
  *
  * @param handle Pointer to the fronthaul handle.
- * @param txdataF Array of pointers to buffers to store the received frequency-domain IQ samples (per TX antenna).
- * @param nb_tx Number of TX antennas.
+ * @param streams Caller-owned array, at least max_streams entries.
+ * @param iq_arena Caller-owned scratch, at least DL_IQ_ARENA_PRBS(num_prb) * NR_NB_SC_PER_RB
+ *                 uint32_t (num_prb as configured for this fronthaul instance).
+ * @param max_streams Capacity of `streams` (pass MAX_DL_FRAGMENTS_PER_SYMBOL).
  * @param hyper_frame Absolute GPS hyper-frame number
  * @param frame Pointer to store the frame number of the read symbol.
  * @param slot Pointer to store the slot number of the read symbol.
  * @param symbol Pointer to store the symbol number.
- * @return 0 on success or -1 on failure
+ * @return Number of streams filled in (0..max_streams; 0 is a normal "nothing scheduled" outcome,
+ *         not an error), or -1 on failure (invalid handle).
  */
-int oru_fh_tx_read_symbol(void *handle, uint32_t **txdataF, int nb_tx, uint64_t *hyper_frame, int *frame, int *slot, int *symbol);
+int oru_fh_tx_read_symbol(void *handle,
+                          dl_iq_stream_t *streams,
+                          uint32_t *iq_arena,
+                          int max_streams,
+                          uint64_t *hyper_frame,
+                          int *frame,
+                          int *slot,
+                          int *symbol);
 
 /**
  * @brief Get the UTC anchor point mapping between 5G time and system time.
@@ -97,6 +109,16 @@ int oru_fh_tx_read_symbol(void *handle, uint32_t **txdataF, int nb_tx, uint64_t 
  * @return 0 on success, negative on error.
  */
 int oru_fh_get_utc_anchor_point(void *handle, uint64_t *hyper_frame, uint32_t* frame, uint32_t* slot, struct timespec *ts);
+
+/**
+ * @brief Absolute symbol number (since the GPS epoch) in the numbering of oru_fh_get_utc_anchor_point().
+ */
+uint64_t oru_fh_absolute_symbol(void *handle, uint64_t hyper_frame, uint32_t frame, uint32_t slot, uint32_t symbol);
+
+/**
+ * @brief Sleep until the fronthaul clock has passed the end of an absolute symbol. Returns at once if it already has.
+ */
+void oru_fh_wait_symbol_end(void *handle, uint64_t absolute_symbol);
 
 /**
  * @brief Send PRACH symbol data (U-Plane) over the Fronthaul interface.
@@ -119,6 +141,17 @@ void oru_fh_rx_send_prach(void *handle, uint32_t **prachF, int nb_rx, int frame,
  * @returns 0 if successful, -1 otherwise
  */
 int oru_fh_poll_ul_job(void *handle, ul_job_t *job);
+
+/**
+ * @brief Beam the DU declared for a PRACH stream (C-Plane section type 3 beamId).
+ *
+ * @param handle Pointer to the fronthaul handle.
+ * @param slot Slot in frame.
+ * @param stream PRACH stream (eAxC minus the PRACH eAxC offset).
+ * @param symbol Symbol in slot, as passed to oru_fh_rx_send_prach().
+ * @return The beam id, or -1 when no PRACH C-Plane section covers that slot, stream and symbol.
+ */
+int oru_fh_get_prach_beam_id(void *handle, int slot, int stream, int symbol);
 
 /**
  * @brief Get the DL-direction symbol bitmask for the configured TDD pattern.

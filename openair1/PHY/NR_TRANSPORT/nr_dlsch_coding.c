@@ -12,8 +12,10 @@
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/CODING/nrLDPC_extern.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
+#include "PHY/nr_phy_common/inc/nr_phy_meas.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "SCHED_NR/sched_nr.h"
 #include "common/utils/LOG/log.h"
 #include "common/utils/nr/nr_common.h"
@@ -21,7 +23,8 @@
 #include <openair2/UTIL/OPT/opt.h>
 
 #ifdef LDPC_CUDA
-#include <cuda_runtime.h>
+#include "PHY/gpu_compat.h"
+#include "PHY/gpu_alloc.h"
 #endif
 // #define DEBUG_DLSCH_CODING
 // #define DEBUG_DLSCH_FREE 1
@@ -29,7 +32,7 @@
 void free_gNB_dlsch(NR_gNB_DLSCH_t *dlsch, uint16_t N_RB, const NR_DL_FRAME_PARMS *frame_parms)
 {
   int max_layers = min(frame_parms->nb_antennas_tx, NR_MAX_NB_LAYERS);
-  uint16_t a_segments = MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * max_layers;
+  uint16_t a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * max_layers;
 
   if (N_RB != 273) {
     a_segments = a_segments * N_RB;
@@ -37,20 +40,16 @@ void free_gNB_dlsch(NR_gNB_DLSCH_t *dlsch, uint16_t N_RB, const NR_DL_FRAME_PARM
   }
 
   if (dlsch->b) {
-#ifdef LDPC_CUDA
-    cudaFreeHost(dlsch->b);
-#else
-    free16(dlsch->b, a_segments * 1056);
-#endif
+    free16(dlsch->b, a_segments * 1056); // allocated with malloc16() in all builds, used only on the host
     dlsch->b = NULL;
   }
   if (dlsch->f) {
-    free16(dlsch->f, N_RB * frame_parms->symbols_per_slot * NR_NB_SC_PER_RB * 8 * NR_MAX_NB_LAYERS);
+    free16(dlsch->f, nr_max_coded_bits(N_RB, frame_parms->symbols_per_slot, max_layers) / 8 + 8);
     dlsch->f = NULL;
   }
   for (int r = 0; r < a_segments; r++) {
 #ifdef LDPC_CUDA
-    cudaFreeHost(dlsch->c[r]);
+    gpuFreeHost(dlsch->c[r]);
 #else
     free(dlsch->c[r]);
 #endif
@@ -62,14 +61,14 @@ void free_gNB_dlsch(NR_gNB_DLSCH_t *dlsch, uint16_t N_RB, const NR_DL_FRAME_PARM
 NR_gNB_DLSCH_t new_gNB_dlsch(NR_DL_FRAME_PARMS *frame_parms, uint16_t N_RB)
 {
   int max_layers = min(frame_parms->nb_antennas_tx, NR_MAX_NB_LAYERS);
-  uint16_t a_segments = MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * max_layers; // number of segments to be allocated
+  uint16_t a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * max_layers; // number of segments to be allocated
 
   if (N_RB != 273) {
     a_segments = a_segments * N_RB;
     a_segments = a_segments / 273 + 1;
   }
 
-  LOG_D(PHY, "Allocating %d segments (MAX %d, N_PRB %d)\n", a_segments, MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER, N_RB);
+  LOG_D(PHY, "Allocating %d segments (MAX %d, N_PRB %d)\n", a_segments, MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER, N_RB);
   uint32_t dlsch_bytes = a_segments * 1056; // allocated bytes per segment
   NR_gNB_DLSCH_t dlsch = {0};
 
@@ -79,33 +78,25 @@ NR_gNB_DLSCH_t new_gNB_dlsch(NR_DL_FRAME_PARMS *frame_parms, uint16_t N_RB)
 
   dlsch.c = (uint8_t **)malloc16(a_segments * sizeof(uint8_t *));
 #ifdef LDPC_CUDA
-  cudaError_t err = cudaHostAlloc((void **)&dlsch.c_devh, a_segments * sizeof(uint8_t *), cudaHostAllocMapped);
-  AssertFatal(err == cudaSuccess, "CUDA Error (dlsch->c_devh): %s\n", cudaGetErrorString(err));
-  err = cudaHostGetDevicePointer((void **)&dlsch.c_dev, (void *)dlsch.c_devh, 0);
-  AssertFatal(err == cudaSuccess, "CUDA Error (dlsch->c_dev): %s\n", cudaGetErrorString(err));
+  dlsch.c_devh = gpuHostAlloc_or_fail(a_segments * sizeof(uint8_t *), gpuHostAllocMapped);
+  dlsch.c_dev = gpuHostGetDevicePointer_or_fail(dlsch.c_devh);
 #endif
   for (int r = 0; r < a_segments; r++) {
-    // account for filler in first segment and CRCs for multiple segment case
-    // [hna] 8448 is the maximum CB size in NR
-    //       68*348 = 68*(maximum size of Zc)
-    //       In section 5.3.2 in 38.212, the for loop is up to N + 2*Zc (maximum size of N is 66*Zc, therefore 68*Zc)
 #ifdef LDPC_CUDA
-    err = cudaHostAlloc((void **)&dlsch.c[r], (8448 / 8) * sizeof(uint8_t), cudaHostAllocMapped);
-    AssertFatal(err == cudaSuccess, "CUDA Error (dlsch->c[%d]): %s\n", r, cudaGetErrorString(err));
-    uint8_t *tmpcr;
-    err = cudaHostGetDevicePointer((void **)&tmpcr, (void *)dlsch.c[r], 0);
-    ((uint8_t **)dlsch.c_devh)[r] = tmpcr;
-    AssertFatal(err == cudaSuccess, "CUDA Error (cudaHostGetDevicePointer) dlsch->c_devh[%d]: %s\n", r, cudaGetErrorString(err));
+    dlsch.c[r] = gpuHostAlloc_or_fail((NR_MAX_BLOCK_LENGTH / 8) * sizeof(uint8_t), gpuHostAllocMapped);
+    ((uint8_t **)dlsch.c_devh)[r] = gpuHostGetDevicePointer_or_fail(dlsch.c[r]);
 #else
-    dlsch.c[r] = malloc16(8448 / 8);
+    dlsch.c[r] = malloc16(NR_MAX_BLOCK_LENGTH / 8);
 #endif
     AssertFatal(dlsch.c[r], "cannot allocate dlsch->c[%d]\n", r);
-    bzero(dlsch.c[r], 8448 / 8);
+    bzero(dlsch.c[r], NR_MAX_BLOCK_LENGTH / 8);
   }
 
-  dlsch.f = malloc16(N_RB * frame_parms->symbols_per_slot * NR_NB_SC_PER_RB * 8 * NR_MAX_NB_LAYERS);
+  // coded bits, packed 8 per byte: G_max / 8 bytes
+  int f_size = nr_max_coded_bits(N_RB, frame_parms->symbols_per_slot, max_layers) / 8 + 8;
+  dlsch.f = malloc16(f_size);
   AssertFatal(dlsch.f, "cannot allocate dlsch->f\n");
-  bzero(dlsch.f, N_RB * frame_parms->symbols_per_slot * NR_NB_SC_PER_RB * 8 * NR_MAX_NB_LAYERS);
+  bzero(dlsch.f, f_size);
 
   return (dlsch);
 }
@@ -115,17 +106,9 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
                       NR_gNB_DLSCH_t *dlsch_array,
                       int frame,
                       uint8_t slot,
-                      unsigned char *output,
-                      time_stats_t *tinput,
-                      time_stats_t *tinput_memcpy,
-                      time_stats_t *tprep,
-                      time_stats_t *tparity,
-                      time_stats_t *toutput,
-                      time_stats_t *tconcat,
-                      time_stats_t *dlsch_rate_matching_stats,
-                      time_stats_t *dlsch_interleaving_stats,
-                      time_stats_t *dlsch_segmentation_stats)
+                      unsigned char *output)
 {
+  time_stats_t *dlsch_crc_stats = &gNB->dlsch_crc_stats;
   nrLDPC_TB_encoding_parameters_t TBs[n_dlsch];
   memset(TBs, 0, sizeof(TBs));
 
@@ -166,7 +149,8 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
       phy_stats->dlsch_stats.current_Qm = rel15->qamModOrder[0];
     }
 
-    int max_bytes = MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * rel15->nrOfLayers * 1056;
+    start_meas(dlsch_crc_stats);
+    int max_bytes = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * rel15->nrOfLayers * 1056;
     int B;
     if (A > NR_MAX_PDSCH_TBS) {
       // Add 24-bit crc (polynomial A) to payload
@@ -191,13 +175,13 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
       memcpy(dlsch->b, a, (A / 8) + 3); // using 3 bytes to mimic the case of 24 bit crc
     }
 
+    stop_meas(dlsch_crc_stats);
     nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[i];
 
     // The harq_pid is not unique among the active HARQ processes in the instance so we use i instead
     TB_parameters->harq_unique_pid = i;
     TB_parameters->BG = rel15->maintenance_parms_v3.ldpcBaseGraph;
     TB_parameters->A = A;
-    start_meas(dlsch_segmentation_stats);
     TB_parameters->Kb = nr_segmentation(dlsch->b,
                                         dlsch->c,
                                         B,
@@ -206,9 +190,8 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
                                         &TB_parameters->Z,
                                         &TB_parameters->F,
                                         TB_parameters->BG);
-    stop_meas(dlsch_segmentation_stats);
 
-    if (TB_parameters->C > MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * rel15->nrOfLayers) {
+    if (TB_parameters->C > MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * rel15->nrOfLayers) {
       LOG_E(PHY, "nr_segmentation.c: too many segments %d, B %d\n", TB_parameters->C, B);
       return (-1);
     }
@@ -269,9 +252,8 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
         return -1;
       segment_parameters->c = dlsch->c[r];
       segment_parameters->E = E;
-      reset_meas(&segment_parameters->ts_interleave);
-      reset_meas(&segment_parameters->ts_rate_match);
-      reset_meas(&segment_parameters->ts_ldpc_encode);
+
+      reset_single_meas(&segment_parameters->ts_ldpc_encode);
     }
 
     segments_offset += TB_parameters->C;
@@ -287,20 +269,15 @@ int nr_dlsch_encoding(PHY_VARS_gNB *gNB,
                                                        .slot = slot,
                                                        .nb_TBs = n_dlsch,
                                                        .threadPool = &gNB->threadPool,
-                                                       .tinput = tinput,
-                                                       .tprep = tprep,
-                                                       .tparity = tparity,
-                                                       .toutput = toutput,
                                                        .TBs = TBs};
   gNB->nrLDPC_coding_interface.nrLDPC_coding_encoder(&slot_parameters);
 
+  int slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
   for (int i = 0; i < n_dlsch; i++) {
     nrLDPC_TB_encoding_parameters_t *TB_parameters = &TBs[i];
     for (int r = 0; r < TB_parameters->C; r++) {
       nrLDPC_segment_encoding_parameters_t *segment_parameters = &TB_parameters->segments[r];
-      merge_meas(dlsch_interleaving_stats, &segment_parameters->ts_interleave);
-      merge_meas(dlsch_rate_matching_stats, &segment_parameters->ts_rate_match);
-      // merge_meas(, &segment_parameters->ts_ldpc_encode);
+      MERGE_SINGLE_MEAS_FULL_SLOT(&gNB->dlsch_ldpc_encode_stats, &segment_parameters->ts_ldpc_encode, slot_type, NR_DOWNLINK_SLOT);
     }
   }
   return 0;

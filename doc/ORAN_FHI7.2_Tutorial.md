@@ -59,16 +59,18 @@ support depends on the NIC.
 
 We tested the category A radio units listed below.
 
-|Vendor                |Software Version        |
-|----------------------|------------------------|
-|VVDN LPRU             |03-v3.0.5               |
-|LiteON RU FR1         |02.00.10                |
-|LiteON RU FR2         |02.00.07                |
-|Metanoia RU FR1 (Jura)|2.0.6                   |
-|Benetel 650           |RAN650-1v2.1.0-M-0820797|
-|Benetel 550           |RAN550-1v2.1.0-M-0820797|
-|Foxconn RPQN          |v3.1.15q.551_rc10       |
-|Microamp RU (FR2)     |0.1.174                 |
+|Vendor                 |Recommended SW version  |
+|-----------------------|------------------------|
+|VVDN LPRU              |03-v3.0.5               |
+|LiteON RU FR1          |02.00.10                |
+|LiteON RU FR2          |02.00.07                |
+|Metanoia RU FR1 (Jura) |2.0.6                   |
+|Metanoia RU FR1 (Cobra)|1.0.1                   |
+|Metanoia RU FR2 (Cobra)|1.0.1                   |
+|Benetel 650            |RAN650-1v2.1.0-M-0820797|
+|Benetel 550            |RAN550-1v2.1.0-M-0820797|
+|Foxconn RPQN           |v3.1.15q.551_rc10       |
+|Microamp RU (FR2)      |0.1.174                 |
 
 Supported libxran releases:
 
@@ -315,7 +317,7 @@ Download DPDK version 22.11.11 (K release).
 ```bash
 # on debian
 sudo apt install wget xz-utils libnuma-dev libibverbs-dev rdma-core python3-pyelftools meson
-# on Fedora/RHEL
+# on Fedora/RHEL/Rocky/CentOS
 sudo dnf install wget xz numactl-devel rdma-core-devel libibverbs-devel python3-pyelftools meson
 cd
 wget http://fast.dpdk.org/rel/dpdk-22.11.11.tar.xz # K release
@@ -410,7 +412,7 @@ cd ~/openairinterface5g/
 ```bash
 git clone https://github.com/openairinterface/o-du-phy.git ~/phy
 cd ~/phy
-git checkout 11.1.6 # the tag points to the `main` branch which has all patches applied that are relevant for OAI integration; the tag matches the value of cmake variable `K_VERSION`
+git checkout 11.1.8 # the tag points to the `main` branch which has all patches applied that are relevant for OAI integration; the tag matches the value of cmake variable `K_VERSION`
 ```
 or use `xran_DOWNLOAD` option when compiling OAI gNB.
 
@@ -558,37 +560,123 @@ dl_ul_tuning_special_slot=0xfd00000
 
 #### Benetel 550
 
-The OAI configuration file [`gnb.sa.band78.273prb.fhi72.4x4-benetel550.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4x4-benetel550.conf) corresponds to:
-- TDD pattern `DDDDDDDSUU`, 5ms
-- Bandwidth 100MHz
+The OAI configuration file [`gnb.sa.band77.273prb.fhi72.4x2-benetel550-dyn-compression.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band77.273prb.fhi72.4x2-benetel550-dyn-compression.conf) corresponds to:
+- TDD pattern `DDDDDDDSUU`, 5ms (special slot with 6 DL, 4 guard and 4 UL symbols)
+- Bandwidth 100MHz, center frequency 3950.4MHz (band n77)
 - MTU 9216
-- 4TX4R
+- 4TX2R
+- BFP 9 bit dynamic compression
+- UL 256QAM disabled
 
 ##### RU configuration
 
-After switching on the radio or rebooting, wait for the radio bring up to complete, which you can follow using `tail -f  /tmp/logs/radio_status`. Once you will see `[INFO] Radio bringup complete`, you can configure the RU via editing `/etc/ru_config.cfg`
+After switching on the radio or rebooting, wait for the radio bring up to complete, which you can follow using `tail -f  /tmp/logs/radio_status`. Once you will see `[INFO] Radio bringup complete`, you can configure the RU by editing `/etc/ru_config.cfg`, then start the DU/gNB.
+The following RU configuration corresponds to the gNB configuration file above:
 
 ```bash
-cat /etc/ru_config.cfg
-
-mimo_mode=1_2_3_4_4x4
+mimo_mode=1_2_3_4_4x2
 downlink_scaling=0
+ul_gain_correction=0
 prach_format=short
-compression=static_compressed # if `dynamic_compressed` used, set the `comp_hdr_type` to `dynamic` in the gNB config file
+prach_freq_offset_dynamic=true
+prach_freq_offset=0
+compression=dynamic_compressed
+prach_msg1_freq_start=0
 lf_prach_compression_enable=true
 cplane_per_symbol_workaround=disabled
 cuplane_dl_coupling_sectionID=disabled
 flexran_prach_workaround=disabled
+dpd_reset_timer=43200
+c_plane_du_mac=00:11:22:44:88:99
+u_plane_du_mac=00:11:22:44:88:99
+u_plane_du_vlan_uplink=6
+u_plane_du_vlan_downlink=6
+c_plane_du_vlan=6
+tdd_switching=1500
+bandwidth_hz=100000000
+centre_frequency_hz=3950400000
+tx_power_dbm=24.000000
+tdd_pattern_1=DDDD
+tdd_pattern_2=DDDSUU
+special_slots_symbols=DDDDDDGGGGUUUU
+lf_prach_slot_id=0
 dl_tuning_special_slot=0x13b6
+cplane_per_symbol_timing=false
+non_ideal_c4_timing_enable=false
+m_plane_u_plane_config_v16=false
+synce_enable=false
 ```
 
-In addition, PRACH format 0 is also verified with FW v2.0.5. An example gNB config file can be found at [`gnb.sa.band77.273prb.fhi72.2x2-benetel550-long-prach.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band77.273prb.fhi72.2x2-benetel550-long-prach.conf). On the RU side, the following parameters shall be modified:
+###### Compression
+
+The compression type must match on the RU and the gNB. For dynamic compression, set `compression=dynamic_compressed` on the RU and `comp_hdr_type = "dynamic"` in the gNB configuration file.
+For static compression, set `compression=static_compressed` on the RU and remove `comp_hdr_type` from the gNB configuration file (`static` is the default).
+
+For uncompressed 16b mode (tested in 2x2), set the IQ width to 16 in the gNB configuration file (no `comp_hdr_type`):
+```
+pdsch_AntennaPorts_N1      = 1;  # 2x2
+...
+nb_tx = 2;
+nb_rx = 2;
+...
+
+fhi_72 = {
+  ...
+  fh_config = ({
+    ...
+    ru_config = {
+      iq_width = 16;
+      iq_width_prach = 16;
+    };
+    prach_config = {
+      eAxC_offset = 8;
+    };
+  });
+};
+```
+
+On the RU side, modify the following parameters with respect to the configuration above:
+```bash
+mimo_mode=1_3
+compression=static_uncompressed
+```
+
+###### Long PRACH (format 0)
+
+For testing with long PRACH (format 0), on RU side modify the following parameters:
 ```bash
 mimo_mode=1_3
 prach_format=long
 prach_freq_offset_dynamic=false
+compression=static_compressed
 lf_prach_compression_enable=true
 lf_prach_slot_id=0
+```
+And on DU side, with respect to [`gnb.sa.band77.273prb.fhi72.4x2-benetel550-dyn-compression.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band77.273prb.fhi72.4x2-benetel550-dyn-compression.conf):
+```
+pdsch_AntennaPorts_N1      = 1;  # 2x2
+prach_ConfigurationIndex   = 7;  # format 0
+prach_RootSequenceIndex_PR = 1;  # L=839
+# msg1_SubcarrierSpacing   = 1;  # remove, derived from prach_ConfigurationIndex (1.25 kHz)
+...
+nb_tx = 2;
+nb_rx = 2;
+...
+fhi_72 = {
+  ...
+  fh_config = ({
+    ...
+    Ta4 = (0, 900);  # format 0 spans more than one slot
+    ru_config = {
+      # no comp_hdr_type: static compression, matching the RU
+      iq_width = 9;
+      iq_width_prach = 9;
+    };
+    prach_config = {
+      eAxC_offset = 8;
+    };
+  });
+};
 ```
 
 #### LITEON
@@ -648,12 +736,20 @@ eAXC_id 0 1 # set PRACH eAxC IDs
 
 #### Microamp FR2
 
+Two OAI configuration files are provided for this RU, both with TDD pattern
+`DDDSU` (0.625ms) and 2x2 on band n257:
+- 200MHz: [`gnb.sa.band257.132prb.fhi72.2x2-microamp.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band257.132prb.fhi72.2x2-microamp.conf)
+- 100MHz: [`gnb.sa.band257.66prb.fhi72.2x2-microamp.conf`](../ci-scripts/conf_files/gnb.sa.band257.66prb.fhi72.2x2-microamp.conf)
+
+Both use the same carrier frequency (28.04928GHz), so switching between them
+only requires to change the bandwidth of the RU (see below).
+
 #### Firmware starting from 0.1.174
 
 Requirements:
 - sshpass:
   ```bash
-  #RHEL
+  #Fedora/RHEL/Rocky/CentOS
   sudo dnf install sshpass -y
   #Ubuntu
   sudo apt install sshpass -y
@@ -699,12 +795,9 @@ You can use the following command to display the current RU configuration:
 sshpass -p microampcfg ssh remctl@<RU_IP_ADDR> get-cfg
 ```
 
-<details>
-  <summary>
-  The OAI configuration file [`gnb.sa.band257.132prb.fhi72.2x2-microamp.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band257.132prb.fhi72.2x2-microamp.conf) corresponds to the following RU configuration:
-  </summary>
+The OAI configuration file [`gnb.sa.band257.132prb.fhi72.2x2-microamp.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band257.132prb.fhi72.2x2-microamp.conf) corresponds to the following RU configuration:
 
-  ```
+```
   PRACH0 CC ID: 0
   PRACH0 RU port ID: 0
   PRACH1 CC ID: 1
@@ -724,9 +817,8 @@ sshpass -p microampcfg ssh remctl@<RU_IP_ADDR> get-cfg
     RU MAC: 10-70-FD-B8-86-02
     DU MAC: 50-7C-6F-31-00-61
   RF Power level: -5 dB - relative to maximum
-  ```
+```
 
-</details>
 
 Execute the following command to check how to configure the RU:
 
@@ -929,12 +1021,10 @@ To check PTP status, you can use `rucfg ptp`.
 
 You can use `rucfg show` command to display the current RU configuration. 
 
-<details>
-  <summary>
-  The OAI configuration file [`gnb.sa.band257.132prb.fhi72.2x2-microamp.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band257.132prb.fhi72.2x2-microamp.conf) corresponds to the following RU configuration:
-  </summary>
 
-  ```
+The OAI configuration file [`gnb.sa.band257.132prb.fhi72.2x2-microamp.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band257.132prb.fhi72.2x2-microamp.conf) corresponds to the following RU configuration:
+
+```
   [INFO] Check if RU is available
   [INFO] RU available
   [INFO] Check SSH to RU available
@@ -960,10 +1050,7 @@ You can use `rucfg show` command to display the current RU configuration.
     VLAN MGMT: False
     Beamforming: dynamic-mirrored-beam
   }
-  ```
-
-</details>
-
+```
 
 Execute `rucfg config -h` to check how to configure the RU.
 
@@ -1176,6 +1263,7 @@ sysrepocfg --edit=vi -d running
 
 #### Metanoia RU
 
+##### FR1 Jura
 **Version 2.0.6**
 
 The OAI configuration file [`gnb.sa.band78.273prb.fhi72.4x4-metanoia.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4x4-metanoia.conf) corresponds to:
@@ -1195,11 +1283,54 @@ The RU configuration is stored in `/etc/rumanager.conf`. The required modificati
 
 At this stage, RU must be rebooted so the changes apply.
 
+
+##### FR1 Cobra
+**Version 1.0.1**
+
+The OAI configuration file [`gnb-du.sa.band78.273prb.fhi72.4x4-metanoia-cobra.conf`](../ci-scripts/conf_files/gnb-du.sa.band78.273prb.fhi72.4x4-metanoia-cobra.conf) corresponds to:
+- TDD pattern `DDDSU`, 2.5ms
+- Bandwidth 100MHz
+- 4TX4R
+
+The RU configuration is stored in `/etc/rumanager.conf`. The required modifications:
+1. `processing_element/vlan_id`
+2. `processing_element/du_mac_address`
+3. `low_level_tx_endpoint/compression_type` -> `STATIC`
+4. `low_level_rx_endpoint/compression_type` -> `STATIC`
+5. `iop_cfg_flag` -> `0x0008` (this will enable O-RAN mode for DL digital power, PS: UL digital power is not supported in this version yet)
+5. `low_level_tx_endpoint/compression/fs-offset` -> `7`
+6. `center-of-channel-bandwidth` -> `3500250000`
+7. `l2_mtu` -> `9000`
+
+At this stage, RU must be rebooted so the changes apply.
+
+##### FR2 Cobra
+**Version 1.0.1**
+
+The OAI configuration file [`gnb.sa.band258.132prb.fhi72.2x2-metanoia.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band258.132prb.fhi72.2x2-metanoia.conf) corresponds to:
+- TDD pattern `DDDSU`, 2.5ms
+- Bandwidth 200MHz
+- 2TX2R
+
+The RU configuration is stored in `/etc/rumanager.conf`. The required modifications:
+1. `processing_element/vlan_id`
+2. `processing_element/du_mac_address`
+3. `low_level_tx_endpoint/compression_type` -> `STATIC`
+4. `low_level_rx_endpoint/compression_type` -> `STATIC`
+5. `low_level_rx_endpoint/compression/fs-offset` -> `8`
+6. `iop_cfg_flag` -> `0x0008` (this will enable O-RAN mode for DL digital power, PS: UL digital power is not supported in this version yet)
+7. `low_level_tx_endpoint/compression/fs-offset` -> `7`
+8. `center-of-channel-bandwidth` -> `26700000000`
+9. `l2_mtu` -> `9000`
+10. `rf_tx_gain_manual` -> `17`
+
+At this stage, RU must be rebooted so the changes apply.
+
 #### Foxconn RPQN RU
 
 **Version v3.1.15q.551_rc10**
 
-The OAI configuration file [`gnb.sa.band78.273prb.fhi72.4X4-foxconn.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4X4-foxconn.conf) corresponds to:
+The OAI configuration file [`gnb.sa.band78.273prb.fhi72.4X4-foxconn.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4x4-foxconn.conf) corresponds to:
 - TDD pattern `DDDSU`, 2.5ms
 - Bandwidth 100MHz
 - MTU 9216
@@ -1499,7 +1630,7 @@ sudo /usr/local/bin/dpdk-devbind.py --bind $DRIVER $C_PLANE_PCI_BUS_ADD
 
 ### Configure OAI gNB
 
-**Beware in the following section to let in the range of isolated cores the parameters that should be (i.e. `L1s.L1_rx_thread_core`, `L1s.L1_tx_thread_core`, `RUs.ru_thread_core`, `fhi_72.io_core` and `fhi_72.worker_cores`)**
+**Beware in the following section to let in the range of isolated cores the parameters that should be (i.e. `L1s.L1_rx_thread_core`, `L1s.L1_tx_thread_core`, `fhi_72.system_core`, `fhi_72.io_core` and `fhi_72.worker_cores`)**
 
 Sample configuration files for OAI gNB, specific to the manufacturer of the radio unit, are available at:
 1. LITEON RU:
@@ -1511,12 +1642,14 @@ Sample configuration files for OAI gNB, specific to the manufacturer of the radi
 3. Benetel 650 RU:
 [`gnb-du.sa.band77.273prb.fhi72.4x4-benetel650.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb-du.sa.band77.273prb.fhi72.4x4-benetel650.conf)
 4. Benetel 550 RU:
-[`gnb.sa.band78.273prb.fhi72.4x4-benetel550.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4x4-benetel550.conf)
-[`gnb.sa.band78.273prb.fhi72.4x2-benetel550.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4x2-benetel550.conf)
-[`gnb.sa.band78.273prb.fhi72.2x2-benetel550-16b.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.2x2-benetel550-16b.conf) - tested successfully with E release; with F, UL U-plane fragmentation is not correct
-5. Metanoia RU:
+[`gnb.sa.band77.273prb.fhi72.4x4-benetel550.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band77.273prb.fhi72.4x4-benetel550.conf)
+[`gnb.sa.band77.273prb.fhi72.4x2-benetel550-dyn-compression.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band77.273prb.fhi72.4x2-benetel550-dyn-compression.conf)
+5. Metanoia RU FR1 (Jura):
 [`gnb.sa.band78.273prb.fhi72.4x4-metanoia.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band78.273prb.fhi72.4x4-metanoia.conf)
-
+6. Metanoia RU FR1 (Cobra):
+[`gnb-du.sa.band78.273prb.fhi72.4x4-metanoia-cobra.conf`](../ci-scripts/conf_files/gnb-du.sa.band78.273prb.fhi72.4x4-metanoia-cobra.conf)
+7. Metanoia RU FR2 (Cobra):
+[`gnb.sa.band258.132prb.fhi72.2x2-metanoia.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb.sa.band258.132prb.fhi72.2x2-metanoia.conf)
 Edit the sample OAI gNB configuration file and check following parameters:
 
 * `gNBs` section
@@ -1542,16 +1675,12 @@ Edit the sample OAI gNB configuration file and check following parameters:
   * `phase_compensation` should be set to 0 to disable when it is performed in the RU and set to 1 when it should be performed on the DU side
   * `tx_amp_backoff_dB` controls the output level of OAI with respect to a full-scale output. The exact value for `tx_amp_backoff_dB` should be obtained from the O-RU documentation. This documentation typically includes detailed sections on Downlink (DL) signal scaling and gain setup. **Warning:** Exceeding the recommended power limits may permanently damage the RU.
 
-* `RUs` section
-  * Set an isolated core for RU thread `ru_thread_core`, in our environment we are using CPU 6
-
 * `fhi_72` (FrontHaul Interface) section: this config follows the structure
   that is employed by the xRAN library (`xran_fh_init` and `xran_fh_config`
   structs in the code):
   * `dpdk_devices`: PCI addresses of NIC VFs binded to the DPDK (not the physical NIC but the VFs, use `lspci | grep Virtual`) in the format `{VF-U-plane, VF-C-plane}`;
     if one VF used per RU, U and C planes will share the same VF => depends on the RU capabilities
-  * `system_core`: absolute CPU core ID for DPDK control threads, it should be an isolated core, in our environment we are using CPU 0
-    (`rte_mp_handle`, `eal-intr-thread`, `iavf-event-thread`)
+  * `system_core`: absolute CPU core ID for DPDK control threads (`eal-intr-thread`, `rte_mp_handle`, `iavf-event-thre`) and `split7_thread()` used for collecting UL U-plane packets, and optionally compressing the data; it should be an isolated core, in our environment we are using CPU 0
   * `io_core`: absolute CPU core ID for XRAN library, it should be an isolated core, in our environment we are using CPU 4
   * `worker_cores`: array of absolute CPU core IDs for XRAN library, they should be isolated cores, in our environment we are using CPU 2
   * `ru_addr`: RU U- and C-plane MAC-addresses (format `UU:VV:WW:XX:YY:ZZ`, hexadecimal numbers)
@@ -1712,20 +1841,10 @@ For two RUs using a 8x8 configuration, i.e. a single antenna system, the referen
 
 For two RUs each using a 4x4 configuration, i.e. a distributed antenna system (DAS),
 we use the analog beamforming implementation. More details can be found in
-[this document](./analog_beamforming.md). It is important to note the following parameters in the configuration file:
+[this document](./beamforming.md). It is important to note the following parameters in the configuration file:
 - In RU section `nb_tx` and `nb_rx` indicates the total number of physical antenna ports across all distributed RUs.
 - `pusch_AntennaPorts`, `pdsch_AntennaPorts_XP * pdsch_AntennaPorts_N1 * pdsch_AntennaPorts_N2` indicate the number of logical antenna ports for one analog beam.
 The reference DU configuration file is [`gnb-du.sa.band77.273prb.fhi72.4x4-das-benetel650_650.conf`](../targets/PROJECTS/GENERIC-NR-5GC/CONF/gnb-du.sa.band77.273prb.fhi72.4x4-das-benetel650_650.conf).
-
-DAS is enabled by setting to 1 the parameter `enable_das` in `L1` section.
-
-The following parameters shall be configured on the gNB in the `MACRLC` section:
-- `set_analog_beamforming`
-- `beam_duration`
-- `beams_per_period`
-
-For guidance on how to set these parameters please refer to
-the [analog beamforming document](./analog_beamforming.md).
 
 Next, configure the `fhi_72` section as indicated below:
 

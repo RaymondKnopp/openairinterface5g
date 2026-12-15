@@ -6,7 +6,6 @@
 #include <math.h>
 #include <unistd.h>
 #include "common/cmake_defs.h"
-#include "common/utils/var_array.h"
 #include "PHY/types.h"
 #include "PHY/defs_common.h"
 #include "PHY/defs_eNB.h"
@@ -35,8 +34,7 @@ const char *__asan_default_options()
   return "detect_leaks=0";
 }
 
-double cpuf;
-#define inMicroS(a) (((double)(a))/(get_cpu_freq_GHz()*1000.0))
+#define inMicroS(a) (((double)(a))/(1000.0))
 //#define MCS_COUNT 23//added for PHY abstraction
 #include <openair1/SIMULATION/LTE_PHY/common_sim.h>
 channel_desc_t *eNB2UE[NUMBER_OF_eNB_MAX][NUMBER_OF_UE_MAX];
@@ -50,16 +48,8 @@ nfapi_ue_release_request_body_t release_rntis;
 char title[255];
 
 /*the following parameters are used to control the processing times*/
-double t_tx_max = -1000000000; /*!< \brief initial max process time for tx */
-double t_rx_max = -1000000000; /*!< \brief initial max process time for rx */
-double t_tx_min = 1000000000; /*!< \brief initial min process time for tx */
-double t_rx_min = 1000000000; /*!< \brief initial min process time for tx */
 int n_tx_dropped = 0; /*!< \brief initial max process time for tx */
 int n_rx_dropped = 0; /*!< \brief initial max process time for rx */
-static int cmpdouble(const void *p1, const void *p2) {
-  return *(double *)p1 > *(double *)p2;
-}
-
 RAN_CONTEXT_t RC;
 extern void fep_full(RU_t *ru, int subframe);
 extern void ru_fep_full_2thread(RU_t *ru, int subframe);
@@ -342,7 +332,6 @@ int main(int argc, char **argv) {
   static uint8_t tdd_config=3,frame_type=FDD;
   static int N0=30;
   static double tx_gain=1.0;
-  double cpu_freq_GHz;
   int iter_trials;
   uint32_t UL_alloc_pdu;
   int dump_perf=0;
@@ -364,10 +353,7 @@ int main(int argc, char **argv) {
   memset((void *)&TX_req,0,sizeof(TX_req));
   UL_req.ul_config_request_body.ul_config_pdu_list = ul_config_pdu_list;
   TX_req.tx_request_body.tx_pdu_list = tx_pdu_list;
-  cpu_freq_GHz = (double)get_cpu_freq_GHz();
-  cpuf = cpu_freq_GHz;
   set_parallel_conf("PARALLEL_SINGLE_THREAD");
-  printf("Detected cpu_freq %f GHz\n",cpu_freq_GHz);
   uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY);
   AssertFatal(uniqCfg != NULL, "Cannot load configuration module, exiting\n");
   logInit();
@@ -898,14 +884,6 @@ int main(int argc, char **argv) {
       reset_meas(&eNB->ulsch_tc_intl1_stats);
       reset_meas(&eNB->ulsch_tc_intl2_stats);
       // initialization
-      varArray_t *table_tx=initVarArray(1000,sizeof(double));
-      varArray_t *table_tx_ifft=initVarArray(1000,sizeof(double));
-      varArray_t *table_tx_mod=initVarArray(1000,sizeof(double));
-      varArray_t *table_tx_enc=initVarArray(1000,sizeof(double));
-      varArray_t *table_rx=initVarArray(1000,sizeof(double));
-      varArray_t *table_rx_fft=initVarArray(1000,sizeof(double));
-      varArray_t *table_rx_demod=initVarArray(1000,sizeof(double));
-      varArray_t *table_rx_dec=initVarArray(1000,sizeof(double));
       ndi=0;
       phy_reset_ue(0,0,0);
       UE->UE_mode[eNB_id]=PUSCH;
@@ -1056,14 +1034,14 @@ int main(int argc, char **argv) {
                 freq_channel(UE2eNB, N_RB_DL,12*N_RB_DL + 1, 15);
                 // snr=pow(10.0,.1*SNR);
                 fprintf(csv_fdUL,"%f,%u,%u,%f,%f,%f,",SNR,tx_lev,tx_lev_dB,sigma2_dB,tx_gain,SNR2);
+                allocCast3D(chF, struct complexd, UE2eNB->chF, UE2eNB->nb_tx, UE2eNB->nb_rx, UE2eNB->channelF_len, false);
 
                 //fprintf(csv_fdUL,"%f,",SNR);
                 for (u=0; u<12*nb_rb; u++) {
                   for (aarx=0; aarx<UE2eNB->nb_rx; aarx++) {
                     for (aatx=0; aatx<UE2eNB->nb_tx; aatx++) {
-                      // abs_channel = (eNB2UE->chF[aarx+(aatx*eNB2UE->nb_rx)][u].x*eNB2UE->chF[aarx+(aatx*eNB2UE->nb_rx)][u].x + eNB2UE->chF[aarx+(aatx*eNB2UE->nb_rx)][u].y*eNB2UE->chF[aarx+(aatx*eNB2UE->nb_rx)][u].y);
-                      channelx = UE2eNB->chF[aarx+(aatx*UE2eNB->nb_rx)][u].r;
-                      channely = UE2eNB->chF[aarx+(aatx*UE2eNB->nb_rx)][u].i;
+                      channelx = chF[aatx][aarx][u].r;
+                      channely = chF[aatx][aarx][u].i;
                       // if(transmission_m==5){
                       fprintf(csv_fdUL,"%e+i*(%e),",channelx,channely);
                       // }
@@ -1213,13 +1191,7 @@ int main(int argc, char **argv) {
           break;
 
         double t_tx = inMicroS(UE->phy_proc_tx.p_time);
-        double t_tx_ifft = inMicroS(UE->ofdm_mod_stats.p_time);
-        double t_tx_mod = inMicroS(UE->ulsch_modulation_stats.p_time);
-        double t_tx_enc = inMicroS(UE->ulsch_encoding_stats.p_time);
         double t_rx = inMicroS(eNB->phy_proc_rx.p_time);
-        double t_rx_fft = inMicroS(ru->ofdm_demod_stats.p_time);
-        double t_rx_demod = inMicroS(eNB->ulsch_demodulation_stats.p_time);
-        double t_rx_dec = inMicroS(eNB->ulsch_decoding_stats.p_time);
 
         if (t_tx > 2000 )// 2ms is too much time for a subframe
           n_tx_dropped++;
@@ -1228,31 +1200,12 @@ int main(int argc, char **argv) {
           n_rx_dropped++;
 
         if (trials < 1000) {
-         appendVarArray(&table_tx, &t_tx);
-         appendVarArray(&table_tx_ifft, &t_tx_ifft);
-         appendVarArray(&table_tx_mod, &t_tx_mod );
-         appendVarArray(&table_tx_enc, &t_tx_enc );
-         appendVarArray(&table_rx, &t_rx );
-         appendVarArray(&table_rx_fft, &t_rx_fft );
-         appendVarArray(&table_rx_demod, &t_rx_demod );
-         appendVarArray(&table_rx_dec, &t_rx_dec );
        }
       }   //trials
 
       // sort table
-      qsort (dataArray(table_tx), table_tx->size, table_tx->atomSize, &cmpdouble);
-      qsort (dataArray(table_tx_ifft), table_tx_ifft->size, table_tx_ifft->atomSize, &cmpdouble);
-      qsort (dataArray(table_tx_mod), table_tx_mod->size, table_tx_mod->atomSize, &cmpdouble);
-      qsort (dataArray(table_tx_enc), table_tx_enc->size, table_tx_enc->atomSize, &cmpdouble);
-      qsort (dataArray(table_rx), table_rx->size, table_rx->atomSize, &cmpdouble);
-      qsort (dataArray(table_rx_fft), table_rx_fft->size, table_rx_fft->atomSize, &cmpdouble);
-      qsort (dataArray(table_rx_demod), table_rx_demod->size, table_rx_demod->atomSize, &cmpdouble);
-      qsort (dataArray(table_rx_dec), table_rx_dec->size, table_rx_dec->atomSize, &cmpdouble);
-
       if (dump_table == 1 ) {
         set_component_filelog(SIM); // file located in /tmp/usim.txt
-        LOG_UDUMPMSG(SIM,dataArray(table_tx),table_tx->size,LOG_DUMP_DOUBLE,"The transmitter raw data: \n");
-        LOG_UDUMPMSG(SIM,dataArray(table_rx),table_rx->size,LOG_DUMP_DOUBLE,"The receiver raw data: \n");
       }
 
       dump_ulsch_stats(stdout,eNB,0);
@@ -1313,24 +1266,24 @@ int main(int argc, char **argv) {
               round_trials[2],
               errs[3],
               round_trials[3]);
-      double timeBase=1/(1000*cpu_freq_GHz);
+      double timeBase = 1e-3;
 
       if (dump_perf==1) {
         printf("UE TX function statistics (per 1ms subframe)\n\n");
-        printDistribution(&UE->phy_proc_tx,table_tx,"Total PHY proc tx");
-        printDistribution(&UE->ofdm_mod_stats, table_tx_ifft, "OFDM_mod time");
-        printDistribution(&UE->ulsch_modulation_stats,table_tx_mod, "ULSCH modulation time");
-        printDistribution(&UE->ulsch_encoding_stats,table_tx_enc, "ULSCH encoding time");
+        printDistribution(&UE->phy_proc_tx, "Total PHY proc tx");
+        printDistribution(&UE->ofdm_mod_stats, "OFDM_mod time");
+        printDistribution(&UE->ulsch_modulation_stats, "ULSCH modulation time");
+        printDistribution(&UE->ulsch_encoding_stats, "ULSCH encoding time");
         printStatIndent(&UE->ulsch_segmentation_stats,"ULSCH segmentation time");
         printStatIndent(&UE->ulsch_turbo_encoding_stats,"ULSCH turbo encoding time");
         printStatIndent(&UE->ulsch_rate_matching_stats,"ULSCH rate-matching time");
         printStatIndent(&UE->ulsch_interleaving_stats,"ULSCH sub-block interleaving");
         printStatIndent(&UE->ulsch_multiplexing_stats,"ULSCH multiplexing time");
         printf("\n");
-        printDistribution(&eNB->phy_proc_rx,table_rx,"Total PHY proc rx subframe");
-        printDistribution(&ru->ofdm_demod_stats,table_rx_fft,"|__ OFDM_demod time");
-        printDistribution(&eNB->ulsch_demodulation_stats,table_rx_demod,"|__ ULSCH demodulation time");
-        printDistribution(&eNB->ulsch_decoding_stats,table_rx_dec,"|__ ULSCH Decoding time");
+        printDistribution(&eNB->phy_proc_rx, "Total PHY proc rx subframe");
+        printDistribution(&ru->ofdm_demod_stats, "|__ OFDM_demod time");
+        printDistribution(&eNB->ulsch_demodulation_stats, "|__ ULSCH demodulation time");
+        printDistribution(&eNB->ulsch_decoding_stats, "|__ ULSCH Decoding time");
         printf("     (%.2f Mbit/s, avg iter %.2f, max %.2f)\n",
                UE->ulsch[0]->harq_processes[harq_pid]->TBS/1000.0,
                (double)iter_trials,
@@ -1428,37 +1381,15 @@ int main(int argc, char **argv) {
                 get_time_meas_us(&eNB->ulsch_demodulation_stats),
                 get_time_meas_us(&eNB->ulsch_decoding_stats)
                );
-        //fprintf(time_meas_fd,"UE_PROC_TX_STD;UE_PROC_TX_MAX;UE_PROC_TX_MIN;UE_PROC_TX_MED;UE_PROC_TX_Q1;UE_PROC_TX_Q3;UE_PROC_TX_DROPPED;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;%f;%f;%d;",
-                squareRoot(&UE->phy_proc_tx), t_tx_max, t_tx_min, median(table_tx), q1(table_tx), q3(table_tx), n_tx_dropped);
-        //fprintf(time_meas_fd,"IFFT;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;",
-                squareRoot(&UE->ofdm_mod_stats),
-                median(table_tx_ifft),q1(table_tx_ifft),q3(table_tx_ifft));
-        //fprintf(time_meas_fd,"MOD;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;",
-                squareRoot(&UE->ulsch_modulation_stats),
-                median(table_tx_mod), q1(table_tx_mod), q3(table_tx_mod));
-        //fprintf(time_meas_fd,"ENC;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;",
-                squareRoot(&UE->ulsch_encoding_stats),
-                median(table_tx_enc),q1(table_tx_enc),q3(table_tx_enc));
-        //fprintf(time_meas_fd,"eNB_PROC_RX_STD;eNB_PROC_RX_MAX;eNB_PROC_RX_MIN;eNB_PROC_RX_MED;eNB_PROC_RX_Q1;eNB_PROC_RX_Q3;eNB_PROC_RX_DROPPED;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;%f;%f;%d;",
-                squareRoot(&eNB->phy_proc_rx), t_rx_max, t_rx_min,
-                median(table_rx), q1(table_rx), q3(table_rx), n_rx_dropped);
-        //fprintf(time_meas_fd,"FFT;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;",
-                squareRoot(&ru->ofdm_demod_stats),
-                median(table_rx_fft), q1(table_rx_fft), q3(table_rx_fft));
-        //fprintf(time_meas_fd,"DEMOD;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f;",
-                squareRoot(&eNB->ulsch_demodulation_stats),
-                median(table_rx_demod), q1(table_rx_demod), q3(table_rx_demod));
-        //fprintf(time_meas_fd,"DEC;\n");
-        fprintf(time_meas_fd,"%f;%f;%f;%f\n",
-                squareRoot(&eNB->ulsch_decoding_stats),
-                median(table_rx_dec), q1(table_rx_dec), q3(table_rx_dec));
+        fprintf(time_meas_fd,"TIMER;STD_DEV;MAX;Q1;MED;Q3;MIN;DROPPED;\n");
+        printDistributionDroppedCsv(time_meas_fd, &UE->phy_proc_tx, n_tx_dropped, "UE TX TOTAL");
+        printDistributionCsv(time_meas_fd, &UE->ofdm_mod_stats, "UE TX IFFT");
+        printDistributionCsv(time_meas_fd, &UE->ulsch_modulation_stats, "UE TX MOD");
+        printDistributionCsv(time_meas_fd, &UE->ulsch_encoding_stats, "UE TX ENC");
+        printDistributionDroppedCsv(time_meas_fd, &eNB->phy_proc_rx, n_rx_dropped, "eNB RX TOTAL");
+        printDistributionCsv(time_meas_fd, &ru->ofdm_demod_stats, "RU RX FFT");
+        printDistributionCsv(time_meas_fd, &eNB->ulsch_demodulation_stats, "eNB RX DEMOD");
+        printDistributionCsv(time_meas_fd, &eNB->ulsch_decoding_stats, "eNB RX DEC");
         printf("[passed] effective rate : %f  (%2.1f%%,%f)): log and break \n",rate*effective_rate, 100*effective_rate, rate );
         break;
       } else if (test_perf !=0 ) {
@@ -1477,6 +1408,7 @@ int main(int argc, char **argv) {
   oai_exit=1;
   pthread_cond_signal(&ru->proc.cond_fep[0]);
 
+  // initialize sorted lists for timers for which we want the distribution
   if (abstx) { // ABSTRACTION
     fprintf(csv_fdUL,"];");
     fclose(csv_fdUL);

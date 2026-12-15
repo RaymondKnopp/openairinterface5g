@@ -15,6 +15,9 @@ void free_nrppa_trp_information_request(nrppa_trp_information_req_t *msg)
   if (msg->trp_information_type_list.trp_information_type_item) {
     free(msg->trp_information_type_list.trp_information_type_item);
   }
+  if (msg->has_trp_list) {
+    free(msg->trp_list.trp_list_item);
+  }
 }
 
 static NRPPA_TRPPositionDirect_t encode_trp_position_direct(nrppa_trp_position_direct_t *in)
@@ -180,49 +183,105 @@ static NRPPA_GeographicalCoordinates_t encode_geographical_coordinates_nrppa(nrp
   return out;
 }
 
-NRPPA_TRPInformationItem_t encode_trp_info_type_response_item_nrppa(nrppa_trp_information_type_response_item_t *in)
+static const int prs_comb_size_lut[] = {2, 4, 6, 12};
+static const int prs_periodicity_lut[] = {4,   5,   8,   10,   16,   20,   32,    40,    64,    80,
+                                          160, 320, 640, 1280, 2560, 5120, 10240, 20480, 40960, 81920};
+static const int prs_repetition_factor_lut[] = {1, 2, 4, 6, 8, 16, 32};
+static const int prs_time_gap_lut[] = {1, 2, 4, 8, 16, 32};
+static const int prs_num_symbols_lut[] = {2, 4, 6, 12};
+
+static long encode_prs_value(int value, const int *lut, int n, const char *name)
 {
-  NRPPA_TRPInformationItem_t out = {0};
+  for (int i = 0; i < n; i++)
+    if (lut[i] == value)
+      return i;
+  AssertFatal(false, "PRS %s %d not representable in NRPPa\n", name, value);
+  return 0;
+}
+
+static void encode_prs_configuration_nrppa(const nrppa_prs_configuration_t *in, NRPPA_PRSConfiguration_t *out)
+{
+  for (int i = 0; i < in->prs_resource_set_list_length; i++) {
+    const nrppa_prs_resource_set_t *s = &in->prs_resource_set[i];
+    asn1cSequenceAdd(out->pRSResourceSet_List.list, NRPPA_PRSResourceSet_Item_t, set);
+    set->pRSResourceSetID = s->prs_resource_set_id;
+    AssertFatal(s->subcarrier_spacing <= NRPPA_PRSResourceSet_Item__subcarrierSpacing_kHz120,
+                "illegal PRS subcarrier spacing %d\n",
+                s->subcarrier_spacing);
+    set->subcarrierSpacing = s->subcarrier_spacing;
+    AssertFatal(s->num_rb >= 24 && s->num_rb <= 272 && s->num_rb % 4 == 0, "illegal PRS NumRB %d\n", s->num_rb);
+    set->pRSbandwidth = (s->num_rb - 20) / 4;
+    set->startPRB = s->start_prb;
+    set->pointA = s->point_a;
+    set->combSize = encode_prs_value(s->comb_size, prs_comb_size_lut, sizeofArray(prs_comb_size_lut), "comb size");
+    AssertFatal(s->cp_type <= NRPPA_PRSResourceSet_Item__cPType_extended, "illegal PRS CP type %d\n", s->cp_type);
+    set->cPType = s->cp_type;
+    set->resourceSetPeriodicity =
+        encode_prs_value(s->resource_set_periodicity, prs_periodicity_lut, sizeofArray(prs_periodicity_lut), "periodicity");
+    set->resourceSetSlotOffset = s->resource_set_slot_offset;
+    set->resourceRepetitionFactor = encode_prs_value(s->resource_repetition_factor,
+                                                     prs_repetition_factor_lut,
+                                                     sizeofArray(prs_repetition_factor_lut),
+                                                     "repetition factor");
+    set->resourceTimeGap = encode_prs_value(s->resource_time_gap, prs_time_gap_lut, sizeofArray(prs_time_gap_lut), "time gap");
+    set->resourceNumberofSymbols =
+        encode_prs_value(s->resource_number_of_symbols, prs_num_symbols_lut, sizeofArray(prs_num_symbols_lut), "number of symbols");
+    set->pRSResourceTransmitPower = s->prs_resource_transmit_power;
+    for (int k = 0; k < s->prs_resource_list_length; k++) {
+      const nrppa_prs_resource_t *r = &s->prs_resource[k];
+      asn1cSequenceAdd(set->pRSResource_List.list, NRPPA_PRSResource_Item_t, res);
+      res->pRSResourceID = r->prs_resource_id;
+      res->sequenceID = r->sequence_id;
+      res->rEOffset = r->re_offset;
+      res->resourceSlotOffset = r->resource_slot_offset;
+      res->resourceSymbolOffset = r->resource_symbol_offset;
+    }
+  }
+}
+
+NRPPA_TRPInformationTypeResponseItem_t encode_trp_info_type_response_item_nrppa(nrppa_trp_information_type_response_item_t *in)
+{
+  NRPPA_TRPInformationTypeResponseItem_t out = {0};
   switch (in->present) {
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_NOTHING:
-      out.present = NRPPA_TRPInformationItem_PR_NOTHING;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_NOTHING;
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_PCI_NR:
-      out.present = NRPPA_TRPInformationItem_PR_pCI_NR;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_pCI_NR;
       out.choice.pCI_NR = in->choice.pci_nr;
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_NG_RAN_CGI:
-      out.present = NRPPA_TRPInformationItem_PR_nG_RAN_CGI;
-      asn1cCalloc(out.choice.nG_RAN_CGI, nG_RAN_CGI);
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_cGI_NR;
+      asn1cCalloc(out.choice.cGI_NR, cgi_nr);
       MCC_MNC_TO_PLMNID(in->choice.ng_ran_cgi.plmn.mcc,
                         in->choice.ng_ran_cgi.plmn.mnc,
                         in->choice.ng_ran_cgi.plmn.mnc_digit_length,
-                        &(nG_RAN_CGI->pLMN_Identity));
-      nG_RAN_CGI->nG_RANcell.present = NRPPA_NG_RANCell_PR_nR_CellID;
-      NR_CELL_ID_TO_BIT_STRING(in->choice.ng_ran_cgi.nr_cellid, &(nG_RAN_CGI->nG_RANcell.choice.nR_CellID));
+                        &(cgi_nr->pLMN_Identity));
+      NR_CELL_ID_TO_BIT_STRING(in->choice.ng_ran_cgi.nr_cellid, &(cgi_nr->nRcellIdentifier));
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_NRARFCN:
-      out.present = NRPPA_TRPInformationItem_PR_aRFCN;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_aRFCN;
       out.choice.aRFCN = in->choice.nr_arfcn;
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_PRSCONFIGURATION:
-      out.present = NRPPA_TRPInformationItem_PR_pRSConfiguration;
-      AssertFatal(false, "TRP information type response item PRS configuration unsupported\n");
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_pRSConfiguration;
+      asn1cCalloc(out.choice.pRSConfiguration, prs_configuration);
+      encode_prs_configuration_nrppa(&in->choice.prs_configuration, prs_configuration);
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SSBINFORMATION:
-      out.present = NRPPA_TRPInformationItem_PR_sSBinformation;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_sSBinformation;
       AssertFatal(false, "TRP information type response item SSB Information unsupported\n");
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SFNINITIALISATIONTIME:
-      out.present = NRPPA_TRPInformationItem_PR_sFNInitialisationTime;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_sFNInitialisationTime;
       AssertFatal(false, "TRP information type response item SFN Initialization Time unsupported\n");
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SPATIALDIRECTIONINFORMATION:
-      out.present = NRPPA_TRPInformationItem_PR_spatialDirectionInformation;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_spatialDirectionInformation;
       AssertFatal(false, "TRP information type response item Spatial Direction Information unsupported\n");
       break;
     case NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_GEOGRAPHICALCOORDINATES:
-      out.present = NRPPA_TRPInformationItem_PR_geographicalCoordinates;
+      out.present = NRPPA_TRPInformationTypeResponseItem_PR_geographicalCoordinates;
       asn1cCalloc(out.choice.geographicalCoordinates, nrppa_geo_coord);
       nrppa_geographical_coordinates_t *geo_coord = &in->choice.geographical_coordinates;
       *nrppa_geo_coord = encode_geographical_coordinates_nrppa(geo_coord);
@@ -234,6 +293,13 @@ NRPPA_TRPInformationItem_t encode_trp_info_type_response_item_nrppa(nrppa_trp_in
   return out;
 }
 
+static void free_nrppa_prs_configuration(nrppa_prs_configuration_t *c)
+{
+  for (int i = 0; i < c->prs_resource_set_list_length; i++)
+    free(c->prs_resource_set[i].prs_resource);
+  free(c->prs_resource_set);
+}
+
 void free_nrppa_trp_information_response(nrppa_trp_information_resp_t *msg)
 {
   nrppa_trp_information_list_t *trp_information_list = &msg->trp_information_list;
@@ -241,6 +307,11 @@ void free_nrppa_trp_information_response(nrppa_trp_information_resp_t *msg)
   for (int i = 0; i < trp_info_item_length; i++) {
     nrppa_trp_information_t *trp_information_item = &trp_information_list->trp_information_item[i];
     nrppa_trp_information_type_response_list_t *trp_info_type_resp_list = &trp_information_item->trp_information_type_response_list;
+    for (int j = 0; j < trp_info_type_resp_list->trp_information_type_response_item_length; j++) {
+      nrppa_trp_information_type_response_item_t *item = &trp_info_type_resp_list->trp_information_type_response_item[j];
+      if (item->present == NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_PRSCONFIGURATION)
+        free_nrppa_prs_configuration(&item->choice.prs_configuration);
+    }
     free(trp_info_type_resp_list->trp_information_type_response_item);
   }
   free(msg->trp_information_list.trp_information_item);
@@ -789,7 +860,7 @@ static NRPPA_SRSConfig_t encode_srs_config(const nrppa_srs_config_t *in_config)
       nrppa_pos_srs_resource_set->possrsResourceSetID = pos_srs_resource_set->pos_srs_resource_set_id;
       uint8_t pos_srs_resource_id_list_length = pos_srs_resource_set->pos_srs_resource_id_list.pos_srs_resource_id_list_length;
       for (int j = 0; j < pos_srs_resource_id_list_length; j++) {
-        asn1cSequenceAdd(nrppa_pos_srs_resource_set->possRSResourceID_List.list,
+        asn1cSequenceAdd(nrppa_pos_srs_resource_set->possRSResourceIDPerSet_List.list,
                          NRPPA_SRSPosResourceID_t,
                          nrppa_pos_srs_resource_id);
         *nrppa_pos_srs_resource_id = pos_srs_resource_set->pos_srs_resource_id_list.srs_pos_resource_id[j];
@@ -1029,7 +1100,16 @@ int nrppa_gNB_handle_trp_information_request(nrppa_gnb_ue_info_t *nrppa_msg_info
   if (ie == NULL) {
     req->has_trp_list = false;
   } else {
-    LOG_W(NRPPA, "TRPInformationRequest IE TRP List : not handled\n");
+    req->has_trp_list = true;
+    uint32_t trp_list_len = ie->value.choice.TRPList.list.count;
+    AssertError(trp_list_len > 0, return false, "at least 1 TRP must be present");
+    nrppa_trp_list_t *trp_list = &req->trp_list;
+    trp_list->trp_list_length = trp_list_len;
+    trp_list->trp_list_item = calloc_or_fail(trp_list_len, sizeof(*trp_list->trp_list_item));
+    for (int i = 0; i < trp_list_len; i++) {
+      const NRPPA_TRPItem_t *item = ie->value.choice.TRPList.list.array[i];
+      trp_list->trp_list_item[i].trp_id = item->tRP_ID;
+    }
   }
 
   // IE TRP Information Type List: mandatory
@@ -1037,19 +1117,21 @@ int nrppa_gNB_handle_trp_information_request(nrppa_gnb_ue_info_t *nrppa_msg_info
   NRPPA_FIND_PROTOCOLIE_BY_ID(NRPPA_TRPInformationRequest_IEs_t,
                               ie,
                               container,
-                              NRPPA_ProtocolIE_ID_id_TRPInformationTypeList,
+                              NRPPA_ProtocolIE_ID_id_TRPInformationTypeListTRPReq,
                               false);
 
   if (ie == NULL) {
     LOG_W(NRPPA, "TRPInformationRequest IE TRP Information Type List is mandatory but not handled\n");
   } else {
-    uint8_t trp_info_list_len = ie->value.choice.TRPInformationTypeList.list.count;
+    uint8_t trp_info_list_len = ie->value.choice.TRPInformationTypeListTRPReq.list.count;
     AssertError(trp_info_list_len > 0, return false, "at least 1 TRP Information Type must be present");
     nrppa_trp_information_type_list_t *trp_info_list = &req->trp_information_type_list;
     trp_info_list->trp_information_type_list_length = trp_info_list_len;
     trp_info_list->trp_information_type_item = calloc_or_fail(trp_info_list_len, sizeof(*trp_info_list->trp_information_type_item));
     for (int i = 0; i < trp_info_list_len; i++) {
-      trp_info_list->trp_information_type_item[i] = *ie->value.choice.TRPInformationTypeList.list.array[i];
+      NRPPA_TRPInformationTypeItemTRPReq_t *item =
+          (NRPPA_TRPInformationTypeItemTRPReq_t *)ie->value.choice.TRPInformationTypeListTRPReq.list.array[i];
+      trp_info_list->trp_information_type_item[i] = item->value.choice.TRPInformationTypeItem;
     }
   }
 
@@ -1093,26 +1175,24 @@ int nrppa_gNB_trp_information_response(instance_t instance, MessageDef *msg_p)
   // IE TRP Information List : mandatory
   {
     asn1cSequenceAdd(out->protocolIEs.list, NRPPA_TRPInformationResponse_IEs_t, ie);
-    ie->id = NRPPA_ProtocolIE_ID_id_TRPInformationList;
+    ie->id = NRPPA_ProtocolIE_ID_id_TRPInformationListTRPResp;
     ie->criticality = NRPPA_Criticality_ignore;
-    ie->value.present = NRPPA_TRPInformationResponse_IEs__value_PR_TRPInformationList;
+    ie->value.present = NRPPA_TRPInformationResponse_IEs__value_PR_TRPInformationListTRPResp;
 
     uint32_t trp_info_item_len = resp->trp_information_list.trp_information_item_length;
     for (int i = 0; i < trp_info_item_len; i++) {
-      // TRPInformationItem (M)
-      asn1cSequenceAdd(ie->value.choice.TRPInformationList.list, TRPInformationList__Member, trpinfolist_member);
+      asn1cSequenceAdd(ie->value.choice.TRPInformationListTRPResp.list, TRPInformationListTRPResp__Member, trpinfolist_member);
       nrppa_trp_information_t *nrppa_tRPInformation = &resp->trp_information_list.trp_information_item[i];
 
-      trpinfolist_member->tRP_ID = nrppa_tRPInformation->trp_id;
-
       NRPPA_TRPInformation_t *trp_info = &trpinfolist_member->tRPInformation;
+      trp_info->tRP_ID = nrppa_tRPInformation->trp_id;
 
       nrppa_trp_information_type_response_list_t *nrppa_tRPInformationTypeResponseList =
           &nrppa_tRPInformation->trp_information_type_response_list;
       uint8_t trp_info_type_resp_item_len = nrppa_tRPInformationTypeResponseList->trp_information_type_response_item_length;
 
       for (int j = 0; j < trp_info_type_resp_item_len; j++) {
-        asn1cSequenceAdd(trp_info->list, NRPPA_TRPInformationItem_t, trp_info_item);
+        asn1cSequenceAdd(trp_info->tRPInformationTypeResponseList.list, NRPPA_TRPInformationTypeResponseItem_t, trp_info_item);
         nrppa_trp_information_type_response_item_t *resp_item =
             &nrppa_tRPInformationTypeResponseList->trp_information_type_response_item[j];
         *trp_info_item = encode_trp_info_type_response_item_nrppa(resp_item);

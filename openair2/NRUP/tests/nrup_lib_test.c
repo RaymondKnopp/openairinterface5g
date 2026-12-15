@@ -23,13 +23,6 @@ configmodule_interface_t *uniqCfg = NULL;
 #define rand_pdcp_sn() (taus() & NRUP_NR_PDCP_SN_MAX)
 #define rand_in_range(min, max) ((min) + taus() % ((max) - (min) + 1))
 
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  UNUSED(assert);
-  printf("detected error at %s:%d:%s: %s\n", file, line, function, s);
-  abort();
-}
-
 static void nrup_dl_user_encdec_test(const nrup_dl_user_data_t *orig)
 {
   uint8_t buf[32];
@@ -128,6 +121,11 @@ static void test_dl_data_delivery_status(void)
 
   nrup_dl_data_delivery_status_encdec_test(&(const nrup_dl_data_delivery_status_t){
       .desired_buffer_size = taus(),
+  });
+
+  /* Desired Buffer Size with the most significant octet >= 0x80, independent of the seed */
+  nrup_dl_data_delivery_status_encdec_test(&(const nrup_dl_data_delivery_status_t){
+      .desired_buffer_size = 0xdb000000,
   });
 
   nrup_sn_range_t lost_range = {.start = rand_pdcp_sn(), .end = rand_pdcp_sn()};

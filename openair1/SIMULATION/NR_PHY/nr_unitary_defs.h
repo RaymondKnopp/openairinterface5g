@@ -19,14 +19,6 @@ const struct sigaction sigint_action = {.sa_handler = sigint_handler,
 
 int oai_exit = 0;
 
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  UNUSED(assert);
-  const char *msg = s == NULL ? "no comment" : s;
-  printf("Exiting at: %s:%d %s(), %s\n", file, line, function, msg);
-  exit(-1);
-}
-
 signed char quantize(double D, double x, unsigned char B)
 {
   double qxd;
@@ -39,7 +31,7 @@ signed char quantize(double D, double x, unsigned char B)
   else if (qxd >= maxlev)
     qxd = maxlev - 1;
 
-  return ((char)qxd);
+  return (signed char)qxd; // plain char is unsigned on aarch64
 }
 
 void stop_nr_nfapi_vnf()

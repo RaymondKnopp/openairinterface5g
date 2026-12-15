@@ -17,8 +17,9 @@
 #include "RRC/NR_UE/L2_interface_ue.h"
 
 /* MAC */
-#include "NR_MAC_COMMON/nr_mac.h"
-#include "NR_MAC_UE/mac_proto.h"
+#include "LAYER2/NR_MAC_COMMON/nr_mac.h"
+#include "LAYER2/NR_MAC_UE/mac_proto.h"
+#include "LAYER2/NR_MAC_UE/phy_sch_processing_time.h"
 #include "common/utils/nr/nr_common.h"
 #include "openair2/NR_UE_PHY_INTERFACE/NR_Packet_Drop.h"
 
@@ -228,7 +229,7 @@ static void configure_ratematching_csi(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsc
       AssertFatal(zp_res->periodicityAndOffset, "periodicityAndOffset cannot be null for periodic ZP resource\n");
       int period, offset;
       csi_period_offset(NULL, zp_res->periodicityAndOffset, &period, &offset);
-      if((frame * slots_per_frame + slot - offset) % period != 0)
+      if (!is_periodic_occasion(frame, slot, slots_per_frame, period, offset))
         continue;
       AssertFatal(dlsch_pdu->numCsiRsForRateMatching < NFAPI_MAX_NUM_CSI_RATEMATCH, "csiRsForRateMatching out of bounds\n");
       fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_pdu->csiRsForRateMatching[dlsch_pdu->numCsiRsForRateMatching];
@@ -246,7 +247,7 @@ static void configure_ratematching_csi(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsc
       if (nzp_res->periodicityAndOffset) {
         int period, offset;
         csi_period_offset(NULL, nzp_res->periodicityAndOffset, &period, &offset);
-        if ((frame * slots_per_frame + slot - offset) % period != 0)
+        if (!is_periodic_occasion(frame, slot, slots_per_frame, period, offset))
           continue;
         AssertFatal(dlsch_pdu->numCsiRsForRateMatching < NFAPI_MAX_NUM_CSI_RATEMATCH, "csiRsForRateMatching out of bounds\n");
         fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_pdu->csiRsForRateMatching[dlsch_pdu->numCsiRsForRateMatching];
@@ -255,16 +256,6 @@ static void configure_ratematching_csi(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsc
         configure_csi_resource_mapping(csi_pdu, &nzp_res->resourceMapping, dlsch_pdu->BWPSize, dlsch_pdu->BWPStart);
         dlsch_pdu->numCsiRsForRateMatching++;
       }
-    }
-  }
-
-  for (int i = 0; i < dl_config->number_pdus; i++) {
-    // This assumes that CSI-RS are scheduled before this moment which is true in current implementation
-    const fapi_nr_dl_config_request_pdu_t *csi_req = &dl_config->dl_config_list[i];
-    if (csi_req->pdu_type == FAPI_NR_DL_CONFIG_TYPE_CSI_RS) {
-      AssertFatal(dlsch_pdu->numCsiRsForRateMatching < NFAPI_MAX_NUM_CSI_RATEMATCH, "csiRsForRateMatching out of bounds\n");
-      dlsch_pdu->csiRsForRateMatching[dlsch_pdu->numCsiRsForRateMatching] = csi_req->csirs_config_pdu.csirs_config_rel15;
-      dlsch_pdu->numCsiRsForRateMatching++;
     }
   }
 }
@@ -432,22 +423,47 @@ int8_t nr_ue_process_dci_freq_dom_resource_assignment(nfapi_nr_ue_pusch_pdu_t *p
   return 0;
 }
 
+/* TS 38.213 9.2.3: UE has PUCCH-ResourceSet configured in PUCCH-Config */
+static inline bool nr_ue_has_dedicated_pucch_resource_set(const NR_PUCCH_Config_t *cfg)
+{
+  return cfg && cfg->resourceSetToAddModList && cfg->resourceSetToAddModList->list.array[0];
+}
+
 static void set_harq_status(NR_UE_MAC_INST_t *mac,
                             uint8_t pucch_id,
                             uint8_t harq_id,
-                            int cw_id,
+                            int tb_idx,
+                            int cw_idx,
                             int8_t delta_pucch,
                             uint16_t data_toul_fb,
                             uint8_t dai,
                             int n_CCE,
                             int N_CCE,
+                            bool new_data,
                             frame_t frame,
                             int slot)
 {
-  NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[harq_id][cw_id];
+  NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[harq_id][tb_idx];
+  const NR_PUCCH_Config_t *pucch_Config = mac->current_UL_BWP ? mac->current_UL_BWP->pucch_Config : NULL;
+  const NR_PUCCH_ConfigCommon_t *pucch_ConfigCommon = mac->current_UL_BWP ? mac->current_UL_BWP->pucch_ConfigCommon : NULL;
+  current_harq->feedback_cw_idx = cw_idx;
   current_harq->active = true;
   current_harq->ack_received = false;
   current_harq->pucch_resource_indicator = pucch_id;
+  // TS 38.213: PRI applies to the resource set at DCI detection
+  // No dedicated PUCCH-ResourceSet yet: freeze pucch-ResourceCommon (9.2.1), else -1 (9.2.3)
+  // A retransmission keeps the set of its TB initial transmission: once Msg4 is decoded, RRCSetup
+  // applies the dedicated PUCCH-Config, but the gNB has not received the Msg4 HARQ-ACK and
+  // retransmits it expecting the HARQ-ACK on pucch-ResourceCommon
+  if (!new_data && current_harq->pucch_ResourceCommon >= 0) {
+    // keep the frozen pucch-ResourceCommon
+  } else if (!nr_ue_has_dedicated_pucch_resource_set(pucch_Config)) {
+    AssertFatal(pucch_ConfigCommon && pucch_ConfigCommon->pucch_ResourceCommon,
+                "pucch_ResourceCommon required for Table 9.2.1-1 HARQ-ACK\n");
+    current_harq->pucch_ResourceCommon = *pucch_ConfigCommon->pucch_ResourceCommon;
+  } else {
+    current_harq->pucch_ResourceCommon = -1;
+  }
   current_harq->n_CCE = n_CCE;
   current_harq->N_CCE = N_CCE;
   current_harq->dai_cumul = 0;
@@ -684,7 +700,8 @@ static int get_nl_for_cw(int Nl, int cw_idx)
   }
 }
 
-static bool get_cw_info(NR_UE_DL_HARQ_STATUS_t *current_harq,
+static bool get_cw_info(NR_UE_MAC_INST_t *mac,
+                        NR_UE_DL_HARQ_STATUS_t *current_harq,
                         fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_pdu,
                         uint8_t pdu_type,
                         fapi_nr_dl_cw_info_t *cw_info,
@@ -702,6 +719,16 @@ static bool get_cw_info(NR_UE_DL_HARQ_STATUS_t *current_harq,
       Nl += 1;
   }
 
+  // Bound the total before splitting layers or changing HARQ history.
+  // The network sets maxMIMO-Layers within the UE capability (TS 38.331 6.3.2 PDSCH-ServingCellConfig),
+  // so it takes precedence; same rule as for TBS_LBRM.
+  int max_mimo_layers = mac->sc_info.maxMIMO_Layers_PDSCH ? *mac->sc_info.maxMIMO_Layers_PDSCH : mac->uecap_maxMIMO_PDSCH_layers;
+  max_mimo_layers = min(max_mimo_layers, NR_MAX_NB_LAYERS);
+  if (Nl == 0 || Nl > max_mimo_layers) {
+    LOG_W(NR_MAC, "Rejecting DCI configuring PDSCH with %d layers (maximum %d)\n", Nl, max_mimo_layers);
+    return false;
+  }
+
   cw_info->mcs = mcs;
   /* RV for transport block */
   cw_info->rv = rv;
@@ -717,9 +744,10 @@ static bool get_cw_info(NR_UE_DL_HARQ_STATUS_t *current_harq,
   if (pdu_type != FAPI_NR_DL_CONFIG_TYPE_SI_DLSCH && pdu_type != FAPI_NR_DL_CONFIG_TYPE_RA_DLSCH
       && pdu_type != FAPI_NR_DL_CONFIG_TYPE_P_DLSCH) {
     current_harq->last_ndi = ndi;
-    if (cw_info->new_data_indicator)
+    if (cw_info->new_data_indicator) {
       current_harq->round = 0;
-    else
+      current_harq->tb_delivered = false;
+    } else
       current_harq->round++;
   }
   cw_info->qamModOrder = nr_get_Qm_dl(cw_info->mcs, dlsch_pdu->mcs_table);
@@ -783,6 +811,15 @@ static void accumulate_dl_stats(NR_UE_MAC_INST_t *mac,
   mac->stats.dl.nr_of_symbols += dlsch_pdu->number_symbols;
 }
 
+static void commit_dl_harq_history(NR_UE_DL_HARQ_STATUS_t *current_harq, const NR_UE_DL_HARQ_STATUS_t *history)
+{
+  current_harq->R = history->R;
+  current_harq->TBS = history->TBS;
+  current_harq->last_ndi = history->last_ndi;
+  current_harq->round = history->round;
+  current_harq->tb_delivered = history->tb_delivered;
+}
+
 static int nr_ue_process_dci_dl_10_p_rnti(NR_UE_MAC_INST_t *mac,
                                           frame_t frame,
                                           int slot,
@@ -794,7 +831,9 @@ static int nr_ue_process_dci_dl_10_p_rnti(NR_UE_MAC_INST_t *mac,
 
   const int nb_rb_oh = mac->sc_info.xOverhead_PDSCH ? 6 * (1 + *mac->sc_info.xOverhead_PDSCH) : 0;
   const int nb_re_dmrs = ((dlsch_pdu->dmrsConfigType == NFAPI_NR_DMRS_TYPE1) ? 6 : 4) * dlsch_pdu->n_dmrs_cdm_groups;
-  if (!get_cw_info(&prnti_harq,
+  dlsch_pdu->cw_info[0].tb_idx = 0;
+  if (!get_cw_info(mac,
+                   &prnti_harq,
                    dlsch_pdu,
                    FAPI_NR_DL_CONFIG_TYPE_P_DLSCH,
                    &dlsch_pdu->cw_info[0],
@@ -830,6 +869,7 @@ static int nr_ue_process_dci_dl_10_p_rnti(NR_UE_MAC_INST_t *mac,
   const float factor[] = {1, 0.5, 0.25, 0};
   dlsch_pdu->scaling_factor_S = factor[dci->tb_scaling];
   dlsch_pdu->k1_feedback = 0;
+  dlsch_pdu->harq_feedback_disabled = false;
   return 0;
 }
 
@@ -1084,7 +1124,14 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
   int nb_re_dmrs = ((dlsch_pdu->dmrsConfigType == NFAPI_NR_DMRS_TYPE1) ? 6 : 4) * dlsch_pdu->n_dmrs_cdm_groups;
   int nb_rb_oh = mac->sc_info.xOverhead_PDSCH ? nb_rb_oh = 6 * (1 + *mac->sc_info.xOverhead_PDSCH) : 0;
   NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dci->harq_pid.val][0];
-  if (!get_cw_info(current_harq,
+  NR_UE_DL_HARQ_STATUS_t harq_history = *current_harq;
+  // TS 38.321 5.3.1: the NDI of the first downlink assignment for this Temporary C-RNTI is considered toggled
+  const bool first_tc_rnti_assignment = rnti_type == TYPE_TC_RNTI_ && !mac->msg3_C_RNTI && !mac->ra.t_crnti_dl_assigned;
+  if (first_tc_rnti_assignment)
+    harq_history.last_ndi = -1;
+  dlsch_pdu->cw_info[0].tb_idx = 0;
+  if (!get_cw_info(mac,
+                   &harq_history,
                    dlsch_pdu,
                    dl_conf_req->pdu_type,
                    &dlsch_pdu->cw_info[0],
@@ -1119,11 +1166,11 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
     return -1;
   }
 
-  // Sanity check for pucch_resource_indicator value received to check for false DCI.
-  bool valid = false;
+  // SI-RNTI and RA-RNTI DCI 1_0 do not carry a PUCCH resource indicator.
+  bool valid = rnti_type == TYPE_SI_RNTI_ || rnti_type == TYPE_RA_RNTI_;
   NR_PUCCH_Config_t *pucch_Config = mac->current_UL_BWP ? mac->current_UL_BWP->pucch_Config : NULL;
 
-  if (pucch_Config && pucch_Config->resourceSetToAddModList) {
+  if (!valid && pucch_Config && pucch_Config->resourceSetToAddModList) {
     int pucch_res_set_cnt = pucch_Config->resourceSetToAddModList->list.count;
     for (int id = 0; id < pucch_res_set_cnt; id++) {
       if (dci->pucch_resource_indicator < pucch_Config->resourceSetToAddModList->list.array[id]->resourceList.list.count) {
@@ -1152,28 +1199,39 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
     // that can process the MSG3. Also assume that RAR is sent in the same slot as DCI (k0 == 0)
     // This is not perfect as the MSG3 might end up being scheduled later, so we could be
     // halting the UL scheduler for a longer time than necessary.
-    feedback_ti = max(1 + GET_DURATION_RX_TO_TX(&mac->phy_config.config_req.ntn_config, dlsch_pdu->SubcarrierSpacing),
+    feedback_ti = max(1 + GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
                       get_delta_for_k2(mac->current_UL_BWP->scs) + get_j_for_k2(mac->current_UL_BWP->scs));
   }
 
   if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
     if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
       feedback_ti = 1 + dci->pdsch_to_harq_feedback_timing_indicator.val + ntn_ue_koffset;
-      AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(&mac->phy_config.config_req.ntn_config, dlsch_pdu->SubcarrierSpacing),
+      AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
                   "PDSCH to HARQ feedback time (%d) needs to be higher than DURATION_RX_TO_TX (%ld).\n",
                   feedback_ti,
-                  GET_DURATION_RX_TO_TX(&mac->phy_config.config_req.ntn_config, dlsch_pdu->SubcarrierSpacing));
+                  GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing));
+    }
+  }
+
+  commit_dl_harq_history(current_harq, &harq_history);
+  if (first_tc_rnti_assignment)
+    mac->ra.t_crnti_dl_assigned = true;
+
+  if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
+    if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
       // set the harq status at MAC for feedback
       const int tpc[] = {-1, 0, 1, 3};
       set_harq_status(mac,
                       dci->pucch_resource_indicator,
                       dci->harq_pid.val,
                       0,
+                      0,
                       tpc[dci->tpc],
                       feedback_ti,
                       dci->dai[0].val,
                       dci_ind->n_CCE,
                       dci_ind->N_CCE,
+                      dlsch_pdu->cw_info[0].new_data_indicator,
                       frame,
                       slot);
     }
@@ -1210,11 +1268,16 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
         feedback_ti);
 
   dlsch_pdu->k1_feedback = feedback_ti;
+  dlsch_pdu->harq_feedback_disabled = rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_
+                                      && get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val);
 
   LOG_D(MAC, "(nr_ue_procedures.c) pdu_type=%d\n", dl_conf_req->pdu_type);
 
   // the prepared dci is valid, we add it in the list
   dl_config->number_pdus++;
+  // Give PHY time to decode the scheduled Msg2 before the response window expires.
+  if (dl_conf_req->pdu_type == FAPI_NR_DL_CONFIG_TYPE_RA_DLSCH && mac->ra.ra_state == nrRA_WAIT_RAR)
+    nr_timer_suspension(&mac->ra.response_window_timer, true);
   return 0;
 }
 
@@ -1422,17 +1485,31 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   // In case the higher layer parameter maxNrofCodeWordsScheduledByDCI indicates that two codeword transmission is enabled,
   // then one of the two transport blocks is disabled by DCI format 1_1
   // if IMCS = 26 and if rvid = 1 for the corresponding transport block
-  bool cw0 = true;
-  bool cw1 = true;
+  bool tb_enabled[NR_DL_MAX_NB_CW] = {true, false};
   if (pdsch_Config->maxNrofCodeWordsScheduledByDCI
       && *pdsch_Config->maxNrofCodeWordsScheduledByDCI == NR_PDSCH_Config__maxNrofCodeWordsScheduledByDCI_n2) {
-    cw0 = dci->rv != 1 || dci->mcs != 26;
-    cw1 = dci->rv2.val != 1 || dci->mcs2.val != 26;
-  } else
-    cw1 = false;
+    tb_enabled[0] = dci->rv != 1 || dci->mcs != 26;
+    tb_enabled[1] = dci->rv2.val != 1 || dci->mcs2.val != 26;
+  }
+  // The current receiver allocates an LLR buffer only for codeword 0.
+  if (tb_enabled[0] && tb_enabled[1]) {
+    LOG_W(NR_MAC, "Rejecting DL grant with two codewords: reception is not supported\n");
+    return -1;
+  }
+  if (!tb_enabled[0] && !tb_enabled[1]) {
+    LOG_W(NR_MAC, "Rejecting DL grant with both transport blocks disabled\n");
+    return -1;
+  }
 
   dlsch_pdu->n_front_load_symb = 1; // default value
-  set_antenna_port_parameters(dlsch_pdu, cw0 + cw1, max_length, dmrs_type, dci->antenna_ports.val);
+  if (!set_antenna_port_parameters(dlsch_pdu, tb_enabled[0] + tb_enabled[1], max_length, dmrs_type, dci->antenna_ports.val)) {
+    LOG_W(NR_MAC,
+          "[%d.%d] reserved antenna_ports value %d. Possibly due to false DCI. Ignoring DCI!\n",
+          frame,
+          slot,
+          dci->antenna_ports.val);
+    return -1;
+  }
   int nb_re_dmrs = ((dmrs_type == NULL) ? 6 : 4) * dlsch_pdu->n_dmrs_cdm_groups;
 
   /* dmrs symbol positions*/
@@ -1459,11 +1536,11 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   const int tpc[] = {-1, 0, 1, 3};
   if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
     feedback_ti = pucch_Config->dl_DataToUL_ACK->list.array[dci->pdsch_to_harq_feedback_timing_indicator.val][0] + ntn_ue_koffset;
-    AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(&mac->phy_config.config_req.ntn_config, dlsch_pdu->SubcarrierSpacing),
+    AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
                 "PDSCH to HARQ feedback time (%d) needs to be higher than DURATION_RX_TO_TX (%ld). Min feedback time set in config "
                 "file (min_rxtxtime).\n",
                 feedback_ti,
-                GET_DURATION_RX_TO_TX(&mac->phy_config.config_req.ntn_config, dlsch_pdu->SubcarrierSpacing));
+                GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing));
   }
 
 
@@ -1477,71 +1554,52 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   }
 
   int cw_idx = 0;
-  NR_UE_DL_HARQ_STATUS_t *current_harq = NULL;
-  if (cw0) {
-    current_harq = &mac->dl_harq_info[dci->harq_pid.val][0];
-    if (get_cw_info(current_harq,
-                    dlsch_pdu,
-                    dl_conf_req->pdu_type,
-                    &dlsch_pdu->cw_info[0],
-                    number_rbs,
-                    nb_re_dmrs,
-                    nb_rb_oh,
-                    dci->rv,
-                    dci->mcs,
-                    dci->ndi,
-                    cw_idx)) {
-      if (current_harq->round < sizeofArray(mac->stats.dl.rounds))
-        mac->stats.dl.rounds[current_harq->round]++;
-      accumulate_dl_stats(mac, dlsch_pdu, &dlsch_pdu->cw_info[0], number_rbs);
-      // set the harq status at MAC for feedback
-      set_harq_status(mac,
-                      dci->pucch_resource_indicator,
-                      dci->harq_pid.val,
-                      0,
-                      tpc[dci->tpc],
-                      feedback_ti,
-                      dci->dai[0].val,
-                      dci_ind->n_CCE,
-                      dci_ind->N_CCE,
-                      frame,
-                      slot);
-      cw_idx++;
-    } else
+  NR_UE_DL_HARQ_STATUS_t harq_history[NR_DL_MAX_NB_CW];
+  for (int tb_idx = 0; tb_idx < NR_DL_MAX_NB_CW; tb_idx++) {
+    if (!tb_enabled[tb_idx])
+      continue;
+    // TS 38.214 clause 5.1.3.2: either transport block alone maps to codeword 0.
+    harq_history[cw_idx] = mac->dl_harq_info[dci->harq_pid.val][tb_idx];
+    fapi_nr_dl_cw_info_t *cw_info = &dlsch_pdu->cw_info[cw_idx];
+    cw_info->tb_idx = tb_idx;
+    if (!get_cw_info(mac,
+                     &harq_history[cw_idx],
+                     dlsch_pdu,
+                     dl_conf_req->pdu_type,
+                     cw_info,
+                     number_rbs,
+                     nb_re_dmrs,
+                     nb_rb_oh,
+                     tb_idx == 0 ? dci->rv : dci->rv2.val,
+                     tb_idx == 0 ? dci->mcs : dci->mcs2.val,
+                     tb_idx == 0 ? dci->ndi : dci->ndi2.val,
+                     cw_idx))
       return -1;
+    cw_idx++;
   }
 
-  if (cw1) {
-    current_harq = &mac->dl_harq_info[dci->harq_pid.val][cw_idx];
-    if (get_cw_info(current_harq,
-                    dlsch_pdu,
-                    dl_conf_req->pdu_type,
-                    &dlsch_pdu->cw_info[1],
-                    number_rbs,
-                    nb_re_dmrs,
-                    nb_rb_oh,
-                    dci->rv2.val,
-                    dci->mcs2.val,
-                    dci->ndi2.val,
-                    cw_idx)) {
-      if (current_harq->round < sizeofArray(mac->stats.dl.rounds))
-        mac->stats.dl.rounds[current_harq->round]++;
-      accumulate_dl_stats(mac, dlsch_pdu, &dlsch_pdu->cw_info[1], number_rbs);
-      // set the harq status at MAC for feedback
-      set_harq_status(mac,
-                      dci->pucch_resource_indicator,
-                      dci->harq_pid.val,
-                      1,
-                      tpc[dci->tpc],
-                      feedback_ti,
-                      dci->dai[0].val,
-                      dci_ind->n_CCE,
-                      dci_ind->N_CCE,
-                      frame,
-                      slot);
-      cw_idx++;
-    } else
-      return -1;
+  // Update HARQ history, statistics and feedback only after the DL grant passes validation.
+  for (int cw = 0; cw < cw_idx; cw++) {
+    const int tb_idx = dlsch_pdu->cw_info[cw].tb_idx;
+    NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dci->harq_pid.val][tb_idx];
+    commit_dl_harq_history(current_harq, &harq_history[cw]);
+    if (current_harq->round < sizeofArray(mac->stats.dl.rounds))
+      mac->stats.dl.rounds[current_harq->round]++;
+    accumulate_dl_stats(mac, dlsch_pdu, &dlsch_pdu->cw_info[cw], number_rbs);
+    // set the harq status at MAC for feedback
+    set_harq_status(mac,
+                    dci->pucch_resource_indicator,
+                    dci->harq_pid.val,
+                    tb_idx,
+                    cw,
+                    tpc[dci->tpc],
+                    feedback_ti,
+                    dci->dai[0].val,
+                    dci_ind->n_CCE,
+                    dci_ind->N_CCE,
+                    dlsch_pdu->cw_info[cw].new_data_indicator,
+                    frame,
+                    slot);
   }
 
   dlsch_pdu->n_codewords = cw_idx;
@@ -1565,6 +1623,7 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
 
   // send the ack/nack slot number to phy to indicate tx thread to wait for DLSCH decoding
   dlsch_pdu->k1_feedback = feedback_ti;
+  dlsch_pdu->harq_feedback_disabled = get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val);
 
   // TBS_LBRM according to section 5.4.2.1 of 38.212
   int max_mimo_layers = 0;
@@ -2321,6 +2380,8 @@ static void merge_resources(PUCCH_sched_t *res, int num_res, NR_PUCCH_Config_t *
     merge_pair(res, i, pucch_Config);
 }
 
+/* @brief Order PUCCH occasions in the slot and merge overlapping ones.
+ * The UE multiplexes HARQ-ACK information, SR, and CSI reports (TS 38.213 9.2.5.1, 9.2.5.2) */
 void multiplex_pucch_resource(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *pucch, int num_res)
 {
   NR_PUCCH_Config_t *pucch_Config = mac->current_UL_BWP->pucch_Config;
@@ -2333,7 +2394,7 @@ void multiplex_pucch_resource(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *pucch, int n
       o++;
       j++;
     } else {
-      if (o > 0) {
+      if (o > 0) { // if there are overlapping resources, merge them
         merge_resources(&pucch[j - o], o + 1, pucch_Config);
         // move the resources to occupy the places left empty
         int num_empty = o;
@@ -2351,7 +2412,7 @@ void multiplex_pucch_resource(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *pucch, int n
   }
 }
 
-void configure_initial_pucch(PUCCH_sched_t *pucch, int res_ind, long *pucch_ResourceCommon)
+void configure_initial_pucch(PUCCH_sched_t *pucch, int res_ind, int pucch_ResourceCommon)
 {
   /* see TS 38.213 9.2.1  PUCCH Resource Sets */
   int delta_PRI = res_ind;
@@ -2361,9 +2422,11 @@ void configure_initial_pucch(PUCCH_sched_t *pucch, int res_ind, long *pucch_Reso
     AssertFatal(1 == 0, "PUCCH No compatible pucch format found\n");
   int r_PUCCH = ((2 * n_CCE_0) / N_CCE_0) + (2 * delta_PRI);
   pucch->initial_pucch_id = r_PUCCH;
-  pucch->pucch_resource = NULL;
-  AssertFatal(pucch_ResourceCommon, "pucch_ResourceCommon NULL\n");
-  pucch->pucch_ResourceCommon = *pucch_ResourceCommon;
+  pucch->pucch_resource = NULL; // not a dedicated PUCCH-Resource
+  AssertFatal(pucch_ResourceCommon >= 0 && pucch_ResourceCommon < sizeofArray(initial_pucch_resource),
+              "invalid pucch_ResourceCommon %d\n",
+              pucch_ResourceCommon);
+  pucch->pucch_ResourceCommon = pucch_ResourceCommon; // Table 9.2.1-1 row index
 }
 
 /*******************************************************************
@@ -2400,16 +2463,16 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
   uint32_t dai_total[NR_DL_MAX_NB_CW][NR_MAX_HARQ_PROCESSES] = {{0},{0}}; /* for multiple cells */
   int number_harq_feedback = 0;
   uint32_t dai_max = 0;
+  /* Aggregated Table 9.2.1-1 row for this PUCCH occasion, -1 if all HARQs are dedicated */
+  int occasion_pucch_ResourceCommon = -1;
 
   NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
   NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
 
   bool two_transport_blocks = false;
   int number_of_code_word = 1;
-  if (current_DL_BWP
-      && current_DL_BWP->pdsch_Config
-      && current_DL_BWP->pdsch_Config->maxNrofCodeWordsScheduledByDCI
-      && current_DL_BWP->pdsch_Config->maxNrofCodeWordsScheduledByDCI[0] == 2) {
+  if (current_DL_BWP && current_DL_BWP->pdsch_Config && current_DL_BWP->pdsch_Config->maxNrofCodeWordsScheduledByDCI
+      && *current_DL_BWP->pdsch_Config->maxNrofCodeWordsScheduledByDCI == NR_PDSCH_Config__maxNrofCodeWordsScheduledByDCI_n2) {
     two_transport_blocks = true;
     number_of_code_word = 2;
   }
@@ -2418,9 +2481,9 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
   int res_ind = -1;
 
   /* look for dl acknowledgment which should be done on current uplink slot */
-  for (int code_word = 0; code_word < number_of_code_word; code_word++) {
+  for (int tb_idx = 0; tb_idx < NR_DL_MAX_NB_CW; tb_idx++) {
     for (int dl_harq_pid = 0; dl_harq_pid < num_dl_harq; dl_harq_pid++) {
-      NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dl_harq_pid][code_word];
+      NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dl_harq_pid][tb_idx];
       if (current_harq->active) {
         LOG_D(PHY, "HARQ pid %d is active for %d.%d\n",
               dl_harq_pid, current_harq->ul_frame, current_harq->ul_slot);
@@ -2442,7 +2505,9 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
               continue;
             }
 
-            if (current_harq->dai_cumul == 0) {
+            const int code_word = current_harq->feedback_cw_idx;
+            if (code_word >= number_of_code_word || current_harq->dai_cumul <= 0 || current_harq->dai_cumul > NR_MAX_HARQ_PROCESSES
+                || current_harq->dai_cumul > sizeof(pucch->ack_payload) * 8 / number_of_code_word) {
               LOG_E(NR_MAC,"PUCCH Downlink DAI is invalid\n");
               return false;
             } else if (current_harq->dai_cumul > dai_max) {
@@ -2468,6 +2533,14 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
             pucch->harq_ack_pucch_res_ind = temp_ind;
             pucch->n_CCE = current_harq->n_CCE;
             pucch->N_CCE = current_harq->N_CCE;
+            // Collect 9.2.1 set index for this occasion, all common HARQs must agree
+            if (current_harq->pucch_ResourceCommon >= 0) {
+              AssertFatal(occasion_pucch_ResourceCommon < 0 || occasion_pucch_ResourceCommon == current_harq->pucch_ResourceCommon,
+                          "mixed occasion pucch_ResourceCommon %d vs %d\n",
+                          occasion_pucch_ResourceCommon,
+                          current_harq->pucch_ResourceCommon);
+              occasion_pucch_ResourceCommon = current_harq->pucch_ResourceCommon;
+            }
             LOG_D(NR_MAC,"%4d.%2d Sent %d ack on harq pid %d\n", frame, slot, current_harq->ack, dl_harq_pid);
           }
         }
@@ -2502,7 +2575,7 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
   uint32_t V_temp = 0;
   uint32_t V_temp2 = 0;
   int O_ACK = 0;
-  uint8_t o_ACK = 0;
+  uint32_t o_ACK = 0;
   int O_bit_number_cw0 = 0;
   int O_bit_number_cw1 = 0;
 
@@ -2549,9 +2622,17 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
   }
 
   NR_PUCCH_Config_t *pucch_Config = current_UL_BWP ? current_UL_BWP->pucch_Config : NULL;
-  if (!(pucch_Config && pucch_Config->resourceSetToAddModList && pucch_Config->resourceSetToAddModList->list.array[0]))
-    configure_initial_pucch(pucch, res_ind, current_UL_BWP->pucch_ConfigCommon->pucch_ResourceCommon);
-  else {
+  // Any HARQ on 9.2.1 keeps the whole occasion on Table 9.2.1-1 (PRI/set at DCI)
+  // Else if dedicated ResourceSet still absent at TX, use current BWP pucch-ResourceCommon
+  if (occasion_pucch_ResourceCommon >= 0 || !nr_ue_has_dedicated_pucch_resource_set(pucch_Config)) {
+    int pucch_ResourceCommon = occasion_pucch_ResourceCommon;
+    if (pucch_ResourceCommon < 0) { // Fall back to active BWP pucch-ResourceCommon
+      AssertFatal(current_UL_BWP && current_UL_BWP->pucch_ConfigCommon && current_UL_BWP->pucch_ConfigCommon->pucch_ResourceCommon,
+                  "pucch_ResourceCommon NULL\n");
+      pucch_ResourceCommon = *current_UL_BWP->pucch_ConfigCommon->pucch_ResourceCommon;
+    }
+    configure_initial_pucch(pucch, res_ind, pucch_ResourceCommon);
+  } else {
     int resource_set_id = find_pucch_resource_set(pucch_Config, O_ACK);
     int n_list = pucch_Config->resourceSetToAddModList->list.count;
     AssertFatal(resource_set_id < n_list, "Invalid PUCCH resource set id %d\n", resource_set_id);
@@ -2694,7 +2775,7 @@ int nr_get_csi_measurements(NR_UE_MAC_INST_t *mac,
   NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
   NR_PUCCH_Config_t *pucch_Config = current_UL_BWP ? current_UL_BWP->pucch_Config : NULL;
 
-  if (!mac->sc_info.csi_MeasConfig || !pucch_Config)
+  if (!mac->sc_info.csi_MeasConfig || !mac->sc_info.csi_MeasConfig->csi_ReportConfigToAddModList || !pucch_Config)
     return 0;
 
   int num_csi = 0;
@@ -2716,7 +2797,7 @@ int nr_get_csi_measurements(NR_UE_MAC_INST_t *mac,
     csi_period_offset(csirep, NULL, &period, &offset);
     const int n_slots_frame = mac->frame_structure.numb_slots_frame;
     // Check if current slot falls in the report period
-    if (((n_slots_frame * frame + slot - offset) % period) != 0)
+    if (!is_periodic_occasion(frame, slot, n_slots_frame, period, offset))
       continue;
 
     int csi_res_id = -1;
@@ -2825,7 +2906,7 @@ static nfapi_nr_ue_csi_payload_t get_ssb_sinr_payload(NR_UE_MAC_INST_t *mac,
 
       AssertFatal(nb_ssb > 0, "No SSB found in the resource set\n");
       AssertFatal(nb_meas <= 4,"Can't report more than 4 RSRPs\n");
-      int ssbri_bits = ceil(log2(nb_ssb));
+      int ssbri_bits = ceil_log2_u32(nb_ssb);
 
       // map SSB index to SSB resource table index, copy measurements, sort in descending order
       NR_RSRP_meas_t sorted_sinr_measurements[nb_ssb];
@@ -2925,7 +3006,7 @@ static nfapi_nr_ue_csi_payload_t get_ssb_rsrp_payload(NR_UE_MAC_INST_t *mac,
 
       AssertFatal(nb_ssb > 0,"No SSB found in the resource set\n");
       AssertFatal(nb_meas <= 4,"Can't report more than 4 RSRPs\n");
-      int ssbri_bits = ceil(log2(nb_ssb));
+      int ssbri_bits = ceil_log2_u32(nb_ssb);
 
       // map SSB index to SSB resource table index, copy measurements, sort in descending order
       NR_RSRP_meas_t sorted_rsrp_measurements[nb_ssb];
@@ -2972,41 +3053,6 @@ static nfapi_nr_ue_csi_payload_t get_ssb_rsrp_payload(NR_UE_MAC_INST_t *mac,
   return csi;
 }
 
-// Pack i_1,1 || i_1,2 || i_1,3 into the X1 PMI field, with i_1,1 in the most significant bits
-// (ordering per TS 38.212 Sections 6.3.1.1.2 and 6.3.2.1.2).
-// Sub-field widths are inferred from the total pmi_x1_bitlen, which is unique across the Type1 Single Panel configurations
-// covered by the PMI estimator:
-//   ports | rank | pmi_x1_bitlen | i_1,1 | i_1,2 | i_1,3
-//     2   | 1,2  |       0       |   -   |   -   |   -
-//     4   |   1  |       3       |   3   |   0   |   0
-//     4   |   2  |       4       |   3   |   0   |   1
-//     8   |   1  |       6       |   3   |   3   |   0
-//     8   |   2  |       8       |   3   |   3   |   2
-static uint16_t pack_pmi_x1(int pmi_x1_bitlen, uint8_t i_1_1, uint8_t i_1_2, uint8_t i_1_3)
-{
-  int bits_12 = 0, bits_13 = 0;
-  switch (pmi_x1_bitlen) {
-    case 0:
-      return 0; // 2-port: no X1
-    case 3:
-      break; // 4-port rank 1
-    case 4:
-      bits_13 = 1;
-      break; // 4-port rank 2
-    case 6:
-      bits_12 = 3;
-      break; // 8-port rank 1
-    case 8:
-      bits_12 = 3;
-      bits_13 = 2;
-      break; // 8-port rank 2
-    default:
-      LOG_W(NR_MAC, "pack_pmi_x1: unsupported pmi_x1_bitlen %d (Type1 SinglePanel only)\n", pmi_x1_bitlen);
-      return 0;
-  }
-  return ((uint16_t)i_1_1 << (bits_12 + bits_13)) | ((uint16_t)i_1_2 << bits_13) | (uint16_t)i_1_3;
-}
-
 static nfapi_nr_ue_csi_payload_t get_csirs_RI_PMI_CQI_payload(NR_UE_MAC_INST_t *mac,
                                                               const struct NR_CSI_ReportConfig *csi_reportconfig,
                                                               const NR_CSI_ResourceConfigId_t csi_ResourceConfigId,
@@ -3047,22 +3093,26 @@ static nfapi_nr_ue_csi_payload_t get_csirs_RI_PMI_CQI_payload(NR_UE_MAC_INST_t *
       int padding_bitlen = 0;
 
       // Reconstruct X1 from the separate i_1,1 / i_1,2 / i_1,3 fields; X2 is just i_2.
-      const uint16_t pmi_x1 =
-          pack_pmi_x1(pmi_x1_bitlen, mac->csirs_measurements.i_1_1, mac->csirs_measurements.i_1_2, mac->csirs_measurements.i_1_3);
-      const uint8_t pmi_x2 = mac->csirs_measurements.i_2;
+      const uint16_t pmi_x1 = nr_pack_pmi_x1(&csi_report->csi_meas_bitlen,
+                                             ri,
+                                             mac->csirs_measurements.i_1_1,
+                                             mac->csirs_measurements.i_1_2,
+                                             mac->csirs_measurements.i_1_3);
+      const uint8_t pmi_x2 = mac->csirs_measurements.i_2 & ((1 << pmi_x2_bitlen) - 1);
+      const uint8_t ri_index = nr_ri_index(csi_report->csi_meas_bitlen.ri_restriction, ri);
 
       // TODO: Improvements will be needed to cri_bitlen>0 and pmi_x1_bitlen>0
       if (mapping_type == ON_PUSCH) {
         p1_bits = cri_bitlen + ri_bitlen + cqi_bitlen;
         p2_bits = pmi_x1_bitlen + pmi_x2_bitlen;
-        temp_payload_1 = ((uint64_t)0 /* cri */ << (cqi_bitlen + ri_bitlen)) | ((uint64_t)ri << cqi_bitlen)
+        temp_payload_1 = ((uint64_t)0 /* cri */ << (cqi_bitlen + ri_bitlen)) | ((uint64_t)ri_index << cqi_bitlen)
                          | (uint64_t)mac->csirs_measurements.cqi;
         temp_payload_2 = ((uint64_t)pmi_x1 << pmi_x2_bitlen) | (uint64_t)pmi_x2;
       } else {
         p1_bits = nr_get_csi_bitlen(csi_report);
         padding_bitlen = p1_bits - (cri_bitlen + ri_bitlen + pmi_x1_bitlen + pmi_x2_bitlen + cqi_bitlen);
         temp_payload_1 = ((uint64_t)0 /* cri */ << (cqi_bitlen + pmi_x2_bitlen + pmi_x1_bitlen + padding_bitlen + ri_bitlen))
-                         | ((uint64_t)ri << (cqi_bitlen + pmi_x2_bitlen + pmi_x1_bitlen + padding_bitlen))
+                         | ((uint64_t)ri_index << (cqi_bitlen + pmi_x2_bitlen + pmi_x1_bitlen + padding_bitlen))
                          | ((uint64_t)pmi_x1 << (cqi_bitlen + pmi_x2_bitlen)) | ((uint64_t)pmi_x2 << cqi_bitlen)
                          | (uint64_t)mac->csirs_measurements.cqi;
       }
@@ -3156,7 +3206,11 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
                                              CSI_mapping_t mapping_type,
                                              const NR_CSI_MeasConfig_t *csi_MeasConfig)
 {
-  AssertFatal(csi_MeasConfig->csi_ReportConfigToAddModList->list.count > 0,"No CSI Report configuration available\n");
+  AssertFatal(csi_MeasConfig && csi_MeasConfig->csi_ReportConfigToAddModList && csi_MeasConfig->csi_ReportConfigToAddModList->list.count > 0,
+              "No CSI Report configuration available\n");
+  AssertFatal(csi_report_id >= 0 && csi_report_id < csi_MeasConfig->csi_ReportConfigToAddModList->list.count,
+              "Invalid CSI report ID %d\n",
+              csi_report_id);
   nfapi_nr_ue_csi_payload_t csi = {0};
   struct NR_CSI_ReportConfig *csi_reportconfig = csi_MeasConfig->csi_ReportConfigToAddModList->list.array[csi_report_id];
   NR_CSI_ResourceConfigId_t csi_ResourceConfigId = csi_reportconfig->resourcesForChannelMeasurement;
@@ -3179,6 +3233,7 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
         csi = get_ssb_rsrp_payload(mac, csi_reportconfig, csi_ResourceConfigId, csi_MeasConfig);
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_PMI_CQI:
+      case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_CQI: // PMI bit lengths 0
         csi = get_csirs_RI_PMI_CQI_payload(mac, csi_reportconfig, csi_ResourceConfigId, csi_MeasConfig, mapping_type);
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RSRP:
@@ -3186,7 +3241,6 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
         break;
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_i1:
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_i1_CQI:
-      case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_CQI:
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_LI_PMI_CQI:
         LOG_E(NR_MAC, "Measurement report %d based on CSI-RS is not available\n", csi_reportconfig->reportQuantity.present);
         break;
@@ -3199,13 +3253,38 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
 
 static void set_time_alignment(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, int frame, int slot)
 {
+  const int slots_per_frame = mac->frame_structure.numb_slots_frame;
+  int application_delay = 1 + GET_DURATION_RX_TO_TX(mac, mac->numerology);
+  if (type == adjustment_ta) {
+    // TS 38.213 clause 4.2: capability-1 processing and maximum TA durations, in milliseconds.
+    const int numerology = mac->numerology;
+    const double ms_per_symbol = 10.0 / (NR_SYMBOLS_PER_SLOT * slots_per_frame);
+    const int N_1 = pdsch_N_1_capability_1[numerology][3];
+    const int N_2 = pusch_N_2_timing_capability_1[numerology][1];
+    const double N_TA_max = 3846 * 16.0 / (15 * 2048 * (1 << numerology));
+    const int slots_per_ms = slots_per_frame / 10;
+    application_delay = 1 + (int)ceil(slots_per_ms * ((N_1 + N_2) * ms_per_symbol + N_TA_max + 0.5))
+                        + GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, numerology);
+  }
+
   NR_UL_TIME_ALIGNMENT_t *ul_time_alignment = &mac->ul_time_alignment;
   ul_time_alignment->ta_command = ta;
   ul_time_alignment->ta_apply = type;
-  const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, mac->current_UL_BWP->scs);
-  const int n_slots_frame = mac->frame_structure.numb_slots_frame;
-  ul_time_alignment->frame = (frame + (slot + ntn_ue_koffset) / n_slots_frame) % MAX_FRAME_NUMBER;
-  ul_time_alignment->slot = (slot + ntn_ue_koffset) % n_slots_frame;
+  // Both commands use the receive slot; the RAR delay already includes the NTN K-offset.
+  ul_time_alignment->frame = (frame + (slot + application_delay) / slots_per_frame) % MAX_FRAME_NUMBER;
+  ul_time_alignment->slot = (slot + application_delay) % slots_per_frame;
+
+  LOG_D(NR_MAC,
+        "[UE %d] TA command received in %d.%d: %s command %d, apply in %d.%d (application-delay %d slots)\n",
+        mac->ue_id,
+        frame,
+        slot,
+        type == rar_ta ? "RAR" : "relative MAC CE",
+        ta,
+        ul_time_alignment->frame,
+        ul_time_alignment->slot,
+        application_delay);
+
   // start or restart the timeAlignmentTimer associated with the indicated TAG
   nr_timer_start(&mac->time_alignment_timer);
 }
@@ -3245,7 +3324,7 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
   if (!tda_info.valid_tda || tda_info.nrOfSymbols == 0) {
     LOG_E(MAC, "Cannot schedule Msg3. Something wrong in TDA information\n");
     // resume RAR response window timer if MSG2 decoding failed
-    nr_timer_suspension(&mac->ra.response_window_timer);
+    nr_timer_suspension(&mac->ra.response_window_timer, false);
     return;
   }
   frame_t frame_tx = 0;
@@ -3254,13 +3333,27 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
   int ret = nr_ue_pusch_scheduler(mac, 1, frame, slot, &frame_tx, &slot_tx, tda_info.k2 + ntn_ue_koffset);
 
   // TA command
+  const int ta = rar->TA2 + (rar->TA1 << 5);
+  const bool ta_timer_active = nr_timer_is_active(&mac->time_alignment_timer);
   // if the timeAlignmentTimer associated with this TAG is not running
-  if (!nr_timer_is_active(&mac->time_alignment_timer)) {
-    const int ta = rar->TA2 + (rar->TA1 << 5);
-    set_time_alignment(mac, ta, rar_ta, frame_tx, slot_tx);
-    LOG_W(MAC, "received TA command %d\n", 31 + ta);
-  }
+  if (!ta_timer_active)
+    set_time_alignment(mac, ta, rar_ta, frame, slot);
   // else ignore the received Timing Advance Command
+  LOG_D(NR_MAC,
+        "[UE %d] RAR %d.%d RAPID %u absolute TA %d Msg3 %d.%d k2 %ld NTN K-offset %d "
+        "Msg3-scheduled %d timeAlignmentTimer %s TA-action %s\n",
+        mac->ue_id,
+        frame,
+        slot,
+        ra->ra_PreambleIndex,
+        ta,
+        frame_tx,
+        slot_tx,
+        tda_info.k2,
+        ntn_ue_koffset,
+        ret != -1,
+        ta_timer_active ? "active" : "inactive",
+        ta_timer_active ? "ignored" : "applied");
 
 #ifdef DEBUG_RAR
   LOG_I(NR_MAC, "rarh->E = 0x%x\n", rarh->E);
@@ -3299,6 +3392,7 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
     // if the RA preamble is selected among the contention-based RA Preambles
     if (!ra->cfra) {
       ra->t_crnti = rar->TCRNTI_2 + (rar->TCRNTI_1 << 8);
+      ra->t_crnti_dl_assigned = false;
       rnti = ra->t_crnti;
       if (!mac->msg3_C_RNTI)
         nr_mac_rrc_msg3_ind(mac->ue_id, rnti, false);
@@ -3418,7 +3512,7 @@ static void nr_ue_process_rar(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *d
             rarh->RAPID,
             preamble_index);
       // resume RAR response window timer if MSG2 decoding failed
-      nr_timer_suspension(&mac->ra.response_window_timer);
+      nr_timer_suspension(&mac->ra.response_window_timer, false);
       break;
     } else {
       rarh += sizeof(NR_MAC_RAR) + 1;
@@ -3466,7 +3560,7 @@ static void extract_10_ra_rnti(dci_pdu_rel15_t *dci_pdu_rel15, const uint8_t *dc
   LOG_D(NR_MAC_DCI, "Received dci 1_0 RA rnti\n");
 
   // Freq domain assignment
-  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, (int)ceil(log2((N_RB * (N_RB + 1)) >> 1)));
+  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, ceil_log2_u32((N_RB * (N_RB + 1)) >> 1));
   // Time domain assignment
   EXTRACT_DCI_ITEM(dci_pdu_rel15->time_domain_assignment.val, 4);
   // VRB to PRB mapping
@@ -3482,7 +3576,7 @@ static uint8_t extract_10_si_rnti(dci_pdu_rel15_t *dci_pdu_rel15, const uint8_t 
   LOG_D(NR_MAC_DCI, "Received dci 1_0 SI rnti\n");
 
   // Freq domain assignment 0-16 bit
-  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, (int)ceil(log2((N_RB * (N_RB + 1)) >> 1)));
+  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, ceil_log2_u32((N_RB * (N_RB + 1)) >> 1));
   // Time domain assignment 4 bit
   EXTRACT_DCI_ITEM(dci_pdu_rel15->time_domain_assignment.val, 4);
   // VRB to PRB mapping 1 bit
@@ -3504,7 +3598,7 @@ static void extract_10_p_rnti(dci_pdu_rel15_t *dci_pdu_rel15, const uint8_t *dci
   // Short Messages
   EXTRACT_DCI_ITEM(dci_pdu_rel15->short_messages, 8);
   // Freq domain assignment
-  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, ceil(log2((N_RB * (N_RB + 1)) >> 1)));
+  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, ceil_log2_u32((N_RB * (N_RB + 1)) >> 1));
   // Time domain assignment
   EXTRACT_DCI_ITEM(dci_pdu_rel15->time_domain_assignment.val, 4);
   // VRB to PRB mapping
@@ -3524,7 +3618,7 @@ static bool extract_10_c_rnti(NR_UE_MAC_INST_t *mac,
   LOG_D(NR_MAC_DCI, "Received dci 1_0 C rnti\n");
 
   // Freq domain assignment (275rb >> fsize = 16)
-  int fsize = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+  int fsize = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
   EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, fsize);
   bool pdcch_order = true;
   for (int i = 0; i < fsize; i++) {
@@ -3601,7 +3695,7 @@ static void extract_10_tc_rnti(dci_pdu_rel15_t *dci_pdu_rel15, const uint8_t *dc
   LOG_D(NR_MAC_DCI, "Received dci 1_0 TC rnti\n");
 
   // Freq domain assignment 0-16 bit
-  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, (int)ceil(log2((N_RB * (N_RB + 1)) >> 1)));
+  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, ceil_log2_u32((N_RB * (N_RB + 1)) >> 1));
   // Time domain assignment - 4 bits
   EXTRACT_DCI_ITEM(dci_pdu_rel15->time_domain_assignment.val, 4);
   // VRB to PRB mapping - 1 bit
@@ -3717,7 +3811,7 @@ static void extract_01_c_rnti(dci_pdu_rel15_t *dci_pdu_rel15, const uint8_t *dci
   // BWP Indicator
   EXTRACT_DCI_ITEM(dci_pdu_rel15->bwp_indicator.val, dci_pdu_rel15->bwp_indicator.nbits);
   // Freq domain assignment  max 16 bit
-  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, (int)ceil(log2((N_RB * (N_RB + 1)) >> 1)));
+  EXTRACT_DCI_ITEM(dci_pdu_rel15->frequency_domain_assignment.val, ceil_log2_u32((N_RB * (N_RB + 1)) >> 1));
   // Time domain assignment
   EXTRACT_DCI_ITEM(dci_pdu_rel15->time_domain_assignment.val, dci_pdu_rel15->time_domain_assignment.nbits);
   // Not supported yet - skip for now
@@ -4042,6 +4136,18 @@ static int nr_ue_validate_successrar(uint8_t *pduP, int32_t pdu_len, NR_UE_MAC_I
 
 #define MAX_NUM_DATA_IND 1024
 
+/* Appends an RLC PDU to data_ind[], which holds at most MAX_NUM_DATA_IND entries. Returns
+ * false when it is full: the gNB controls how many sub-PDUs a MAC PDU contains. */
+static bool add_data_ind(int ue_id, nr_rlc_data_ind_t *data_ind, int *num_data_ind, nr_rlc_data_ind_t ind)
+{
+  if (*num_data_ind >= MAX_NUM_DATA_IND) {
+    LOG_E(NR_MAC, "UE %d: more than %d RLC PDUs in DL MAC PDU, dropping the rest\n", ue_id, MAX_NUM_DATA_IND);
+    return false;
+  }
+  data_ind[(*num_data_ind)++] = ind;
+  return true;
+}
+
 ///////////////////////////////////
 // brief:     nr_ue_process_mac_pdu
 // function:  parsing DL PDU header
@@ -4115,14 +4221,18 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
     uint8_t rx_lcid = ((NR_MAC_SUBHEADER_FIXED *)pduP)->LCID;
 
     LOG_D(MAC, "[UE] LCID %d, PDU length %d\n", rx_lcid, pdu_len);
-    bool ret;
     switch (rx_lcid) {
       //  MAC CE
       case DL_SCH_LCID_CCCH:
         //  MSG4 RRC Setup 38.331
         //  variable length
-        ret=get_mac_len(pduP, pdu_len, &mac_len, &mac_subheader_len);
-        AssertFatal(ret, "The mac_len (%d) has an invalid size. PDU len = %d! \n", mac_len, pdu_len);
+        if (!get_mac_len(pduP, pdu_len, &mac_len, &mac_subheader_len)) {
+          // A subheader with LCID 0 whose length exceeds the PDU: drop the PDU,
+          // as for the other LCIDs, instead of aborting.
+          LOG_E(MAC, "CCCH: invalid mac_len %d for PDU len %d, dropping the PDU\n", mac_len, pdu_len);
+          done = 1;
+          continue;
+        }
 
         // Check if it is a valid CCCH message, we get all 00's messages very often
         int i = 0;
@@ -4140,8 +4250,8 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
         if (mac_len > 0) {
           LOG_DDUMP(NR_MAC, (void *)pduP, mac_subheader_len + mac_len, LOG_DUMP_CHAR, "DL_SCH_LCID_CCCH (e.g. RRCSetup) payload: ");
           nr_rlc_data_ind_t ind = {.ch = rx_lcid, .buf = pduP + mac_subheader_len, .len = mac_len};
-          data_ind[num_data_ind++] = ind;
-          DevAssert(num_data_ind < MAX_NUM_DATA_IND);
+          if (!add_data_ind(mac->ue_id, data_ind, &num_data_ind, ind))
+            done = 1;
         }
         break;
       case DL_SCH_LCID_TCI_STATE_ACT_UE_SPEC_PDSCH:
@@ -4151,7 +4261,11 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
 
         //  38.321 Ch6.1.3.14
         //  varialbe length
-        get_mac_len(pduP, pdu_len, &mac_len, &mac_subheader_len);
+        if (!get_mac_len(pduP, pdu_len, &mac_len, &mac_subheader_len)) {
+          LOG_E(MAC, "get_mac_len(): invalid variable MAC CE PDU length %d\n", pdu_len);
+          done = 1;
+          continue;
+        }
         break;
 
       case DL_SCH_LCID_RECOMMENDED_BITRATE:
@@ -4199,6 +4313,11 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
       case DL_SCH_LCID_TA_COMMAND:
         //  38.321 Ch6.1.3.4
         mac_len = 1;
+        if (mac_subheader_len + mac_len > pdu_len) {
+          LOG_E(MAC, "Truncated timing advance MAC CE, PDU length %d\n", pdu_len);
+          done = 1;
+          continue;
+        }
 
         const int ta = ((NR_MAC_CE_TA *)pduP)[1].TA_COMMAND;
         const int tag = ((NR_MAC_CE_TA *)pduP)[1].TAGID;
@@ -4221,6 +4340,11 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
         // MAC Header: 1 byte (R/R/LCID)
         // MAC SDU: 6 bytes (UE Contention Resolution Identity)
         mac_len = 6;
+        if (mac_subheader_len + mac_len > pdu_len) {
+          LOG_E(MAC, "Truncated contention resolution MAC CE, PDU length %d\n", pdu_len);
+          done = 1;
+          continue;
+        }
 
         if (ra->ra_state == nrRA_WAIT_CONTENTION_RESOLUTION) {
           LOG_D(NR_MAC,
@@ -4256,7 +4380,7 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
         if (!get_mac_len(pduP, pdu_len, &mac_len, &mac_subheader_len)) {
           LOG_E(MAC, "get_mac_len(): invalid pdu_len %d (mac_len %d mac_subheader_len %d)\n", pdu_len, mac_len, mac_subheader_len);
           done = 1;
-          break;
+          continue;
         }
         // discard the received subPDU if RB is suspended
         if (is_lcid_suspended(mac, rx_lcid)) {
@@ -4265,8 +4389,8 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
         }
         LOG_D(NR_MAC, "%4d.%2d : DLSCH -> LCID %d %d bytes\n", frameP, slot, rx_lcid, mac_len);
         nr_rlc_data_ind_t ind = {.ch = rx_lcid, .buf = pduP + mac_subheader_len, .len = mac_len};
-        data_ind[num_data_ind++] = ind;
-        DevAssert(num_data_ind < MAX_NUM_DATA_IND);
+        if (!add_data_ind(mac->ue_id, data_ind, &num_data_ind, ind))
+          done = 1;
         break;
       default:
         LOG_W(MAC, "unknown lcid %02x\n", rx_lcid);

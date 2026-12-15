@@ -147,17 +147,44 @@ typedef enum {
 } pusch_dmrs_AdditionalPosition_t;
 
 typedef enum {
+  pdsch_dmrs_pos0 = 0,
+  pdsch_dmrs_pos1 = 1,
+  pdsch_dmrs_pos2 = 2,
+  pdsch_dmrs_pos3 = 3,
+} pdsch_dmrs_AdditionalPosition_t;
+
+typedef enum {
   pusch_len1 = 1,
   pusch_len2 = 2
 } pusch_maxLength_t;
+
+typedef struct NR_mac_dir_stats {
+  uint64_t lc_bytes[64];
+  uint64_t rounds[8];
+  uint64_t errors;
+  uint64_t total_bytes;
+  uint32_t current_bytes;
+  uint64_t total_sdu_bytes;
+  uint32_t total_rbs;
+  uint32_t total_rbs_retx;
+  uint32_t num_mac_sdu;
+  uint32_t current_rbs;
+  uint64_t prev_sdu_bytes;
+  frame_t last_goodput_frame;
+} NR_mac_dir_stats_t;
 
 typedef struct {
   uint16_t bwpStart;
   uint16_t bwpSize;
 } bwp_info_t;
 
-uint32_t get_Y(const NR_SearchSpace_t *ss, int slot, rnti_t rnti);
+typedef struct {
+  float ssb_per_ro;
+  int preambles_per_ssb;
+} ssb_ro_preambles_t;
 
+uint32_t get_Y(const NR_SearchSpace_t *ss, int slot, rnti_t rnti);
+pusch_dmrs_AdditionalPosition_t get_pusch_dmrs_pos(const long *dmrs_AdditionalPosition);
 uint8_t get_BG(uint32_t A, uint16_t R);
 uint32_t get_short_bsr_value(int idx);
 uint32_t get_long_bsr_value(int idx);
@@ -173,6 +200,7 @@ uint16_t get_ul_bitmap(const frame_structure_t *fs, int slot);
 bool is_ul_slot(const slot_t slot, const frame_structure_t *fs);
 bool is_dl_slot(const slot_t slot, const frame_structure_t *fs);
 bool is_mixed_slot(const slot_t slot, const frame_structure_t *fs);
+bool is_ul_or_mixed_slot(const slot_t slot, const frame_structure_t *fs);
 int get_tdd_period_idx(NR_TDD_UL_DL_ConfigCommon_t *tdd);
 void config_frame_structure(int mu,
                             const NR_TDD_UL_DL_ConfigCommon_t *tdd_UL_DL_ConfigurationCommon,
@@ -249,6 +277,14 @@ uint8_t compute_nr_root_seq(NR_RACH_ConfigCommon_t *rach_config,
                             uint8_t nb_preambles,
                             uint8_t unpaired,
                             frequency_range_t);
+ssb_ro_preambles_t get_ssb_ro_preambles_4step(struct NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB *config);
+
+ssb_ro_preambles_t get_ssb_ro_preambles_2step(struct NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16 *config);
+
+void get_config_index_and_ssb_ro(const NR_MsgA_ConfigCommon_r16_t *msgacc,
+                                 const NR_RACH_ConfigCommon_t *rach_ConfigCommon,
+                                 uint8_t *config_index,
+                                 ssb_ro_preambles_t *ssb_ro);
 
 int ul_ant_bits(NR_DMRS_UplinkConfig_t *NR_DMRS_UplinkConfig, long transformPrecoder);
 
@@ -278,10 +314,16 @@ uint32_t nr_get_code_rate_dl(uint8_t Imcs, uint8_t table_idx);
 /** \brief Computes Q based on I_MCS PDSCH and table_idx for uplink. Implements MCS Tables from 38.214. */
 uint8_t nr_get_Qm_ul(uint8_t Imcs, uint8_t table_idx);
 uint32_t nr_get_code_rate_ul(uint8_t Imcs, uint8_t table_idx);
+
+uint32_t nr_compute_tbs_sl(uint16_t Qm,
+                           uint16_t R,
+                           uint16_t nb_re,
+                           uint8_t Nl);
+
 int srs_binomial_sum(int count, int Lmax);
 int srs_codebook_nb_res(NR_SRS_Config_t *srs_config);
 int srs_non_codebook_nb_res(NR_SRS_Config_t *srs_config);
-uint16_t get_nr_srs_offset(NR_SRS_PeriodicityAndOffset_t periodicityAndOffset);
+int get_nr_srs_offset(NR_SRS_PeriodicityAndOffset_t periodicityAndOffset);
 void get_monitoring_period_offset(const NR_SearchSpace_t *ss, int *period, int *offset);
 
 uint32_t nr_compute_tbslbrm(uint16_t table,
@@ -339,10 +381,12 @@ unsigned int get_N_RA_RB(const unsigned int delta_f_RA_PRACH, const unsigned int
 
 void find_period_offset_SR(const NR_SchedulingRequestResourceConfig_t *SchedulingReqRec, int *period, int *offset);
 
-void csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
+bool csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
                        const struct NR_CSI_ResourcePeriodicityAndOffset *periodicityAndOffset,
                        int *period,
                        int *offset);
+
+bool is_periodic_occasion(int frame, int slot, int slots_per_frame, int period, int offset);
 
 bool set_dl_ptrs_values(NR_PTRS_DownlinkConfig_t *ptrs_config,
                         uint16_t rbSize, uint8_t mcsIndex, uint8_t mcsTable,
@@ -365,6 +409,18 @@ long get_transformPrecoding(const NR_UE_UL_BWP_t *current_UL_BWP, nr_dci_format_
 
 void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report_t *csi_report_template);
 
+/// Pack i_1,1, i_1,2, i_1,3 into the PMI X1 field (i_1,1 first, TS 38.212 Table 6.3.1.1.2-1), each with its width for
+/// rank ri + 1; bits beyond a field's width are dropped
+uint16_t nr_pack_pmi_x1(const CSI_Meas_bitlen_t *bitlen, int ri, uint8_t i_1_1, uint8_t i_1_2, uint8_t i_1_3);
+
+/// RI field of a CSI report for rank ri + 1: index of the rank among the ranks allowed by ri_restriction, in
+/// increasing order (TS 38.212 Section 6.3.1.1.2)
+uint8_t nr_ri_index(uint8_t ri_restriction, int ri);
+
+/// inverse of nr_ri_index(): rank - 1 of RI field ri_index, -1 if out of range; with a single allowed rank the RI
+/// field is absent (0 bits) and ri_index 0 gives that rank; no restriction (0) is treated as rank 1 only
+int nr_ri_from_index(uint8_t ri_restriction, int ri_index);
+
 uint16_t nr_get_csi_bitlen(nr_csi_report_t *csi_report);
 
 uint32_t compute_PDU_length(uint32_t num_TLV, uint32_t total_length);
@@ -372,8 +428,6 @@ uint32_t compute_PDU_length(uint32_t num_TLV, uint32_t total_length);
 rnti_t nr_get_ra_rnti(uint8_t s_id, uint8_t t_id, uint8_t f_id, uint8_t ul_carrier_id);
 
 rnti_t nr_get_MsgB_rnti(uint8_t s_id, uint8_t t_id, uint8_t f_id, uint8_t ul_carrier_id);
-
-bool supported_bw_comparison(int bw_mhz, NR_SupportedBandwidth_t *supported_BW, long *support_90mhz);
 
 int get_FeedbackDisabled(NR_DownlinkHARQ_FeedbackDisabled_r17_t *downlinkHARQ_FeedbackDisabled_r17, int harq_pid);
 

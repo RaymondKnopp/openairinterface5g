@@ -6,6 +6,17 @@
 #include "nr_fapi_p7_utils.h"
 #include "nr_nfapi_p7.h"
 #include "debug.h"
+#include "common/utils/utils.h"
+
+/* Reject a count decoded from a P7 message that does not fit the array it indexes: trace an error
+ * and return 0 from the calling unpacker, as it does on a short buffer. */
+#define NR_FAPI_CHECK_COUNT(count, array)                                                                           \
+  do {                                                                                                              \
+    if ((count) > sizeofArray(array)) {                                                                             \
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s %u exceeds max %zu\n", #count, (unsigned int)(count), sizeofArray(array)); \
+      return 0;                                                                                                     \
+    }                                                                                                               \
+  } while (0)
 
 uint8_t fapi_nr_p7_message_body_pack(nfapi_nr_p7_message_header_t *header,
                                      uint8_t **ppWritePackedMsg,
@@ -96,16 +107,18 @@ int fapi_nr_p7_message_pack(void *pMessageBuf, void *pPackedBuf, uint32_t packed
   // Message type ID [2,3]
   // Message Length [4,5,6,7]
   // Message Body [8,...]
-  if (!(push8(1, &pWritePackedMessage, pPackMessageEnd) && push8(0, &pWritePackedMessage, pPackMessageEnd)
+  if (!(push8(1, &pWritePackedMessage, pPackMessageEnd) && push8(pMessageHeader->phy_id, &pWritePackedMessage, pPackMessageEnd)
         && push16(pMessageHeader->message_id, &pWritePackedMessage, pPackMessageEnd))) {
     NFAPI_TRACE(NFAPI_TRACE_ERROR, "P7 Pack header failed\n");
     return -1;
   }
 
   // check for a valid message length
-  uintptr_t msgHead = (uintptr_t)pPacketBodyFieldStart;
-  uintptr_t msgEnd = (uintptr_t)pPacketBodyField;
-  uint32_t packedMsgLen = msgEnd - msgHead;
+  const uintptr_t msgStart = (uintptr_t)pPackedBuf;
+  const uintptr_t msgHead = (uintptr_t)pPacketBodyFieldStart;
+  const uintptr_t msgEnd = (uintptr_t)pPacketBodyField;
+  const uint32_t packedMsgLen = get_packed_msg_len(msgHead, msgEnd);
+  const int totalMsgLen = (int)get_packed_msg_len(msgStart, msgEnd);
   if (packedMsgLen > packedBufLen) {
     NFAPI_TRACE(NFAPI_TRACE_ERROR, "Packed message length error %d, buffer supplied %d\n", packedMsgLen, packedBufLen);
     return -1;
@@ -118,7 +131,8 @@ int fapi_nr_p7_message_pack(void *pMessageBuf, void *pPackedBuf, uint32_t packed
   if (!push32(packedMsgLen, &pPackedLengthField, pPackMessageEnd))
     return -1;
 
-  return packedMsgLen;
+  // Return the total message length, not just the body length
+  return totalMsgLen;
 }
 
 bool fapi_nr_p7_message_unpack(void *pMessageBuf,
@@ -129,7 +143,6 @@ bool fapi_nr_p7_message_unpack(void *pMessageBuf,
 {
   int result = 0;
   nfapi_nr_p7_message_header_t *pMessageHeader = (nfapi_nr_p7_message_header_t *)pUnpackedBuf;
-  fapi_message_header_t fapi_hdr;
   AssertFatal(pMessageBuf != NULL && pUnpackedBuf != NULL, "P7 unpack supplied pointers are null");
 
   AssertFatal(messageBufLen >= NFAPI_HEADER_LENGTH && unpackedBufLen >= sizeof(fapi_message_header_t),
@@ -137,14 +150,12 @@ bool fapi_nr_p7_message_unpack(void *pMessageBuf,
               messageBufLen,
               unpackedBufLen);
 
-  if (!fapi_nr_message_header_unpack(pMessageBuf, NFAPI_HEADER_LENGTH, &fapi_hdr, sizeof(fapi_message_header_t), 0)) {
+  if (!fapi_nr_message_header_unpack(pMessageBuf, NFAPI_HEADER_LENGTH, pMessageHeader, sizeof(fapi_message_header_t), 0)) {
     // failed to read the header
     return false;
   }
   uint8_t *pReadPackedMessage = pMessageBuf + NFAPI_HEADER_LENGTH;
   uint8_t *end = (uint8_t *)pMessageBuf + messageBufLen;
-  pMessageHeader->message_length = fapi_hdr.message_length;
-  pMessageHeader->message_id = fapi_hdr.message_id;
   if ((uint8_t *)(pMessageBuf + pMessageHeader->message_length) > end) {
     NFAPI_TRACE(NFAPI_TRACE_ERROR, "P7 unpack message length is greater than the message buffer \n");
     return false;
@@ -450,6 +461,27 @@ static uint8_t pack_dl_tti_ssb_pdu_rel15_value(void *tlv, uint8_t **ppWritePacke
   return 1;
 }
 
+static uint8_t pack_dl_tti_prs_pdu_rel16_value(void *tlv, uint8_t **ppWritePackedMsg, uint8_t *end)
+{
+  const nfapi_nr_dl_tti_prs_pdu_rel16_t *value = (const nfapi_nr_dl_tti_prs_pdu_rel16_t *)tlv;
+  if (!(push8(value->subcarrierSpacing, ppWritePackedMsg, end) && push8(value->cyclicPrefix, ppWritePackedMsg, end)
+        && push16(value->nIdPrs, ppWritePackedMsg, end) && push16(value->pduIndex, ppWritePackedMsg, end)
+        && push8(value->combSize, ppWritePackedMsg, end) && push8(value->combOffset, ppWritePackedMsg, end)
+        && push8(value->numSymbols, ppWritePackedMsg, end) && push8(value->firstSymbol, ppWritePackedMsg, end)
+        && push16(value->numRbs, ppWritePackedMsg, end) && push16(value->startRb, ppWritePackedMsg, end)
+        && push16(value->symbolPuncturingBitmap, ppWritePackedMsg, end)))
+    return 0;
+#ifndef ENABLE_AERIAL
+  if (!(push8(value->spatialStreamIndexPresent, ppWritePackedMsg, end) && push16(value->spatialStreamIndex, ppWritePackedMsg, end)))
+    return 0;
+#endif
+  if (!pack_nr_tx_beamforming_pdu(&value->precodingAndBeamforming, ppWritePackedMsg, end))
+    return 0;
+  if (!pushs16(value->prsPowerOffset, ppWritePackedMsg, end))
+    return 0;
+  return 1;
+}
+
 static uint8_t pack_dl_tti_request_body_value(void *tlv, uint8_t **ppWritePackedMsg, uint8_t *end)
 {
   nfapi_nr_dl_tti_request_pdu_t *value = (nfapi_nr_dl_tti_request_pdu_t *)tlv;
@@ -479,6 +511,11 @@ static uint8_t pack_dl_tti_request_body_value(void *tlv, uint8_t **ppWritePacked
 
     case NFAPI_NR_DL_TTI_SSB_PDU_TYPE: {
       if (!(pack_dl_tti_ssb_pdu_rel15_value(&value->ssb_pdu.ssb_pdu_rel15, ppWritePackedMsg, end)))
+        return 0;
+    } break;
+
+    case NFAPI_NR_DL_TTI_PRS_PDU_TYPE: {
+      if (!(pack_dl_tti_prs_pdu_rel16_value(&value->prs_pdu.prs_pdu_rel16, ppWritePackedMsg, end)))
         return 0;
     } break;
 
@@ -526,6 +563,8 @@ static uint8_t unpack_nr_tx_beamforming_pdu(nfapi_nr_tx_precoding_and_beamformin
         && pull8(ppReadPackedMsg, &beamforming_pdu->dig_bf_interfaces, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(beamforming_pdu->num_prgs, beamforming_pdu->prgs_list);
+  NR_FAPI_CHECK_COUNT(beamforming_pdu->dig_bf_interfaces, beamforming_pdu->prgs_list[0].dig_bf_interface_list);
   for (int prg = 0; prg < beamforming_pdu->num_prgs; prg++) {
     if (!(pull16(ppReadPackedMsg, &beamforming_pdu->prgs_list[prg].pm_idx, end))) {
       return 0;
@@ -553,6 +592,7 @@ static uint8_t unpack_dl_tti_pdcch_pdu_rel15_value(void *tlv, uint8_t **ppReadPa
         && pull16(ppReadPackedMsg, &value->numDlDci, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(value->numDlDci, value->dci_pdu);
 
   for (uint16_t i = 0; i < value->numDlDci; ++i) {
     if (!(pull16(ppReadPackedMsg, &value->dci_pdu[i].RNTI, end) && pull16(ppReadPackedMsg, &value->dci_pdu[i].ScramblingId, end)
@@ -580,6 +620,7 @@ static uint8_t unpack_dl_tti_pdcch_pdu_rel15_value(void *tlv, uint8_t **ppReadPa
   nfapi_v4_pdcch_pdu_parameters_t *p = &value->param_v4;
   if (!pull16(ppReadPackedMsg, &p->numSpatialStreams, end))
     return 0;
+  NR_FAPI_CHECK_COUNT(p->numSpatialStreams, p->dci_spatialStreamIndices);
 
   for (uint_fast16_t i = 0; i < p->numSpatialStreams; i++) {
     if (!(pull16(ppReadPackedMsg, &p->dci_spatialStreamIndices[i].dci_index, end)
@@ -611,6 +652,7 @@ static uint8_t unpack_dl_tti_pdsch_pdu_rel15_value(void *tlv, uint8_t **ppReadPa
         && pull8(ppReadPackedMsg, &value->CyclicPrefix, end) && pull8(ppReadPackedMsg, &value->NrOfCodewords, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(value->NrOfCodewords, value->targetCodeRate);
   for (int i = 0; i < value->NrOfCodewords; ++i) {
     if (!(pull16(ppReadPackedMsg, &value->targetCodeRate[i], end) && pull8(ppReadPackedMsg, &value->qamModOrder[i], end)
           && pull8(ppReadPackedMsg, &value->mcsIndex[i], end) && pull8(ppReadPackedMsg, &value->mcsTable[i], end)
@@ -664,6 +706,7 @@ static uint8_t unpack_dl_tti_pdsch_pdu_rel15_value(void *tlv, uint8_t **ppReadPa
   // PDSCH parameter in FAPI v4 for MU-MIMO spatial stream indexing
   if (!pull8(ppReadPackedMsg, &value->param_v4.numberCodewords, end))
     return 0;
+  NR_FAPI_CHECK_COUNT(value->param_v4.numberCodewords, value->param_v4.spatialStreamsCw);
 
   for (uint_fast8_t c = 0; c < value->param_v4.numberCodewords; c++)
     if (!unpack_spatial_stream_indices(value->param_v4.spatialStreamsCw + c, ppReadPackedMsg, end))
@@ -734,6 +777,28 @@ static uint8_t unpack_dl_tti_ssb_pdu_rel15_value(void *tlv, uint8_t **ppReadPack
   return 1;
 }
 
+static uint8_t unpack_dl_tti_prs_pdu_rel16_value(void *tlv, uint8_t **ppReadPackedMsg, uint8_t *end)
+{
+  nfapi_nr_dl_tti_prs_pdu_rel16_t *value = (nfapi_nr_dl_tti_prs_pdu_rel16_t *)tlv;
+  if (!(pull8(ppReadPackedMsg, &value->subcarrierSpacing, end) && pull8(ppReadPackedMsg, &value->cyclicPrefix, end)
+        && pull16(ppReadPackedMsg, &value->nIdPrs, end) && pull16(ppReadPackedMsg, &value->pduIndex, end)
+        && pull8(ppReadPackedMsg, &value->combSize, end) && pull8(ppReadPackedMsg, &value->combOffset, end)
+        && pull8(ppReadPackedMsg, &value->numSymbols, end) && pull8(ppReadPackedMsg, &value->firstSymbol, end)
+        && pull16(ppReadPackedMsg, &value->numRbs, end) && pull16(ppReadPackedMsg, &value->startRb, end)
+        && pull16(ppReadPackedMsg, &value->symbolPuncturingBitmap, end)))
+    return 0;
+#ifndef ENABLE_AERIAL
+  if (!(pull8(ppReadPackedMsg, &value->spatialStreamIndexPresent, end)
+        && pull16(ppReadPackedMsg, &value->spatialStreamIndex, end)))
+    return 0;
+#endif
+  if (!unpack_nr_tx_beamforming_pdu(&value->precodingAndBeamforming, ppReadPackedMsg, end))
+    return 0;
+  if (!pulls16(ppReadPackedMsg, &value->prsPowerOffset, end))
+    return 0;
+  return 1;
+}
+
 static uint8_t unpack_dl_tti_request_body_value(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg)
 {
   nfapi_nr_dl_tti_request_pdu_t *value = (nfapi_nr_dl_tti_request_pdu_t *)msg;
@@ -763,6 +828,11 @@ static uint8_t unpack_dl_tti_request_body_value(uint8_t **ppReadPackedMsg, uint8
         return 0;
     } break;
 
+    case NFAPI_NR_DL_TTI_PRS_PDU_TYPE: {
+      if (!(unpack_dl_tti_prs_pdu_rel16_value(&value->prs_pdu.prs_pdu_rel16, ppReadPackedMsg, end)))
+        return 0;
+    } break;
+
     default: {
       NFAPI_TRACE(NFAPI_TRACE_ERROR, "FIXME : Invalid DL_TTI pdu type %d \n", value->PDUType);
     } break;
@@ -780,6 +850,10 @@ uint8_t unpack_dl_tti_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg
         && pull8(ppReadPackedMsg, &pNfapiMsg->dl_tti_request_body.nGroup, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->dl_tti_request_body.nPDUs, pNfapiMsg->dl_tti_request_body.dl_tti_pdu_list);
+  /* nGroup is a uint8_t and cannot exceed nUe[256], and a check would trigger clang's
+   * -Wtautological-constant-out-of-range-compare. SCF 222.10.04 widens it to uint16_t
+   * (max 3822): add NR_FAPI_CHECK_COUNT(nGroup, nUe) here when that change lands. */
   for (int i = 0; i < pNfapiMsg->dl_tti_request_body.nPDUs; i++) {
     if (!unpack_dl_tti_request_body_value(ppReadPackedMsg, end, &pNfapiMsg->dl_tti_request_body.dl_tti_pdu_list[i]))
       return 0;
@@ -789,6 +863,7 @@ uint8_t unpack_dl_tti_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg
     if (!pull8(ppReadPackedMsg, &pNfapiMsg->dl_tti_request_body.nUe[i], end)) {
       return 0;
     }
+    NR_FAPI_CHECK_COUNT(pNfapiMsg->dl_tti_request_body.nUe[i], pNfapiMsg->dl_tti_request_body.PduIdx[i]);
     for (int j = 0; j < pNfapiMsg->dl_tti_request_body.nUe[i]; j++) {
       if (!pull8(ppReadPackedMsg, &pNfapiMsg->dl_tti_request_body.PduIdx[i][j], end)) {
         return 0;
@@ -1153,6 +1228,8 @@ static uint8_t unpack_nr_rx_beamforming_pdu(nfapi_nr_ul_beamforming_t *beamformi
         && pull8(ppReadPackedMsg, &beamforming_pdu->dig_bf_interface, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(beamforming_pdu->num_prgs, beamforming_pdu->prgs_list);
+  NR_FAPI_CHECK_COUNT(beamforming_pdu->dig_bf_interface, beamforming_pdu->prgs_list[0].dig_bf_interface_list);
   for (int prg = 0; prg < beamforming_pdu->num_prgs; prg++) {
     for (int digBFInterface = 0; digBFInterface < beamforming_pdu->dig_bf_interface; digBFInterface++) {
       if (!pull16(ppReadPackedMsg, &beamforming_pdu->prgs_list[prg].dig_bf_interface_list[digBFInterface].beam_idx, end)) {
@@ -1425,6 +1502,7 @@ static uint8_t unpack_ul_tti_groups_list_value(uint8_t **ppReadPackedMsg, uint8_
 
   if (!pull8(ppReadPackedMsg, &pNfapiMsg->n_ue, end))
     return 0;
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->n_ue, pNfapiMsg->ue_list);
 
   for (int i = 0; i < pNfapiMsg->n_ue; i++) {
     if (!pull8(ppReadPackedMsg, &pNfapiMsg->ue_list[i].pdu_idx, end))
@@ -1444,6 +1522,7 @@ uint8_t unpack_ul_tti_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg
     return 0;
   if (!pull8(ppReadPackedMsg, &pNfapiMsg->n_pdus, end))
     return 0;
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->n_pdus, pNfapiMsg->pdus_list);
   if (!pull8(ppReadPackedMsg, &pNfapiMsg->rach_present, end))
     return 0;
   if (!pull8(ppReadPackedMsg, &pNfapiMsg->n_ulsch, end))
@@ -1452,6 +1531,7 @@ uint8_t unpack_ul_tti_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg
     return 0;
   if (!pull8(ppReadPackedMsg, &pNfapiMsg->n_group, end))
     return 0;
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->n_group, pNfapiMsg->groups_list);
   for (int i = 0; i < pNfapiMsg->n_pdus; i++) {
     if (!unpack_ul_tti_pdu_list_value(ppReadPackedMsg, end, &pNfapiMsg->pdus_list[i]))
       return 0;
@@ -1585,6 +1665,7 @@ static uint8_t unpack_ul_dci_pdu_list_value(uint8_t **ppReadPackedMsg, uint8_t *
         && pull16(ppReadPackedMsg, &value->pdcch_pdu.pdcch_pdu_rel15.numDlDci, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(value->pdcch_pdu.pdcch_pdu_rel15.numDlDci, value->pdcch_pdu.pdcch_pdu_rel15.dci_pdu);
 
   for (uint16_t i = 0; i < value->pdcch_pdu.pdcch_pdu_rel15.numDlDci; ++i) {
     nfapi_nr_dl_dci_pdu_t *dci_pdu = &value->pdcch_pdu.pdcch_pdu_rel15.dci_pdu[i];
@@ -1599,6 +1680,8 @@ static uint8_t unpack_ul_dci_pdu_list_value(uint8_t **ppReadPackedMsg, uint8_t *
           && pull8(ppReadPackedMsg, &beamforming->dig_bf_interfaces, end))) {
       return 0;
     }
+    NR_FAPI_CHECK_COUNT(beamforming->num_prgs, beamforming->prgs_list);
+    NR_FAPI_CHECK_COUNT(beamforming->dig_bf_interfaces, beamforming->prgs_list[0].dig_bf_interface_list);
 
     for (int prg = 0; prg < beamforming->num_prgs; prg++) {
       if (!pull16(ppReadPackedMsg, &beamforming->prgs_list[prg].pm_idx, end)) {
@@ -1626,6 +1709,7 @@ uint8_t unpack_ul_dci_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg
   if (!(pull16(ppReadPackedMsg, &pNfapiMsg->SFN, end) && pull16(ppReadPackedMsg, &pNfapiMsg->Slot, end)
         && pull8(ppReadPackedMsg, &pNfapiMsg->numPdus, end)))
     return 0;
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->numPdus, pNfapiMsg->ul_dci_pdu_list);
 
   for (int i = 0; i < pNfapiMsg->numPdus; i++) {
     if (!unpack_ul_dci_pdu_list_value(ppReadPackedMsg, end, &pNfapiMsg->ul_dci_pdu_list[i]))
@@ -1721,6 +1805,7 @@ static uint8_t unpack_tx_data_pdu_list_value(uint8_t **ppReadPackedMsg, uint8_t 
   if (!(pull32(ppReadPackedMsg, &pNfapiMsg->PDU_length, end) && pull16(ppReadPackedMsg, &pNfapiMsg->PDU_index, end)
         && pull32(ppReadPackedMsg, &pNfapiMsg->num_TLV, end)))
     return 0;
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->num_TLV, pNfapiMsg->TLVs);
 
   for (int i = 0; i < pNfapiMsg->num_TLV; ++i) {
     if (!(pull16(ppReadPackedMsg, &pNfapiMsg->TLVs[i].tag, end) && pull32(ppReadPackedMsg, &pNfapiMsg->TLVs[i].length, end)))
@@ -1761,6 +1846,7 @@ uint8_t unpack_tx_data_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *ms
   if (!(pull16(ppReadPackedMsg, &pNfapiMsg->SFN, end) && pull16(ppReadPackedMsg, &pNfapiMsg->Slot, end)
         && pull16(ppReadPackedMsg, &pNfapiMsg->Number_of_PDUs, end)))
     return 0;
+  NR_FAPI_CHECK_COUNT(pNfapiMsg->Number_of_PDUs, pNfapiMsg->pdu_list);
 
   for (int i = 0; i < pNfapiMsg->Number_of_PDUs; i++) {
     if (!unpack_tx_data_pdu_list_value(ppReadPackedMsg, end, &pNfapiMsg->pdu_list[i])) {
@@ -1905,6 +1991,7 @@ uint8_t unpack_nr_crc_indication(uint8_t **ppReadPackedMsg, uint8_t *end, void *
         && pull16(ppReadPackedMsg, &pNfapiMsg->number_crcs, end)))
     return 0;
 
+  pNfapiMsg->crc_list = NULL;
   if (pNfapiMsg->number_crcs > 0) {
     pNfapiMsg->crc_list = calloc(pNfapiMsg->number_crcs, sizeof(*pNfapiMsg->crc_list));
   }
@@ -2141,10 +2228,8 @@ static uint8_t unpack_nr_uci_pusch(nfapi_nr_uci_pusch_pdu_t *value, uint8_t **pp
     if (!pull16(ppReadPackedMsg, &value->harq.harq_bit_len, end))
       return 0;
     const uint16_t harq_len = nr_bits_to_bytes(value->harq.harq_bit_len);
-    value->harq.harq_payload = calloc(harq_len, sizeof(*value->harq.harq_payload));
-
-    if (value->harq.harq_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->harq.harq_payload\n", __FUNCTION__);
+    if (harq_len > sizeof(value->harq.harq_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->harq.harq_payload\n", __FUNCTION__, harq_len);
       return 0;
     }
 
@@ -2158,10 +2243,8 @@ static uint8_t unpack_nr_uci_pusch(nfapi_nr_uci_pusch_pdu_t *value, uint8_t **pp
     if (!pull16(ppReadPackedMsg, &value->csi_part1.csi_part1_bit_len, end))
       return 0;
     const uint16_t csi_len = nr_bits_to_bytes(value->csi_part1.csi_part1_bit_len);
-    value->csi_part1.csi_part1_payload = calloc(csi_len, sizeof(*value->csi_part1.csi_part1_payload));
-
-    if (value->csi_part1.csi_part1_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->csi_part1.csi_part1_payload\n", __FUNCTION__);
+    if (csi_len > sizeof(value->csi_part1.csi_part1_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->csi_part1.csi_part1_payload\n", __FUNCTION__, csi_len);
       return 0;
     }
 
@@ -2175,10 +2258,8 @@ static uint8_t unpack_nr_uci_pusch(nfapi_nr_uci_pusch_pdu_t *value, uint8_t **pp
     if (!pull16(ppReadPackedMsg, &value->csi_part2.csi_part2_bit_len, end))
       return 0;
     const uint16_t csi_len = nr_bits_to_bytes(value->csi_part2.csi_part2_bit_len);
-    value->csi_part2.csi_part2_payload = calloc(csi_len, sizeof(*value->csi_part2.csi_part2_payload));
-
-    if (value->csi_part2.csi_part2_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->csi_part2.csi_part2_payload\n", __FUNCTION__);
+    if (csi_len > sizeof(value->csi_part2.csi_part2_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->csi_part2.csi_part2_payload\n", __FUNCTION__, csi_len);
       return 0;
     }
 
@@ -2205,6 +2286,7 @@ static uint8_t unpack_nr_uci_pucch_0_1(nfapi_nr_uci_pucch_pdu_format_0_1_t *valu
   if (((value->pduBitmap >> 1) & 0x01)) { // HARQ
     if (!(pull8(ppReadPackedMsg, &value->harq.num_harq, end) && pull8(ppReadPackedMsg, &value->harq.harq_confidence_level, end)))
       return 0;
+    NR_FAPI_CHECK_COUNT(value->harq.num_harq, value->harq.harq_list);
     if (value->harq.num_harq > 0) {
       for (int i = 0; i < value->harq.num_harq; i++) {
         if (!pull8(ppReadPackedMsg, &value->harq.harq_list[i].harq_value, end)) {
@@ -2238,10 +2320,8 @@ static uint8_t unpack_nr_uci_pucch_2_3_4(nfapi_nr_uci_pucch_pdu_format_2_3_4_t *
     if (!pull16(ppReadPackedMsg, &value->sr.sr_bit_len, end))
       return 0;
     const uint16_t sr_len = nr_bits_to_bytes(value->sr.sr_bit_len);
-    value->sr.sr_payload = calloc(sr_len, sizeof(*value->sr.sr_payload));
-
-    if (value->sr.sr_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->sr.sr_payload\n", __FUNCTION__);
+    if (sr_len > sizeof(value->sr.sr_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->sr.sr_payload\n", __FUNCTION__, sr_len);
       return 0;
     }
 
@@ -2255,10 +2335,8 @@ static uint8_t unpack_nr_uci_pucch_2_3_4(nfapi_nr_uci_pucch_pdu_format_2_3_4_t *
     if (!pull16(ppReadPackedMsg, &value->harq.harq_bit_len, end))
       return 0;
     const uint16_t harq_len = nr_bits_to_bytes(value->harq.harq_bit_len);
-    value->harq.harq_payload = calloc(harq_len, sizeof(*value->harq.harq_payload));
-
-    if (value->harq.harq_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->harq.harq_payload\n", __FUNCTION__);
+    if (harq_len > sizeof(value->harq.harq_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->harq.harq_payload\n", __FUNCTION__, harq_len);
       return 0;
     }
 
@@ -2272,10 +2350,8 @@ static uint8_t unpack_nr_uci_pucch_2_3_4(nfapi_nr_uci_pucch_pdu_format_2_3_4_t *
     if (!pull16(ppReadPackedMsg, &value->csi_part1.csi_part1_bit_len, end))
       return 0;
     const uint16_t csi_len = nr_bits_to_bytes(value->csi_part1.csi_part1_bit_len);
-    value->csi_part1.csi_part1_payload = calloc(csi_len, sizeof(*value->csi_part1.csi_part1_payload));
-
-    if (value->csi_part1.csi_part1_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->csi_part1.csi_part1_payload\n", __FUNCTION__);
+    if (csi_len > sizeof(value->csi_part1.csi_part1_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->csi_part1.csi_part1_payload\n", __FUNCTION__, csi_len);
       return 0;
     }
 
@@ -2289,10 +2365,8 @@ static uint8_t unpack_nr_uci_pucch_2_3_4(nfapi_nr_uci_pucch_pdu_format_2_3_4_t *
     if (!pull16(ppReadPackedMsg, &value->csi_part2.csi_part2_bit_len, end))
       return 0;
     const uint16_t csi_len = nr_bits_to_bytes(value->csi_part2.csi_part2_bit_len);
-    value->csi_part2.csi_part2_payload = calloc(csi_len, sizeof(*value->csi_part2.csi_part2_payload));
-
-    if (value->csi_part2.csi_part2_payload == NULL) {
-      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s failed to allocate value->csi_part2.csi_part2_payload\n", __FUNCTION__);
+    if (csi_len > sizeof(value->csi_part2.csi_part2_payload)) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "%s: %d bytes do not fit in value->csi_part2.csi_part2_payload\n", __FUNCTION__, csi_len);
       return 0;
     }
 
@@ -2364,10 +2438,19 @@ static uint8_t pack_nr_srs_report_tlv(const nfapi_srs_report_tlv_t *report_tlv, 
     return 0;
   }
 
-  for (int i = 0; i < (report_tlv->length + 3) / 4; i++) {
+  const uint32_t full_words = report_tlv->length / sizeof(report_tlv->value[0]);
+  for (uint32_t i = 0; i < full_words; i++) {
     if (!push32(report_tlv->value[i], ppWritePackedMsg, end)) {
       return 0;
     }
+  }
+
+  const uint8_t remaining_bytes = report_tlv->length % sizeof(report_tlv->value[0]);
+  if (remaining_bytes > 0) {
+    uint32_t last_word = 0;
+    memcpy(&last_word, &report_tlv->value[full_words], remaining_bytes);
+    if (!push32(last_word, ppWritePackedMsg, end))
+      return 0;
   }
 
   return 1;
@@ -2414,18 +2497,22 @@ uint8_t pack_nr_srs_toa_vendor_ext_indication(void *msg, uint8_t **ppWritePacked
   nfapi_nr_srs_toa_vendor_ext_indication_t *pNfapiMsg = (nfapi_nr_srs_toa_vendor_ext_indication_t *)msg;
 
   if (!(push16(pNfapiMsg->sfn, ppWritePackedMsg, end) && push16(pNfapiMsg->slot, ppWritePackedMsg, end)
-        && push16(pNfapiMsg->rnti, ppWritePackedMsg, end) && push8(pNfapiMsg->num_ta, ppWritePackedMsg, end))) {
+        && push8(pNfapiMsg->number_of_pdus, ppWritePackedMsg, end))) {
     return 0;
   }
 
-  AssertFatal(pNfapiMsg->num_ta <= NFAPI_NR_MAX_NUM_TA_NSEC,
-              "pNfapiMsg->num_ta %d cannot be greater than %d\n",
-              pNfapiMsg->num_ta,
-              NFAPI_NR_MAX_NUM_TA_NSEC);
-
-  for (int i = 0; i < pNfapiMsg->num_ta; i++) {
-    if (!pushs16(pNfapiMsg->ta_offset_nsec[i], ppWritePackedMsg, end)) {
+  for (int pdu_idx = 0; pdu_idx < pNfapiMsg->number_of_pdus; pdu_idx++) {
+    const nfapi_nr_srs_toa_vendor_ext_pdu_t *pdu = &pNfapiMsg->pdu_list[pdu_idx];
+    if (!(push16(pdu->rnti, ppWritePackedMsg, end) && push8(pdu->num_ta, ppWritePackedMsg, end))) {
       return 0;
+    }
+
+    NR_FAPI_CHECK_COUNT(pdu->num_ta, pdu->ta_offset_nsec);
+
+    for (int i = 0; i < pdu->num_ta; i++) {
+      if (!pushs16(pdu->ta_offset_nsec[i], ppWritePackedMsg, end)) {
+        return 0;
+      }
     }
   }
 
@@ -2472,6 +2559,12 @@ static uint8_t unpack_nr_srs_report_tlv(nfapi_srs_report_tlv_t *report_tlv, uint
   if (!unpack_nr_srs_report_tlv_value(report_tlv, ppReadPackedMsg, end)) {
     return 0;
   }
+#else
+  // Aerial sends a data_buf offset instead of the report; If left unread, the next PDU starts 4 bytes early
+  uint32_t data_buf_offset;
+  if (!pull32(ppReadPackedMsg, &data_buf_offset, end)) {
+    return 0;
+  }
 #endif
   return 1;
 }
@@ -2514,19 +2607,25 @@ uint8_t unpack_nr_srs_indication(uint8_t **ppReadPackedMsg, uint8_t *end, void *
 uint8_t unpack_nr_srs_toa_vendor_ext_indication(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg)
 {
   nfapi_nr_srs_toa_vendor_ext_indication_t *pNfapiMsg = (nfapi_nr_srs_toa_vendor_ext_indication_t *)msg;
+
   if (!(pull16(ppReadPackedMsg, &pNfapiMsg->sfn, end) && pull16(ppReadPackedMsg, &pNfapiMsg->slot, end)
-        && pull16(ppReadPackedMsg, &pNfapiMsg->rnti, end) && pull8(ppReadPackedMsg, &pNfapiMsg->num_ta, end))) {
+        && pull8(ppReadPackedMsg, &pNfapiMsg->number_of_pdus, end))) {
     return 0;
   }
 
-  AssertFatal(pNfapiMsg->num_ta <= NFAPI_NR_MAX_NUM_TA_NSEC,
-              "pNfapiMsg->num_ta %d cannot be greater than %d\n",
-              pNfapiMsg->num_ta,
-              NFAPI_NR_MAX_NUM_TA_NSEC);
-
-  for (int i = 0; i < pNfapiMsg->num_ta; i++) {
-    if (!pulls16(ppReadPackedMsg, &pNfapiMsg->ta_offset_nsec[i], end)) {
+  pNfapiMsg->pdu_list = calloc(pNfapiMsg->number_of_pdus, sizeof(*pNfapiMsg->pdu_list));
+  for (int pdu_idx = 0; pdu_idx < pNfapiMsg->number_of_pdus; pdu_idx++) {
+    nfapi_nr_srs_toa_vendor_ext_pdu_t *pdu = &pNfapiMsg->pdu_list[pdu_idx];
+    if (!(pull16(ppReadPackedMsg, &pdu->rnti, end) && pull8(ppReadPackedMsg, &pdu->num_ta, end))) {
       return 0;
+    }
+
+    NR_FAPI_CHECK_COUNT(pdu->num_ta, pdu->ta_offset_nsec);
+
+    for (int i = 0; i < pdu->num_ta; i++) {
+      if (!pulls16(ppReadPackedMsg, &pdu->ta_offset_nsec[i], end)) {
+        return 0;
+      }
     }
   }
 
@@ -2575,6 +2674,7 @@ static uint8_t unpack_nr_rach_indication_body(nfapi_nr_prach_indication_pdu_t *v
         && pull8(ppReadPackedMsg, &value->num_preamble, end))) {
     return 0;
   }
+  NR_FAPI_CHECK_COUNT(value->num_preamble, value->preamble_list);
 
   for (int i = 0; i < value->num_preamble; i++) {
     nfapi_nr_prach_indication_preamble_t *preamble = &(value->preamble_list[i]);
@@ -2595,6 +2695,7 @@ uint8_t unpack_nr_rach_indication(uint8_t **ppReadPackedMsg, uint8_t *end, void 
     return 0;
   }
 
+  pNfapiMsg->pdu_list = NULL;
   if (pNfapiMsg->number_of_pdus > 0) {
     pNfapiMsg->pdu_list = calloc(pNfapiMsg->number_of_pdus, sizeof(*pNfapiMsg->pdu_list));
     for (int i = 0; i < pNfapiMsg->number_of_pdus; i++) {

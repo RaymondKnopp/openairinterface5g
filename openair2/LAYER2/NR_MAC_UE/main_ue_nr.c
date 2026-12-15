@@ -7,7 +7,7 @@
 #include "radio/COMMON/common_lib.h"
 #include "assertions.h"
 #include "executables/nr-uesoftmodem.h"
-#include "nr_rlc/nr_rlc_oai_api.h"
+#include "LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "RRC/NR_UE/rrc_proto.h"
 #include <pthread.h>
 static NR_UE_MAC_INST_t *nr_ue_mac_inst[MAX_NUM_NR_UE_INST] = {0};
@@ -33,6 +33,44 @@ void send_pcch_rrc(int ue_id, const uint8_t *sdu, sdu_size_t sdu_len, void *data
   itti_send_msg_to_task(TASK_RRC_NRUE, ue_id, message_p);
 }
 
+void nr_ue_init_mac_sl(NR_UE_MAC_INST_t *mac)
+{
+  int k = 0;
+
+  // consider the next reception on each sidelink RX process as a new TB
+  for (int i = 0; i < NR_MAX_HARQ_PROCESSES; i++)
+    mac->sl_rx_harq_info[i].last_ndi = -1; // initialize to invalid value
+
+  mac->SL_MAC_PARAMS = CALLOC(1, sizeof(sl_nr_ue_mac_params_t));
+  seq_arr_init(&mac->sl_sensing_data, sizeof(sensing_data_t));
+  seq_arr_init(&mac->sl_transmit_history, sizeof(frameslot_t));
+  mac->sl_candidate_resources = NULL;
+  mac->sl_prev_rx_frame = -1;
+  mac->sl_prev_rx_slot = -1;
+
+  // Assuming only 2 UEs in the system: the SyncRef UE (sync_ref != 0) and the
+  // Nearby UE (sync_ref == 0). They must use distinct source IDs, otherwise the
+  // receiver's find_UE(SRC) cannot match the transmitter in its peer list and
+  // drops every received SLSCH PDU. Give the SyncRef UE src_id 0 and the Nearby
+  // UE src_id 1, so each appears as the single peer (uid) in the other's peer
+  // list built below.
+  mac->src_id = get_nrUE_params()->sync_ref ? 0 : 1;
+
+  for (int i = 0; i < CUR_SL_UE_CONNECTIONS + 1; i++) {
+    if (mac->src_id == i)
+	  continue;
+    mac->sl_info.list[k] = calloc(1, sizeof(NR_SL_UE_info_t));
+    mac->sl_info.list[k]->uid = i;
+    NR_SL_UE_sched_ctrl_t *UE_sched_ctrl = &mac->sl_info.list[k]->UE_sched_ctrl;
+    id_list_init(&UE_sched_ctrl->available_sl_harq, 16);
+    for (int harq = 0; harq < 16; harq++)
+      id_list_push_back(&UE_sched_ctrl->available_sl_harq, harq);
+    id_list_init(&UE_sched_ctrl->feedback_sl_harq, 16);
+    id_list_init(&UE_sched_ctrl->retrans_sl_harq, 16);
+    k++;
+  }
+}
+
 void nr_ue_init_mac(NR_UE_MAC_INST_t *mac)
 {
   LOG_I(NR_MAC, "[UE%d] Initializing MAC\n", mac->ue_id);
@@ -45,16 +83,18 @@ void nr_ue_init_mac(NR_UE_MAC_INST_t *mac)
   mac->servCellIndex = 0;
   mac->harq_ACK_SpatialBundlingPUCCH = false;
   mac->harq_ACK_SpatialBundlingPUSCH = false;
-  mac->uecap_maxMIMO_PDSCH_layers = 0;
-  mac->uecap_maxMIMO_PUSCH_layers_cb = 0;
-  mac->uecap_maxMIMO_PUSCH_layers_nocb = 0;
+  // One layer until the UE capabilities are known
+  mac->uecap_maxMIMO_PDSCH_layers = 1;
+  mac->uecap_maxMIMO_PUSCH_layers_cb = 1;
+  mac->uecap_maxMIMO_PUSCH_layers_nocb = 1;
   mac->p_Max = INT_MIN;
   mac->p_Max_alt = INT_MIN;
   mac->msg3_C_RNTI = false;
   mac->sr_fallback_ra_triggered = false;
   mac->phy_config.config_req.ntn_config.params_changed = false;
-  initNotifiedFIFO(&mac->input_nf);
   reset_mac_inst(mac);
+  if (get_softmodem_params()->sl_mode != SL_NOT_SUPPORTED)
+    nr_ue_init_mac_sl(mac);
 
   // need to inizialize because might not been setup (optional timer)
   nr_timer_stop(&mac->scheduling_info.sr_DelayTimer);
@@ -113,7 +153,7 @@ NR_UE_L2_STATE_t nr_ue_get_sync_state(module_id_t mod_id)
   return mac->state;
 }
 
-NR_UE_MAC_INST_t *nr_l2_init_ue(int instance_id, int numerology)
+NR_UE_MAC_INST_t *nr_l2_init_ue(int instance_id, int numerology, int rx2tx_capability)
 {
   AssertFatal(instance_id < MAX_NUM_NR_UE_INST, "instance_id %d is out of range\n", instance_id);
   AssertFatal(nr_ue_mac_inst[instance_id] == NULL, "MAC instance %d already initialized\n", instance_id);
@@ -122,6 +162,8 @@ NR_UE_MAC_INST_t *nr_l2_init_ue(int instance_id, int numerology)
   NR_UE_MAC_INST_t *mac = nr_ue_mac_inst[instance_id];
   mac->ue_id = instance_id;
   mac->numerology = numerology;
+  mac->rx2tx_capability = rx2tx_capability;
+  initNotifiedFIFO(&mac->input_nf);
   nr_ue_init_mac(mac);
   int ret = pthread_mutex_init(&mac->if_mutex, NULL);
   AssertFatal(ret == 0, "Mutex init failed\n");
@@ -207,6 +249,7 @@ void reset_mac_inst(NR_UE_MAC_INST_t *nr_mac)
 
   // cancel any triggered Buffer Status Reporting procedure
   nr_mac->scheduling_info.BSR_reporting_active = NR_BSR_TRIGGER_NONE;
+  nr_mac->scheduling_info.regularBSR_trigger_lcid = 0;
 
   // cancel any triggered Power Headroom Reporting procedure
   nr_mac->scheduling_info.phr_info.phr_reporting = 0;
@@ -233,10 +276,8 @@ static void release_dedicated_bwp0_config(NR_UE_MAC_INST_t *mac)
   if (mac->dl_BWPs.count > 0) {
     NR_UE_DL_BWP_t *bwp = mac->dl_BWPs.array[0];
     NR_BWP_PDCCH_t *pdcch = &mac->config_BWP_PDCCH[0];
-    for (int i = pdcch->list_Coreset.count; i > 0; i--)
-      asn_sequence_del(&pdcch->list_Coreset, i - 1, 1);
-    for (int i = pdcch->list_SS.count; i > 0; i--)
-      asn_sequence_del(&pdcch->list_SS, i - 1, 1);
+    asn_sequence_empty(&pdcch->list_Coreset);
+    asn_sequence_empty(&pdcch->list_SS);
     asn1cFreeStruc(asn_DEF_NR_PDSCH_Config, bwp->pdsch_Config);
     mac->current_DL_BWP = bwp;
     mac->sc_info.initial_dl_BWPSize = bwp->BWPSize;
@@ -256,6 +297,7 @@ static void release_dedicated_bwp0_config(NR_UE_MAC_INST_t *mac)
 
 void release_mac_configuration(NR_UE_MAC_INST_t *mac, NR_UE_MAC_reset_cause_t cause)
 {
+  nr_ue_sl_mac_free(mac);
   NR_UE_ServingCell_Info_t *sc = &mac->sc_info;
   /* Partial release for normal no-redirection RRCRelease: RRC keeps the current cell selected for idle camping
    * (TS 38.304 §5.2.5), so keep SIB1/common BWP0/paging PDCCH and drop only connected-mode MAC config. */
@@ -308,29 +350,12 @@ void release_mac_configuration(NR_UE_MAC_INST_t *mac, NR_UE_MAC_reset_cause_t ca
   int first_bwp_rel = 0; // first BWP to release
   if (cause == RE_ESTABLISHMENT || cause == RRC_SETUP_REESTAB_RESUME) {
     first_bwp_rel = 1;
-    // release dedicated BWP0 config
-    NR_UE_DL_BWP_t *bwp = mac->dl_BWPs.array[0];
-    NR_BWP_PDCCH_t *pdcch = &mac->config_BWP_PDCCH[0];
-    for (int i = pdcch->list_Coreset.count; i > 0 ; i--)
-      asn_sequence_del(&pdcch->list_Coreset, i - 1, 1);
-    for (int i = pdcch->list_SS.count; i > 0 ; i--)
-      asn_sequence_del(&pdcch->list_SS, i - 1, 1);
-    asn1cFreeStruc(asn_DEF_NR_PDSCH_Config, bwp->pdsch_Config);
-    NR_UE_UL_BWP_t *ubwp = mac->ul_BWPs.array[0];
-    asn1cFreeStruc(asn_DEF_NR_PUCCH_Config, ubwp->pucch_Config);
-    asn1cFreeStruc(asn_DEF_NR_SRS_Config, ubwp->srs_Config);
-    asn1cFreeStruc(asn_DEF_NR_PUSCH_Config, ubwp->pusch_Config);
-    mac->current_DL_BWP = bwp;
-    mac->current_UL_BWP = ubwp;
-    mac->sc_info.initial_dl_BWPSize = bwp->BWPSize;
-    mac->sc_info.initial_dl_BWPStart = bwp->BWPStart;
-    mac->sc_info.initial_ul_BWPSize = ubwp->BWPSize;
-    mac->sc_info.initial_ul_BWPStart = ubwp->BWPStart;
+    release_dedicated_bwp0_config(mac);
   }
 
-  for (int i = first_bwp_rel; i < mac->dl_BWPs.count; i++)
+  for (int i = mac->dl_BWPs.count - 1; i >= first_bwp_rel; i--)
     release_dl_BWP(mac, i);
-  for (int i = first_bwp_rel; i < mac->ul_BWPs.count; i++)
+  for (int i = mac->ul_BWPs.count - 1; i >= first_bwp_rel; i--)
     release_ul_BWP(mac, i);
 
   memset(&mac->ssb_measurements, 0, sizeof(mac->ssb_measurements));

@@ -14,11 +14,10 @@
 #include <unistd.h>
 #include "NR_DRB-ToAddMod.h"
 #include "NR_DRB-ToAddModList.h"
-#include "NR_MAC_COMMON/nr_mac.h"
-#include "NR_MAC_COMMON/nr_mac_common.h"
-#include "NR_MAC_gNB/mac_proto.h"
-#include "NR_MAC_gNB/mac_rrc_ul.h"
-#include "NR_MAC_gNB/nr_mac_gNB.h"
+#include "mac_proto.h"
+#include "mac_rrc_ul.h"
+#include "nr_mac_gNB.h"
+#include "common/utils/utils.h"
 #include "NR_PHY_INTERFACE/NR_IF_Module.h"
 #include "NR_RLC-BearerConfig.h"
 #include "NR_RadioBearerConfig.h"
@@ -30,11 +29,12 @@
 #include "common/ran_context.h"
 #include "executables/softmodem-common.h"
 #include "linear_alloc.h"
-#include "nr_pdcp/nr_pdcp_entity.h"
-#include "nr_pdcp/nr_pdcp_oai_api.h"
-#include "nr_rlc/nr_rlc_oai_api.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_entity.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
+#include "LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "openair2/F1AP/f1ap_ids.h"
 #include "openair2/F1AP/lib/f1ap_interface_management.h"
+#include "nfapi/oai_integration/vendor_ext.h"
 #include "seq_arr.h"
 #include "system.h"
 #include "time_meas.h"
@@ -54,30 +54,36 @@ void *nrmac_stats_thread(void *arg) {
     return NULL;
   }
 
-  while (oai_exit == 0) {
-    char *p = output;
-    NR_SCHED_LOCK(&gNB->sched_lock);
-    p += dump_mac_stats(gNB, p, end - p, false);
-    p += snprintf(p, end - p, "\n");
-    p += print_meas_log(&gNB->gNB_scheduler, "gNB_scheduler", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->rx_ulsch_sdu, "rx_ulsch_sdu", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->schedule_dlsch, "dlsch scheduler", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->schedule_ulsch, "ulsch scheduler", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->schedule_ra, "RA scheduler", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->rlc_data_req, "rlc_data_req", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->nr_srs_ri_computation_timer, "UL-RI computation time", NULL, NULL, p, end - p);
-    p += print_meas_log(&gNB->nr_srs_tpmi_computation_timer, "UL-TPMI computation time", NULL, NULL, p, end - p);
-    NR_SCHED_UNLOCK(&gNB->sched_lock);
-    size_t len = p - output;
-    if (fwrite(output, len, 1, file) != 1 || fflush(file) != 0) {
-      LOG_E(NR_MAC, "error while writing nrMAC_stats.log: %d, %s\n", errno, strerror(errno));
-      break;
-    }
-    sleep(1);
+  while (!gNB->stats_thread_exit) {
     if (ftruncate(fileno(file), 0) != 0 || fseek(file, 0, SEEK_SET) != 0) {
       LOG_E(NR_MAC, "error while writing nrMAC_stats.log: %d, %s\n", errno, strerror(errno));
       break;
     }
+    char *p = output;
+    NR_SCHED_LOCK(&gNB->sched_lock);
+    FOR_EACH_SEQ_ARR(nr_cell_sched_t *, cell, &gNB->cells) {
+      const size_t i = nr_mac_get_cell_idx(gNB, cell);;
+      p += snprintf(p, end - p, "=== Cell %zu ===\n", i);
+      p += dump_mac_stats(gNB, cell, p, end - p, false);
+      p += snprintf(p, end - p, "\n");
+      p += print_meas_log_header(NULL, NULL, p, end - p, cpu_meas_enabled);
+      p += print_meas_log(&cell->gNB_scheduler, "gNB_scheduler", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->rx_ulsch_sdu, "rx_ulsch_sdu", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->schedule_dlsch, "dlsch scheduler", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->schedule_ulsch, "ulsch scheduler", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->schedule_ra, "RA scheduler", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->schedule_periodic, "periodic channels scheduler", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->rlc_data_req, "rlc_data_req", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->nr_srs_ri_computation_timer, "UL-RI computation time", NULL, NULL, p, end - p);
+      p += print_meas_log(&cell->nr_srs_tpmi_computation_timer, "UL-TPMI computation time", NULL, NULL, p, end - p);
+    }
+    NR_SCHED_UNLOCK(&gNB->sched_lock);
+    size_t len = p - output;
+    if (len > 0 && (fwrite(output, len, 1, file) != 1 || fflush(file) != 0)) {
+      LOG_E(NR_MAC, "error while writing nrMAC_stats.log: %d, %s\n", errno, strerror(errno));
+      break;
+    }
+    sleep(1);
   }
   fclose(file);
   return NULL;
@@ -96,22 +102,21 @@ static char *st_append(char *start, const char *end, const char *format, ...)
     return (char *)end;
 }
 
-size_t dump_mac_stats(gNB_MAC_INST *gNB, char *output, size_t strlen, bool reset_rsrp)
+size_t dump_mac_stats(gNB_MAC_INST *gNB, const nr_cell_sched_t *cell, char *output, size_t strlen, bool reset_rsrp)
 {
   const char *begin = output;
   const char *end = output + strlen;
 
-  /* this function is called from gNB_dlsch_ulsch_scheduler(), so assumes the
-   * scheduler to be locked*/
-  NR_SCHED_ENSURE_LOCKED(&gNB->sched_lock);
-
-  UE_iterator(gNB->UE_info.connected_ue_list, UE) {
+  FOR_EACH_CONNECTED_UE(&gNB->UE_info, UE) {
+    if (UE->pcell != cell)
+      continue;
     NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
     NR_mac_stats_t *stats = &UE->mac_stats;
     const int avg_rsrp = stats->num_rsrp_meas > 0 ? stats->cumul_rsrp / (int)stats->num_rsrp_meas : 0;
     const int avg_sinrx10 = stats->num_sinr_meas > 0 ? stats->cumul_sinrx10 / (int)stats->num_sinr_meas : 0;
 
-    output = st_append(output, end, "UE RNTI %04x CU-UE-ID ", UE->rnti);
+    const int pci = *cell->common_channels.ServingCellConfigCommon->physCellId;
+    output = st_append(output, end, "UE RNTI %04x PCI %d CellID %"PRIu64" CU-UE-ID ", UE->rnti, pci, cell->nr_cellid);
     if (du_exists_f1_ue_data(UE->rnti)) {
       f1_ue_data_t ued = du_get_f1_ue_data(UE->rnti);
       output = st_append(output, end, "%d", ued.secondary_ue);
@@ -119,7 +124,7 @@ size_t dump_mac_stats(gNB_MAC_INST *gNB, char *output, size_t strlen, bool reset
       output = st_append(output, end, "(none)");
     }
 
-    bool in_sync = !sched_ctrl->ul_failure;
+    bool in_sync = !sched_ctrl->link_failure;
     output = st_append(output,
                        end,
                        " %s PH %d dB PCMAX %d dBm",
@@ -157,7 +162,7 @@ size_t dump_mac_stats(gNB_MAC_INST *gNB, char *output, size_t strlen, bool reset
                        end,
                        "UE %04x: dlsch_rounds ", UE->rnti);
     output = st_append(output, end, "%"PRIu64, stats->dl.rounds[0]);
-    for (int i = 1; i < gNB->dl_bler.harq_round_max; i++)
+    for (int i = 1; i < cell->dl_bler.harq_round_max; i++)
       output = st_append(output, end, "/%"PRIu64, stats->dl.rounds[i]);
 
     float pucch_snr = nr_mac_get_snr(&sched_ctrl->pucch_pc);
@@ -187,7 +192,7 @@ size_t dump_mac_stats(gNB_MAC_INST *gNB, char *output, size_t strlen, bool reset
                        end,
                        "UE %04x: ulsch_rounds ", UE->rnti);
     output = st_append(output, end, "%"PRIu64, stats->ul.rounds[0]);
-    for (int i = 1; i < gNB->ul_bler.harq_round_max; i++)
+    for (int i = 1; i < cell->ul_bler.harq_round_max; i++)
       output = st_append(output, end, "/%"PRIu64, stats->ul.rounds[i]);
 
     float snr = nr_mac_get_snr(&sched_ctrl->pusch_pc);
@@ -243,123 +248,114 @@ static void mac_rrc_init(gNB_MAC_INST *mac, ngran_node_t node_type)
   }
 }
 
-void mac_top_init_gNB(ngran_node_t node_type,
-                      NR_ServingCellConfigCommon_t *scc,
-                      const nr_mac_config_t *config,
-                      const nr_rlc_configuration_t *default_rlc_config)
+gNB_MAC_INST *mac_top_init_gNB(ngran_node_t node_type, const nr_rlc_configuration_t *default_rlc_config)
 {
-  AssertFatal(RC.nb_nr_macrlc_inst == 1, "what is the point of calling %s() if you don't need exactly one MAC?\n", __func__);
+  RC.nrmac = calloc_or_fail(1, sizeof(gNB_MAC_INST *));
+  RC.nrmac[0] = calloc_or_fail(1, sizeof(gNB_MAC_INST));
+  gNB_MAC_INST *nrmac = RC.nrmac[0];
 
-  if (RC.nb_nr_macrlc_inst > 0) {
+  seq_arr_init(&nrmac->cells, sizeof(nr_cell_sched_t));
+  nrmac->Mod_id = 0;
 
-    RC.nrmac = (gNB_MAC_INST **) malloc16(RC.nb_nr_macrlc_inst *sizeof(gNB_MAC_INST *));
+  nrmac->tag = (NR_TAG_t*)malloc(sizeof(NR_TAG_t));
+  memset((void*)nrmac->tag,0,sizeof(NR_TAG_t));
 
-    AssertFatal(RC.nrmac != NULL,"can't ALLOCATE %zu Bytes for %d gNB_MAC_INST with size %zu \n",
-                RC.nb_nr_macrlc_inst * sizeof(gNB_MAC_INST *),
-                RC.nb_nr_macrlc_inst, sizeof(gNB_MAC_INST));
+  nrmac->rlc_config = *default_rlc_config;
 
-    for (module_id_t i = 0; i < RC.nb_nr_macrlc_inst; i++) {
+  nrmac->print_ue_stats = true;
 
-      RC.nrmac[i] = (gNB_MAC_INST *) malloc16(sizeof(gNB_MAC_INST));
+  pthread_mutex_init(&nrmac->sched_lock, NULL);
 
-      AssertFatal(RC.nrmac != NULL,"can't ALLOCATE %zu Bytes for %d gNB_MAC_INST with size %zu \n",
-                  RC.nb_nr_macrlc_inst * sizeof(gNB_MAC_INST *),
-                  RC.nb_nr_macrlc_inst, sizeof(gNB_MAC_INST));
+  uid_linear_allocator_init(&nrmac->UE_info.uid_allocator);
+  seq_arr_init(&nrmac->pos_act_ue_arr, sizeof(positioning_activation_info_t));
 
-      LOG_D(MAC,"[MAIN] ALLOCATE %zu Bytes for %d gNB_MAC_INST @ %p\n",sizeof(gNB_MAC_INST), RC.nb_nr_macrlc_inst, RC.mac);
+  seq_arr_init(&nrmac->UE_info.access_ue_list, sizeof(NR_UE_info_t *));
+  // slightly larger to avoid too many collisions
+  seq_arr_init(&nrmac->UE_info.connected_ues_list, sizeof(NR_UE_info_t *));
+  int num_ues = MAX_MOBILES_PER_GNB * 2 + 1;
+  // no hash func as RNTI is key (is random)
+  nrmac->UE_info.connected_ues = hashtable_create(num_ues, NULL);
 
-      bzero(RC.nrmac[i], sizeof(gNB_MAC_INST));
-      nr_mac_pcch_queue_init(&RC.nrmac[i]->common_channels[0]);
+  nrmac->ul_ri_tpmi_select = nr_ul_ri_tpmi_select_default;
+  nrmac->ul_tda_select = nr_ul_tda_select_default;
+  nrmac->ul_beam_select = nr_ul_beam_select_default;
+  nrmac->ul_mcs_select = nr_ul_mcs_select_default;
+  nrmac->ul_rb_alloc = nr_ul_proportional_fair;
 
-      RC.nrmac[i]->Mod_id = i;
+  nrmac->dl_lcid_alloc = nr_dl_lcid_alloc_default;
 
-      RC.nrmac[i]->tag = (NR_TAG_t*)malloc(sizeof(NR_TAG_t));
-      memset((void*)RC.nrmac[i]->tag,0,sizeof(NR_TAG_t));
-      for(int n = 0; n < MAX_NUM_OF_SSB; n++)
-        RC.nrmac[i]->sib1_pdsch[n].time_domain_allocation = -1;
-      RC.nrmac[i]->common_channels[0].ServingCellConfigCommon = scc;
-      RC.nrmac[i]->radio_config = *config;
-      RC.nrmac[i]->rlc_config = *default_rlc_config;
-
-      RC.nrmac[i]->first_MIB = true;
-      RC.nrmac[i]->num_scheduled_prach_rx = 0;
-      RC.nrmac[i]->common_channels[0].mib = get_new_MIB_NR(scc);
-
-      RC.nrmac[i]->cset0_bwp_start = 0;
-      RC.nrmac[i]->cset0_bwp_size = 0;
-
-      RC.nrmac[i]->ul_next = (fsn_t) {.mu = *scc->ssbSubcarrierSpacing};
-      RC.nrmac[i]->print_ue_stats = true;
-
-      pthread_mutex_init(&RC.nrmac[i]->sched_lock, NULL);
-
-      uid_linear_allocator_init(&RC.nrmac[i]->UE_info.uid_allocator);
-
-      RC.nrmac[i]->ul_ri_tpmi_select = nr_ul_ri_tpmi_select_default;
-      RC.nrmac[i]->ul_tda_select = nr_ul_tda_select_default;
-      RC.nrmac[i]->ul_beam_select = nr_ul_beam_select_default;
-      RC.nrmac[i]->ul_mcs_select = nr_ul_mcs_select_default;
-      RC.nrmac[i]->ul_rb_alloc = nr_ul_proportional_fair;
-
-      RC.nrmac[i]->dl_lcid_alloc = nr_dl_lcid_alloc_default;
-
-      if (get_softmodem_params()->phy_test) {
-        RC.nrmac[i]->pre_processor_dl = nr_preprocessor_phytest;
-        RC.nrmac[i]->pre_processor_ul = nr_ul_preprocessor_phytest;
-      } else {
-        RC.nrmac[i]->pre_processor_dl = nr_dlsch_preprocessor;
-        RC.nrmac[i]->pre_processor_ul = nr_ulsch_preprocessor;
-        RC.nrmac[i]->dl_ri_pmi_select = nr_dl_ri_pmi_select_default;
-        RC.nrmac[i]->dl_mcs_select = nr_dl_mcs_select_default;
-        RC.nrmac[i]->dl_beam_select = nr_dl_beam_select_default;
-        RC.nrmac[i]->dl_tda_select = nr_dl_tda_select_default;
-        RC.nrmac[i]->dl_rb_alloc = nr_dl_proportional_fair;
-      }
-      if (!IS_SOFTMODEM_NOSTATS)
-        threadCreate(&RC.nrmac[i]->stats_thread,
-                     nrmac_stats_thread,
-                     (void *)RC.nrmac[i],
-                     "MAC_STATS",
-                     -1,
-                     sched_get_priority_min(SCHED_OAI) + 1);
-      mac_rrc_init(RC.nrmac[i], node_type);
-    }//END for (i = 0; i < RC.nb_nr_macrlc_inst; i++)
-
-    nr_rlc_op_mode_t mode = NODE_IS_MONOLITHIC(node_type) ? NR_RLC_OP_MODE_MONO_GNB : NR_RLC_OP_MODE_SPLIT_GNB;
-    int success = nr_rlc_module_init(mode);
-    AssertFatal(success == 0,"Could not initialize RLC layer\n");
+  if (get_softmodem_params()->phy_test) {
+    nrmac->pre_processor_dl = nr_preprocessor_phytest;
+    nrmac->pre_processor_ul = nr_ul_preprocessor_phytest;
   } else {
-    RC.nrmac = NULL;
+    nrmac->pre_processor_dl = nr_dlsch_preprocessor;
+    nrmac->pre_processor_ul = nr_ulsch_preprocessor;
+    nrmac->dl_ri_pmi_select = nr_dl_ri_pmi_select_default;
+    nrmac->dl_mcs_select = nr_dl_mcs_select_default;
+    nrmac->dl_beam_select = nr_dl_beam_select_default;
+    nrmac->dl_tda_select = nr_dl_tda_select_default;
+    nrmac->dl_rb_alloc = nr_dl_proportional_fair;
   }
+  if (!IS_SOFTMODEM_NOSTATS)
+    threadCreate(&nrmac->stats_thread,
+                 nrmac_stats_thread,
+                 nrmac,
+                 "MAC_STATS",
+                 -1,
+                 sched_get_priority_min(SCHED_OAI) + 1);
+  mac_rrc_init(nrmac, node_type);
 
-  for (module_id_t i = 0; i < RC.nb_nr_macrlc_inst; i++) {
-    gNB_MAC_INST *nrmac = RC.nrmac[i];
-    nrmac->if_inst = NR_IF_Module_init(i);
-  }
+  nr_rlc_op_mode_t mode = NODE_IS_MONOLITHIC(node_type) ? NR_RLC_OP_MODE_MONO_GNB : NR_RLC_OP_MODE_SPLIT_GNB;
+  int success = nr_rlc_module_init(mode);
+  AssertFatal(success == 0,"Could not initialize RLC layer\n");
+
+  nrmac->if_inst = NR_IF_Module_init(0);
 
   du_init_f1_ue_data();
 
   srand48(0);
+
+  return nrmac;
+}
+
+periodic_ue_sched_t create_period_structure(nr_cell_sched_t *cell, nr_periodic_channel_t channel)
+{
+  int max_period = get_ideal_period(cell, SRS, 0);
+  const frame_structure_t *fs = &cell->frame_structure;
+  AssertFatal(max_period > 0 && max_period % fs->numb_slots_period == 0, "Invalid SRS periodicity\n");
+
+  bool count_mixed = channel != SRS;
+  int valid_slots_per_period = count_mixed ? get_ul_slots_per_period(fs) : get_full_ul_slots_per_period(fs);
+  int nb_slots = (max_period / fs->numb_slots_period) * valid_slots_per_period;
+  periodic_ue_sched_t p = {.max_period = max_period, .max_ue_per_slot = 1};
+  p.list = calloc_or_fail(nb_slots * p.max_ue_per_slot, sizeof(NR_UE_info_t *));
+  return p;
+}
+
+void ind_delete_nr_ue_data(void *p)
+{
+  // access_ue_list has pointers to NR_UE_info_t, and this functions gets a
+  // pointer to the pointer
+  NR_UE_info_t **UE = p;
+  delete_nr_ue_data(*UE);
 }
 
 void mac_top_destroy_gNB(gNB_MAC_INST *mac)
 {
-  NR_COMMON_channels_t *cc = &mac->common_channels[0];
-  nr_mac_pcch_queue_free(cc);
-  ASN_STRUCT_FREE(asn_DEF_NR_BCCH_BCH_Message, cc->mib);
-  ASN_STRUCT_FREE(asn_DEF_NR_BCCH_DL_SCH_Message, cc->sib1);
-  ASN_STRUCT_FREE(asn_DEF_NR_ServingCellConfigCommon, cc->ServingCellConfigCommon);
+  mac->stats_thread_exit = true;
+  pthread_join(mac->stats_thread, NULL);
   NR_UEs_t *UE_info = &mac->UE_info;
-  for (int i = 0; i < sizeofArray(UE_info->connected_ue_list); ++i)
-    if (UE_info->connected_ue_list[i])
-      delete_nr_ue_data(UE_info->connected_ue_list[i], &UE_info->uid_allocator);
-  for (int i = 0; i < sizeofArray(UE_info->access_ue_list); ++i)
-    if (UE_info->access_ue_list[i])
-      delete_nr_ue_data(UE_info->access_ue_list[i], &UE_info->uid_allocator);
+  hashtable_destroy(&UE_info->connected_ues, delete_nr_ue_data);
+  seq_arr_free(&UE_info->connected_ues_list, NULL);
+  seq_arr_free(&UE_info->access_ue_list, ind_delete_nr_ue_data);
+  uid_linear_allocator_init(&UE_info->uid_allocator); // no UE present
   if (mac->f1_config.setup_resp)
     free_f1ap_setup_response(mac->f1_config.setup_resp);
   free(mac->f1_config.setup_resp);
   free(mac->positioning_config);
+  free(mac->prs_config);
+
+  seq_arr_free(&mac->cells, seq_arr_cell_free);
 }
 
 void nr_mac_send_f1_setup_req(void)
@@ -367,4 +363,15 @@ void nr_mac_send_f1_setup_req(void)
   gNB_MAC_INST *mac = RC.nrmac[0];
   DevAssert(mac);
   mac->mac_rrc.f1_setup_request(mac->f1_config.setup_req);
+}
+
+void nr_mac_send_config_req(gNB_MAC_INST *nrmac, nfapi_nr_config_request_scf_t *cfg, const int phy_id)
+{
+  AssertFatal(phy_id == 0, "Can only be called for phy_id=0, called with phy_id=%d\n", phy_id);
+  if (NFAPI_MODE == NFAPI_MONOLITHIC) {
+    // nothing to be sent in the other cases
+    NR_PHY_Config_t phycfg = {.phy_id = phy_id, .cfg = cfg};
+    DevAssert(nrmac->if_inst->NR_PHY_config_req);
+    nrmac->if_inst->NR_PHY_config_req(&phycfg);
+  }
 }

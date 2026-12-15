@@ -5,6 +5,7 @@
 #include "executables/softmodem-common.h"
 #include "common/utils/ocp_itti/intertask_interface.h"
 #include "common/ran_context.h"
+#include "common/utils/system.h"
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "openair2/GNB_APP/gnb_config_common.h"
 #include "openair2/GNB_APP/gnb_config_ng.h"
@@ -15,6 +16,7 @@
 #include "executables/nr-uesoftmodem.h"
 #include "openair3/ocp-gtpu/gtp_itf.h"
 #include "SIMULATION/TOOLS/sim.h"
+#include "openair2/SDAP/nr_sdap/nr_sdap_qos_rule.h"
 #include <stdlib.h>
 
 RAN_CONTEXT_t RC;
@@ -29,12 +31,6 @@ uint16_t mnc = 1;
 uint8_t mnc_len = 2;
 char *gnb_ipv4_address_for_NGU = NULL;
 int NB_UE_INST = 1;
-
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  LOG_E(GNB_APP, "error at %s:%d:%s: %s\n", file, line, function, s);
-  abort();
-}
 
 nfapi_mode_t nfapi_mod = -1;
 void nfapi_setmode(nfapi_mode_t nfapi_mode)
@@ -54,19 +50,37 @@ ngran_node_t get_node_type()
 nrUE_params_t *get_nrUE_params(void)
 {
   static nrUE_params_t params = {0};
-  params.extra_pdu_id = -1;
   return &params;
 }
 
-void create_ue_ip_if(void)
+void nr_sdap_qos_rule_add(ue_id_t ue_id,
+                         int pdusession_id,
+                         uint8_t rule_id,
+                         uint8_t qfi,
+                         uint8_t precedence,
+                         bool is_default,
+                         const packet_filter_decoded_t *pf_list,
+                         int num_pf)
 {
 }
 
-void create_ue_eth_if(void)
+void nr_sdap_qos_rule_remove(ue_id_t ue_id, int pdusession_id, uint8_t rule_id)
 {
 }
 
-void set_qfi(void)
+void nr_sdap_qos_rule_update(ue_id_t ue_id,
+                            int pdusession_id,
+                            uint8_t rule_id,
+                            uint8_t qfi,
+                            uint8_t precedence,
+                            bool is_default,
+                            const packet_filter_decoded_t *pf_list,
+                            int num_pf,
+                            bool replace)
+{
+}
+
+void nr_sdap_qos_rule_delete_pf(ue_id_t ue_id, int pdusession_id, uint8_t rule_id, const uint8_t *pf_ids, int num_ids)
 {
 }
 
@@ -398,9 +412,12 @@ void *rrc_gnb_task(void *args_p)
 
 int main(int argc, char **argv)
 {
+  start_background_system();
+
   // load the config file
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == NULL) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
   config_get(uniqCfg, nas_sim_params, sizeofArray(nas_sim_params), NULL);
 

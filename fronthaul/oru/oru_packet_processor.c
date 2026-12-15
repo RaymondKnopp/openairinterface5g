@@ -4,7 +4,11 @@
 
 #include "common/platform_types.h"
 #include "xran_pkt_api.h"
+#include "xran_pkt_ext.h"
+#include "xran_pkt_bfw.h"
 #include "oru_packet_processor.h"
+#include "oru_pcap.h"
+#include "fh_symbol.h"
 #include <rte_byteorder.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -13,13 +17,13 @@
 #include "assertions.h"
 #include "log.h"
 #include <rte_ring.h>
+#include <rte_spinlock.h>
 #include "common/utils/nr/nr_common.h"
-#include <sys/types.h>
-
 #include <sys/types.h>
 #include <stdatomic.h>
 
 #define PRACH_ERR_LOG_RATELIMIT 10000
+#define CPLANE_ERR_LOG_RATELIMIT 10000
 
 #define RATELIMIT(n, block)                                                               \
   do {                                                                                    \
@@ -35,33 +39,46 @@
 #define MAX_CONCURRENT_DL_JOBS (DL_JOB_RING_SIZE - 1)
 #define NUM_CONCURRENT_DL_SYMBOL_WINDOWS MAX_CONCURRENT_DL_JOBS
 #define NUM_CONCURRENT_UL_SYMBOL_WINDOWS 128
-#define MAX_ANTENNAS 4
-#define NR_NUMBER_OF_SUBFRAMES_PER_FRAME 10
-#define MAX_TDD_PATTERN_LENGTH_MS 10
-#define MAX_SLOTS_PER_MS 4
-#define SYMBOL_BITMASK_SIZE ((NR_SYMBOLS_PER_SLOT * MAX_TDD_PATTERN_LENGTH_MS * MAX_SLOTS_PER_MS + 7) / 8)
-#define MAX_RX_FRAGMENTS 4
+#define NUM_EAXC_IDS (1 << 16)
+_Static_assert(ORU_MAX_SRS_EAXC < ORU_EAXC_NONE, "an SRS antenna index fits oru_eaxc_map_t.index");
+#define MAX_SECTIONS_PER_DL_STREAM 16 // C-Plane sections (e.g. split PRB ranges) sharing one (eaxc, beam) stream in a DL symbol
 #define MAX_MBUFS_PER_SYMBOL 64
-#define MAX_SLOTS_PER_FRAME 160
-#define XRAN_IQ_BITS_UNCOMPRESSED 16 /* xRAN table 7.7.1.1-1: udIqWidth=0 means 16-bit samples */
+#define MAX_PRACH_JOBS 4 // PRACH C-Plane sections per slot and PRACH stream: one per start symbol (TDM occasion)
+#define NUM_SECTION_IDS 4096 // 12-bit sectionId
+#define SECTION_ID_UNCOUPLED 4095 // O-RAN CUS 7.5.3.1: sent when C-Plane and U-Plane aren't coupled via sectionId
 
+// One (eaxc, beam_id) pair's bookkeeping for a DL symbol: completion tracking and declared
+// section_ids, no IQ. Payload fragments live in dl_symbol_job_t.fragments[] instead.
 typedef struct {
-  struct {
-    bool cplane_received;
-    int section_id;
-    struct {
-      int start_prbc;
-      int num_prbc;
-      void *iq_data;
-      void *mbuf;
-    } rx_fragments[MAX_RX_FRAGMENTS];
-    int num_rx_fragments;
-  } per_antenna[MAX_ANTENNAS];
-  int expected_iq;
-  int received_iq;
-  uint64_t absolute_symbol;
+  uint8_t eaxc_id;
+  uint16_t beam_id;
+  uint16_t section_ids[MAX_SECTIONS_PER_DL_STREAM]; // every C-Plane section_id declared into this stream
+  int num_section_ids;
+  int expected_iq; // PRBs declared via C-Plane for this stream, summed across its section_ids
+  int received_iq; // PRBs actually received via U-Plane for this stream
+} dl_stream_slot_t;
+
+// One joined C-Plane+U-Plane PRB run. comp_method/iq_width come from the U-Plane packet itself,
+// not the C-Plane declaration - sections in the same symbol aren't guaranteed the same compression.
+typedef struct {
+  uint8_t eaxc_id;
+  uint16_t beam_id;
+  int start_prbc;
+  int num_prbc;
   fh_comp_method_t comp_method;
   uint8_t iq_width;
+  void *iq_data; // points into mbuf; valid until this fragment is unpacked and mbuf is freed
+  void *mbuf;
+} dl_fragment_t;
+
+typedef struct {
+  dl_stream_slot_t streams[MAX_DL_STREAMS_PER_SYMBOL];
+  int num_streams;
+  dl_fragment_t fragments[MAX_DL_FRAGMENTS_PER_SYMBOL];
+  int num_fragments;
+  int num_fragment_prbs; // PRBs across fragments[], bounded by DL_IQ_ARENA_PRBS() for read_dl_iq_streams()
+  uint64_t absolute_symbol;
+  uint8_t section_id_seen[MAX_ANTENNAS][NUM_SECTION_IDS / 8]; // C-Plane sectionIds declared per eAxC: duplicate check
 } dl_symbol_job_t;
 
 typedef struct {
@@ -72,8 +89,11 @@ typedef struct {
   int num_prb;
   int start_prb;
   int filter_id;
+  uint16_t beam_id; // section type 3 beamId: the PRACH beam for this stream (UL Rx beamforming)
   fh_comp_method_t comp_method;
   uint8_t iq_width;
+  uint16_t eaxc; // eAxC ID of the corresponding C-Plane message (ecpriRtcid)
+  bool served; // write_prach_iq() sent U-Plane for it
 } prach_job_t;
 typedef struct {
   _Atomic(uint64_t) dl_tdd_mismatch;
@@ -88,6 +108,7 @@ typedef struct {
   _Atomic(uint64_t) prach_jobs_pool_exhausted;
   _Atomic(uint64_t) out_of_mbufs;
   _Atomic(uint64_t) total_uplane_sent;
+  _Atomic(uint64_t) uplane_tx_dropped; // built, but not accepted by the transmit queue
   _Atomic(int64_t) ul_uplane_ota_delay_sum;
   _Atomic(uint64_t) ul_uplane_ota_delay_count;
 } thread_safe_stats_t;
@@ -96,9 +117,10 @@ typedef struct {
   dl_symbol_job_t dl_symbol_jobs[MAX_CONCURRENT_DL_JOBS];
   dl_symbol_job_t *dl_symbol_rx_window[NUM_CONCURRENT_DL_SYMBOL_WINDOWS];
   bool was_dl_symbol_completed[NUM_CONCURRENT_DL_SYMBOL_WINDOWS];
-  prach_job_t prach_jobs[MAX_SLOTS_PER_FRAME][MAX_ANTENNAS];
+  prach_job_t prach_jobs[FH_MAX_SLOTS_PER_FRAME][MAX_ANTENNAS][MAX_PRACH_JOBS];
   uint64_t current_absolute_symbol;
   uint64_t window_tail_symbol;
+  uint64_t cplane_closed_tail_symbol;
   struct rte_ring *dl_free_jobs;
   struct rte_ring *dl_ready_jobs;
   struct rte_ring *ul_free_jobs;
@@ -109,40 +131,82 @@ typedef struct {
   uint32_t T2a_min_up_dl_sym_diff;
   uint32_t T2a_max_up_dl_sym_diff;
   struct xran_eaxcid_config eaxcid_config;
-  int prach_eaxc_offset;
+  oru_eaxc_map_t eaxc_map;
   int prach_kbar;
   int numerology;
   int num_prb;
   oru_packet_processor_stats_t stats;
   thread_safe_stats_t thread_safe_stats;
-  uint8_t dl_symbol_bitmask[SYMBOL_BITMASK_SIZE];
-  uint8_t ul_symbol_bitmask[SYMBOL_BITMASK_SIZE];
+  uint8_t dl_symbol_bitmask[FH_SYMBOL_BITMASK_SIZE];
+  uint8_t ul_symbol_bitmask[FH_SYMBOL_BITMASK_SIZE];
   uint16_t symbol_bitmask_length;
   alloc_func_t alloc_func;
   send_func_t send_func;
   void *io_controller;
-  _Atomic(uint8_t) pusch_seq_id[MAX_ANTENNAS];
+  // O-RAN CUS 5.1.3.2.8: sequence IDs advance per UL eAxC. Assigned in send_uplane() under
+  // ul_send_lock, in transmit order.
+  uint8_t ul_seq_id[NUM_EAXC_IDS];
+  rte_spinlock_t ul_send_lock;
   size_t mtu;
-  fh_comp_method_t dl_comp_method;
+  fh_comp_method_t comp_method;
+  int num_bf_weights;
+  // static compression: IQ widths of comp_method in both directions, 0 when dynamic
+  uint8_t static_iq_width;
+  uint8_t static_prach_iq_width;
+  // ext11 decode output, sized at init for ORU_MAX_BF_WEIGHTS
+  int ext11_max_bundles;
+  uint16_t *ext11_beam_ids;
+  c16_t *ext11_weights;
 } oru_packet_processor_context_t;
 
-static inline void set_bit(uint8_t *bits, uint64_t bit)
+// U-Plane packets carry (eaxc, section_id) - find which beam-stream declared that section_id.
+static dl_stream_slot_t *find_dl_stream_by_section(dl_symbol_job_t *job, uint8_t eaxc_id, uint16_t section_id)
 {
-  bits[bit / 8] |= 1 << (bit % 8);
+  for (int s = 0; s < job->num_streams; s++) {
+    dl_stream_slot_t *stream = &job->streams[s];
+    if (stream->eaxc_id != eaxc_id) {
+      continue;
+    }
+    for (int i = 0; i < stream->num_section_ids; i++) {
+      if (stream->section_ids[i] == section_id) {
+        return stream;
+      }
+    }
+  }
+  return NULL;
 }
 
-static inline int test_bit(uint8_t *bits, uint64_t bit)
+// Only C-Plane creates stream slots; a U-Plane packet with no match counts as
+// uplane_missing_cplane rather than fabricating a zero-expected_iq slot.
+static dl_stream_slot_t *find_or_add_dl_stream(dl_symbol_job_t *job, uint8_t eaxc_id, uint16_t beam_id)
 {
-  return bits[bit / 8] & (1 << (bit % 8));
+  for (int s = 0; s < job->num_streams; s++) {
+    if (job->streams[s].eaxc_id == eaxc_id && job->streams[s].beam_id == beam_id) {
+      return &job->streams[s];
+    }
+  }
+  if (job->num_streams >= MAX_DL_STREAMS_PER_SYMBOL) {
+    return NULL;
+  }
+  dl_stream_slot_t *slot = &job->streams[job->num_streams++];
+  memset(slot, 0, sizeof(*slot));
+  slot->eaxc_id = eaxc_id;
+  slot->beam_id = beam_id;
+  return slot;
 }
 
-void txrx_window_histogram_count(txrx_histogram_t *hist, int32_t diff)
+// Appends one joined PRB run; mbuf ownership passes to the job, freed later by read_dl_iq_streams().
+// Refuses it when the symbol's fragments would no longer fit read_dl_iq_streams()'s packed arena.
+static dl_fragment_t *add_dl_fragment(dl_symbol_job_t *job, uint8_t eaxc_id, uint16_t beam_id, int num_prb, int max_prbs)
 {
-  int bin = diff + HIST_SIZE / 2;
-  bin = bin < 0 ? 0 : bin > HIST_SIZE - 1 ? HIST_SIZE - 1 : bin;
-  hist->sum += diff;
-  hist->count++;
-  hist->hist[bin]++;
+  if (job->num_fragments >= MAX_DL_FRAGMENTS_PER_SYMBOL || job->num_fragment_prbs + num_prb > max_prbs) {
+    return NULL;
+  }
+  dl_fragment_t *frag = &job->fragments[job->num_fragments++];
+  job->num_fragment_prbs += num_prb;
+  frag->eaxc_id = eaxc_id;
+  frag->beam_id = beam_id;
+  return frag;
 }
 
 void *init_packet_processor(int numerology,
@@ -160,30 +224,35 @@ void *init_packet_processor(int numerology,
                             send_func_t send_func,
                             void *io_controller,
                             size_t mtu,
-                            int prach_eaxc_offset,
-                            fh_comp_method_t dl_comp_method,
+                            const oru_eaxc_lists_t *eaxc_lists,
+                            fh_comp_method_t comp_method,
                             int prach_kbar)
 {
   oru_packet_processor_context_t *ctx = calloc(1, sizeof(*ctx));
   ctx->alloc_func = alloc_func;
   ctx->send_func = send_func;
+  rte_spinlock_init(&ctx->ul_send_lock);
   ctx->io_controller = io_controller;
   ctx->current_absolute_symbol = 0;
   ctx->num_prb = num_prb;
   ctx->numerology = numerology;
   ctx->mtu = mtu;
-  ctx->prach_eaxc_offset = prach_eaxc_offset;
+  oru_eaxc_map_init(&ctx->eaxc_map, eaxc_lists);
   AssertFatal(prach_kbar >= 0 && prach_kbar + FH_PRACH_NUM_SUBCARRIERS * 2 <= FH_PRACH_NUM_PRBS * FH_VALS_PER_PRB,
               "PRACH kbar %d out of range\n",
               prach_kbar);
   ctx->prach_kbar = prach_kbar;
-  ctx->dl_comp_method = dl_comp_method;
-  uint32_t slots_per_subframe = 1 << numerology;
-  uint32_t symbol_duration_uS = 1000 / slots_per_subframe / NR_SYMBOLS_PER_SLOT;
-  ctx->T2a_min_cp_sym_diff = T2a_cp_min_uS / symbol_duration_uS;
-  ctx->T2a_max_cp_sym_diff = T2a_cp_max_uS / symbol_duration_uS;
-  ctx->T2a_min_up_dl_sym_diff = T2a_up_min_uS / symbol_duration_uS;
-  ctx->T2a_max_up_dl_sym_diff = T2a_up_max_uS / symbol_duration_uS;
+  ctx->comp_method = comp_method;
+  // A section has at most num_prb PRBs (Type 3 PRBs are at the carrier SCS), and bundleOffset (6 bits) adds at most 63
+  // bundles
+  ctx->ext11_max_bundles = num_prb + 63;
+  ctx->ext11_beam_ids = malloc(ctx->ext11_max_bundles * sizeof(*ctx->ext11_beam_ids));
+  ctx->ext11_weights = malloc((size_t)ctx->ext11_max_bundles * ORU_MAX_BF_WEIGHTS * sizeof(*ctx->ext11_weights));
+  AssertFatal(ctx->ext11_beam_ids != NULL && ctx->ext11_weights != NULL, "ext11 buffer allocation failed\n");
+  ctx->T2a_min_cp_sym_diff = fh_us_to_symbols(numerology, T2a_cp_min_uS);
+  ctx->T2a_max_cp_sym_diff = fh_us_to_symbols(numerology, T2a_cp_max_uS);
+  ctx->T2a_min_up_dl_sym_diff = fh_us_to_symbols(numerology, T2a_up_min_uS);
+  ctx->T2a_max_up_dl_sym_diff = fh_us_to_symbols(numerology, T2a_up_max_uS);
   ctx->dl_ready_jobs = rte_ring_create("dl_ready_jobs", DL_JOB_RING_SIZE, rte_socket_id(), 0);
   AssertFatal(ctx->dl_ready_jobs != NULL, "Failed to create ring dl_ready_jobs\n");
   ctx->dl_free_jobs = rte_ring_create("dl_free_jobs", DL_JOB_RING_SIZE, rte_socket_id(), 0);
@@ -210,13 +279,111 @@ void *init_packet_processor(int numerology,
 
   ctx->symbol_bitmask_length = tdd_pattern_length_slots * NR_SYMBOLS_PER_SLOT;
   for (int i = 0; i < num_dl_slots * NR_SYMBOLS_PER_SLOT + num_dl_symbols; i++) {
-    set_bit(ctx->dl_symbol_bitmask, i);
+    fh_bitmap_set(ctx->dl_symbol_bitmask, i);
   }
   int last_bit = ctx->symbol_bitmask_length - 1;
   for (int i = 0; i < num_ul_slots * NR_SYMBOLS_PER_SLOT + num_ul_symbols; i++) {
-    set_bit(ctx->ul_symbol_bitmask, last_bit - i);
+    fh_bitmap_set(ctx->ul_symbol_bitmask, last_bit - i);
   }
   return ctx;
+}
+
+// Number of (bfwI, bfwQ) pairs per ext1/ext11 weight vector (M-plane array element count). The ext11 buffers are sized
+// for ORU_MAX_BF_WEIGHTS, so changing it while C-plane traffic runs can't overflow them.
+void set_num_bf_weights(void *context, int num_bf_weights)
+{
+  oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
+  AssertFatal(num_bf_weights >= 0 && num_bf_weights <= ORU_MAX_BF_WEIGHTS,
+              "num_bf_weights %d out of range [0..%d]\n",
+              num_bf_weights,
+              ORU_MAX_BF_WEIGHTS);
+  ctx->num_bf_weights = num_bf_weights;
+}
+
+oru_eaxc_lists_t oru_eaxc_ru_port_lists(int prach_eaxc_offset)
+{
+  AssertFatal(prach_eaxc_offset >= 0 && prach_eaxc_offset < NUM_RU_PORT_IDS,
+              "prach_eaxc_offset %d out of range [0..%d]\n",
+              prach_eaxc_offset,
+              NUM_RU_PORT_IDS - 1);
+  oru_eaxc_lists_t lists = {.key_mask = NUM_RU_PORT_IDS - 1,
+                            .num = {NUM_RU_PORT_IDS, NUM_RU_PORT_IDS, NUM_RU_PORT_IDS - prach_eaxc_offset, 0}};
+  for (int i = 0; i < NUM_RU_PORT_IDS; i++) {
+    lists.id[ORU_EAXC_DL][i] = i;
+    lists.id[ORU_EAXC_UL][i] = i;
+  }
+  for (int i = 0; i < lists.num[ORU_EAXC_PRACH]; i++)
+    lists.id[ORU_EAXC_PRACH][i] = prach_eaxc_offset + i;
+  return lists;
+}
+
+void oru_eaxc_map_init(oru_eaxc_map_t *map, const oru_eaxc_lists_t *lists)
+{
+  memset(map->index, ORU_EAXC_NONE, sizeof(map->index));
+  map->key_mask = lists->key_mask;
+  for (int k = 0; k < ORU_EAXC_NUM_KINDS; k++) {
+    for (int i = 0; i < lists->num[k]; i++) {
+      const uint16_t key = lists->id[k][i] & map->key_mask;
+      AssertFatal(map->index[k][key] == ORU_EAXC_NONE, "eAxC ID 0x%04x is twice in eAxC list %d\n", key, k);
+      map->index[k][key] = i;
+    }
+  }
+  // SRS and PUSCH are both UL Section Type 1: only the eAxC ID tells them apart
+  for (int i = 0; i < lists->num[ORU_EAXC_SRS]; i++) {
+    const uint16_t key = lists->id[ORU_EAXC_SRS][i] & map->key_mask;
+    AssertFatal(map->index[ORU_EAXC_UL][key] == ORU_EAXC_NONE, "eAxC ID 0x%04x is in the UL and the SRS eAxC lists\n", key);
+  }
+}
+
+oru_flow_t oru_eaxc_classify(const oru_eaxc_map_t *map, bool prach, bool dl, uint16_t eaxc)
+{
+  oru_eaxc_kind_t kind = prach ? ORU_EAXC_PRACH : dl ? ORU_EAXC_DL : ORU_EAXC_UL;
+  if (kind == ORU_EAXC_UL && oru_eaxc_index(map, ORU_EAXC_SRS, eaxc) >= 0)
+    kind = ORU_EAXC_SRS;
+  return (oru_flow_t){.eaxc = eaxc, .kind = kind, .index = oru_eaxc_index(map, kind, eaxc)};
+}
+
+void set_static_compression(void *context, int iq_width, int prach_iq_width)
+{
+  oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
+  if (iq_width == 0)
+    return;
+  if (prach_iq_width == 0)
+    prach_iq_width = iq_width;
+  AssertFatal(ctx->comp_method != FH_COMP_NONE, "static compression needs a compression method (comp_method)\n");
+  AssertFatal(iq_width >= 1 && iq_width <= XRAN_IQ_BITS_UNCOMPRESSED, "static iq_width %d out of range [1..16]\n", iq_width);
+  AssertFatal(prach_iq_width >= 1 && prach_iq_width <= XRAN_IQ_BITS_UNCOMPRESSED,
+              "static PRACH iq_width %d out of range [1..16]\n",
+              prach_iq_width);
+  ctx->static_iq_width = iq_width;
+  ctx->static_prach_iq_width = prach_iq_width;
+  LOG_I(HW, "O-RU: static compression, iq_width %d, PRACH iq_width %d\n", iq_width, prach_iq_width);
+}
+
+// The UL compression of a C-Plane message with udCompHdr ud: the static one if set, else the one ud gives
+static fh_comp_t ul_compression(const oru_packet_processor_context_t *ctx, const struct xran_radioapp_udComp_header *ud, bool prach)
+{
+  if (ctx->static_iq_width)
+    return (fh_comp_t){.method = ctx->comp_method, .iq_width = prach ? ctx->static_prach_iq_width : ctx->static_iq_width};
+  return (fh_comp_t){.method = ud->udCompMeth, .iq_width = ud->udIqWidth == 0 ? XRAN_IQ_BITS_UNCOMPRESSED : ud->udIqWidth};
+}
+
+// Length of the udCompHdr of a UL U-Plane section: 0 when it is uncompressed or the compression is static
+static size_t ul_comp_hdr_len(const oru_packet_processor_context_t *ctx, fh_comp_method_t method)
+{
+  return method != FH_COMP_NONE && !ctx->static_iq_width ? sizeof(struct data_section_compression_hdr) : 0;
+}
+
+// Writes the udCompHdr of a UL U-Plane section at p if the section carries one; returns the start of its IQ data
+static uint8_t *put_ul_comp_hdr(const oru_packet_processor_context_t *ctx, uint8_t *p, fh_comp_method_t method, int iq_width)
+{
+  if (!ul_comp_hdr_len(ctx, method))
+    return p;
+  struct data_section_compression_hdr *hdr = (struct data_section_compression_hdr *)p;
+  hdr->ud_comp_hdr.ud_comp_meth = method;
+  hdr->ud_comp_hdr.ud_iq_width = XRAN_CONVERT_IQWIDTH(iq_width);
+  hdr->rsrvd = 0;
+  return (uint8_t *)(hdr + 1);
 }
 
 void cleanup_packet_processor(void *context)
@@ -236,34 +403,52 @@ void cleanup_packet_processor(void *context)
     if (ctx->ul_free_jobs) {
       rte_ring_free(ctx->ul_free_jobs);
     }
+    free(ctx->ext11_beam_ids);
+    free(ctx->ext11_weights);
     free(ctx);
   }
 }
 
-// Releases a single symbol job the instant it individually completes, independent of any other
-// symbol's state (sliding window: no head-of-line blocking on neighboring, still-incomplete jobs).
-void release_completed_symbol_job(oru_packet_processor_context_t *ctx, uint64_t absolute_symbol)
+static bool dl_job_fully_delivered(const dl_symbol_job_t *job)
 {
-  uint32_t job_index = absolute_symbol % NUM_CONCURRENT_DL_SYMBOL_WINDOWS;
-  dl_symbol_job_t *job = ctx->dl_symbol_rx_window[job_index];
-  if (!job || job->absolute_symbol != absolute_symbol) {
-    return;
+  for (int s = 0; s < job->num_streams; s++) {
+    if (job->streams[s].received_iq != job->streams[s].expected_iq) {
+      return false;
+    }
   }
-  ctx->dl_symbol_rx_window[job_index] = NULL;
-  ctx->was_dl_symbol_completed[job_index] = true;
-  int ret = rte_ring_enqueue(ctx->dl_ready_jobs, (void *)job);
-  if (ret != 0) {
-    ctx->stats.application_too_slow++;
+  return true;
+}
+
+// Releases a job early once its C-Plane window has closed and everything declared has already
+// arrived, instead of waiting for push_symbol_job()'s mandatory backstop.
+static void release_cplane_complete_jobs(oru_packet_processor_context_t *ctx, uint64_t absolute_symbol)
+{
+  while (ctx->cplane_closed_tail_symbol <= absolute_symbol) {
+    if (!fh_bitmap_test(ctx->dl_symbol_bitmask, ctx->cplane_closed_tail_symbol % ctx->symbol_bitmask_length)) {
+      ctx->cplane_closed_tail_symbol++;
+      continue;
+    }
+    uint32_t job_index = ctx->cplane_closed_tail_symbol % NUM_CONCURRENT_DL_SYMBOL_WINDOWS;
+    dl_symbol_job_t *job = ctx->dl_symbol_rx_window[job_index];
+    if (job && job->absolute_symbol == ctx->cplane_closed_tail_symbol && dl_job_fully_delivered(job)) {
+      ctx->dl_symbol_rx_window[job_index] = NULL;
+      ctx->was_dl_symbol_completed[job_index] = true;
+      int ret = rte_ring_enqueue(ctx->dl_ready_jobs, (void *)job);
+      if (ret != 0) {
+        ctx->stats.application_too_slow++;
+      }
+    }
+    ctx->cplane_closed_tail_symbol++;
   }
 }
 
-// Happens during timer expiry: slides the trailing edge of the window forward, forcibly evicting
-// any slot that fell behind (reclaiming it for the job pool) so every DL symbol eventually reaches
-// dl_ready_jobs even if it was never released early via release_completed_symbol_job().
+// Mandatory backstop, run on timer expiry: force-flushes every DL symbol job by its T2a deadline,
+// complete or not. Symbols already released early by release_cplane_complete_jobs() are skipped
+// via was_dl_symbol_completed.
 void push_symbol_job(oru_packet_processor_context_t *ctx, uint64_t absolute_symbol)
 {
   while (ctx->window_tail_symbol <= absolute_symbol) {
-    if (!test_bit(ctx->dl_symbol_bitmask, ctx->window_tail_symbol % ctx->symbol_bitmask_length)) {
+    if (!fh_bitmap_test(ctx->dl_symbol_bitmask, ctx->window_tail_symbol % ctx->symbol_bitmask_length)) {
       // skip non-dl symbols
       ctx->window_tail_symbol++;
       continue;
@@ -280,7 +465,7 @@ void push_symbol_job(oru_packet_processor_context_t *ctx, uint64_t absolute_symb
         ctx->stats.application_too_slow++;
       }
     } else if (ctx->was_dl_symbol_completed[job_index]) {
-      // Already released early for this exact symbol - nothing to do.
+      // Already released early for this exact symbol by release_cplane_complete_jobs() - nothing to do.
       ctx->was_dl_symbol_completed[job_index] = false;
     } else {
       // Never got a single C-plane packet for this symbol - push an empty placeholder so the
@@ -307,9 +492,17 @@ void handle_absolute_symbol_tick(void *context, uint64_t absolute_symbol)
   if (ctx->current_absolute_symbol == 0) {
     ctx->current_absolute_symbol = absolute_symbol - 1;
     ctx->window_tail_symbol = absolute_symbol - 1;
+    ctx->cplane_closed_tail_symbol = absolute_symbol - 1;
   }
   ctx->current_absolute_symbol = absolute_symbol;
-  uint64_t window_expiry_symbol = ctx->current_absolute_symbol + ctx->T2a_min_up_dl_sym_diff;
+  // Guard against underflow: T2a_min_*_sym_diff can legitimately be 0.
+  if (ctx->T2a_min_cp_sym_diff > 0) {
+    uint64_t cplane_closed_symbol = ctx->current_absolute_symbol + ctx->T2a_min_cp_sym_diff - 1;
+    release_cplane_complete_jobs(ctx, cplane_closed_symbol);
+  }
+  uint32_t min_t2a_min_sym_diff =
+      ctx->T2a_min_cp_sym_diff < ctx->T2a_min_up_dl_sym_diff ? ctx->T2a_min_cp_sym_diff : ctx->T2a_min_up_dl_sym_diff;
+  uint64_t window_expiry_symbol = ctx->current_absolute_symbol + (min_t2a_min_sym_diff > 0 ? min_t2a_min_sym_diff - 1 : 0);
   push_symbol_job(ctx, window_expiry_symbol);
 }
 
@@ -324,6 +517,7 @@ void handle_uplane_packet(void *context, void *pkt)
 {
   oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
   ctx->stats.total_uplane_received++;
+  const uint16_t eaxc = rte_be_to_cpu_16(rte_pktmbuf_mtod((struct rte_mbuf *)pkt, struct xran_ecpri_hdr *)->ecpri_xtc_id);
   void *iq_data_start = NULL;
   uint8_t CC_ID = 0xFF;
   uint8_t Ant_ID = 0xFF;
@@ -338,10 +532,11 @@ void handle_uplane_packet(void *context, void *pkt)
   uint16_t sym_inc;
   uint16_t rb;
   uint16_t sect_id;
-  const bool has_comp_hdr = ctx->dl_comp_method != FH_COMP_NONE;
-  uint8_t staticComp = 0;
-  uint8_t compMeth = 0;
-  uint8_t iqWidth = 0;
+  // Static compression is an M-Plane setting: the U-Plane sections carry no udCompHdr
+  const bool static_comp = ctx->static_iq_width != 0;
+  const bool has_comp_hdr = !static_comp && ctx->comp_method != FH_COMP_NONE;
+  uint8_t compMeth = static_comp ? ctx->comp_method : 0;
+  uint8_t iqWidth = ctx->static_iq_width;
   int ret = xran_extract_iq_samples(pkt,
                                     &ctx->eaxcid_config,
                                     &iq_data_start,
@@ -359,7 +554,7 @@ void handle_uplane_packet(void *context, void *pkt)
                                     &rb,
                                     &sect_id,
                                     has_comp_hdr,
-                                    staticComp,
+                                    static_comp,
                                     &compMeth,
                                     &iqWidth);
   if (ret == 0) {
@@ -372,7 +567,44 @@ void handle_uplane_packet(void *context, void *pkt)
     rte_pktmbuf_free(pkt);
     return;
   }
-  AssertFatal(Ant_ID <= MAX_ANTENNAS, "Antenna id (%d) exceeds supported value %d\n", Ant_ID, MAX_ANTENNAS);
+  // The DL stream of the eAxC replaces its RU port
+  const int dl_stream = oru_eaxc_index(&ctx->eaxc_map, ORU_EAXC_DL, eaxc);
+  if (dl_stream < 0) {
+    // Wire-controlled field - drop rather than let a malformed/out-of-range packet crash the process.
+    ctx->stats.invalid_eaxc_id++;
+    rte_pktmbuf_free(pkt);
+    return;
+  }
+  Ant_ID = dl_stream;
+  uint16_t effective_num_prbu = num_prbu == 0 ? ctx->num_prb : num_prbu;
+  uint8_t effective_iq_width = iqWidth == 0 ? XRAN_IQ_BITS_UNCOMPRESSED : iqWidth;
+  // start_prbu/num_prbu are wire-controlled. combine_dl_streams() writes num_prb PRBs at start_prb
+  // into a txDataF buffer sized for ctx->num_prb PRBs - reject anything that wouldn't fit.
+  if (start_prbu > ctx->num_prb || effective_num_prbu > (uint16_t)(ctx->num_prb - start_prbu)) {
+    LOG_W(HW,
+          "U-plane packet: start_prbu %u + num_prbu %u exceeds configured num_prb %d, dropping\n",
+          start_prbu,
+          effective_num_prbu,
+          ctx->num_prb);
+    ctx->stats.uplane_err_prb_range++;
+    rte_pktmbuf_free(pkt);
+    return;
+  }
+  // ret is the packet length still remaining after xran_extract_iq_samples() stripped the headers -
+  // verify it actually holds the IQ payload the header claims, before iq_data_start is handed off
+  // to the deferred unpack_iq() in read_dl_iq_streams().
+  size_t expected_bytes = compMeth != FH_COMP_NONE ? (size_t)effective_num_prbu * FH_COMP_PRB_BYTES(effective_iq_width)
+                                                   : (size_t)effective_num_prbu * NR_NB_SC_PER_RB * 2 * sizeof(uint16_t);
+  if ((size_t)ret < expected_bytes) {
+    LOG_W(HW,
+          "U-plane packet: payload too short (%d bytes, need %zu for %u PRBs), dropping\n",
+          ret,
+          expected_bytes,
+          effective_num_prbu);
+    ctx->stats.uplane_err_short_payload++;
+    rte_pktmbuf_free(pkt);
+    return;
+  }
   LOG_D(HW,
         "ORAN: U-plane packet received. CC_ID %d, Ant_ID %d, frame_id %d, subframe_id %d, slot_id %d, symb_id %d, filter_id %d, "
         "num_prbu %d, start_prbu %d, sym_inc %d, rb %d, sect_id %d, compMeth %d, iqWidth %d\n",
@@ -391,20 +623,8 @@ void handle_uplane_packet(void *context, void *pkt)
         compMeth,
         iqWidth);
 
-  int mu = ctx->numerology;
-  int slots_per_subframe = 1 << mu;
-  int num_symbols_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * slots_per_subframe * NR_SYMBOLS_PER_SLOT;
-  uint32_t current_symbol_in_frame = ctx->current_absolute_symbol % num_symbols_per_frame;
-  int symbol_in_frame = NR_SYMBOLS_PER_SLOT * (slot_id + subframe_id * slots_per_subframe) + symb_id;
-  uint8_t current_frame_id = (ctx->current_absolute_symbol / num_symbols_per_frame) % 256;
-  int frame_diff = (int)frame_id - (int)current_frame_id;
-  if (frame_diff < -128) {
-    frame_diff += 256;
-  } else if (frame_diff > 127) {
-    frame_diff -= 256;
-  }
-  int32_t diff = frame_diff * num_symbols_per_frame + symbol_in_frame - (int32_t)current_symbol_in_frame;
-  txrx_window_histogram_count(&ctx->stats.dl_uplane_hist, diff);
+  int32_t diff = fh_header_symbol_diff(ctx->numerology, ctx->current_absolute_symbol, frame_id, subframe_id, slot_id, symb_id);
+  fh_histogram_count(&ctx->stats.dl_uplane_hist, diff);
   if (diff > (int32_t)ctx->T2a_max_up_dl_sym_diff) {
     ctx->stats.uplane_err_early++;
     rte_pktmbuf_free(pkt);
@@ -416,7 +636,7 @@ void handle_uplane_packet(void *context, void *pkt)
     return;
   }
   uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
-  bool is_dl_symbol = test_bit(ctx->dl_symbol_bitmask, target_absolute_symbol % ctx->symbol_bitmask_length);
+  bool is_dl_symbol = fh_bitmap_test(ctx->dl_symbol_bitmask, target_absolute_symbol % ctx->symbol_bitmask_length);
   if (!is_dl_symbol) {
     ctx->stats.dl_tdd_mismatch++;
     rte_pktmbuf_free(pkt);
@@ -436,126 +656,500 @@ void handle_uplane_packet(void *context, void *pkt)
     return;
   }
 
-  if (job->per_antenna[Ant_ID].num_rx_fragments < MAX_RX_FRAGMENTS) {
-    int frag_idx = job->per_antenna[Ant_ID].num_rx_fragments++;
-    job->per_antenna[Ant_ID].rx_fragments[frag_idx].iq_data = iq_data_start;
-    job->per_antenna[Ant_ID].rx_fragments[frag_idx].mbuf = pkt;
-    job->per_antenna[Ant_ID].rx_fragments[frag_idx].start_prbc = start_prbu;
-    job->per_antenna[Ant_ID].rx_fragments[frag_idx].num_prbc = num_prbu == 0 ? ctx->num_prb : num_prbu;
-  } else {
+  dl_stream_slot_t *stream = find_dl_stream_by_section(job, Ant_ID, sect_id);
+  if (!stream) {
+    // C-Plane never declared this (eaxc, section) - drop rather than guess.
+    ctx->stats.uplane_missing_cplane++;
+    rte_pktmbuf_free(pkt);
+    return;
+  }
+
+  dl_fragment_t *frag = add_dl_fragment(job, Ant_ID, stream->beam_id, effective_num_prbu, DL_IQ_ARENA_PRBS(ctx->num_prb));
+  if (!frag) {
+    ctx->stats.dl_fragments_pool_exhausted++;
     LOG_W(HW, "ORU: Dropping extra segment for Ant %d, sym %lu\n", Ant_ID, target_absolute_symbol);
     rte_pktmbuf_free(pkt);
+    return;
   }
-  job->received_iq += num_prbu == 0 ? ctx->num_prb : num_prbu;
-  job->comp_method = (fh_comp_method_t)compMeth;
-  job->iq_width = iqWidth == 0 ? XRAN_IQ_BITS_UNCOMPRESSED : iqWidth;
-  if (job->expected_iq == job->received_iq) {
-    release_completed_symbol_job(ctx, target_absolute_symbol);
-  }
+  frag->start_prbc = start_prbu;
+  frag->num_prbc = effective_num_prbu;
+  frag->iq_data = iq_data_start;
+  frag->mbuf = pkt;
+  frag->comp_method = (fh_comp_method_t)compMeth;
+  frag->iq_width = effective_iq_width;
+  // Only counted once actually stored - crediting a dropped fragment would let
+  // dl_job_fully_delivered() falsely report this symbol complete.
+  stream->received_iq += frag->num_prbc;
+  // Release happens in release_cplane_complete_jobs() or push_symbol_job(), not here.
   return;
 }
 
-static void handle_dl_cplane_packet(oru_packet_processor_context_t *ctx,
-                                    void *pkt,
-                                    struct xran_cp_radioapp_section1_header *hdr,
-                                    struct xran_cp_radioapp_section1 *section,
-                                    int ant_id)
+// Symbols from now to the frame, slot and startSymbolId of a C-Plane message, with the 8-bit frameId wrap
+static int32_t cplane_symbol_diff(const oru_packet_processor_context_t *ctx, const struct xran_cp_radioapp_common_header *cmnhdr)
 {
-  int numerology = ctx->numerology;
-  int slot_in_frame = hdr->cmnhdr.field.slotId + hdr->cmnhdr.field.subframeId * (1 << numerology);
-  uint32_t start_symbol = hdr->cmnhdr.field.startSymbolId;
-  int num_symbols = section->hdr.u.s1.numSymbol;
-  int num_symbols_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * (1 << numerology) * NR_SYMBOLS_PER_SLOT;
-  uint64_t symbol_in_frame = slot_in_frame * 14 + start_symbol;
-  uint32_t current_symbol_in_frame = ctx->current_absolute_symbol % num_symbols_per_frame;
-  uint8_t current_frame_id = (ctx->current_absolute_symbol / num_symbols_per_frame) % 256;
-  int frame_diff = (int)hdr->cmnhdr.field.frameId - (int)current_frame_id;
-  if (frame_diff < -128) {
-    frame_diff += 256;
-  } else if (frame_diff > 127) {
-    frame_diff -= 256;
-  }
-  int32_t diff = frame_diff * num_symbols_per_frame + (int32_t)symbol_in_frame - (int32_t)current_symbol_in_frame;
-  txrx_window_histogram_count(&ctx->stats.dl_cplane_hist, diff);
-  if (diff > (int32_t)ctx->T2a_max_cp_sym_diff) {
-    ctx->stats.cplane_err_early++;
-    return;
-  }
-  if (diff < (int32_t)ctx->T2a_min_cp_sym_diff) {
-    ctx->stats.cplane_err_late++;
-    return;
-  }
+  return fh_header_symbol_diff(ctx->numerology,
+                               ctx->current_absolute_symbol,
+                               cmnhdr->field.frameId,
+                               cmnhdr->field.subframeId,
+                               cmnhdr->field.slotId,
+                               cmnhdr->field.startSymbolId);
+}
+
+// Errors of one Section Type 1 or Type 3 section. The message handler counts each one once per message, like the
+// message checks.
+enum {
+  SECTION_ERR_EARLY = 1 << 0,
+  SECTION_ERR_LATE = 1 << 1,
+  SECTION_ERR_DUP = 1 << 2,
+  SECTION_ERR_TOO_SLOW = 1 << 3,
+  SECTION_ERR_STREAM_POOL = 1 << 4,
+  SECTION_ERR_STREAM_SECTIONS = 1 << 5,
+  SECTION_ERR_NUM_SYMBOLS = 1 << 6,
+  SECTION_ERR_PRACH_FDM = 1 << 7,
+  SECTION_ERR_PRACH_POOL = 1 << 8,
+};
+
+// Registers one DL section of eAxC ant_id whose message starts diff symbols from now; the message's first symbol has
+// already passed the timing and TDD checks. Returns the SECTION_ERR_* flags of the section.
+static unsigned handle_dl_cplane_section(oru_packet_processor_context_t *ctx,
+                                         struct xran_cp_radioapp_section1 *section,
+                                         int ant_id,
+                                         int32_t diff)
+{
   uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
-  bool is_dl_symbol = test_bit(ctx->dl_symbol_bitmask, target_absolute_symbol % ctx->symbol_bitmask_length);
-  if (!is_dl_symbol) {
-    ctx->stats.dl_tdd_mismatch++;
-    return;
-  }
+  int num_symbols = section->hdr.u.s1.numSymbol;
+  // Symbol i of the section is diff + i symbols from now. The first symbol passed the window, so only the last one can
+  // be early: check it before registering any symbol.
+  if (diff + num_symbols - 1 > (int32_t)ctx->T2a_max_cp_sym_diff)
+    return SECTION_ERR_EARLY;
   for (int i = 0; i < num_symbols; i++) {
     uint32_t job_index = (target_absolute_symbol + i) % NUM_CONCURRENT_DL_SYMBOL_WINDOWS;
     dl_symbol_job_t *job = ctx->dl_symbol_rx_window[job_index];
     if (!job) {
-      // First cplane packet of in this reception slot
+      // First C-Plane packet for this symbol.
       int ret = rte_ring_dequeue(ctx->dl_free_jobs, (void **)&job);
-      if (ret != 0) {
-        ctx->stats.application_too_slow++;
-        return;
-      }
+      if (ret != 0)
+        return SECTION_ERR_TOO_SLOW;
       job->absolute_symbol = target_absolute_symbol + i;
-      job->expected_iq = 0;
-      job->received_iq = 0;
-      job->comp_method = FH_COMP_NONE;
-      job->iq_width = 16;
-      for (int j = 0; j < MAX_ANTENNAS; j++) {
-        job->per_antenna[j].cplane_received = false;
-        job->per_antenna[j].num_rx_fragments = 0;
-        for (int k = 0; k < MAX_RX_FRAGMENTS; k++) {
-          job->per_antenna[j].rx_fragments[k].iq_data = NULL;
-          job->per_antenna[j].rx_fragments[k].mbuf = NULL;
-        }
-      }
+      job->num_streams = 0;
+      job->num_fragments = 0;
+      job->num_fragment_prbs = 0;
+      memset(job->section_id_seen, 0, sizeof(job->section_id_seen));
       ctx->dl_symbol_rx_window[job_index] = job;
       ctx->was_dl_symbol_completed[job_index] = false;
     } else {
-      if (job->absolute_symbol != target_absolute_symbol + i) {
-        ctx->stats.cplane_err_late++;
-        return;
-      }
-      if (job->per_antenna[ant_id].cplane_received) {
-        ctx->stats.cplane_err_dup++;
-        ctx->stats.cplane_err_dup_dl++;
-        return;
-      }
+      if (job->absolute_symbol != target_absolute_symbol + i)
+        return SECTION_ERR_LATE;
     }
-    job->per_antenna[ant_id].section_id = section->hdr.u1.common.sectionId;
-    job->expected_iq += section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
-    job->comp_method = (fh_comp_method_t)hdr->udComp.udCompMeth;
-    job->iq_width = hdr->udComp.udIqWidth == 0 ? XRAN_IQ_BITS_UNCOMPRESSED : hdr->udComp.udIqWidth;
+    uint16_t section_id = section->hdr.u1.common.sectionId;
+    if (fh_bitmap_test(job->section_id_seen[ant_id], section_id)) {
+      // Duplicate C-Plane packet for this section_id.
+      return SECTION_ERR_DUP;
+    }
+    dl_stream_slot_t *stream = find_or_add_dl_stream(job, (uint8_t)ant_id, section->hdr.u.s1.beamId);
+    if (!stream)
+      return SECTION_ERR_STREAM_POOL;
+    if (stream->num_section_ids >= MAX_SECTIONS_PER_DL_STREAM)
+      return SECTION_ERR_STREAM_SECTIONS;
+    stream->section_ids[stream->num_section_ids++] = section_id;
+    fh_bitmap_set(job->section_id_seen[ant_id], section_id);
+    stream->expected_iq += section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
+    // comp_method/iq_width come from each U-Plane packet's own header, not the C-Plane
+    // declaration - see dl_fragment_t.
+  }
+  return 0;
+}
+
+// Queues one UL section of flow (UL or SRS) as a UL job starting at target_absolute_symbol; the message has already
+// passed the timing and TDD checks. Returns the SECTION_ERR_* flags of the section.
+static unsigned handle_ul_cplane_section(oru_packet_processor_context_t *ctx,
+                                         const struct xran_cp_radioapp_section1_header *hdr,
+                                         struct xran_cp_radioapp_section1 *section,
+                                         oru_flow_t flow,
+                                         uint64_t target_absolute_symbol,
+                                         oru_pcap_cplane_snap_t *snap)
+{
+  int num_symbols = section->hdr.u.s1.numSymbol;
+  if (num_symbols <= 0)
+    return SECTION_ERR_NUM_SYMBOLS;
+  ul_job_t *ul_job = NULL;
+  if (rte_ring_dequeue(ctx->ul_free_jobs, (void **)&ul_job) == 0) {
+    memset(ul_job, 0, sizeof(*ul_job));
+    ul_job->response_payload.section_id = section->hdr.u1.common.sectionId;
+    const fh_comp_t comp = ul_compression(ctx, &hdr->udComp, false);
+    ul_job->response_payload.comp_method = comp.method;
+    ul_job->response_payload.iq_width = comp.iq_width;
+    fh_split_absolute_symbol(ctx->numerology, target_absolute_symbol, &ul_job->hyper_frame, &ul_job->frame, &ul_job->slot_in_frame, &ul_job->symbol);
+    ul_job->num_symbols = num_symbols;
+    ul_job->antenna_id = flow.index;
+    ul_job->eaxc = flow.eaxc;
+    ul_job->srs = flow.kind == ORU_EAXC_SRS;
+    ul_job->beam_id = section->hdr.u.s1.beamId;
+    ul_job->num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
+    ul_job->start_prb = section->hdr.u1.common.startPrbc;
+    int ret = rte_ring_enqueue(ctx->ul_ready_jobs, (void *)ul_job);
+    AssertFatal(ret == 0, "Failed to enqueue ul_job to ul_ready_jobs ring\n");
+    oru_pcap_cplane_commit_pusch(snap);
+    return 0;
+  }
+  return SECTION_ERR_TOO_SLOW;
+}
+
+// Registers PRACH section section_id of stream aarx starting at start_symbol. Jobs of an earlier slot are released
+// first. Sections starting at different symbols are TDM occasions, one job each. nr-oru extracts a single FDM occasion,
+// so a second section starting at the same symbol is unsupported. Returns NULL for such a section, a duplicate or a
+// full pool, with its SECTION_ERR_* flag added to errors.
+static prach_job_t *add_prach_job(oru_packet_processor_context_t *ctx,
+                                  int slot_in_frame,
+                                  int aarx,
+                                  uint64_t start_symbol,
+                                  int section_id,
+                                  unsigned *errors)
+{
+  prach_job_t *jobs = ctx->prach_jobs[slot_in_frame][aarx];
+  prach_job_t *free_job = NULL;
+  for (int i = 0; i < MAX_PRACH_JOBS; i++) {
+    prach_job_t *job = &jobs[i];
+    if (job->active && job->start_absolute_symbol / NR_SYMBOLS_PER_SLOT != start_symbol / NR_SYMBOLS_PER_SLOT) {
+      if (!job->served)
+        ctx->stats.prach_sections_unserved++;
+      job->active = false;
+    }
+    if (!job->active) {
+      if (free_job == NULL)
+        free_job = job;
+      continue;
+    }
+    if (job->start_absolute_symbol != start_symbol)
+      continue;
+    if (job->section_id == section_id) {
+      *errors |= SECTION_ERR_DUP;
+      RATELIMIT(PRACH_ERR_LOG_RATELIMIT, {
+        LOG_W(HW,
+              "PRACH CP: Duplicate section %d for slot %d, aarx %d, start_symbol %lu\n",
+              section_id,
+              slot_in_frame,
+              aarx,
+              start_symbol);
+      });
+    } else {
+      *errors |= SECTION_ERR_PRACH_FDM;
+      RATELIMIT(PRACH_ERR_LOG_RATELIMIT, {
+        LOG_W(HW,
+              "PRACH CP: Section %d is a second FDM occasion (section %d) for slot %d, aarx %d, start_symbol %lu: only one "
+              "is supported\n",
+              section_id,
+              job->section_id,
+              slot_in_frame,
+              aarx,
+              start_symbol);
+      });
+    }
+    return NULL;
+  }
+  if (free_job == NULL) {
+    *errors |= SECTION_ERR_PRACH_POOL;
+    return NULL;
+  }
+  free_job->served = false;
+  return free_job;
+}
+
+// The active PRACH job of stream aarx whose symbols contain symbol, or another active job of the slot when none does,
+// or NULL.
+static prach_job_t *find_prach_job(oru_packet_processor_context_t *ctx, int slot_in_frame, int aarx, uint64_t symbol)
+{
+  prach_job_t *found = NULL;
+  for (int i = 0; i < MAX_PRACH_JOBS; i++) {
+    prach_job_t *job = &ctx->prach_jobs[slot_in_frame][aarx][i];
+    if (!job->active)
+      continue;
+    if (symbol >= job->start_absolute_symbol && symbol < job->start_absolute_symbol + job->num_symbols)
+      return job;
+    found = job;
+  }
+  return found;
+}
+
+// Registers one Type 3 section of a PRACH C-Plane message for PRACH flow, starting at start_symbol. Returns the
+// SECTION_ERR_* flags of the section.
+static unsigned add_prach_section(oru_packet_processor_context_t *ctx,
+                                  const struct xran_cp_radioapp_section3_header *hdr,
+                                  const struct xran_cp_radioapp_section3 *section,
+                                  oru_flow_t flow,
+                                  int slot_in_frame,
+                                  uint64_t start_symbol,
+                                  int num_prb,
+                                  oru_pcap_cplane_snap_t *snap)
+{
+  unsigned errors = 0;
+  prach_job_t *job = add_prach_job(ctx, slot_in_frame, flow.index, start_symbol, section->hdr.u1.common.sectionId, &errors);
+  if (job == NULL)
+    return errors;
+  job->active = true;
+  job->start_absolute_symbol = start_symbol;
+  job->num_symbols = section->hdr.u.s3.numSymbol;
+  job->section_id = section->hdr.u1.common.sectionId;
+  job->num_prb = num_prb;
+  job->start_prb = section->hdr.u1.common.startPrbc;
+  job->filter_id = hdr->cmnhdr.field.filterIndex;
+  job->beam_id = section->hdr.u.s3.beamId;
+  const fh_comp_t comp = ul_compression(ctx, &hdr->udComp, true);
+  job->comp_method = comp.method;
+  job->iq_width = comp.iq_width;
+  job->eaxc = flow.eaxc;
+  RATELIMIT(PRACH_ERR_LOG_RATELIMIT, {
+    LOG_A(HW, "PRACH JOB added slot_in_frame %d, aarx %d, target_absolute_symbol %lu\n", slot_in_frame, flow.index, start_symbol);
+  });
+  oru_pcap_cplane_commit_prach(snap);
+  return 0;
+}
+
+// Counts the SECTION_ERR_* flags of a Type 3 message's sections, once each
+static void count_prach_errors(oru_packet_processor_context_t *ctx, unsigned errors)
+{
+  if (errors & SECTION_ERR_DUP) {
+    ctx->stats.cplane_err_dup++;
+    ctx->stats.cplane_err_dup_prach++;
+  }
+  if (errors & SECTION_ERR_PRACH_FDM)
+    ctx->stats.prach_fdm_unsupported++;
+  if (errors & SECTION_ERR_PRACH_POOL)
+    ctx->stats.prach_jobs_pool_exhausted++;
+}
+
+static const uint8_t *parse_section_extensions(oru_packet_processor_context_t *ctx,
+                                               const uint8_t *ext,
+                                               const uint8_t *end,
+                                               bool ef,
+                                               int num_prb);
+
+void handle_prach_cplane_packet(oru_packet_processor_context_t *ctx,
+                                void *pkt,
+                                struct xran_cp_radioapp_section3_header *hdr,
+                                oru_flow_t flow,
+                                oru_pcap_cplane_snap_t *snap)
+{
+  if (hdr->cmnhdr.numOfSections == 0) {
+    ctx->stats.cplane_err_hdr++;
+    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH CP: numOfSections is 0\n"); });
+    return;
+  }
+  hdr->timeOffset = rte_be_to_cpu_16(hdr->timeOffset);
+  hdr->cpLength = rte_be_to_cpu_16(hdr->cpLength);
+
+  uint8_t *sect = (void *)rte_pktmbuf_adj(pkt, sizeof(struct xran_cp_radioapp_section3_header));
+  if (sect == NULL) {
+    ctx->stats.cplane_err_hdr++;
+    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH CP: Failed to adjust mbuf for section3 header\n"); });
+    return;
+  }
+  const uint8_t *end = sect + rte_pktmbuf_data_len((struct rte_mbuf *)pkt);
+  if (flow.index < 0) {
+    ctx->stats.invalid_eaxc_id++;
+    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH CP: eAxC 0x%04x is not a PRACH stream\n", flow.eaxc); });
+    return;
+  }
+  // only none, BFP, block scaling and u-law are supported
+  if (!ctx->static_iq_width && hdr->udComp.udCompMeth > FH_COMP_ULAW) {
+    ctx->stats.cplane_err_comp_meth++;
+    return;
+  }
+
+  int slot_in_frame = hdr->cmnhdr.field.slotId + hdr->cmnhdr.field.subframeId * (1 << ctx->numerology);
+  int32_t diff = cplane_symbol_diff(ctx, &hdr->cmnhdr);
+  fh_histogram_count(&ctx->stats.prach_cplane_hist, diff);
+  uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
+
+  if (slot_in_frame < 0 || slot_in_frame >= FH_MAX_SLOTS_PER_FRAME) {
+    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH CP: Invalid slot_in_frame %d\n", slot_in_frame); });
+    return;
+  }
+
+  // As for Type 1: the next section starts where the previous one's extension chain ends, only the first citation of a
+  // sectionId is used, and section errors are counted once for the message
+  unsigned errors = 0;
+  uint8_t cited[NUM_SECTION_IDS / 8] = {0};
+  for (int i = 0; i < hdr->cmnhdr.numOfSections; i++) {
+    if ((size_t)(end - sect) < sizeof(struct xran_cp_radioapp_section3)) {
+      ctx->stats.cplane_err_hdr++;
+      RATELIMIT(PRACH_ERR_LOG_RATELIMIT,
+                { LOG_W(HW, "PRACH CP: Section %d of %d past the end of the message\n", i, hdr->cmnhdr.numOfSections); });
+      break;
+    }
+    struct xran_cp_radioapp_section3 *section = (struct xran_cp_radioapp_section3 *)sect;
+    xran_swap_be64_inplace(section);
+    // Type 3 PRBs are in the SCS of frameStructure (O-RAN CUS 7.5.2.13), taken to be the carrier's: PRACH formats with
+    // another SCS aren't supported. numPrbc 0 is then all carrier PRBs (7.5.3.6).
+    const int num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
+    // Validates ext1/ext11 formatting as for Type 1; weights are extracted in a later stage
+    const uint8_t *next = parse_section_extensions(ctx, sect + sizeof(*section), end, section->hdr.u.s3.ef, num_prb);
+    const uint16_t section_id = section->hdr.u1.common.sectionId;
+    if (section_id != SECTION_ID_UNCOUPLED && fh_bitmap_test(cited, section_id)) {
+      ctx->stats.cplane_section_repeated++;
+    } else {
+      fh_bitmap_set(cited, section_id);
+      errors |= add_prach_section(ctx, hdr, section, flow, slot_in_frame, target_absolute_symbol, num_prb, snap);
+    }
+    // A malformed chain hides where the next section starts
+    if (next == NULL)
+      break;
+    sect = (uint8_t *)next;
+  }
+  count_prach_errors(ctx, errors);
+}
+
+// Counts a malformed section extension against its type
+static void count_section_ext_error(oru_packet_processor_context_t *ctx, uint8_t ext_type)
+{
+  switch (ext_type) {
+    case XRAN_CP_SECTIONEXTCMD_1:
+      ctx->stats.cplane_err_sect_ext1++;
+      break;
+    case XRAN_CP_SECTIONEXTCMD_11:
+      ctx->stats.cplane_err_sect_ext11++;
+      break;
+    default:
+      ctx->stats.cplane_err_sect_ext_other++;
+      break;
   }
 }
 
-static void handle_ul_cplane_packet(oru_packet_processor_context_t *ctx,
+// Decodes the weights of an ext1 of ext_len bytes. They are only validated: applying them is a later stage.
+// Returns false if they don't decode.
+static bool parse_section_ext1(oru_packet_processor_context_t *ctx, const uint8_t *ext, size_t ext_len)
+{
+  ctx->stats.cplane_ext1_received++;
+  if (ctx->num_bf_weights == 0)
+    return true;
+  c16_t weights[ORU_MAX_BF_WEIGHTS];
+  return xran_decode_bfw_ext1(ext, ext_len, ctx->num_bf_weights, weights) == XRAN_EXT_OK;
+}
+
+// Decodes the beamIds and weights of an ext11 of ext_len bytes for a section of num_prb PRBs, the same way as ext1.
+// Returns false if they don't decode.
+static bool parse_section_ext11(oru_packet_processor_context_t *ctx, const uint8_t *ext, size_t ext_len, int num_prb)
+{
+  ctx->stats.cplane_ext11_received++;
+  if (ctx->num_bf_weights == 0)
+    return true;
+  xran_bfw_ext11_hdr_t hdr;
+  int n_bundles;
+  return xran_decode_bfw_ext11(ext,
+                               ext_len,
+                               num_prb,
+                               ctx->num_bf_weights,
+                               ctx->ext11_max_bundles,
+                               &hdr,
+                               &n_bundles,
+                               ctx->ext11_beam_ids,
+                               ctx->ext11_weights)
+         == XRAN_EXT_OK;
+}
+
+// Walks the extension chain in [ext, end) of a section of num_prb PRBs whose header has the given ef, counting malformed
+// ext1, ext11 and other extensions, and a chain that ends before an extension its ef promised. Returns the end of the
+// chain, or NULL at the first error, since the rest of the chain can't be located.
+static const uint8_t *parse_section_extensions(oru_packet_processor_context_t *ctx,
+                                               const uint8_t *ext,
+                                               const uint8_t *end,
+                                               bool ef,
+                                               int num_prb)
+{
+  // Walk the extension chain until ef is 0
+  while (ef) {
+    if (ext >= end) {
+      ctx->stats.cplane_err_sect_ext_chain++;
+      return NULL;
+    }
+    // extType/ef are in the first byte, followed by an 8- or 16-bit extLen (4-byte words)
+    uint8_t ext_type = ext[0] & 0x7F;
+    ef = ext[0] & 0x80;
+    size_t ext_len;
+    if (xran_section_ext_len(ext_type, ext, end - ext, &ext_len) != XRAN_EXT_OK) {
+      count_section_ext_error(ctx, ext_type);
+      return NULL;
+    }
+    bool valid = true;
+    switch (ext_type) {
+      case XRAN_CP_SECTIONEXTCMD_1:
+        valid = parse_section_ext1(ctx, ext, ext_len);
+        break;
+      case XRAN_CP_SECTIONEXTCMD_11:
+        valid = parse_section_ext11(ctx, ext, ext_len, num_prb);
+        break;
+      default: // skipped
+        break;
+    }
+    if (!valid) {
+      count_section_ext_error(ctx, ext_type);
+      return NULL;
+    }
+    ext += ext_len;
+  }
+  return ext;
+}
+
+// Counts the SECTION_ERR_* flags of a Type 1 message's sections, once each
+static void count_section1_errors(oru_packet_processor_context_t *ctx, unsigned errors, bool is_dl)
+{
+  if (errors & SECTION_ERR_EARLY)
+    ctx->stats.cplane_err_early++;
+  if (errors & SECTION_ERR_LATE)
+    ctx->stats.cplane_err_late++;
+  if (errors & SECTION_ERR_DUP) {
+    ctx->stats.cplane_err_dup++;
+    if (is_dl)
+      ctx->stats.cplane_err_dup_dl++;
+  }
+  if (errors & SECTION_ERR_TOO_SLOW)
+    ctx->stats.application_too_slow++;
+  if (errors & SECTION_ERR_STREAM_POOL)
+    ctx->stats.dl_stream_pool_exhausted++;
+  if (errors & SECTION_ERR_STREAM_SECTIONS)
+    ctx->stats.dl_stream_sections_exhausted++;
+  if (errors & SECTION_ERR_NUM_SYMBOLS)
+    ctx->stats.ul_cplane_err_invalid_num_symbols++;
+}
+
+// Registers the sections of a Section Type 1 C-Plane message. Timing, TDD and eAxC are message fields, so they are
+// checked and counted once per message, not once per section.
+static void handle_section1_message(oru_packet_processor_context_t *ctx,
                                     void *pkt,
                                     struct xran_cp_radioapp_section1_header *hdr,
-                                    struct xran_cp_radioapp_section1 *section,
-                                    int ant_id)
+                                    oru_flow_t flow,
+                                    oru_pcap_cplane_snap_t *snap)
 {
-  int numerology = ctx->numerology;
-  int slot_in_frame = hdr->cmnhdr.field.slotId + hdr->cmnhdr.field.subframeId * (1 << numerology);
-  uint32_t start_symbol = hdr->cmnhdr.field.startSymbolId;
-  int num_symbols = section->hdr.u.s1.numSymbol;
-  int num_symbols_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * (1 << numerology) * NR_SYMBOLS_PER_SLOT;
-  uint64_t symbol_in_frame = slot_in_frame * 14 + start_symbol;
-  uint32_t current_symbol_in_frame = ctx->current_absolute_symbol % num_symbols_per_frame;
-  uint8_t current_frame_id = (ctx->current_absolute_symbol / num_symbols_per_frame) % 256;
-  int frame_diff = (int)hdr->cmnhdr.field.frameId - (int)current_frame_id;
-  if (frame_diff < -128) {
-    frame_diff += 256;
-  } else if (frame_diff > 127) {
-    frame_diff -= 256;
+  uint8_t *sect = (void *)rte_pktmbuf_adj(pkt, sizeof(struct xran_cp_radioapp_section1_header));
+  if (sect == NULL) {
+    ctx->stats.cplane_err_hdr++;
+    return;
   }
-  int32_t diff = frame_diff * num_symbols_per_frame + (int32_t)symbol_in_frame - (int32_t)current_symbol_in_frame;
-  txrx_window_histogram_count(&ctx->stats.ul_cplane_hist, diff);
+  const uint8_t *end = sect + rte_pktmbuf_data_len((struct rte_mbuf *)pkt);
+  const bool is_dl = hdr->cmnhdr.field.dataDirection == XRAN_DIR_DL;
+  if (is_dl)
+    ctx->stats.cplane_received_dl++;
+  else
+    ctx->stats.cplane_received_ul++;
+  if (flow.kind == ORU_EAXC_SRS)
+    ctx->stats.cplane_received_srs++;
+  if (hdr->cmnhdr.numOfSections == 0) {
+    ctx->stats.cplane_err_hdr++;
+    RATELIMIT(CPLANE_ERR_LOG_RATELIMIT, { LOG_W(HW, "%s CP: numOfSections is 0\n", is_dl ? "DL" : "UL"); });
+    return;
+  }
+  if (flow.index < 0) {
+    // Wire-controlled field - drop rather than let a malformed/out-of-range packet crash the process.
+    ctx->stats.invalid_eaxc_id++;
+    return;
+  }
+  // only none, BFP, block scaling and u-law are supported; DL takes its compression from the U-Plane
+  if (!is_dl && !ctx->static_iq_width && hdr->udComp.udCompMeth > FH_COMP_ULAW) {
+    ctx->stats.cplane_err_comp_meth++;
+    return;
+  }
+  const int32_t diff = cplane_symbol_diff(ctx, &hdr->cmnhdr);
+  fh_histogram_count(is_dl ? &ctx->stats.dl_cplane_hist : &ctx->stats.ul_cplane_hist, diff);
   if (diff > (int32_t)ctx->T2a_max_cp_sym_diff) {
     ctx->stats.cplane_err_early++;
     return;
@@ -564,116 +1158,55 @@ static void handle_ul_cplane_packet(oru_packet_processor_context_t *ctx,
     ctx->stats.cplane_err_late++;
     return;
   }
-  uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
-  bool is_ul_symbol = test_bit(ctx->ul_symbol_bitmask, target_absolute_symbol % ctx->symbol_bitmask_length);
-  if (!is_ul_symbol) {
-    ctx->stats.ul_tdd_mismatch++;
-    return;
-  }
-  ul_job_t *ul_job = NULL;
-  if (rte_ring_dequeue(ctx->ul_free_jobs, (void **)&ul_job) == 0) {
-    memset(ul_job, 0, sizeof(*ul_job));
-    ul_job->response_payload.section_id = section->hdr.u1.common.sectionId;
-    ul_job->response_payload.comp_method = hdr->udComp.udCompMeth;
-    ul_job->response_payload.iq_width = hdr->udComp.udIqWidth == 0 ? XRAN_IQ_BITS_UNCOMPRESSED : hdr->udComp.udIqWidth;
-    uint64_t absolute_gps_symbol = target_absolute_symbol;
-    ul_job->hyper_frame = absolute_gps_symbol / (1024 * (10 * (1 << ctx->numerology) * 14));
-    ul_job->frame = (absolute_gps_symbol / (10 * (1 << ctx->numerology) * 14)) % 1024;
-    ul_job->slot_in_frame = (absolute_gps_symbol % (10 * (1 << ctx->numerology) * 14)) / 14;
-    ul_job->symbol = absolute_gps_symbol % 14;
-    ul_job->num_symbols = num_symbols;
-    ul_job->antenna_id = ant_id;
-    ul_job->num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
-    ul_job->start_prb = section->hdr.u1.common.startPrbc;
-    int ret = rte_ring_enqueue(ctx->ul_ready_jobs, (void *)ul_job);
-    AssertFatal(ret == 0, "Failed to enqueue ul_job to ul_ready_jobs ring\n");
-  } else {
-    ctx->stats.application_too_slow++;
-  }
-}
-
-void handle_prach_cplane_packet(oru_packet_processor_context_t *ctx,
-                                void *pkt,
-                                struct xran_cp_radioapp_section3_header *hdr,
-                                uint8_t ant_id)
-{
-  if (hdr->cmnhdr.numOfSections != 1) {
-    ctx->stats.cplane_err_hdr++;
-    RATELIMIT(PRACH_ERR_LOG_RATELIMIT,
-              { LOG_W(HW, "PRACH CP: Invalid numOfSections %d (expected 1)\n", hdr->cmnhdr.numOfSections); });
+  const uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
+  uint8_t *bitmask = is_dl ? ctx->dl_symbol_bitmask : ctx->ul_symbol_bitmask;
+  if (!fh_bitmap_test(bitmask, target_absolute_symbol % ctx->symbol_bitmask_length)) {
+    if (is_dl)
+      ctx->stats.dl_tdd_mismatch++;
+    else
+      ctx->stats.ul_tdd_mismatch++;
     return;
   }
 
-  hdr->timeOffset = rte_be_to_cpu_16(hdr->timeOffset);
-  hdr->cpLength = rte_be_to_cpu_16(hdr->cpLength);
-
-  struct xran_cp_radioapp_section3 *section = (void *)rte_pktmbuf_adj(pkt, sizeof(struct xran_cp_radioapp_section3_header));
-  if (section == NULL) {
-    ctx->stats.cplane_err_hdr++;
-    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH CP: Failed to adjust mbuf for section3 header\n"); });
-    return;
+  // Section errors are counted once for the message too
+  unsigned errors = 0;
+  // O-RAN CUS 7.5.3.1: a sectionId may be cited more than once in a message, with complementary reMasks and
+  // different beams. Per-RE beams aren't supported, so only the first citation is used.
+  uint8_t cited[NUM_SECTION_IDS / 8] = {0};
+  // Each section is followed by its own extension chain, so the next section starts where that chain ends
+  for (int i = 0; i < hdr->cmnhdr.numOfSections; i++) {
+    if ((size_t)(end - sect) < sizeof(struct xran_cp_radioapp_section1)) {
+      ctx->stats.cplane_err_hdr++;
+      break;
+    }
+    struct xran_cp_radioapp_section1 *section = (struct xran_cp_radioapp_section1 *)sect;
+    xran_swap_be64_inplace(section);
+    // Validates ext1/ext11 formatting; weights are extracted in a later stage
+    int num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
+    const uint8_t *next = parse_section_extensions(ctx, sect + sizeof(*section), end, section->hdr.u.s1.ef, num_prb);
+    const uint16_t section_id = section->hdr.u1.common.sectionId;
+    if (section_id != SECTION_ID_UNCOUPLED && fh_bitmap_test(cited, section_id)) {
+      ctx->stats.cplane_section_repeated++;
+    } else {
+      fh_bitmap_set(cited, section_id);
+      if (is_dl)
+        errors |= handle_dl_cplane_section(ctx, section, flow.index, diff);
+      else
+        errors |= handle_ul_cplane_section(ctx, hdr, section, flow, target_absolute_symbol, snap);
+    }
+    // A malformed chain hides where the next section starts
+    if (next == NULL)
+      break;
+    sect = (uint8_t *)next;
   }
-  *((uint64_t *)section) = rte_be_to_cpu_64(*((uint64_t *)section));
-  int aarx = ant_id - ctx->prach_eaxc_offset;
-  if (aarx < 0 || aarx >= MAX_ANTENNAS) {
-    RATELIMIT(PRACH_ERR_LOG_RATELIMIT,
-              { LOG_W(HW, "PRACH CP: Invalid aarx %d (ant_id %d, eaxc_offset %d)\n", aarx, ant_id, ctx->prach_eaxc_offset); });
-    return;
-  }
-
-  int numerology = ctx->numerology;
-  int slot_in_frame = hdr->cmnhdr.field.slotId + hdr->cmnhdr.field.subframeId * (1 << numerology);
-  uint32_t start_symbol = hdr->cmnhdr.field.startSymbolId;
-  int num_symbols = section->hdr.u.s3.numSymbol;
-  int num_symbols_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * (1 << numerology) * NR_SYMBOLS_PER_SLOT;
-  uint64_t symbol_in_frame = slot_in_frame * NR_SYMBOLS_PER_SLOT + start_symbol;
-  uint32_t current_symbol_in_frame = ctx->current_absolute_symbol % num_symbols_per_frame;
-  uint8_t current_frame_id = (ctx->current_absolute_symbol / num_symbols_per_frame) % 256;
-  int frame_diff = (int)hdr->cmnhdr.field.frameId - (int)current_frame_id;
-  if (frame_diff < -128) {
-    frame_diff += 256;
-  } else if (frame_diff > 127) {
-    frame_diff -= 256;
-  }
-  int32_t diff = frame_diff * num_symbols_per_frame + (int32_t)symbol_in_frame - (int32_t)current_symbol_in_frame;
-  txrx_window_histogram_count(&ctx->stats.prach_cplane_hist, diff);
-  uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
-
-  if (slot_in_frame < 0 || slot_in_frame >= MAX_SLOTS_PER_FRAME) {
-    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH CP: Invalid slot_in_frame %d\n", slot_in_frame); });
-    return;
-  }
-
-  prach_job_t *job = &ctx->prach_jobs[slot_in_frame][aarx];
-  if (job->active && job->start_absolute_symbol == target_absolute_symbol) {
-    ctx->stats.cplane_err_dup++;
-    ctx->stats.cplane_err_dup_prach++;
-    RATELIMIT(PRACH_ERR_LOG_RATELIMIT, {
-      LOG_W(HW, "PRACH CP: Duplicate packet for slot %d, aarx %d, start_symbol %lu\n", slot_in_frame, aarx, target_absolute_symbol);
-    });
-    return;
-  }
-  job->active = true;
-  job->start_absolute_symbol = target_absolute_symbol;
-  job->num_symbols = num_symbols;
-  job->section_id = section->hdr.u1.common.sectionId;
-  job->num_prb = section->hdr.u1.common.numPrbc == 0 ? ctx->num_prb : section->hdr.u1.common.numPrbc;
-  job->start_prb = section->hdr.u1.common.startPrbc;
-  job->filter_id = hdr->cmnhdr.field.filterIndex;
-  job->comp_method = (fh_comp_method_t)hdr->udComp.udCompMeth;
-  job->iq_width = hdr->udComp.udIqWidth == 0 ? XRAN_IQ_BITS_UNCOMPRESSED : hdr->udComp.udIqWidth;
-  RATELIMIT(PRACH_ERR_LOG_RATELIMIT, {
-    LOG_A(HW,
-          "PRACH JOB added slot_in_frame %d, aarx %d target_absolute_symbol %lu\n",
-          slot_in_frame,
-          aarx,
-          target_absolute_symbol);
-  });
+  count_section1_errors(ctx, errors, is_dl);
 }
 
 void handle_cplane_packet(void *context, void *pkt)
 {
   oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
+  oru_pcap_cplane_snap_t snap = {0};
+  oru_pcap_cplane_begin(pkt, &snap);
   struct xran_ecpri_hdr *ecpri_hdr;
   struct xran_recv_packet_info xran_recv_packet_info;
   int ret = xran_parse_ecpri_hdr(pkt, &ecpri_hdr, &xran_recv_packet_info);
@@ -681,8 +1214,7 @@ void handle_cplane_packet(void *context, void *pkt)
     rte_pktmbuf_free(pkt);
     return;
   }
-  uint8_t cu_port_id, band_sector_id, cc_id, ant_id;
-  xran_decompose_cid(ecpri_hdr->ecpri_xtc_id, &ctx->eaxcid_config, &cu_port_id, &band_sector_id, &cc_id, &ant_id);
+  const uint16_t eaxc = rte_be_to_cpu_16(ecpri_hdr->ecpri_xtc_id);
   ctx->stats.total_cplane++;
   struct xran_cp_radioapp_common_header *apphdr = (void *)rte_pktmbuf_adj(pkt, sizeof(struct xran_ecpri_hdr));
   if (apphdr == NULL) {
@@ -699,28 +1231,16 @@ void handle_cplane_packet(void *context, void *pkt)
 
   switch (apphdr->sectionType) {
     case XRAN_CP_SECTIONTYPE_1: {
-      struct xran_cp_radioapp_section1_header *hdr = (struct xran_cp_radioapp_section1_header *)apphdr;
-      struct xran_cp_radioapp_section1 *section = (void *)rte_pktmbuf_adj(pkt, sizeof(struct xran_cp_radioapp_section1_header));
-      if (section == NULL) {
-        ctx->stats.cplane_err_hdr++;
-        rte_pktmbuf_free(pkt);
-        return;
-      }
-      *((uint64_t *)section) = rte_be_to_cpu_64(*((uint64_t *)section));
-      if (hdr->cmnhdr.field.dataDirection == XRAN_DIR_DL) {
-        ctx->stats.cplane_received_dl++;
-        handle_dl_cplane_packet(ctx, pkt, hdr, section, ant_id);
-      } else {
-        ctx->stats.cplane_received_ul++;
-        handle_ul_cplane_packet(ctx, pkt, hdr, section, ant_id);
-      }
+      const bool is_dl = apphdr->field.dataDirection == XRAN_DIR_DL;
+      const oru_flow_t flow = oru_eaxc_classify(&ctx->eaxc_map, false, is_dl, eaxc);
+      handle_section1_message(ctx, pkt, (struct xran_cp_radioapp_section1_header *)apphdr, flow, &snap);
       rte_pktmbuf_free(pkt);
       return;
     }
     case XRAN_CP_SECTIONTYPE_3: {
       ctx->stats.cplane_received_prach++;
       struct xran_cp_radioapp_section3_header *hdr = (struct xran_cp_radioapp_section3_header *)apphdr;
-      handle_prach_cplane_packet(ctx, pkt, hdr, ant_id);
+      handle_prach_cplane_packet(ctx, pkt, hdr, oru_eaxc_classify(&ctx->eaxc_map, true, false, eaxc), &snap);
       rte_pktmbuf_free(pkt);
       return;
     }
@@ -731,44 +1251,6 @@ void handle_cplane_packet(void *context, void *pkt)
   }
 }
 
-static void print_histogram(const char *name, txrx_histogram_t *hist, uint32_t window_start, uint32_t window_end)
-{
-  if (hist->count == 0)
-    return;
-  char buf[4096];
-  int len = snprintf(buf,
-                     sizeof(buf),
-                     "  %s (mean: %.2f symbols) window [%u, %u]:",
-                     name,
-                     (double)hist->sum / hist->count,
-                     window_start,
-                     window_end);
-  bool first = true;
-  for (int i = 0; i < HIST_SIZE; i++) {
-    if (hist->hist[i] > 0) {
-      int bucket = i - HIST_SIZE / 2;
-      char bin_str[64];
-      int bin_len = 0;
-      if (i == 0) {
-        bin_len = snprintf(bin_str, sizeof(bin_str), "%s<=%+d:%lu", first ? " " : ", ", bucket, hist->hist[i]);
-      } else if (i == HIST_SIZE - 1) {
-        bin_len = snprintf(bin_str, sizeof(bin_str), "%s>=%+d:%lu", first ? " " : ", ", bucket, hist->hist[i]);
-      } else {
-        bin_len = snprintf(bin_str, sizeof(bin_str), "%s%+d:%lu", first ? " " : ", ", bucket, hist->hist[i]);
-      }
-      first = false;
-      if (len + bin_len < sizeof(buf)) {
-        strcpy(buf + len, bin_str);
-        len += bin_len;
-      } else {
-        break; // buffer full
-      }
-    }
-  }
-  LOG_I(HW, "%s\n", buf);
-  memset(hist, 0, sizeof(*hist));
-}
-
 void print_packet_processor_stats(void *context)
 {
   oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
@@ -777,14 +1259,17 @@ void print_packet_processor_stats(void *context)
 
   LOG_I(HW, "ORU Packet Processor Stats:\n");
   LOG_I(HW,
-        "  Total C-Plane Packets received: %lu (DL: %lu, UL: %lu, PRACH: %lu, Other: %lu)\n",
+        "  Total C-Plane Packets received: %lu (DL: %lu, UL: %lu of which SRS: %lu, PRACH: %lu, Other: %lu)\n",
         ctx->stats.total_cplane,
         ctx->stats.cplane_received_dl,
         ctx->stats.cplane_received_ul,
+        ctx->stats.cplane_received_srs,
         ctx->stats.cplane_received_prach,
         ctx->stats.cplane_received_other);
   LOG_I(HW, "  Total U-Plane Packets received: %lu\n", ctx->stats.total_uplane_received);
   LOG_I(HW, "  Total U-Plane Packets sent: %lu\n", ctx->thread_safe_stats.total_uplane_sent);
+  if (ctx->thread_safe_stats.uplane_tx_dropped > 0)
+    LOG_W(HW, "  U-Plane Packets dropped at transmit: %lu\n", ctx->thread_safe_stats.uplane_tx_dropped);
   if (ctx->thread_safe_stats.ul_uplane_ota_delay_count > 0)
     LOG_I(HW,
           "  UL U-Plane OTA delay (mean symbols): %.2f (%lu packets)\n",
@@ -807,6 +1292,8 @@ void print_packet_processor_stats(void *context)
           ctx->stats.cplane_err_dup_dl,
           ctx->stats.cplane_err_dup_ul,
           ctx->stats.cplane_err_dup_prach);
+  if (ctx->stats.cplane_section_repeated > 0)
+    LOG_I(HW, "  C-Plane Repeated sectionIds (first citation used): %lu\n", ctx->stats.cplane_section_repeated);
   if (ctx->stats.uplane_err_early > 0)
     LOG_I(HW, "  U-Plane Timing Early Errors: %lu\n", ctx->stats.uplane_err_early);
   if (ctx->stats.uplane_err_late > 0)
@@ -815,12 +1302,22 @@ void print_packet_processor_stats(void *context)
     LOG_I(HW, "  U-Plane Duplicate Packet Errors: %lu\n", ctx->stats.uplane_err_dup);
   if (ctx->stats.uplane_missing_cplane > 0)
     LOG_I(HW, "  U-Plane Missing C-Plane Errors: %lu\n", ctx->stats.uplane_missing_cplane);
+  if (ctx->stats.dl_stream_pool_exhausted > 0)
+    LOG_I(HW, "  DL Stream Pool Exhausted Errors: %lu\n", ctx->stats.dl_stream_pool_exhausted);
+  if (ctx->stats.dl_stream_sections_exhausted > 0)
+    LOG_I(HW, "  DL Stream Sections Exhausted Errors: %lu\n", ctx->stats.dl_stream_sections_exhausted);
+  if (ctx->stats.dl_fragments_pool_exhausted > 0)
+    LOG_I(HW, "  DL Fragment Pool Exhausted Errors: %lu\n", ctx->stats.dl_fragments_pool_exhausted);
+  if (ctx->stats.invalid_eaxc_id > 0)
+    LOG_I(HW, "  Invalid Eaxc/Antenna ID Errors: %lu\n", ctx->stats.invalid_eaxc_id);
   if (ctx->stats.dl_tdd_mismatch + ctx->thread_safe_stats.dl_tdd_mismatch > 0)
     LOG_I(HW, "  DL TDD Mismatch Errors: %lu\n", ctx->stats.dl_tdd_mismatch + ctx->thread_safe_stats.dl_tdd_mismatch);
   if (ctx->stats.ul_tdd_mismatch + ctx->thread_safe_stats.ul_tdd_mismatch > 0)
     LOG_I(HW, "  UL TDD Mismatch Errors: %lu\n", ctx->stats.ul_tdd_mismatch + ctx->thread_safe_stats.ul_tdd_mismatch);
   if (ctx->stats.ul_cplane_missing + ctx->thread_safe_stats.ul_cplane_missing > 0)
     LOG_I(HW, "  UL C-Plane Missing Errors: %lu\n", ctx->stats.ul_cplane_missing + ctx->thread_safe_stats.ul_cplane_missing);
+  if (ctx->stats.ul_cplane_err_invalid_num_symbols > 0)
+    LOG_I(HW, "  UL C-Plane Invalid numSymbol Errors: %lu\n", ctx->stats.ul_cplane_err_invalid_num_symbols);
   if (ctx->stats.prach_cplane_missing + ctx->thread_safe_stats.prach_cplane_missing > 0)
     LOG_I(HW,
           "  PRACH C-Plane Missing Errors: %lu (Never Received: %lu, Stale: %lu, Early: %lu)\n",
@@ -838,15 +1335,19 @@ void print_packet_processor_stats(void *context)
     LOG_I(HW,
           "  PRACH Jobs Pool Exhausted Errors: %lu\n",
           ctx->stats.prach_jobs_pool_exhausted + ctx->thread_safe_stats.prach_jobs_pool_exhausted);
+  if (ctx->stats.prach_fdm_unsupported > 0)
+    LOG_I(HW, "  PRACH Sections Dropped As Second FDM Occasion: %lu\n", ctx->stats.prach_fdm_unsupported);
+  if (ctx->stats.prach_sections_unserved > 0)
+    LOG_I(HW, "  PRACH Sections Never Served: %lu\n", ctx->stats.prach_sections_unserved);
   if (ctx->stats.out_of_mbufs + ctx->thread_safe_stats.out_of_mbufs > 0)
     LOG_I(HW, "  Out Of Mbufs Errors: %lu\n", ctx->stats.out_of_mbufs + ctx->thread_safe_stats.out_of_mbufs);
   if (ctx->stats.application_too_slow > 0)
     LOG_I(HW, "  Application Too Slow Errors: %lu\n", ctx->stats.application_too_slow);
 
-  print_histogram("DL C-Plane", &ctx->stats.dl_cplane_hist, ctx->T2a_max_cp_sym_diff, ctx->T2a_min_cp_sym_diff);
-  print_histogram("DL U-Plane", &ctx->stats.dl_uplane_hist, ctx->T2a_max_up_dl_sym_diff, ctx->T2a_min_up_dl_sym_diff);
-  print_histogram("UL C-Plane", &ctx->stats.ul_cplane_hist, ctx->T2a_max_cp_sym_diff, ctx->T2a_min_cp_sym_diff);
-  print_histogram("PRACH C-Plane", &ctx->stats.prach_cplane_hist, ctx->T2a_max_cp_sym_diff, ctx->T2a_min_cp_sym_diff);
+  fh_histogram_print("DL C-Plane", &ctx->stats.dl_cplane_hist, ctx->T2a_max_cp_sym_diff, ctx->T2a_min_cp_sym_diff);
+  fh_histogram_print("DL U-Plane", &ctx->stats.dl_uplane_hist, ctx->T2a_max_up_dl_sym_diff, ctx->T2a_min_up_dl_sym_diff);
+  fh_histogram_print("UL C-Plane", &ctx->stats.ul_cplane_hist, ctx->T2a_max_cp_sym_diff, ctx->T2a_min_cp_sym_diff);
+  fh_histogram_print("PRACH C-Plane", &ctx->stats.prach_cplane_hist, ctx->T2a_max_cp_sym_diff, ctx->T2a_min_cp_sym_diff);
 }
 
 void get_packet_processor_stats(void *context, oru_packet_processor_stats_t *out_stats)
@@ -866,31 +1367,24 @@ void get_packet_processor_stats(void *context, oru_packet_processor_stats_t *out
     out_stats->prach_jobs_pool_exhausted += ctx->thread_safe_stats.prach_jobs_pool_exhausted;
     out_stats->out_of_mbufs += ctx->thread_safe_stats.out_of_mbufs;
     out_stats->total_uplane_sent = ctx->thread_safe_stats.total_uplane_sent;
+    out_stats->uplane_tx_dropped = ctx->thread_safe_stats.uplane_tx_dropped;
     out_stats->ul_uplane_ota_delay_sum += ctx->thread_safe_stats.ul_uplane_ota_delay_sum;
     out_stats->ul_uplane_ota_delay_count += ctx->thread_safe_stats.ul_uplane_ota_delay_count;
   }
 }
 
-static void unpack_iq(c16_t *txdataF, const uint8_t *iqdata, int start_prb, int num_prb,
-                      fh_comp_method_t comp_method, uint8_t iq_width)
-{
-  if (comp_method != FH_COMP_NONE) {
-    fh_decompress_prbs(comp_method, iq_width, num_prb,
-                       (const int8_t *)iqdata,
-                       (int16_t *)&txdataF[start_prb * NR_NB_SC_PER_RB]);
-  } else {
-    const uint16_t *source = (const uint16_t *)iqdata;
-    uint16_t *destination = (uint16_t *)&txdataF[start_prb * NR_NB_SC_PER_RB];
-    for (int j = 0; j < num_prb * NR_NB_SC_PER_RB * 2; j++)
-      destination[j] = rte_bswap16(source[j]);
-  }
-}
-
-void read_dl_iq(void *context, uint32_t **txdataF, int nb_tx, uint64_t *hyper_frame, int *frame, int *slot, int *symbol)
+int read_dl_iq_streams(void *context,
+                       dl_iq_stream_t *streams,
+                       uint32_t *iq_arena,
+                       int max_streams,
+                       uint64_t *hyper_frame,
+                       int *frame,
+                       int *slot,
+                       int *symbol)
 {
   oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
   if (ctx == NULL)
-    return;
+    return -1;
   dl_symbol_job_t *job;
   int ret = -1;
   while (ret != 0) {
@@ -898,35 +1392,71 @@ void read_dl_iq(void *context, uint32_t **txdataF, int nb_tx, uint64_t *hyper_fr
     rte_pause();
   }
 
-  uint64_t absolute_gps_symbol = job->absolute_symbol;
-  int numerology = ctx->numerology;
-  int num_symbols_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * (1 << numerology) * NR_SYMBOLS_PER_SLOT;
-  *hyper_frame = (absolute_gps_symbol / num_symbols_per_frame) / 1024;
-  *frame = (absolute_gps_symbol / num_symbols_per_frame) % 1024;
-  *slot = (absolute_gps_symbol % num_symbols_per_frame) / NR_SYMBOLS_PER_SLOT;
-  *symbol = absolute_gps_symbol % NR_SYMBOLS_PER_SLOT;
+  fh_split_absolute_symbol(ctx->numerology, job->absolute_symbol, hyper_frame, frame, slot, symbol);
 
-  for (int aatx = 0; aatx < nb_tx; aatx++) {
-    memset(txdataF[aatx], 0, ctx->num_prb * NR_NB_SC_PER_RB * sizeof(uint32_t));
-    if (job->per_antenna[aatx].num_rx_fragments == 0) {
+  // Each fragment becomes one output stream, packed back to back in iq_arena (start_prb/num_prb are
+  // metadata, not an offset into a full-band buffer). add_dl_fragment() kept the total within
+  // DL_IQ_ARENA_PRBS(), so the arena cannot overflow.
+  int out_count = 0;
+  size_t arena_off = 0;
+  for (int f = 0; f < job->num_fragments; f++) {
+    dl_fragment_t *frag = &job->fragments[f];
+    if (out_count >= max_streams) {
+      // Caller-sized array too small for what this symbol actually carried - drop the rest rather
+      // than overflow. Sizing streams/iq_arena for MAX_DL_FRAGMENTS_PER_SYMBOL avoids this.
+      LOG_W(HW, "ORU: read_dl_iq_streams() output too small (max_streams=%d) - dropping remaining fragments\n", max_streams);
+      if (frag->mbuf) {
+        rte_pktmbuf_free(frag->mbuf);
+      }
       continue;
     }
-    for (int k = 0; k < job->per_antenna[aatx].num_rx_fragments; k++) {
-      unpack_iq((c16_t *)txdataF[aatx],
-                job->per_antenna[aatx].rx_fragments[k].iq_data,
-                job->per_antenna[aatx].rx_fragments[k].start_prbc,
-                job->per_antenna[aatx].rx_fragments[k].num_prbc,
-                job->comp_method,
-                job->iq_width);
-      if (job->per_antenna[aatx].rx_fragments[k].mbuf) {
-        rte_pktmbuf_free(job->per_antenna[aatx].rx_fragments[k].mbuf);
-      }
+    dl_iq_stream_t *out = &streams[out_count];
+    out->ant_id = frag->eaxc_id;
+    out->beam_id = frag->beam_id;
+    out->start_prb = frag->start_prbc;
+    out->num_prb = frag->num_prbc;
+    out->iq = iq_arena + arena_off;
+    arena_off += (size_t)frag->num_prbc * NR_NB_SC_PER_RB;
+    fh_unpack_prbs(frag->comp_method, frag->iq_width, 0, frag->num_prbc, frag->iq_data, out->iq);
+    if (frag->mbuf) {
+      rte_pktmbuf_free(frag->mbuf);
     }
+    out_count++;
   }
+
   ret = rte_ring_enqueue(ctx->dl_free_jobs, (void *)job);
   AssertFatal(ret == 0,
               "Failed to enqueue to ring dl_free_jobs. dl_free_jobs num_elements %d\n",
               rte_ring_count(ctx->dl_free_jobs));
+  return out_count;
+}
+
+// Absolute symbol of symbol `symbol` of slot_in_frame, the occurrence nearest to now
+static uint64_t prach_target_symbol(const oru_packet_processor_context_t *ctx, int slot_in_frame, int symbol)
+{
+  int num_symbols_per_frame = fh_symbols_per_frame(ctx->numerology);
+  uint32_t current_symbol_in_frame = ctx->current_absolute_symbol % num_symbols_per_frame;
+  int symbol_in_frame = NR_SYMBOLS_PER_SLOT * slot_in_frame + symbol;
+  int32_t diff = symbol_in_frame - current_symbol_in_frame;
+  if (diff < -num_symbols_per_frame / 2) {
+    diff += num_symbols_per_frame;
+  } else if (diff > num_symbols_per_frame / 2) {
+    diff -= num_symbols_per_frame;
+  }
+  return ctx->current_absolute_symbol + diff;
+}
+
+int get_prach_beam_id(void *context, int slot_in_frame, int aarx, int symbol)
+{
+  oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
+  if (ctx == NULL || slot_in_frame < 0 || slot_in_frame >= FH_MAX_SLOTS_PER_FRAME || aarx < 0 || aarx >= MAX_ANTENNAS)
+    return -1;
+  const uint64_t target_absolute_symbol = prach_target_symbol(ctx, slot_in_frame, symbol);
+  const prach_job_t *job = find_prach_job(ctx, slot_in_frame, aarx, target_absolute_symbol);
+  if (job == NULL || target_absolute_symbol < job->start_absolute_symbol
+      || target_absolute_symbol >= job->start_absolute_symbol + job->num_symbols)
+    return -1;
+  return job->beam_id;
 }
 
 int get_ready_job_count(void *context)
@@ -937,52 +1467,7 @@ int get_ready_job_count(void *context)
   return rte_ring_count(ctx->dl_ready_jobs);
 }
 
-void fill_ecpri_header(struct xran_ecpri_hdr *ecpri_header,
-                       struct xran_eaxcid_config *eaxcid_config,
-                       uint8_t ecpri_mesg_type,
-                       size_t ecpri_payload_size,
-                       uint8_t CC_ID,
-                       uint8_t Ant_ID,
-                       uint8_t seq_id,
-                       uint8_t oxu_port_id)
-{
-  ecpri_header->cmnhdr.data.data_num_1 = 0x0;
-  ecpri_header->cmnhdr.bits.ecpri_ver = XRAN_ECPRI_VER;
-  ecpri_header->cmnhdr.bits.ecpri_mesg_type = ecpri_mesg_type;
-  ecpri_header->cmnhdr.bits.ecpri_payl_size = rte_cpu_to_be_16(ecpri_payload_size);
-  ecpri_header->ecpri_xtc_id = xran_compose_cid(eaxcid_config, 0, 0, CC_ID, Ant_ID);
-  ecpri_header->ecpri_seq_id.bits.seq_id = seq_id;
-  ecpri_header->ecpri_seq_id.bits.e_bit = 1;
-  ecpri_header->ecpri_seq_id.bits.sub_seq_id = 0;
-  /// No byteswap for ecpri_seq_id. Possibly because of inverse definition in xran
-}
 
-void fill_radio_app_header(struct radio_app_common_hdr *radio_app_header,
-                           int filter_id,
-                           int direction,
-                           int frame,
-                           int slot,
-                           int symbol,
-                           int mu)
-{
-  radio_app_header->frame_id = frame & 0xff;
-  radio_app_header->sf_slot_sym.slot_id = slot % (1 << mu);
-  radio_app_header->sf_slot_sym.subframe_id = slot / (1 << mu);
-  radio_app_header->sf_slot_sym.symb_id = symbol;
-  radio_app_header->sf_slot_sym.value = rte_cpu_to_be_16(radio_app_header->sf_slot_sym.value);
-  radio_app_header->data_feature.data_direction = direction;
-  radio_app_header->data_feature.payl_ver = 1;
-  radio_app_header->data_feature.filter_id = filter_id;
-}
-
-void fill_data_section_header(struct data_section_hdr *data_section_hdr, int num_prb, int start_prb, int section_id)
-{
-  data_section_hdr->fields.all_bits = 0;
-  data_section_hdr->fields.num_prbu = (uint8_t)XRAN_CONVERT_NUMPRBC(num_prb);
-  data_section_hdr->fields.start_prbu = (start_prb & 0x03ff);
-  data_section_hdr->fields.sect_id = section_id;
-  data_section_hdr->fields.all_bits = rte_cpu_to_be_32(data_section_hdr->fields.all_bits);
-}
 
 int poll_ul_job(void *context, ul_job_t *job)
 {
@@ -999,6 +1484,23 @@ int poll_ul_job(void *context, ul_job_t *job)
   return -1;
 }
 
+// Send a batch of U-plane packets. The eCPRI sequence numbers are assigned here, per eAxC, under the
+// lock that also covers the send: several workers build packets and reach the transmitter out of build
+// order (O-RAN CUS 3.1.3.1.7).
+static void send_uplane(oru_packet_processor_context_t *ctx, struct rte_mbuf **mbufs, uint32_t num_mbufs)
+{
+  rte_spinlock_lock(&ctx->ul_send_lock);
+  for (uint32_t i = 0; i < num_mbufs; i++) {
+    struct xran_ecpri_hdr *ecpri_header = rte_pktmbuf_mtod(mbufs[i], struct xran_ecpri_hdr *);
+    const uint16_t eaxc = rte_be_to_cpu_16(ecpri_header->ecpri_xtc_id);
+    ecpri_header->ecpri_seq_id.bits.seq_id = ctx->ul_seq_id[eaxc]++;
+  }
+  int sent = ctx->send_func(ctx->io_controller, mbufs, num_mbufs);
+  rte_spinlock_unlock(&ctx->ul_send_lock);
+  ctx->thread_safe_stats.total_uplane_sent += sent;
+  ctx->thread_safe_stats.uplane_tx_dropped += num_mbufs - sent;
+}
+
 void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *job)
 {
   oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
@@ -1011,27 +1513,18 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
               job->symbol + job->num_symbols);
 
   // Delay from OTA symbol to packet send: current timer symbol minus the absolute symbol of this UL symbol.
-  const int slots_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * (1 << ctx->numerology);
-  const uint64_t ota_absolute_symbol = (uint64_t)job->hyper_frame * 1024ULL * slots_per_frame * NR_SYMBOLS_PER_SLOT
-                                       + (uint64_t)job->frame * slots_per_frame * NR_SYMBOLS_PER_SLOT
-                                       + (uint64_t)job->slot_in_frame * NR_SYMBOLS_PER_SLOT
-                                       + (uint64_t)symbol;
+  const uint64_t ota_absolute_symbol = fh_absolute_symbol(ctx->numerology, job->hyper_frame, job->frame, job->slot_in_frame, symbol);
   int64_t delay = (int64_t)ctx->current_absolute_symbol - (int64_t)ota_absolute_symbol;
   atomic_fetch_add_explicit(&ctx->thread_safe_stats.ul_uplane_ota_delay_sum, delay, memory_order_relaxed);
   atomic_fetch_add_explicit(&ctx->thread_safe_stats.ul_uplane_ota_delay_count, 1, memory_order_relaxed);
 
-  int aarx = job->antenna_id;
-  if (aarx < 0 || aarx >= MAX_ANTENNAS) {
-    LOG_W(HW, "ORU: Invalid antenna index %d\n", aarx);
-    return;
-  }
-
   const bool use_comp = (job->response_payload.comp_method != 0);
+  const size_t comp_hdr_len = ul_comp_hdr_len(ctx, job->response_payload.comp_method);
 
   int section_id = job->response_payload.section_id;
   int total_ul_rbs = job->num_prb;
   int start_prb_base = job->start_prb;
-  int frame = job->frame;
+  int frame = job->frame & 0xff;
   int slot_in_frame = job->slot_in_frame;
   int mu = ctx->numerology;
 
@@ -1039,11 +1532,8 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
   uint32_t num_mbufs = 0;
 
   int rbs_sent = 0;
-  size_t overhead = sizeof(struct rte_ether_hdr) + sizeof(struct xran_ecpri_hdr) + sizeof(struct radio_app_common_hdr)
-                    + sizeof(struct data_section_hdr);
-  if (use_comp) {
-    overhead += sizeof(struct data_section_compression_hdr);
-  }
+  const size_t overhead = sizeof(struct rte_ether_hdr) + sizeof(struct xran_ecpri_hdr) + sizeof(struct radio_app_common_hdr)
+                          + sizeof(struct data_section_hdr) + comp_hdr_len;
   const size_t prb_bytes = use_comp ? (size_t)FH_COMP_PRB_BYTES(job->response_payload.iq_width)
                                     : (size_t)(NR_NB_SC_PER_RB * sizeof(int32_t));
   int max_prb_per_packet = (int)((ctx->mtu - overhead) / prb_bytes);
@@ -1060,10 +1550,8 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
       break;
     }
 
-    size_t header_length = sizeof(struct xran_ecpri_hdr) + sizeof(struct radio_app_common_hdr) + sizeof(struct data_section_hdr);
-    if (use_comp) {
-      header_length += sizeof(struct data_section_compression_hdr);
-    }
+    const size_t header_length =
+        sizeof(struct xran_ecpri_hdr) + sizeof(struct radio_app_common_hdr) + sizeof(struct data_section_hdr) + comp_hdr_len;
     const uint num_sc = num_ul_rbs * NR_NB_SC_PER_RB;
     size_t data_len = use_comp ? (size_t)FH_COMP_PRB_BYTES(job->response_payload.iq_width) * num_ul_rbs
                                : (size_t)sizeof(int32_t) * num_sc;
@@ -1076,15 +1564,14 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
     }
 
     if (num_mbufs == (MAX_MBUFS_PER_SYMBOL - 1)) {
-      ctx->send_func(ctx->io_controller, mbufs, num_mbufs);
-      ctx->thread_safe_stats.total_uplane_sent += num_mbufs;
+      send_uplane(ctx, mbufs, num_mbufs);
       num_mbufs = 0;
     }
     mbufs[num_mbufs++] = pkt;
 
     struct xran_ecpri_hdr *ecpri_header = (struct xran_ecpri_hdr *)buf;
     uint16_t ecpri_payload_size = (uint16_t)(header_length - 4 + data_len);
-    fill_ecpri_header(ecpri_header, &ctx->eaxcid_config, ECPRI_IQ_DATA, ecpri_payload_size, 0, aarx, ctx->pusch_seq_id[aarx]++, 0);
+    fill_ecpri_header(ecpri_header, ECPRI_IQ_DATA, ecpri_payload_size, job->eaxc, 0 /* see send_uplane() */);
 
     struct radio_app_common_hdr *radio_app_header = (struct radio_app_common_hdr *)(ecpri_header + 1);
     fill_radio_app_header(radio_app_header, 0, XRAN_DIR_UL, frame, slot_in_frame, symbol, mu);
@@ -1092,16 +1579,10 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
     struct data_section_hdr *data_section_header = (struct data_section_hdr *)(radio_app_header + 1);
     fill_data_section_header(data_section_header, num_ul_rbs, start_prb_base + rbs_sent, section_id);
 
-    uint8_t *iq_data_start;
-    if (use_comp) {
-      struct data_section_compression_hdr *compression_header = (struct data_section_compression_hdr *)(data_section_header + 1);
-      compression_header->ud_comp_hdr.ud_comp_meth = job->response_payload.comp_method;
-      compression_header->ud_comp_hdr.ud_iq_width = XRAN_CONVERT_IQWIDTH(job->response_payload.iq_width);
-      compression_header->rsrvd = 0;
-      iq_data_start = (uint8_t *)(compression_header + 1);
-    } else {
-      iq_data_start = (uint8_t *)(data_section_header + 1);
-    }
+    uint8_t *iq_data_start = put_ul_comp_hdr(ctx,
+                                             (uint8_t *)(data_section_header + 1),
+                                             job->response_payload.comp_method,
+                                             job->response_payload.iq_width);
 
     const int16_t *src = (const int16_t *)&rxdataF[(start_prb_base + rbs_sent) * NR_NB_SC_PER_RB];
     if (use_comp) {
@@ -1119,10 +1600,8 @@ void write_ul_iq(void *context, uint32_t *rxdataF, int symbol, const ul_job_t *j
     rbs_sent += num_ul_rbs;
   }
 
-  if (num_mbufs > 0) {
-    ctx->send_func(ctx->io_controller, mbufs, num_mbufs);
-    ctx->thread_safe_stats.total_uplane_sent += num_mbufs;
-  }
+  if (num_mbufs > 0)
+    send_uplane(ctx, mbufs, num_mbufs);
 }
 
 void write_prach_iq(void *context, uint32_t **txdataF, int nb_rx, int frame, int slot_in_frame, int symbol)
@@ -1131,30 +1610,20 @@ void write_prach_iq(void *context, uint32_t **txdataF, int nb_rx, int frame, int
   if (ctx == NULL)
     return;
 
-  int numerology = ctx->numerology;
-  int num_symbols_per_frame = NR_NUMBER_OF_SUBFRAMES_PER_FRAME * (1 << numerology) * NR_SYMBOLS_PER_SLOT;
-  uint32_t current_symbol_in_frame = ctx->current_absolute_symbol % num_symbols_per_frame;
-  int symbol_in_frame = NR_SYMBOLS_PER_SLOT * slot_in_frame + symbol;
-  int32_t diff = symbol_in_frame - current_symbol_in_frame;
-  if (diff < -num_symbols_per_frame / 2) {
-    diff += num_symbols_per_frame;
-  } else if (diff > num_symbols_per_frame / 2) {
-    diff -= num_symbols_per_frame;
-  }
-  uint64_t target_absolute_symbol = ctx->current_absolute_symbol + diff;
+  uint64_t target_absolute_symbol = prach_target_symbol(ctx, slot_in_frame, symbol);
   struct rte_mbuf *mbufs[MAX_MBUFS_PER_SYMBOL];
   uint32_t num_mbufs = 0;
 
   for (int aarx = 0; aarx < nb_rx; aarx++) {
-    if (slot_in_frame < 0 || slot_in_frame >= MAX_SLOTS_PER_FRAME) {
+    if (slot_in_frame < 0 || slot_in_frame >= FH_MAX_SLOTS_PER_FRAME) {
       RATELIMIT(PRACH_ERR_LOG_RATELIMIT, { LOG_W(HW, "PRACH UP: Invalid slot_in_frame %d\n", slot_in_frame); });
       continue;
     }
-    prach_job_t *job = &ctx->prach_jobs[slot_in_frame][aarx];
-    if (!job->active || target_absolute_symbol < job->start_absolute_symbol
+    prach_job_t *job = find_prach_job(ctx, slot_in_frame, aarx, target_absolute_symbol);
+    if (job == NULL || target_absolute_symbol < job->start_absolute_symbol
         || target_absolute_symbol >= job->start_absolute_symbol + job->num_symbols) {
       ctx->thread_safe_stats.prach_cplane_missing++;
-      if (!job->active) {
+      if (job == NULL) {
         ctx->thread_safe_stats.prach_cplane_missing_inactive++;
         RATELIMIT(PRACH_ERR_LOG_RATELIMIT,
                   { LOG_W(HW, "PRACH UP: Missing C-Plane - Inactive job for slot %d, aarx %d\n", slot_in_frame, aarx); });
@@ -1196,12 +1665,16 @@ void write_prach_iq(void *context, uint32_t **txdataF, int nb_rx, int frame, int
     }
 
     const bool prach_compressed = job->comp_method != FH_COMP_NONE;
-    size_t header_length = sizeof(struct xran_ecpri_hdr) + sizeof(struct radio_app_common_hdr) + sizeof(struct data_section_hdr);
-    if (prach_compressed)
-      header_length += sizeof(struct data_section_compression_hdr);
+    const size_t header_length = sizeof(struct xran_ecpri_hdr) + sizeof(struct radio_app_common_hdr)
+                                 + sizeof(struct data_section_hdr) + ul_comp_hdr_len(ctx, job->comp_method);
     const uint prach_length = 139;
+    // O-RAN CUS, 8.3.2: uncompressed U-plane sections carry all 12 complex REs of each advertised PRB.
     size_t data_len = prach_compressed ? (size_t)FH_COMP_PRB_BYTES(job->iq_width) * FH_PRACH_NUM_PRBS
-                                       : (size_t)(prach_length + ctx->prach_kbar) * 2 * sizeof(uint16_t);
+                                       : (size_t)num_ul_rbs * NR_NB_SC_PER_RB * sizeof(c16_t);
+    if (!prach_compressed && data_len < (ctx->prach_kbar + prach_length * 2) * sizeof(uint16_t)) {
+      rte_pktmbuf_free(pkt);
+      continue;
+    }
 
     char *buf = rte_pktmbuf_append(pkt, (uint16_t)(header_length + data_len));
     if (buf == NULL) {
@@ -1213,46 +1686,70 @@ void write_prach_iq(void *context, uint32_t **txdataF, int nb_rx, int frame, int
     }
 
     mbufs[num_mbufs++] = pkt;
+    job->served = true;
 
     struct xran_ecpri_hdr *ecpri_header = (struct xran_ecpri_hdr *)buf;
     uint16_t ecpri_payload_size = (uint16_t)(header_length - 4 + data_len);
 
-    fill_ecpri_header(ecpri_header,
-                      &ctx->eaxcid_config,
-                      ECPRI_IQ_DATA,
-                      ecpri_payload_size,
-                      0,
-                      aarx + ctx->prach_eaxc_offset,
-                      ctx->pusch_seq_id[aarx]++,
-                      0);
+    fill_ecpri_header(ecpri_header, ECPRI_IQ_DATA, ecpri_payload_size, job->eaxc, 0 /* see send_uplane() */);
 
     struct radio_app_common_hdr *radio_app_header = (struct radio_app_common_hdr *)(ecpri_header + 1);
-    fill_radio_app_header(radio_app_header, filter_id, XRAN_DIR_UL, frame, slot_in_frame, symbol, numerology);
+    fill_radio_app_header(radio_app_header, filter_id, XRAN_DIR_UL, frame & 0xff, slot_in_frame, symbol, ctx->numerology);
 
     struct data_section_hdr *data_section_header = (struct data_section_hdr *)(radio_app_header + 1);
     fill_data_section_header(data_section_header, num_ul_rbs, start_prb, section_id);
 
-    uint8_t *iq_data_start;
+    uint8_t *iq_data_start = put_ul_comp_hdr(ctx, (uint8_t *)(data_section_header + 1), job->comp_method, job->iq_width);
     if (prach_compressed) {
-      struct data_section_compression_hdr *comp_hdr =
-          (struct data_section_compression_hdr *)(data_section_header + 1);
-      comp_hdr->ud_comp_hdr.ud_comp_meth = job->comp_method;
-      comp_hdr->ud_comp_hdr.ud_iq_width = XRAN_CONVERT_IQWIDTH(job->iq_width);
-      comp_hdr->rsrvd = 0;
-      iq_data_start = (uint8_t *)(comp_hdr + 1);
       fh_compress_prach(job->comp_method, job->iq_width, ctx->prach_kbar, (const int16_t *)txdataF[aarx], (int8_t *)iq_data_start);
     } else {
-      iq_data_start = (uint8_t *)(data_section_header + 1);
       const uint16_t *raw = (const uint16_t *)txdataF[aarx];
       uint16_t *dst = (uint16_t *)iq_data_start;
-      memset(dst, 0, (prach_length + ctx->prach_kbar) * 2 * sizeof(uint16_t));
+      memset(dst, 0, data_len);
       for (int i = 0; i < prach_length * 2; i++)
         dst[ctx->prach_kbar + i] = rte_cpu_to_be_16(raw[i]);
     }
   }
 
-  if (num_mbufs > 0) {
-    ctx->send_func(ctx->io_controller, mbufs, num_mbufs);
-    ctx->thread_safe_stats.total_uplane_sent += num_mbufs;
+  if (num_mbufs > 0)
+    send_uplane(ctx, mbufs, num_mbufs);
+}
+
+void test_get_dl_cplane_info(void *context, uint64_t target_absolute_symbol, int ant_id, bool *cplane_received, int *section_id, int *expected_iq)
+{
+  oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
+  if (!ctx) return;
+  uint32_t job_index = target_absolute_symbol % NUM_CONCURRENT_DL_SYMBOL_WINDOWS;
+  dl_symbol_job_t *job = ctx->dl_symbol_rx_window[job_index];
+  dl_stream_slot_t *stream = NULL;
+  if (job && job->absolute_symbol == target_absolute_symbol) {
+    for (int s = 0; s < job->num_streams && !stream; s++)
+      if (job->streams[s].eaxc_id == ant_id && job->streams[s].num_section_ids > 0)
+        stream = &job->streams[s];
   }
+  if (cplane_received) *cplane_received = stream != NULL;
+  if (stream) {
+    if (section_id) *section_id = stream->section_ids[0];
+    if (expected_iq) *expected_iq = stream->expected_iq;
+  }
+}
+
+void test_get_prach_cplane_info(void *context, int slot, uint16_t eaxc, bool *active, int *section_id, int *num_prb)
+{
+  oru_packet_processor_context_t *ctx = (oru_packet_processor_context_t *)context;
+  if (!ctx) return;
+  if (slot < 0 || slot >= FH_MAX_SLOTS_PER_FRAME) return;
+  int aarx = oru_eaxc_index(&ctx->eaxc_map, ORU_EAXC_PRACH, eaxc);
+  if (aarx < 0 || aarx >= MAX_ANTENNAS) return;
+  // the first active job of the slot, or the first job when none is active
+  prach_job_t *job = &ctx->prach_jobs[slot][aarx][0];
+  for (int i = 0; i < MAX_PRACH_JOBS; i++) {
+    if (ctx->prach_jobs[slot][aarx][i].active) {
+      job = &ctx->prach_jobs[slot][aarx][i];
+      break;
+    }
+  }
+  if (active) *active = job->active;
+  if (section_id) *section_id = job->section_id;
+  if (num_prb) *num_prb = job->num_prb;
 }

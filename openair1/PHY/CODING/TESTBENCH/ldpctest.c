@@ -17,10 +17,9 @@
 #include "coding_unitary_defs.h"
 #include "common/utils/LOG/log.h"
 #ifdef LDPC_CUDA
-#include <cuda_runtime.h>
+#include "PHY/gpu_compat.h"
+#include "PHY/gpu_alloc.h"
 #endif
-
-#define MAX_BLOCK_LENGTH 8448
 
 #ifndef malloc16
 #define malloc16(x) memalign(32, x)
@@ -29,7 +28,7 @@
 #define NR_LDPC_PROFILER_DETAIL
 
 ldpc_interface_t ldpc_orig, ldpc_toCompare;
-static double modulated_input[MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * 4][68 * 384];
+static double modulated_input[MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * 4][68 * 384];
 
 // 4-bit quantizer
 int8_t quantize4bit(double D, double x)
@@ -103,7 +102,7 @@ one_measurement_t test_ldpc(short max_iterations,
   reset_meas(&ret.time_decoder);
   // clock initiate
   // time_stats_t time,time_optim,tinput,tprep,tparity,toutput, time_decoder;
-  time_stats_t time, tinput, tinput_memcpy, tprep, tparity, toutput;
+  time_stats_t time, tinput, tprep, tparity, toutput;
   double n_iter_mean = 0;
   double n_iter_std = 0;
   int n_iter_max = 0;
@@ -139,7 +138,6 @@ one_measurement_t test_ldpc(short max_iterations,
 
   reset_meas(&time);
   reset_meas(&tinput);
-  reset_meas(&tinput_memcpy);
   reset_meas(&tprep);
   reset_meas(&tparity);
   reset_meas(&toutput);
@@ -259,12 +257,12 @@ one_measurement_t test_ldpc(short max_iterations,
 
   // generate input block
 #ifdef LDPC_CUDA
-  cudaHostAlloc((void **)&test_input_p, n_segments * sizeof(uint8_t *), cudaHostAllocMapped);
+  test_input_p = gpuHostAlloc_or_fail(n_segments * sizeof(uint8_t *), gpuHostAllocMapped);
   test_input = (uint8_t **)test_input_p;
 #endif
   for (int j = 0; j < n_segments; j++) {
 #ifdef LDPC_CUDA
-    cudaHostAlloc((void **)&test_input[j], ((K + 7) & ~7) / 8, cudaHostAllocMapped);
+    test_input[j] = gpuHostAlloc_or_fail(((K + 7) & ~7) / 8, gpuHostAllocMapped);
 #else
     test_input[j] = malloc16(((K + 7) & ~7) / 8);
     memset(test_input[j], 0, ((K + 7) & ~7) / 8);
@@ -291,7 +289,6 @@ one_measurement_t test_ldpc(short max_iterations,
   impp.gen_code = gen_code;
   impp.tparity = &tparity;
   impp.tinput = &tinput;
-  impp.tinput_memcpy = &tinput_memcpy;
   impp.toutput = &toutput;
 
   if (ntrials == 0)
@@ -371,12 +368,13 @@ one_measurement_t test_ldpc(short max_iterations,
     }
 
     // Decoder
+    const int output_bytes = (Kprime + 7) / 8;
     bool seg_error[n_segments];
     for (int j = 0; j < n_segments; j++) {
       start_meas(&ret.time_decoder);
       set_abort(&dec_abort, false);
-      int8_t *input = use32bit ? channel_output_fixed_dev : &channel_output_fixed[j];
-      uint8_t *output = use32bit ? estimated_output_dev : &estimated_output[j * Kprime];
+      int8_t *input = use32bit ? channel_output_fixed_dev : &channel_output_fixed[j * 68 * 384];
+      uint8_t *output = use32bit ? estimated_output_dev : &estimated_output[j * output_bytes];
       // when using LDPC CUDA, the segment interface for decoding handles all
       // segments, unlike the optim/orig libraries (so the API is handled
       // differently). Account for this below by calling into it only on first
@@ -387,18 +385,19 @@ one_measurement_t test_ldpc(short max_iterations,
       stop_meas(&ret.time_decoder);
 
       // count errors
-      seg_error[j] = memcmp(&estimated_output[j * (Kprime >> 3)], test_input[j], ((Kprime + 7) & ~7) / 8) != 0;
+      seg_error[j] = memcmp(&estimated_output[j * output_bytes], test_input[j], output_bytes) != 0;
       if (seg_error[j])
         segment_bler++;
       for (int i = 0; i < Kprime; i++) {
-        unsigned char estoutputbit = (estimated_output[j * (Kprime >> 3) + (i / 8)] & (1 << (i & 7))) >> (i & 7);
+        unsigned char estoutputbit = (estimated_output[j * output_bytes + (i / 8)] & (1 << (i & 7))) >> (i & 7);
         unsigned char inputbit = (test_input[j][i / 8] & (1 << (i & 7))) >> (i & 7); // Further correct for multiple segments
         if (estoutputbit != inputbit)
           ret.errors_bit++;
       }
-
+      // ldpctest uses parity-check termination (check_crc == NULL),
+      // so n_iter already represents the actual number of iterations.
       n_iter_mean += n_iter;
-      n_iter_std += pow(n_iter - 1, 2);
+      n_iter_std += pow(n_iter, 2);
 
       if (n_iter > n_iter_max)
         n_iter_max = n_iter;
@@ -416,30 +415,29 @@ one_measurement_t test_ldpc(short max_iterations,
     }
   }
 
-  ret.dec_iter.n_iter_mean = n_iter_mean / (double)ntrials / (double)n_segments - 1;
-  ret.dec_iter.n_iter_std =
-      sqrt(n_iter_std / (double)ntrials / (double)n_segments - pow(n_iter_mean / (double)ntrials / (double)n_segments - 1, 2));
-  ret.dec_iter.n_iter_max = n_iter_max - 1;
+  ret.dec_iter.n_iter_mean = n_iter_mean / (double)ntrials / (double)n_segments;
+  ret.dec_iter.n_iter_std = sqrt(
+      fmax(0.0, n_iter_std / (double)ntrials / (double)n_segments - pow(n_iter_mean / (double)ntrials / (double)n_segments, 2)));
+  ret.dec_iter.n_iter_max = n_iter_max;
 
   ret.errors_bit_uncoded = ret.errors_bit_uncoded / (double)((Kb + nrows - no_punctured_columns - 2) * Zc - removed_bit);
 
   for (int j = 0; j < n_segments; j++) {
 #ifdef LDPC_CUDA
-    cudaFreeHost(test_input[j]);
+    gpuFreeHost(test_input[j]);
 #else
     free(test_input[j]);
 #endif
     free(channel_input[j]);
   }
 #ifdef LDPC_CUDA
-  cudaFreeHost(test_input);
+  gpuFreeHost(test_input);
 #endif
   free(channel_input_optim);
 
   print_meas(&time, "ldpc_encoder", NULL, NULL);
   print_meas(&ret.time_optim, "ldpc_encoder_optim", NULL, NULL);
   print_meas(&tinput, "ldpc_encoder_optim(input)", NULL, NULL);
-  print_meas(&tinput_memcpy, "ldpc_encoder_optim(input memcpy)", NULL, NULL);
   print_meas(&tprep, "ldpc_encoder_optim(prep)", NULL, NULL);
   print_meas(&tparity, "ldpc_encoder_optim(parity)", NULL, NULL);
   print_meas(&toutput, "ldpc_encoder_optim(output)", NULL, NULL);
@@ -467,7 +465,7 @@ int main(int argc, char *argv[])
   // default to check output inside ldpc, the NR version checks the outer CRC defined by 3GPP
   char *ldpc_version = "";
   /* version of the ldpc decoder library to use (XXX suffix to use when loading libldpc_XXX.so */
-  short max_iterations = 5;
+  short max_iterations = 6;
   int n_segments = 1;
   // double rate=0.333;
   int ret = 1;
@@ -490,7 +488,8 @@ int main(int argc, char *argv[])
   short BG = 0, Zc;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[LDPCTEST] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
   logInit();
 
@@ -550,7 +549,7 @@ int main(int argc, char *argv[])
         break;
       case 'g':
         gen_code = atoi(optarg);
-        AssertFatal(gen_code <= 4, "gen_code %d is not allowed\n", gen_code);
+        AssertFatal(gen_code <= 5, "gen_code %d is not allowed\n", gen_code);
         n_trials = 0;
         break;
       case 'h':
@@ -568,7 +567,7 @@ int main(int argc, char *argv[])
         printf("-s SNR per information bit (EbNo) in dB, Default: -2\n");
         printf("-S Number of segments (Maximum: 8), Default: 1\n");
         printf("-t SNR simulation step, Default: 0.1\n");
-        printf("-i Max decoder iterations, Default: 5\n");
+        printf("-i Max decoder iterations, Default: 6\n");
         printf("-u Set SNR per coded bit, Default: 0\n");
         printf("-v _XXX Set ldpc shared library version. libldpc_XXX.so will be used \n");
         exit(1);
@@ -582,6 +581,9 @@ int main(int argc, char *argv[])
   printf("loading %s\n", ldpc_version);
   load_LDPClib(ldpc_version, &ldpc_toCompare);
   int use32bit = strcmp(ldpc_version, "_cuda") == 0;
+  if (!use32bit) {
+    AssertFatal(n_segments >= 1 && n_segments <= 8, "ldpctest CPU path supports 1 to 8 segments, got %d\n", n_segments);
+  }
   if (use32bit)
     printf("ldpc_cuda detected, will call LDPCencoder32() instead of LDPCencoder()\n");
   ldpc_toCompare.LDPCinit();
@@ -591,15 +593,11 @@ int main(int argc, char *argv[])
   // find minimum value in all sets of lifting size
   Zc = 0;
 #ifdef LDPC_CUDA
-  cudaError_t err = cudaHostAlloc((void **)&estimated_output, sizeof(uint8_t) * n_segments * Kprime, cudaHostAllocMapped);
-  AssertFatal(err == cudaSuccess, "cudaHostAlloc() estimated_output n_segments %d Kprime %d\n", n_segments, Kprime);
-  err = cudaHostAlloc((void **)&channel_output_fixed, sizeof(int8_t) * n_segments * 68 * 384, cudaHostAllocMapped);
-  AssertFatal(err == cudaSuccess, "channel_output_fixed n_segments %d\n", n_segments);
+  estimated_output = gpuHostAlloc_or_fail(sizeof(uint8_t) * n_segments * Kprime, gpuHostAllocMapped);
+  channel_output_fixed = gpuHostAlloc_or_fail(sizeof(int8_t) * n_segments * 68 * 384, gpuHostAllocMapped);
   if (use32bit == 1) {
-    err = cudaHostGetDevicePointer((void **)&estimated_output_dev, estimated_output, 0);
-    AssertFatal(err == cudaSuccess, "estimated_output_dev\n");
-    err = cudaHostGetDevicePointer((void **)&channel_output_fixed_dev, channel_output_fixed, 0);
-    AssertFatal(err == cudaSuccess, "channel_output_fixed_dev\n");
+    estimated_output_dev = gpuHostGetDevicePointer_or_fail(estimated_output);
+    channel_output_fixed_dev = gpuHostGetDevicePointer_or_fail(channel_output_fixed);
     printf("estimated_output_dev %p, channel_output_fixed_dev %p\n", estimated_output_dev, channel_output_fixed_dev);
   }
 #else
@@ -652,23 +650,22 @@ int main(int argc, char *argv[])
     printf("SNR %f, Max iterations: %d\n", SNR, dec_iter[i].n_iter_max);
     printf("\n");
 
-    double cpu_freq = get_cpu_freq_GHz();
     time_stats_t *t_optim = &res.time_optim;
-    printf("Encoding time mean: %15.3f us\n", (double)t_optim->diff / t_optim->trials / 1000.0 / cpu_freq);
+    printf("Encoding time mean: %15.3f us\n", (double)t_optim->diff / t_optim->trials / 1000.0);
     printf("Encoding time std: %15.3f us\n",
-           sqrt((double)t_optim->diff_square / t_optim->trials / pow(1000, 2) / pow(cpu_freq, 2)
-                - pow((double)t_optim->diff / t_optim->trials / 1000.0 / cpu_freq, 2)));
-    printf("Encoding time max: %15.3f us\n", (double)t_optim->max / 1000.0 / cpu_freq);
+           sqrt((double)t_optim->diff_square / t_optim->trials / pow(1000, 2)
+                - pow((double)t_optim->diff / t_optim->trials / 1000.0, 2)));
+    printf("Encoding time max: %15.3f us\n", (double)t_optim->max / 1000.0);
     printf("\n");
 
     time_stats_t *t_decoder = &res.time_decoder;
     if (use32bit)
       printf("use32bit: decoding time mean per segment in average!\n");
-    printf("Decoding time mean: %15.3f us\n", (double)t_decoder->diff / t_decoder->trials / 1000.0 / cpu_freq);
+    printf("Decoding time mean: %15.3f us\n", (double)t_decoder->diff / t_decoder->trials / 1000.0);
     printf("Decoding time std: %15.3f us\n",
-           sqrt((double)t_decoder->diff_square / t_decoder->trials / pow(1000, 2) / pow(cpu_freq, 2)
-                - pow((double)t_decoder->diff / t_decoder->trials / 1000.0 / cpu_freq, 2)));
-    printf("Decoding time max: %15.3f us\n", (double)t_decoder->max / 1000.0 / cpu_freq);
+           sqrt((double)t_decoder->diff_square / t_decoder->trials / pow(1000, 2)
+                - pow((double)t_decoder->diff / t_decoder->trials / 1000.0, 2)));
+    printf("Decoding time max: %15.3f us\n", (double)t_decoder->max / 1000.0);
 
     fprintf(fd,
             "%f %f %f %f %f %f %f %f %f %f %f %f %d \n",
@@ -676,14 +673,14 @@ int main(int argc, char *argv[])
             (double)decoded_errors[i] / (double)n_trials,
             (double)res.errors_bit / (double)n_trials / (double)Kprime / (double)n_segments,
             res.errors_bit_uncoded / (double)n_trials / (double)n_segments,
-            (double)t_optim->diff / t_optim->trials / 1000.0 / cpu_freq,
-            sqrt((double)t_optim->diff_square / t_optim->trials / pow(1000, 2) / pow(cpu_freq, 2)
-                 - pow((double)t_optim->diff / t_optim->trials / 1000.0 / cpu_freq, 2)),
-            (double)t_optim->max / 1000.0 / cpu_freq,
-            (double)t_decoder->diff / t_decoder->trials / 1000.0 / cpu_freq,
-            sqrt((double)t_decoder->diff_square / t_decoder->trials / pow(1000, 2) / pow(cpu_freq, 2)
-                 - pow((double)t_decoder->diff / t_decoder->trials / 1000.0 / cpu_freq, 2)),
-            (double)t_decoder->max / 1000.0 / cpu_freq,
+            (double)t_optim->diff / t_optim->trials / 1000.0 ,
+            sqrt((double)t_optim->diff_square / t_optim->trials / pow(1000, 2)
+                 - pow((double)t_optim->diff / t_optim->trials / 1000.0, 2)),
+            (double)t_optim->max / 1000.0,
+            (double)t_decoder->diff / t_decoder->trials / 1000.0,
+            sqrt((double)t_decoder->diff_square / t_decoder->trials / pow(1000, 2)
+                 - pow((double)t_decoder->diff / t_decoder->trials / 1000.0, 2)),
+            (double)t_decoder->max / 1000.0,
             dec_iter[i].n_iter_mean,
             dec_iter[i].n_iter_std,
             dec_iter[i].n_iter_max);

@@ -5,15 +5,21 @@
 #include "common/utils/fsn.h"
 #include "PHY/defs_gNB.h"
 #include "sched_nr.h"
+#include "PHY/NR_TRANSPORT/nr_dbt.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
 #include "PHY/NR_TRANSPORT/nr_ulsch.h"
 #include "PHY/NR_TRANSPORT/nr_dci.h"
 #include "PHY/NR_ESTIMATION/nr_ul_estimation.h"
+#include "PHY/nr_phy_common/inc/nr_phy_meas.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/nfapi_interface.h"
 #include "common/utils/LOG/log.h"
 #include "PHY/INIT/nr_phy_init.h"
 #include "PHY/MODULATION/nr_modulation.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common_csi_rs.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common_srs.h"
+#include "PHY/NR_REFSIG/ss_pbch_nr.h"
 #include "T.h"
 #include "T_messages_creator.h"
 #include "executables/nr-softmodem.h"
@@ -24,6 +30,11 @@
 #include <sys/time.h>
 #include <stdint.h>
 #include <openair1/PHY/TOOLS/phy_scope_interface.h>
+
+#ifdef E3_AGENT
+#include "openair2/E3AP/service_models/l1_kpm_sm/e3_ran_buffers.h"
+#include "openair2/E3AP/service_models/l1_kpm_sm/l1_kpm_sm.h"
+#endif // E3_AGENT
 
 //#define DEBUG_RXDATA
 //#define SRS_IND_DEBUG
@@ -46,6 +57,68 @@ static void nr_fill_indication(const PHY_VARS_gNB *gNB,
                                nfapi_nr_crc_t *crc,
                                nfapi_nr_rx_data_pdu_t *pdu);
 
+static inline bool prb_is_rotated(const uint64_t *prb_mask, int prb)
+{
+  return (prb_mask[prb >> 6] >> (prb & 63)) & 0x1;
+}
+
+static inline void mark_prb(uint64_t *prb_mask, int prb_mask_words, int symbol, int prb)
+{
+  uint64_t *symbol_mask = prb_mask + symbol * prb_mask_words;
+  symbol_mask[prb >> 6] |= UINT64_C(1) << (prb & 63);
+}
+
+static inline void mark_prb_range(uint64_t *prb_mask, int prb_mask_words, int symbol, int first_prb, int nb_prb)
+{
+  for (int prb = first_prb; prb < first_prb + nb_prb; prb++)
+    mark_prb(prb_mask, prb_mask_words, symbol, prb);
+}
+
+static inline void apply_nr_rotation_TX_segment(const NR_DL_FRAME_PARMS *fp,
+                                                c16_t *txdataF,
+                                                const c16_t *symbol_rotation,
+                                                int slot,
+                                                int symbol,
+                                                int first_prb,
+                                                int nb_prb)
+{
+  const int symb_offset = (slot % fp->slots_per_subframe) * fp->symbols_per_slot;
+  const c16_t rot = symbol_rotation[symb_offset + symbol];
+  c16_t *this_symbol = txdataF + symbol * fp->ofdm_symbol_size + first_prb * NR_NB_SC_PER_RB;
+  rotate_cpx_vector(this_symbol, rot, this_symbol, nb_prb * NR_NB_SC_PER_RB, 15);
+}
+
+static void apply_nr_rotation_TX_masked(const NR_DL_FRAME_PARMS *fp,
+                                        c16_t **txdataF,
+                                        int num_tx_buffers,
+                                        const c16_t *symbol_rotation,
+                                        int slot,
+                                        const uint64_t *local_prb_mask,
+                                        int prb_mask_words)
+{
+  for (int aa = 0; aa < num_tx_buffers; aa++) {
+    if (!txdataF[aa])
+      continue;
+    for (int symbol = 0; symbol < fp->symbols_per_slot; symbol++) {
+      const uint64_t *local_symbol_mask = local_prb_mask + symbol * prb_mask_words;
+      int prb = 0;
+      while (prb < fp->N_RB_DL) {
+        while (prb < fp->N_RB_DL && !prb_is_rotated(local_symbol_mask, prb))
+          prb++;
+        const int start_prb = prb;
+        while (prb < fp->N_RB_DL && prb_is_rotated(local_symbol_mask, prb))
+          prb++;
+        if (prb > start_prb) {
+          apply_nr_rotation_TX_segment(fp, txdataF[aa], symbol_rotation, slot, symbol, start_prb, prb - start_prb);
+        }
+      }
+    }
+  }
+}
+
+// With a single concurrent beam, one beam is applied to all antennas,
+// so every antenna gets the PDU beam, including those no PDU maps to.
+// With concurrent beams only the PDU ports are written.
 void beam_index_allocation(uint16_t fapi_beam_index,
                            int ant,
                            int num_ports,
@@ -53,19 +126,24 @@ void beam_index_allocation(uint16_t fapi_beam_index,
                            int slot,
                            uint16_t bitmap_symbols,
                            int num_ant_max,
+                           int num_beams_period,
                            uint16_t **ant_beam_id_list)
 {
   if (!ant_beam_id_list)
     return;
 
   AssertFatal(IS_BIT_SET(fapi_beam_index, 15), "Can't handle preconfigured DBM yet\n");
+  DevAssert(ant >= 0 && ant + num_ports <= num_ant_max);
   uint16_t ru_beam_idx = fapi_beam_index & 0x7fff;
+
+  const int first_ant = num_beams_period == 1 ? 0 : ant;
+  const int last_ant = num_beams_period == 1 ? num_ant_max : ant + num_ports;
   for (int j = 0; j < symbols_per_slot; j++) {
-    if (((bitmap_symbols >> j) & 0x01))
-      for (uint_fast8_t p = 0; p < num_ports; p++) {
-        DevAssert(ant + p < num_ant_max);
-        ant_beam_id_list[slot * symbols_per_slot + j][ant + p] = ru_beam_idx;
-      }
+    if ((bitmap_symbols >> j) & 0x01) {
+      uint16_t *symb_beams = ant_beam_id_list[slot * symbols_per_slot + j];
+      for (int a = first_ant; a < last_ant; a++)
+        symb_beams[a] = ru_beam_idx;
+    }
   }
 }
 
@@ -77,7 +155,7 @@ uint16_t get_first_ant_idx(bool das, uint16_t num_ports_beams, uint16_t beam_id,
   return ((das) ? (beam_id & 0x7fff) * num_ports_beams : fapi_start_port);
 }
 
-void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const nfapi_nr_dl_tti_ssb_pdu *ssb_pdu)
+void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const nfapi_nr_dl_tti_ssb_pdu *ssb_pdu, int prb_mask_words)
 {
   NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
   const nfapi_nr_dl_tti_ssb_pdu_rel15_t *pdu = &ssb_pdu->ssb_pdu_rel15;
@@ -103,7 +181,8 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
     fp->print_ue_help_cmdline_log = false;
     if (fp->dl_CarrierFreq != fp->ul_CarrierFreq)
       LOG_A(PHY,
-            "Command line parameters for OAI UE: -C %lu --CO %ld -r %d --numerology %d --ssb %d %s\n",
+            "Cell PCI %d command line parameters for OAI UE: -C %lu --CO %ld -r %d --numerology %d --ssb %d %s\n",
+            fp->Nid_cell,
             fp->dl_CarrierFreq,
             fp->ul_CarrierFreq - fp->dl_CarrierFreq,
             fp->N_RB_DL,
@@ -112,7 +191,8 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
             fp->threequarter_fs ? "-E" : "");
     else
       LOG_A(PHY,
-            "Command line parameters for OAI UE: -C %lu -r %d --numerology %d --ssb %d %s\n",
+            "Cell PCI %d command line parameters for OAI UE: -C %lu -r %d --numerology %d --ssb %d %s\n",
+            fp->Nid_cell,
             fp->dl_CarrierFreq,
             fp->N_RB_DL,
             scs,
@@ -121,7 +201,6 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
   }
   LOG_D(PHY,"SS TX: frame %d, slot %d, start_symbol %d\n", frame, slot, ssb_start_symbol);
   const nfapi_nr_tx_precoding_and_beamforming_t *pb = &pdu->precoding_and_beamforming;
-  c16_t **txdataF = gNB->common_vars.txdataF;
   // beam number in a scenario with multiple concurrent beams
   uint16_t sym_bitmap = SL_to_bitmap(ssb_start_symbol, 4); // 4 ssb symbols
   uint16_t beam_id = pb->prgs_list[0].dig_bf_interface_list[0].beam_idx;
@@ -129,19 +208,39 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
                                         fp->nb_antennas_tx / gNB->common_vars.num_beams_period,
                                         beam_id,
                                         (pdu->param_v4.spatialStreamIndexPresent ? pdu->param_v4.spatialStreamIndex : 0));
-  beam_index_allocation(beam_id, ant_port, 1, fp->symbols_per_slot, slot, sym_bitmap, fp->nb_antennas_tx, gNB->common_vars.beam_id);
+  // beamformed with the digital beam table, the SSB is generated in a temporary buffer, then beamformed onto txdataF
+  const bool dbt = nr_dbt_pdu(&gNB->common_vars, pb);
+  if (!dbt) {
+    AssertFatal(ant_port < gNB->common_vars.num_tx_bb, "SSB on port %d of %d\n", ant_port, gNB->common_vars.num_tx_bb);
+    if (pb->dig_bf_interfaces > 0)
+      beam_index_allocation(beam_id,
+                            ant_port,
+                            1,
+                            fp->symbols_per_slot,
+                            slot,
+                            sym_bitmap,
+                            gNB->common_vars.num_tx_bb,
+                            gNB->common_vars.num_beams_period,
+                            gNB->common_vars.beam_id);
+  }
 
-  nr_generate_pss(txdataF[ant_port], gNB->TX_AMP, ssb_start_symbol, cfg, fp);
-  nr_generate_sss(txdataF[ant_port], gNB->TX_AMP, ssb_start_symbol, cfg->cell_config.phy_cell_id.value, fp);
+  c16_t ssb_buf[dbt ? NR_N_SYMBOLS_SSB * fp->ofdm_symbol_size : 1] __attribute__((aligned(32)));
+  if (dbt)
+    memset(ssb_buf, 0, sizeof(ssb_buf));
+  c16_t *out = dbt ? ssb_buf : gNB->common_vars.txdataF[ant_port];
+  const int out_start_symbol = dbt ? 0 : ssb_start_symbol;
+
+  nr_generate_pss(out, gNB->TX_AMP, out_start_symbol, cfg, fp);
+  nr_generate_sss(out, gNB->TX_AMP, out_start_symbol, cfg->cell_config.phy_cell_id.value, fp);
 
   uint16_t slots_per_hf = (fp->slots_per_frame) >> 1;
   int n_hf = slot < slots_per_hf ? 0 : 1;
 
   int hf = fp->Lmax == 4 ? n_hf : 0;
   nr_generate_pbch_dmrs(nr_gold_pbch(fp->Lmax, gNB->gNB_config.cell_config.phy_cell_id.value, hf, ssb_index & 7),
-                        txdataF[ant_port],
+                        out,
                         gNB->TX_AMP,
-                        ssb_start_symbol,
+                        out_start_symbol,
                         cfg,
                         fp);
 
@@ -155,7 +254,37 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
   }
 #endif
 
-  nr_generate_pbch(gNB, ssb_pdu, txdataF[ant_port], ssb_start_symbol, n_hf, frame, cfg, fp);
+  nr_generate_pbch(gNB, ssb_pdu, out, out_start_symbol, n_hf, frame, cfg, fp);
+
+  // the RBs of the PDU's PRGs, plus the one the SSB reaches into when it does not start on an RB boundary
+  AssertFatal(pb->num_prgs > 0 && pb->prg_size > 0, "SSB PDU without PRGs (%d of %d RBs)\n", pb->num_prgs, pb->prg_size);
+  const int ssb_start_prb = fp->ssb_start_subcarrier / NR_NB_SC_PER_RB;
+  const int ssb_nb_prb = pb->num_prgs * pb->prg_size + (fp->ssb_start_subcarrier % NR_NB_SC_PER_RB != 0);
+  AssertFatal(ssb_start_prb + ssb_nb_prb <= fp->N_RB_DL,
+              "SSB RBs %d..%d outside of the %d RB carrier\n",
+              ssb_start_prb,
+              ssb_start_prb + ssb_nb_prb - 1,
+              fp->N_RB_DL);
+  if (dbt) {
+    // nr_dbt_beamform() also applies the phase compensation
+    for (int s = 0; s < NR_N_SYMBOLS_SSB; s++) {
+      const c16_t *in = ssb_buf + s * fp->ofdm_symbol_size + ssb_start_prb * NR_NB_SC_PER_RB;
+      nr_dbt_beamform(gNB, pb, NULL, 1, 1, slot, ssb_start_symbol + s, ssb_start_prb, ssb_start_prb, ssb_nb_prb, &in);
+    }
+    return;
+  }
+
+  if (!gNB->phase_comp)
+    return;
+
+  uint64_t local_phase_comp_prb_mask[fp->symbols_per_slot][prb_mask_words];
+  memset(local_phase_comp_prb_mask, 0, sizeof(local_phase_comp_prb_mask));
+  for (int symbol = ssb_start_symbol; symbol < ssb_start_symbol + NR_N_SYMBOLS_SSB; symbol++)
+    mark_prb_range(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, ssb_start_prb, ssb_nb_prb);
+
+  /* the SSB was written to txdataF[ant_port] above, so rotate that port -- not port 0 */
+  c16_t *ssb_txdataF[] = {out};
+  apply_nr_rotation_TX_masked(fp, ssb_txdataF, 1, fp->symbol_rotation[0], slot, &local_phase_comp_prb_mask[0][0], prb_mask_words);
 }
 
 // clearing beam information to be provided to RU for all slots (DL and UL)
@@ -166,11 +295,11 @@ void clear_slot_beamid(PHY_VARS_gNB *gNB, int slot)
   int slot_sz = fp->symbols_per_slot;
   if (gNB->common_vars.beam_id)
     for (int i = 0; i < slot_sz; i++) {
-      memset(gNB->common_vars.beam_id[slot * slot_sz + i], 0, fp->nb_antennas_tx * sizeof(**gNB->common_vars.beam_id));
+      memset(gNB->common_vars.beam_id[slot * slot_sz + i], 0, gNB->common_vars.num_tx_bb * sizeof(**gNB->common_vars.beam_id));
     }
 }
 
-static void nr_generate_csi_rs_gNB(PHY_VARS_gNB *gNB, int slot, const nfapi_nr_dl_tti_csi_rs_pdu *csi_rs_pdu)
+static void nr_generate_csi_rs_gNB(PHY_VARS_gNB *gNB, int slot, const nfapi_nr_dl_tti_csi_rs_pdu *csi_rs_pdu, int prb_mask_words)
 {
   const nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csi_params = &csi_rs_pdu->csi_rs_pdu_rel15;
   if (csi_params->csi_type == 2) // ZP-CSI
@@ -197,14 +326,39 @@ static void nr_generate_csi_rs_gNB(PHY_VARS_gNB *gNB, int slot, const nfapi_nr_d
   const int group_sz = get_cdm_group_size(csi_params->cdm_type);
   const uint16_t start_port = mapping_parms.j[0] * group_sz; // Start port of this CSI config
   const uint16_t num_ports = mapping_parms.size * group_sz;
-  beam_index_allocation(beam_id,
-                        ant_port_offset + start_port,
-                        num_ports,
-                        gNB->frame_parms.symbols_per_slot,
-                        slot,
-                        csi_bitmap,
-                        gNB->frame_parms.nb_antennas_tx,
-                        gNB->common_vars.beam_id);
+  // beamformed with the digital beam table, the CSI-RS is generated in a scratch buffer holding its symbols, then
+  // beamformed onto txdataF
+  const bool dbt = nr_dbt_pdu(&gNB->common_vars, pb);
+  if (!dbt) {
+    AssertFatal(ant_port_offset + start_port + num_ports <= gNB->common_vars.num_tx_bb,
+                "CSI-RS on ports %d..%d of %d\n",
+                ant_port_offset + start_port,
+                ant_port_offset + start_port + num_ports - 1,
+                gNB->common_vars.num_tx_bb);
+    if (pb->dig_bf_interfaces > 0)
+      beam_index_allocation(beam_id,
+                            ant_port_offset + start_port,
+                            num_ports,
+                            gNB->frame_parms.symbols_per_slot,
+                            slot,
+                            csi_bitmap,
+                            gNB->common_vars.num_tx_bb,
+                            gNB->common_vars.num_beams_period,
+                            gNB->common_vars.beam_id);
+  }
+  const int first_symbol = dbt ? __builtin_ctz(csi_bitmap) : 0;
+  const int num_symbols = dbt ? 32 - __builtin_clz(csi_bitmap) - first_symbol : 0;
+  const size_t port_sz = num_symbols * gNB->frame_parms.ofdm_symbol_size;
+  c16_t *csi_ports[start_port + num_ports];
+  if (dbt) {
+    AssertFatal(num_ports <= gNB->frame_parms.nb_antennas_tx,
+                "%d CSI-RS ports, at most %d supported\n",
+                num_ports,
+                gNB->frame_parms.nb_antennas_tx);
+    memset(gNB->common_vars.csirs_scratch, 0, num_ports * port_sz * sizeof(*gNB->common_vars.csirs_scratch));
+    for (int p = 0; p < start_port + num_ports; p++)
+      csi_ports[p] = p < start_port ? NULL : gNB->common_vars.csirs_scratch + (p - start_port) * port_sz;
+  }
 
   nr_generate_csi_rs(&gNB->frame_parms,
                      &mapping_parms,
@@ -219,7 +373,92 @@ static void nr_generate_csi_rs_gNB(PHY_VARS_gNB *gNB, int slot, const nfapi_nr_d
                      csi_params->scramb_id,
                      csi_params->power_control_offset_ss,
                      csi_params->cdm_type,
-                     gNB->common_vars.txdataF + ant_port_offset);
+                     dbt ? csi_ports : gNB->common_vars.txdataF + ant_port_offset,
+                     first_symbol);
+
+  if (dbt) {
+    // nr_dbt_beamform() also applies the phase compensation
+    for (int p = start_port; p < start_port + num_ports; p++) {
+      for (int l = first_symbol; l < first_symbol + num_symbols; l++) {
+        if (!((csi_bitmap >> l) & 1))
+          continue;
+        const c16_t *in = csi_ports[p] + (l - first_symbol) * gNB->frame_parms.ofdm_symbol_size;
+        const int start_rb = csi_params->start_rb;
+        if (csi_params->freq_density > 1) {
+          const c16_t *rbs = in + start_rb * NR_NB_SC_PER_RB;
+          nr_dbt_beamform(gNB, pb, NULL, 1, 1, slot, l, start_rb, start_rb, csi_params->nr_of_rbs, &rbs);
+          continue;
+        }
+        // density 0.5: only every other RB carries CSI-RS
+        for (int rb = start_rb; rb < start_rb + csi_params->nr_of_rbs; rb++)
+          if (csi_params->freq_density == (rb % 2)) {
+            const c16_t *rbs = in + rb * NR_NB_SC_PER_RB;
+            nr_dbt_beamform(gNB, pb, NULL, 1, 1, slot, l, start_rb, rb, 1, &rbs);
+          }
+      }
+    }
+    return;
+  }
+
+  if (!gNB->phase_comp)
+    return;
+
+  uint64_t local_phase_comp_prb_mask[gNB->frame_parms.symbols_per_slot][prb_mask_words];
+  memset(local_phase_comp_prb_mask, 0, sizeof(local_phase_comp_prb_mask));
+  for (int rb = csi_params->start_rb; rb < csi_params->start_rb + csi_params->nr_of_rbs; rb++) {
+    if ((csi_params->freq_density <= 1) && (csi_params->freq_density != (rb % 2)))
+      continue;
+    for (int j = 0; j < mapping_parms.size; j++) {
+      for (int lp = 0; lp <= mapping_parms.lprime; lp++) {
+        const int symbol = mapping_parms.loverline[j] + lp;
+        mark_prb(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, rb);
+      }
+    }
+  }
+
+  apply_nr_rotation_TX_masked(&gNB->frame_parms,
+                              gNB->common_vars.txdataF,
+                              min(mapping_parms.ports, gNB->gNB_config.carrier_config.num_tx_ant.value),
+                              gNB->frame_parms.symbol_rotation[0],
+                              slot,
+                              &local_phase_comp_prb_mask[0][0],
+                              prb_mask_words);
+}
+
+static nfapi_nr_dl_tti_prs_pdu_rel16_t get_prs_pdu(const prs_config_t *prs_config)
+{
+  return (nfapi_nr_dl_tti_prs_pdu_rel16_t){.combSize = prs_config->CombSize,
+                                           .combOffset = prs_config->REOffset,
+                                           .nIdPrs = prs_config->NPRSID,
+                                           .numSymbols = prs_config->NumPRSSymbols,
+                                           .firstSymbol = prs_config->SymbolStart,
+                                           .numRbs = prs_config->NumRB,
+                                           .startRb = prs_config->RBOffset,
+                                           .symbolPuncturingBitmap = 0x3FFF};
+}
+
+static void nr_generate_prs_gNB(PHY_VARS_gNB *gNB,
+                                int slot,
+                                int slot_prs,
+                                const nfapi_nr_dl_tti_prs_pdu_rel16_t *prs_pdu,
+                                int prb_mask_words)
+{
+  const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
+  if (!nr_generate_prs(slot_prs, gNB->common_vars.txdataF[0], AMP, prs_pdu, fp))
+    return;
+
+  if (!gNB->phase_comp)
+    return;
+
+  uint64_t local_phase_comp_prb_mask[fp->symbols_per_slot][prb_mask_words];
+  memset(local_phase_comp_prb_mask, 0, sizeof(local_phase_comp_prb_mask));
+  for (int symbol = prs_pdu->firstSymbol; symbol < prs_pdu->firstSymbol + prs_pdu->numSymbols; symbol++) {
+    if (prs_pdu->symbolPuncturingBitmap & (1 << symbol))
+      mark_prb_range(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, prs_pdu->startRb, prs_pdu->numRbs);
+  }
+
+  c16_t *prs_txdataF[] = {gNB->common_vars.txdataF[0]};
+  apply_nr_rotation_TX_masked(fp, prs_txdataF, 1, fp->symbol_rotation[0], slot, &local_phase_comp_prb_mask[0][0], prb_mask_words);
 }
 
 void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
@@ -235,8 +474,10 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
   if ((cfg->cell_config.frame_duplex_type.value == TDD) && (nr_slot_select(cfg,frame,slot) == NR_UPLINK_SLOT))
     return;
 
+  const int prb_mask_words = (fp->N_RB_DL + 63) >> 6;
+
   // clear the transmit data array and beam index for the current slot
-  for (int aa = 0; aa < fp->nb_antennas_tx; aa++) {
+  for (int aa = 0; aa < gNB->common_vars.num_tx_bb; aa++) {
     memset(gNB->common_vars.txdataF[aa], 0, fp->samples_per_slot_wCP * sizeof(**gNB->common_vars.txdataF));
   }
 
@@ -250,36 +491,44 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
       {
         int slot_prs = (slot - i * prs_config->PRSResourceTimeGap + fp->slots_per_frame) % fp->slots_per_frame;
         LOG_D(PHY,"gNB_TX: frame %d, slot %d, slot_prs %d, PRS Resource ID %d\n",frame, slot, slot_prs, rsc_id);
-        nr_generate_prs(slot_prs, gNB->common_vars.txdataF[0], AMP, prs_config, fp);
+        const nfapi_nr_dl_tti_prs_pdu_rel16_t prs_pdu = get_prs_pdu(prs_config);
+        nr_generate_prs_gNB(gNB, slot, slot_prs, &prs_pdu, prb_mask_words);
       }
     }
   }
 
   for (int i = 0; i < UL_dci_req->numPdus; ++i)
-    nr_generate_dci(gNB, &UL_dci_req->ul_dci_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot);
+    nr_generate_dci(gNB, &UL_dci_req->ul_dci_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
 
   int num_pdsch = 0;
+  const nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csi_list[MAX_CSI_RS_RM];
+  int n_csi = 0;
   for (int i = 0; i < DL_req->dl_tti_request_body.nPDUs; ++i) {
     const nfapi_nr_dl_tti_request_pdu_t *dl_tti_pdu = &DL_req->dl_tti_request_body.dl_tti_pdu_list[i];
     switch (dl_tti_pdu->PDUType) {
       case NFAPI_NR_DL_TTI_SSB_PDU_TYPE:
-        nr_common_signal_procedures(gNB, frame, slot, &dl_tti_pdu->ssb_pdu);
+        nr_common_signal_procedures(gNB, frame, slot, &dl_tti_pdu->ssb_pdu, prb_mask_words);
         break;
       case NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE:
-        nr_generate_dci(gNB, &dl_tti_pdu->pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot);
+        nr_generate_dci(gNB, &dl_tti_pdu->pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
         break;
       case NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE:
-        nr_generate_csi_rs_gNB(gNB, slot, &dl_tti_pdu->csi_rs_pdu);
+        nr_generate_csi_rs_gNB(gNB, slot, &dl_tti_pdu->csi_rs_pdu, prb_mask_words);
+        AssertFatal(n_csi < MAX_CSI_RS_RM, "Too many CSI-RS PDUs\n");
+        csi_list[n_csi++] = &dl_tti_pdu->csi_rs_pdu.csi_rs_pdu_rel15;
+        break;
+      case NFAPI_NR_DL_TTI_PRS_PDU_TYPE:
+        nr_generate_prs_gNB(gNB, slot, slot, &dl_tti_pdu->prs_pdu.prs_pdu_rel16, prb_mask_words);
         break;
       case NFAPI_NR_DL_TTI_PDSCH_PDU_TYPE: {
         int tx_data_idx = dl_tti_pdu->pdsch_pdu.pdsch_pdu_rel15.pduIndex;
         if (tx_data_idx < TX_req->Number_of_PDUs && TX_req->pdu_list[tx_data_idx].PDU_index == tx_data_idx) {
+          DevAssert(num_pdsch < gNB->max_nb_pdsch);
           // reuse dlsch variables, as there are multiple very large memory
           // buffers
           gNB->dlsch[num_pdsch].pdsch_pdu = &dl_tti_pdu->pdsch_pdu;
           const nfapi_nr_tx_data_request_tlv_t *tlv = &TX_req->pdu_list[tx_data_idx].TLVs[0];
           gNB->dlsch[num_pdsch].pdu = tlv->tag == 0 ? (uint8_t *)tlv->value.direct : (uint8_t *)tlv->value.ptr;
-          DevAssert(num_pdsch < gNB->max_nb_pdsch);
           num_pdsch++;
         } else {
           LOG_E(NR_PHY,
@@ -289,28 +538,29 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
                 tx_data_idx,
                 TX_req->Number_of_PDUs);
         }
-        } break;
+      }
+      break;
     }
   }
  
+  // resolve CSI-RS for rate matching: only over PDSCHs and CSI-RS PDUs, not all PDUs
+  for (int p = 0; p < num_pdsch; p++) {
+    const nfapi_v3_pdsch_maintenance_parameters_t *mp = &gNB->dlsch[p].pdsch_pdu->pdsch_pdu_rel15.maintenance_parms_v3;
+    for (int k = 0; k < mp->numCSIRSForRM; k++) {
+      int c = 0;
+      while (c < n_csi && csi_list[c]->maintenance_parms_v3.csiRS_pdu_index_v3 != mp->csiRSForRM[k])
+        c++;
+      AssertFatal(c < n_csi, "Couldn't find CSI-RS PDU %d for DLSCH rate matching\n", mp->csiRSForRM[k]);
+      gNB->dlsch[p].csi_rm[k] = *csi_list[c];
+    }
+  }
+
   if (num_pdsch > 0) {
     LOG_D(PHY, "PDSCH generation started (%d) in frame %d.%d\n", num_pdsch, frame, slot);
     nr_generate_pdsch(gNB, num_pdsch, gNB->dlsch, frame, slot);
   }
 
-  //apply the OFDM symbol rotation here
-  start_meas(&gNB->phase_comp_stats);
-  for (int aa = 0; aa < fp->nb_antennas_tx; aa++) {
-    if (gNB->phase_comp) {
-      apply_nr_rotation_TX(fp,
-                           gNB->common_vars.txdataF[aa],
-                           true,
-                           fp->symbol_rotation[0],
-                           slot,
-                           fp->N_RB_DL,
-                           0,
-                           fp->Ncp == NR_EXTENDED ? 12 : 14);
-    }
+  for (int aa = 0; aa < gNB->common_vars.num_tx_bb; aa++) {
     T(T_GNB_PHY_DL_OUTPUT_SIGNAL,
       T_INT(0),
       T_INT(frame),
@@ -318,14 +568,19 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
       T_INT(aa),
       T_BUFFER(gNB->common_vars.txdataF[aa], fp->samples_per_slot_wCP * sizeof(int32_t)));
   }
-  stop_meas(&gNB->phase_comp_stats);
 }
 
-static int nr_ulsch_procedures(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, int *ulsch_to_decode, int nb_pusch, NR_UL_IND_t *UL_INFO)
+static int nr_ulsch_procedures(PHY_VARS_gNB *gNB,
+                               int frame_rx,
+                               int slot_rx,
+                               int *ulsch_to_decode,
+                               int nb_pusch,
+                               nfapi_nr_rx_data_indication_t *rx_ind,
+                               nfapi_nr_crc_indication_t *crc_ind)
 {
   DevAssert(nb_pusch > 0);
   NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
-  
+
   //----------------------------------------------------------
   //--------------------- ULSCH decoding ---------------------
   //----------------------------------------------------------
@@ -340,9 +595,10 @@ static int nr_ulsch_procedures(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, int
     NR_UL_gNB_HARQ_t *ulsch_harq = ulsch->harq_process;
     NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
     const nfapi_nr_pusch_pdu_t *pusch_pdu = &ulsch_harq->ulsch_pdu;
+    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+      continue;
 
     bool crc_valid = false;
-
     // if all segments are done
     if (ulsch_harq->processedSegments == ulsch_harq->C) {
       if (ulsch_harq->C > 1) {
@@ -370,8 +626,8 @@ static int nr_ulsch_procedures(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, int
     }
 #endif
 
-    nfapi_nr_crc_t *crc = &UL_INFO->crc_ind.crc_list[UL_INFO->crc_ind.number_crcs++];
-    nfapi_nr_rx_data_pdu_t *pdu = &UL_INFO->rx_ind.pdu_list[UL_INFO->rx_ind.number_of_pdus++];
+    nfapi_nr_crc_t *crc = &crc_ind->crc_list[crc_ind->number_crcs++];
+    nfapi_nr_rx_data_pdu_t *pdu = &rx_ind->pdu_list[rx_ind->number_of_pdus++];
     if (crc_valid && !check_abort(&ulsch_harq->abort_decode) && !pusch->DTX) {
       LOG_D(NR_PHY,
             "[gNB %d] ULSCH %d: Setting ACK for SFN/SF %d.%d (rnti %x, pid %d, ndi %d, status %d, round %d, TBS %d, Max interation "
@@ -428,67 +684,21 @@ static void nr_fill_indication(const PHY_VARS_gNB *gNB,
                                nfapi_nr_crc_t *crc,
                                nfapi_nr_rx_data_pdu_t *pdu)
 {
-  // Get estimated timing advance for MAC
-  const int sync_pos = pusch->delay.est_delay;
-  int timing_advance_update = 0xffff;
-
-  // scale the 16 factor in N_TA calculation in 38.213 section 4.2 according to the used FFT size
-  uint16_t bw_scaling = 16 * gNB->frame_parms.ofdm_symbol_size / 2048;
-
-  if (stats)
-    stats->ulsch_stats.sync_pos = sync_pos;
-
-  if (pusch->delay.valid) {
-    // do some integer rounding to improve TA accuracy
-    int sync_pos_rounded;
-    if (sync_pos > 0)
-      sync_pos_rounded = sync_pos + (bw_scaling / 2) - 1;
-    else
-      sync_pos_rounded = sync_pos - (bw_scaling / 2) + 1;
-
-    timing_advance_update = sync_pos_rounded / bw_scaling;
-
-    // put timing advance command in 0..63 range
-    timing_advance_update += 31;
-    timing_advance_update = max(timing_advance_update, 0);
-    timing_advance_update = min(timing_advance_update, 63);
-  }
-
-  // estimate UL_CQI for MAC
-  int SNRtimes10 = dB_fixed_x10(pusch->ulsch_power_tot) - dB_fixed_x10(pusch->ulsch_noise_power_tot);
-
-  LOG_D(PHY,
-        "%d.%d: Estimated SNR for PUSCH is = %f dB (ulsch_power %f, noise %f) delay %d%s\n",
-        frame,
-        slot_rx,
-        SNRtimes10 / 10.0,
-        dB_fixed_x10(pusch->ulsch_power_tot) / 10.0,
-        dB_fixed_x10(pusch->ulsch_noise_power_tot) / 10.0,
-        sync_pos,
-        pusch->delay.valid ? "" : " (invalid)");
-
-  int cqi;
-  if      (SNRtimes10 < -640) cqi=0;
-  else if (SNRtimes10 >  635) cqi=255;
-  else                        cqi=(640+SNRtimes10)/5;
-
   crc->handle = pusch_pdu->handle;
   crc->rnti = pusch_pdu->rnti;
   crc->harq_id = pusch_pdu->pusch_data.harq_process_id;
   crc->tb_crc_status = payload == NULL; // 222.10.02/04: pass 0, fail 1
   crc->num_cb = pusch_pdu->pusch_data.num_cb;
-  crc->ul_cqi = cqi;
-  crc->timing_advance = timing_advance_update;
+  crc->ul_cqi = get_pusch_cqi(pusch, frame, slot_rx);
+  crc->timing_advance = get_pusch_ta(gNB, stats, pusch, frame, slot_rx);
   // in terms of dBFS range -128 to 0 with 0.1 step
-  int n_rx = pusch_pdu->param_v4.numSpatialStreamIndices;
-  uint16_t rssi = 1280 - (10 * dB_fixed(32767 * 32767) - dB_fixed_times10(pusch->ulsch_power_tot / n_rx));
-  crc->rssi = (dtx_flag == 0) ? rssi : 0;
+  crc->rssi = (dtx_flag == 0) ? get_pusch_rssi(pusch, pusch_pdu->param_v4.numSpatialStreamIndices) : 0;
 
   pdu->handle = pusch_pdu->handle;
   pdu->rnti = pusch_pdu->rnti;
   pdu->harq_id = pusch_pdu->pusch_data.harq_process_id;
-  pdu->ul_cqi = cqi;
-  pdu->timing_advance = timing_advance_update;
+  pdu->ul_cqi = crc->ul_cqi;
+  pdu->timing_advance = crc->timing_advance;
   pdu->rssi = crc->rssi;
   pdu->pdu_length = payload != NULL ? pusch_pdu->pusch_data.tb_size : 0;
   pdu->pdu = payload;
@@ -496,6 +706,8 @@ static void nr_fill_indication(const PHY_VARS_gNB *gNB,
 
 // Function to fill UL RB mask to be used for N0 measurements
 static void fill_ul_rb_mask(PHY_VARS_gNB *gNB,
+                            int frame,
+                            int slot,
                             uint32_t rb_mask_ul[14][MAX_BWP_SIZE],
                             const NR_gNB_PUCCH_job_t *pucch,
                             int n_pucch,
@@ -507,6 +719,19 @@ static void fill_ul_rb_mask(PHY_VARS_gNB *gNB,
   for (int symbol = 0; symbol < 14; symbol++) {
     for (int prb = 0; prb < MAX_BWP_SIZE; prb++) {
       rb_mask_ul[symbol][prb] = gNB->ulprbbl[prb] > 0;
+    }
+  }
+
+  // PRACH occasions: preambles are not noise
+  const nr_prach_rb_mask_t *pm = &gNB->prach_rb_mask[(frame * gNB->frame_parms.slots_per_frame + slot) % NR_PRACH_RB_MASK_SLOTS];
+  if (pm->frame == frame && pm->slot == slot) {
+    for (int i = 0; i < pm->n; i++) {
+      for (int symbol = 0; symbol < 14; symbol++) {
+        if (!(pm->occ[i].symb_mask & (1 << symbol)))
+          continue;
+        for (int prb = pm->occ[i].first_prb; prb < pm->occ[i].first_prb + pm->occ[i].nb_prb && prb < MAX_BWP_SIZE; prb++)
+          rb_mask_ul[symbol][prb] = 1;
+      }
     }
   }
 
@@ -548,7 +773,7 @@ static void fill_ul_rb_mask(PHY_VARS_gNB *gNB,
 
 static int fill_srs_reported_symbol(nfapi_nr_srs_reported_symbol_t *reported_symbol,
                                     const nfapi_nr_srs_pdu_t *srs_pdu,
-                                    const int16_t *snr_per_rb,
+                                    const int16_t *snr_per_prg,
                                     const int srs_est)
 {
   reported_symbol->num_prgs = srs_pdu->beamforming.num_prgs;
@@ -556,12 +781,12 @@ static int fill_srs_reported_symbol(nfapi_nr_srs_reported_symbol_t *reported_sym
     uint8_t *snr = &reported_symbol->prg_list[prg_idx].rb_snr;
     if (srs_est < 0) {
       *snr = 0xFF;
-    } else if (snr_per_rb[prg_idx] < -64) {
+    } else if (snr_per_prg[prg_idx] < -64) {
       *snr = 0;
-    } else if (snr_per_rb[prg_idx] > 63) {
+    } else if (snr_per_prg[prg_idx] > 63) {
       *snr = 0xFE;
     } else {
-      *snr = (snr_per_rb[prg_idx] + 64) << 1;
+      *snr = (snr_per_prg[prg_idx] + 64) << 1;
     }
   }
 
@@ -582,6 +807,15 @@ static int fill_srs_channel_matrix(nfapi_nr_srs_normalized_channel_iq_matrix_t *
   const uint64_t first_subcarrier =
       (frame_parms->first_carrier_offset - (frame_parms->ofdm_symbol_size >> 1)) + srs_pdu->bwp_start * NR_NB_SC_PER_RB;
   const uint16_t step = prg_size * NR_NB_SC_PER_RB;
+
+  const uint32_t matrix_size = (uint32_t)num_ue_srs_ports * num_gnb_antenna_elements * num_prgs * NFAPI_NR_SRS_MAX_IQ_SAMPLE_SIZE;
+  AssertFatal(matrix_size <= NFAPI_NR_SRS_CHANNEL_MATRIX_SIZE,
+              "SRS channel matrix needs %u bytes but only %d are there: %d ports, %d antennas, %d PRGs\n",
+              matrix_size,
+              NFAPI_NR_SRS_CHANNEL_MATRIX_SIZE,
+              num_ue_srs_ports,
+              num_gnb_antenna_elements,
+              num_prgs);
 
   nr_srs_channel_iq_matrix->normalized_iq_representation = normalized_iq_representation;
   nr_srs_channel_iq_matrix->num_gnb_antenna_elements = num_gnb_antenna_elements;
@@ -629,8 +863,8 @@ static void copy_srs_info(const nfapi_nr_srs_pdu_t *srs_config_pdu, nr_srs_info_
   nr_srs_info->n_SRS_cs = srs_config_pdu->cyclic_shift;
   nr_srs_info->n_ID_SRS = srs_config_pdu->sequence_id;
   // It adjusts the SRS allocation to align with the common resource block grid in multiples of four
-  nr_srs_info->n_shift = srs_config_pdu->frequency_position;
-  nr_srs_info->n_RRC = srs_config_pdu->frequency_shift;
+  nr_srs_info->n_shift = srs_config_pdu->frequency_shift;
+  nr_srs_info->n_RRC = srs_config_pdu->frequency_position;
   nr_srs_info->groupOrSequenceHopping = srs_config_pdu->group_or_sequence_hopping;
   nr_srs_info->l_offset = srs_config_pdu->time_start_position;
   nr_srs_info->T_SRS = srs_config_pdu->t_srs;
@@ -642,19 +876,19 @@ static void copy_srs_info(const nfapi_nr_srs_pdu_t *srs_config_pdu, nr_srs_info_
 }
 
 nr_srs_info_t nr_srs_rx_procedures(PHY_VARS_gNB *gNB,
-                          int frame_rx,
-                          int slot_rx,
-                          uint8_t nb_antennas_rx,
-                          uint8_t N_ap,
-                          uint8_t N_symb_SRS,
-                          uint16_t ofdm_symbol_size,
-                          const NR_gNB_SRS_job_t *srs,
-                          int *srs_est,
-                          int8_t *snr,
-                          c16_t srs_estimated_channel_freq[][N_ap][ofdm_symbol_size * N_symb_SRS],
-                          int16_t *snr_per_rb,
-                          uint16_t *timing_advance_offset,
-                          int16_t *timing_advance_offset_nsec)
+                                   int frame_rx,
+                                   int slot_rx,
+                                   uint8_t nb_antennas_rx,
+                                   uint8_t N_ap,
+                                   uint8_t N_symb_SRS,
+                                   uint16_t ofdm_symbol_size,
+                                   const NR_gNB_SRS_job_t *srs,
+                                   int *srs_est,
+                                   int8_t *snr,
+                                   c16_t srs_estimated_channel_freq[][N_ap][ofdm_symbol_size * N_symb_SRS],
+                                   int16_t *snr_per_prg,
+                                   uint16_t *timing_advance_offset,
+                                   int16_t *timing_advance_offset_nsec)
 {
   NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
   const nfapi_nr_srs_pdu_t *srs_pdu = &srs->srs_pdu;
@@ -662,7 +896,6 @@ nr_srs_info_t nr_srs_rx_procedures(PHY_VARS_gNB *gNB,
   c16_t srs_estimated_channel_time[nb_antennas_rx][N_ap][NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size]
         __attribute__((aligned(32)));
   c16_t srs_received_signal[nb_antennas_rx][ofdm_symbol_size * N_symb_SRS];
-  c16_t srs_received_noise[nb_antennas_rx][ofdm_symbol_size * N_symb_SRS];
   c16_t srs_estimated_channel_time_shifted[nb_antennas_rx][N_ap][NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size];
 
   start_meas(&gNB->generate_srs_stats);
@@ -695,36 +928,49 @@ nr_srs_info_t nr_srs_rx_procedures(PHY_VARS_gNB *gNB,
                                                     p->num_ul_spatial_streams_ports > 0 ? p->Ul_spatial_stream_ports[0] : 0);
   c16_t **rxdataF = gNB->common_vars.rxdataF + ant_port_start;
   start_meas(&gNB->get_srs_signal_stats);
-  *srs_est = nr_get_srs_signal(gNB, rxdataF, slot_rx, srs_pdu, &nr_srs_info, srs_received_signal, srs_received_noise);
+  *srs_est = nr_get_srs_signal(gNB, rxdataF, slot_rx, srs_pdu, &nr_srs_info, srs_received_signal);
   stop_meas(&gNB->get_srs_signal_stats);
 
-  uint32_t signal_power_avg = 0;
+  uint64_t signal_power_avg = 0;
   c16_t srs_ls_estimated_channel[nb_antennas_rx][N_ap][ofdm_symbol_size * N_symb_SRS];
 
   if (*srs_est >= 0) {
     start_meas(&gNB->srs_channel_estimation_stats);
 
+    // The LS estimates are 16 bit and nothing upstream limits the received level that feeds
+    // them, so the narrowing clamps rather than wraps and ls_peak reports how close it came.
     delay_t delay = {0};
+    int64_t ls_peak = 0;
     for (int ant_rx_ind = 0; ant_rx_ind < nb_antennas_rx; ant_rx_ind++) {
       for (int p_ind = 0; p_ind < N_ap; p_ind++) {
         delay_t delay_aux = {0};
         nr_srs_ls_channel_estimation(ant_rx_ind,
                                      p_ind,
                                      ofdm_symbol_size,
-                                     frame_parms->first_carrier_offset,
                                      N_symb_SRS,
                                      srs_pdu,
                                      &nr_srs_info,
                                      srs_generated_signal[p_ind],
                                      srs_received_signal[ant_rx_ind],
                                      srs_ls_estimated_channel[ant_rx_ind][p_ind],
+                                     &ls_peak,
                                      &delay_aux);
         if (delay_aux.delay_max_val > delay.delay_max_val)
           delay = delay_aux;
       }
     }
 
+    // Only the beam management report carries per PRG SNR, the other usages take the I0 noise
+    const bool use_srs_noise = srs_pdu->srs_parameters_v4.usage & (1 << NFAPI_NR_SRS_BEAMMANAGEMENT);
+
+    // Noise from the delay domain of the LS estimates, no empty comb subcarriers needed
+    nr_srs_noise_acc_t noise_acc = {0};
+    noise_acc.ls_peak = ls_peak;
+    nr_srs_prg_pow_t pow_per_prg[max((int)srs_pdu->beamforming.num_prgs, 1)];
+    memset(pow_per_prg, 0, sizeof(pow_per_prg));
+
     for (int ant_rx_ind = 0; ant_rx_ind < nb_antennas_rx; ant_rx_ind++) {
+      int idft_shift[N_ap];
       for (int p_ind = 0; p_ind < N_ap; p_ind++) {
         uint32_t signal_power = 0;
         nr_srs_channel_interpolation(p_ind,
@@ -735,14 +981,22 @@ nr_srs_info_t nr_srs_rx_procedures(PHY_VARS_gNB *gNB,
                                      &nr_srs_info,
                                      srs_ls_estimated_channel[ant_rx_ind][p_ind],
                                      delay.est_delay,
-                                     srs_received_noise[ant_rx_ind],
                                      srs_estimated_channel_freq[ant_rx_ind][p_ind],
                                      srs_estimated_channel_time[ant_rx_ind][p_ind],
                                      srs_estimated_channel_time_shifted[ant_rx_ind][p_ind],
                                      &signal_power,
+                                     &idft_shift[p_ind],
                                      frame_parms->delay_table);
 
         signal_power_avg += signal_power;
+
+        if (use_srs_noise)
+          nr_srs_noise_accumulate(p_ind,
+                                  srs_pdu,
+                                  &nr_srs_info,
+                                  srs_ls_estimated_channel[ant_rx_ind][p_ind],
+                                  &noise_acc,
+                                  pow_per_prg);
 
         T(T_GNB_PHY_UL_FREQ_CHANNEL_ESTIMATE,
           T_INT(gNB->Mod_id),
@@ -772,35 +1026,41 @@ nr_srs_info_t nr_srs_rx_procedures(PHY_VARS_gNB *gNB,
           T_BUFFER(srs_estimated_channel_time_shifted[ant_rx_ind][p_ind],
                    NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size * sizeof(c16_t)));
       }
+      // the TA sums the ports of an antenna: same IDFT input scale for all of them
+      int max_shift = 0;
+      for (int p_ind = 0; p_ind < N_ap; p_ind++)
+        max_shift = max(max_shift, idft_shift[p_ind]);
+      for (int p_ind = 0; p_ind < N_ap; p_ind++) {
+        const int s = max_shift - idft_shift[p_ind];
+        if (!s)
+          continue;
+        c16_t *t = srs_estimated_channel_time[ant_rx_ind][p_ind];
+        for (int k = 0; k < NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size; k++)
+          t[k] = (c16_t){t[k].r >> s, t[k].i >> s};
+      }
     }
 
+    // Summed over up to 64 pairs of values that can reach 2^30, so the total needs 64 bits
     signal_power_avg /= (nb_antennas_rx * N_ap);
     signal_power_avg = max(signal_power_avg, 1);
+    const uint32_t signal_power = min(signal_power_avg, (uint64_t)UINT32_MAX);
+    if (use_srs_noise) {
+      *snr = nr_srs_snr_per_prg(srs_pdu, signal_power, &noise_acc, pow_per_prg, snr_per_prg);
 
-    uint32_t noise_power_avg = 0;
-    int16_t noise_power_per_rb[srs_pdu->bwp_size];
-    memset(noise_power_per_rb, 0, srs_pdu->bwp_size * sizeof(int16_t));
-    for (int ant_rx_ind = 0; ant_rx_ind < nb_antennas_rx; ant_rx_ind++) {
-      uint32_t noise_power_per_ant = 0;
-      nr_srs_noise_power_estimation(ofdm_symbol_size,
-                                    frame_parms->first_carrier_offset,
-                                    N_symb_SRS,
-                                    srs_pdu,
-                                    &nr_srs_info,
-                                    signal_power_avg,
-                                    srs_received_noise[ant_rx_ind],
-                                    &noise_power_per_ant,
-                                    noise_power_per_rb);
-      noise_power_avg += noise_power_per_ant;
+      T(T_GNB_PHY_UL_SNR_ESTIMATE,
+        T_INT(0),
+        T_INT(srs_pdu->rnti),
+        T_INT(frame_rx),
+        T_INT(0),
+        T_INT(0),
+        T_BUFFER(snr_per_prg, max((int)srs_pdu->beamforming.num_prgs, 1) * sizeof(int16_t)));
+    } else {
+      const int noise_power_avg_dB = max(gNB->measurements.n0_subband_power_avg_dB, 0) - dB_fixed(nb_antennas_rx);
+      *snr = dB_fixed(signal_power) - noise_power_avg_dB;
     }
 
-    noise_power_avg /= nb_antennas_rx;
-    *snr = dB_fixed(signal_power_avg) - dB_fixed(max(noise_power_avg, 1));
+    LOG_D(NR_PHY, "SRS-WIDEBAND-SNR: rnti %04x, snr %d dB\n", srs_pdu->rnti, *snr);
 
-    const uint16_t m_SRS_b = get_m_srs(srs_pdu->config_index, srs_pdu->bandwidth_index);
-    for (int rb = 0; rb < m_SRS_b; rb++) {
-      snr_per_rb[rb] = dB_fixed(signal_power_avg) - dB_fixed(max(noise_power_per_rb[rb] / nb_antennas_rx, 1));
-    }
     stop_meas(&gNB->srs_channel_estimation_stats);
 
     start_meas(&gNB->srs_timing_advance_stats);
@@ -814,14 +1074,6 @@ nr_srs_info_t nr_srs_rx_procedures(PHY_VARS_gNB *gNB,
                                        &timing_advance_offset_nsec[ant_rx_ind]);
     }
     stop_meas(&gNB->srs_timing_advance_stats);
-
-    T(T_GNB_PHY_UL_SNR_ESTIMATE,
-      T_INT(0),
-      T_INT(srs_pdu->rnti),
-      T_INT(frame_rx),
-      T_INT(0),
-      T_INT(0),
-      T_BUFFER(snr_per_rb, srs_pdu->bwp_size * sizeof(int16_t)));
 
     T(T_GNB_PHY_UL_SRS_TOA_NS,
       T_INT(gNB->Mod_id),
@@ -837,7 +1089,7 @@ static void handle_srs(fsn_t now,
                        PHY_VARS_gNB *gNB,
                        const NR_gNB_SRS_job_t *srs,
                        nfapi_nr_srs_indication_pdu_t *srs_indication,
-                       nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext)
+                       nfapi_nr_srs_toa_vendor_ext_pdu_t *srs_toa_v_ext)
 {
   const NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
   const nfapi_nr_srs_pdu_t *srs_pdu = &srs->srs_pdu;
@@ -846,7 +1098,8 @@ static void handle_srs(fsn_t now,
 
   uint8_t N_symb_SRS = 1 << srs_pdu->num_symbols;
   uint8_t N_ap = 1 << srs_pdu->num_ant_ports;
-  int16_t snr_per_rb[srs_pdu->bwp_size];
+  int16_t snr_per_prg[max((int)srs_pdu->beamforming.num_prgs, 1)];
+  memset(snr_per_prg, 0, sizeof(snr_per_prg));
   uint16_t timing_advance_offset;
   int16_t timing_advance_offset_nsec[nb_antennas_rx];
   int srs_est;
@@ -865,11 +1118,13 @@ static void handle_srs(fsn_t now,
                                                 &srs_est,
                                                 &snr,
                                                 srs_estimated_channel_freq,
-                                                snr_per_rb,
+                                                snr_per_prg,
                                                 &timing_advance_offset,
                                                 timing_advance_offset_nsec);
 
-  if ((snr * 10) < gNB->srs_thres) {
+  // Measurement outputs are valid on raw success (including 0), before SNR thresholding.
+  const bool estimate_valid = srs_est >= 0;
+  if (estimate_valid && (snr * 10) < gNB->srs_thres) {
     srs_est = -1;
   }
 
@@ -878,8 +1133,12 @@ static void handle_srs(fsn_t now,
   srs_indication->timing_advance_offset = srs_est >= 0 ? timing_advance_offset : 0xFFFF;
   // TODO: currently we fill timing_advance_offset_nsec for antenna 0. Need to extend it for other antennas
   srs_indication->timing_advance_offset_nsec = srs_est >= 0 ? timing_advance_offset_nsec[0] : 0x8000;
+  srs_indication->srs_usage = NFAPI_NR_SRS_BEAMMANAGEMENT;
   switch (srs_pdu->srs_parameters_v4.usage) {
     case 0:
+      srs_indication->report_type = 0;
+      srs_indication->report_tlv.tag = 0;
+      srs_indication->report_tlv.length = 0;
       LOG_W(NR_PHY, "SRS report was not requested by MAC\n");
       return;
     case 1 << NFAPI_NR_SRS_BEAMMANAGEMENT:
@@ -906,6 +1165,13 @@ static void handle_srs(fsn_t now,
   report_tlv->tag = 0;
   report_tlv->length = 0;
 
+  if (!estimate_valid) {
+    srs_indication->report_type = 0;
+    if (srs_indication->srs_usage == NFAPI_NR_SRS_POSITIONING)
+      srs_toa_v_ext->num_ta = 0;
+    return;
+  }
+
   start_meas(&gNB->srs_report_tlv_stats);
   switch (srs_indication->srs_usage) {
     case NFAPI_NR_SRS_BEAMMANAGEMENT: {
@@ -918,7 +1184,7 @@ static void handle_srs(fsn_t now,
       AssertFatal(nr_srs_bf_report.num_reported_symbols == 1,
                   "nr_srs_bf_report.num_reported_symbols %i not handled yet!\n",
                   nr_srs_bf_report.num_reported_symbols);
-      fill_srs_reported_symbol(&nr_srs_bf_report.reported_symbol_list[0], srs_pdu, snr_per_rb, srs_est);
+      fill_srs_reported_symbol(&nr_srs_bf_report.reported_symbol_list[0], srs_pdu, snr_per_prg, srs_est);
 
       report_tlv->length = pack_nr_srs_beamforming_report(&nr_srs_bf_report, report_tlv->value, sizeof(report_tlv->value));
       stop_meas(&gNB->srs_beam_report_stats);
@@ -946,13 +1212,10 @@ static void handle_srs(fsn_t now,
       break;
 
     case NFAPI_NR_SRS_POSITIONING: {
-      nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_vendor_ext_ind = srs_toa_v_ext;
-      srs_toa_vendor_ext_ind->sfn = now.f;
-      srs_toa_vendor_ext_ind->slot = now.s;
-      srs_toa_vendor_ext_ind->rnti = srs_pdu->rnti;
-      srs_toa_vendor_ext_ind->num_ta = nb_antennas_rx;
+      srs_toa_v_ext->rnti = srs_pdu->rnti;
+      srs_toa_v_ext->num_ta = nb_antennas_rx;
       for (int ta_idx = 0; ta_idx < nb_antennas_rx; ta_idx++) {
-        srs_toa_vendor_ext_ind->ta_offset_nsec[ta_idx] = timing_advance_offset_nsec[ta_idx];
+        srs_toa_v_ext->ta_offset_nsec[ta_idx] = timing_advance_offset_nsec[ta_idx];
       }
       break;
     }
@@ -972,13 +1235,20 @@ static void handle_pucch(PHY_VARS_gNB *gNB, c16_t **rxdataF, const NR_gNB_PUCCH_
       uci->pdu_type = NFAPI_NR_UCI_FORMAT_0_1_PDU_TYPE;
       uci->pdu_size = sizeof(nfapi_nr_uci_pucch_pdu_format_0_1_t);
       nfapi_nr_uci_pucch_pdu_format_0_1_t *uci_pdu_format0 = &uci->pucch_pdu_format_0_1;
+      uci_pdu_format0->handle = 0;
+      start_meas(&gNB->pucch01_proc_rx);
       nr_decode_pucch0(gNB, rxdataF, pucch->frame, pucch->slot, uci_pdu_format0, pucch_pdu);
+      stop_meas(&gNB->pucch01_proc_rx);
       break;
     case 2:
       uci->pdu_type = NFAPI_NR_UCI_FORMAT_2_3_4_PDU_TYPE;
       uci->pdu_size = sizeof(nfapi_nr_uci_pucch_pdu_format_2_3_4_t);
       nfapi_nr_uci_pucch_pdu_format_2_3_4_t *uci_pdu_format2 = &uci->pucch_pdu_format_2_3_4;
+      uci_pdu_format2->csi_part2.csi_part2_crc = 0;
+      uci_pdu_format2->csi_part2.csi_part2_bit_len = 0;
+      start_meas(&gNB->pucch23_proc_rx);
       nr_decode_pucch2(gNB, rxdataF, pucch->frame, pucch->slot, uci_pdu_format2, pucch_pdu);
+      stop_meas(&gNB->pucch23_proc_rx);
       break;
     default:
       AssertFatal(1 == 0, "Only PUCCH formats 0 and 2 are currently supported\n");
@@ -986,33 +1256,36 @@ static void handle_pucch(PHY_VARS_gNB *gNB, c16_t **rxdataF, const NR_gNB_PUCCH_
 }
 
 #ifdef DEBUG_RXDATA
+/* writes the RX samples of the slot of the first 20 PUSCH, then exits. Per PUSCH, as int32 words: rnti, rb_size,
+   rb_start, nr_of_symbols, start_symbol_index, mcs_index, rv_index, harq_process_id as 8 int16, the samples of the
+   slot, 1000 zeros */
 static void dump_pusch_rx_data(PHY_VARS_gNB *gNB, const nfapi_nr_pusch_pdu_t *pdu, uint8_t slot, int ue_idx)
 {
+  static FILE *f = NULL;
+  static int nb_dumped = 0;
   NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
   RU_t *ru = gNB->RU_list[0];
   int slot_offset = get_samples_slot_timestamp(frame_parms, slot);
   slot_offset -= ru->N_TA_offset;
-  int32_t sample_offset = gNB->common_vars.debugBuff_sample_offset;
-  int16_t *buf = (int16_t *)&gNB->common_vars.debugBuff[sample_offset];
-  buf[0] = (int16_t)pdu->rnti;
-  buf[1] = (int16_t)pdu->rb_size;
-  buf[2] = (int16_t)pdu->rb_start;
-  buf[3] = (int16_t)pdu->nr_of_symbols;
-  buf[4] = (int16_t)pdu->start_symbol_index;
-  buf[5] = (int16_t)pdu->mcs_index;
-  buf[6] = (int16_t)pdu->pusch_data.rv_index;
-  buf[7] = (int16_t)pdu->pusch_data.harq_process_id;
-  memcpy(&gNB->common_vars.debugBuff[gNB->common_vars.debugBuff_sample_offset + 4],
-         &ru->common.rxdata[0][slot_offset],
-         get_samples_per_slot(slot, frame_parms) * sizeof(int32_t));
-  gNB->common_vars.debugBuff_sample_offset += (get_samples_per_slot(slot, frame_parms) + 1000 + 4);
-  if (gNB->common_vars.debugBuff_sample_offset > ((get_samples_per_slot(slot, frame_parms) + 1000 + 2) * 20)) {
+  if (!f) {
     char fname[64];
     snprintf(fname, sizeof(fname), "rxdata_buff_ue%d.raw", ue_idx);
-    FILE *f = fopen(fname, "w");
-    if (f == NULL)
-      exit(1);
-    fwrite((int16_t *)gNB->common_vars.debugBuff, 2, (get_samples_per_slot(slot, frame_parms) + 1000 + 4) * 20 * 2, f);
+    f = fopen(fname, "w");
+    AssertFatal(f, "cannot open %s\n", fname);
+  }
+  const int16_t header[8] = {pdu->rnti,
+                             pdu->rb_size,
+                             pdu->rb_start,
+                             pdu->nr_of_symbols,
+                             pdu->start_symbol_index,
+                             pdu->mcs_index,
+                             pdu->pusch_data.rv_index,
+                             pdu->pusch_data.harq_process_id};
+  static const int32_t zeros[1000] = {0};
+  fwrite(header, sizeof(header), 1, f);
+  fwrite(&ru->common.rxdata[0][slot_offset], sizeof(int32_t), get_samples_per_slot(slot, frame_parms), f);
+  fwrite(zeros, sizeof(zeros), 1, f);
+  if (++nb_dumped == 20) {
     fclose(f);
     exit(-1);
   }
@@ -1186,7 +1459,14 @@ static NR_MU_MIMO_job_groups_t group_pusch_jobs(PHY_VARS_gNB *gNB, NR_gNB_PUSCH_
   return groups;
 }
 
-int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, NR_UL_IND_t *UL_INFO)
+int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB,
+                                 int frame_rx,
+                                 int slot_rx,
+                                 nfapi_nr_uci_indication_t *uci_ind,
+                                 nfapi_nr_crc_indication_t *crc_ind,
+                                 nfapi_nr_rx_data_indication_t *rx_ind,
+                                 nfapi_nr_srs_indication_t *srs_ind,
+                                 nfapi_nr_srs_toa_vendor_ext_indication_t *srs_toa_v_ext)
 {
   /* those variables to log T_GNB_PHY_PUCCH_PUSCH_IQ only when we try to decode */
   int pusch_DTX = 0;
@@ -1209,10 +1489,12 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
   int n_srs = spsc_q_get_while(&gNB->srs_queue, get_current_srs, &now, srs, sizeof(*srs), MAX_NUM_NR_SRS_PDUS);
 
   LOG_D(PHY,"phy_procedures_gNB_uespec_RX frame %d, slot %d\n",frame_rx,slot_rx);
+  int slot_type = nr_slot_select(&gNB->gNB_config, frame_rx, slot_rx);
+  START_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT);
   {
     // Mask of occupied RBs, per symbol and PRB
     uint32_t rb_mask_ul[14][MAX_BWP_SIZE] = {0};
-    fill_ul_rb_mask(gNB, rb_mask_ul, pucch, n_pucch, pusch, n_pusch_jobs, srs, n_srs);
+    fill_ul_rb_mask(gNB, frame_rx, slot_rx, rb_mask_ul, pucch, n_pucch, pusch, n_pusch_jobs, srs, n_srs);
 
     int first_symb = 0, num_symb = 0;
     if (frame_parms->frame_type == TDD) {
@@ -1229,13 +1511,13 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
     }
     gNB_I0_measurements(gNB, slot_rx, first_symb, num_symb, rb_mask_ul);
   }
+  STOP_MEAS_FULL_SLOT(&gNB->i0_meas, slot_type, NR_UPLINK_SLOT);
 
-  start_meas(&gNB->phy_proc_rx);
-  UL_INFO->uci_ind.uci_list = UL_INFO->uci_pdu_list;
-  UL_INFO->uci_ind.sfn = frame_rx;
-  UL_INFO->uci_ind.slot = slot_rx;
-  UL_INFO->uci_ind.num_ucis = n_pucch;
-  nfapi_nr_uci_t *uci = UL_INFO->uci_ind.uci_list;
+  START_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT);
+  uci_ind->header.transmit_timestamp = 0;
+  uci_ind->sfn = frame_rx;
+  uci_ind->slot = slot_rx;
+  uci_ind->num_ucis = n_pucch;
   for (int i = 0; i < n_pucch; ++i) {
     const nfapi_nr_spatial_stream_index_t *p = &pucch[i].pucch_pdu.param_v4;
     const uint16_t ant_port = get_first_ant_idx(gNB->enable_analog_das,
@@ -1243,15 +1525,42 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
                                                 pucch[i].pucch_pdu.beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
                                                 p->numSpatialStreamIndices > 0 ? p->spatialStreamIndices[0] : 0);
     c16_t **rxdataF = gNB->common_vars.rxdataF + ant_port;
-    handle_pucch(gNB, rxdataF, &pucch[i], uci++);
+    handle_pucch(gNB, rxdataF, &pucch[i], &uci_ind->uci_list[i]);
   }
+  if (gNB->if_inst && uci_ind->num_ucis > 0)
+    gNB->if_inst->nr_uci_indication(uci_ind);
 
-  UL_INFO->crc_ind.sfn = frame_rx;
-  UL_INFO->crc_ind.slot = slot_rx;
-  UL_INFO->crc_ind.crc_list = UL_INFO->crc_pdu_list;
-  UL_INFO->rx_ind.sfn = frame_rx;
-  UL_INFO->rx_ind.slot = slot_rx;
-  UL_INFO->rx_ind.pdu_list = UL_INFO->rx_pdu_list;
+  srs_ind->header.transmit_timestamp = 0;
+  srs_ind->sfn = frame_rx;
+  srs_ind->slot = slot_rx;
+  srs_ind->number_of_pdus = n_srs;
+  srs_ind->control_length = 0;
+  srs_toa_v_ext->header.transmit_timestamp = 0;
+  srs_toa_v_ext->sfn = frame_rx;
+  srs_toa_v_ext->slot = slot_rx;
+  srs_toa_v_ext->number_of_pdus = 0;
+  for (int i = 0; i < n_srs; ++i) {
+    start_meas(&gNB->rx_srs_stats);
+    nfapi_nr_srs_toa_vendor_ext_pdu_t *ta_pdu = &srs_toa_v_ext->pdu_list[srs_toa_v_ext->number_of_pdus];
+    ta_pdu->num_ta = 0;
+    handle_srs(now, gNB, &srs[i], &srs_ind->pdu_list[i], ta_pdu);
+    if (ta_pdu->num_ta)
+      srs_toa_v_ext->number_of_pdus++;
+    stop_meas(&gNB->rx_srs_stats);
+  }
+  if (gNB->if_inst && srs_ind->number_of_pdus > 0)
+    gNB->if_inst->nr_srs_indication(srs_ind);
+  if (gNB->if_inst && srs_toa_v_ext->number_of_pdus > 0)
+    gNB->if_inst->nr_srs_toa_vendor_ext_indication(srs_toa_v_ext);
+
+  crc_ind->header.transmit_timestamp = 0;
+  crc_ind->sfn = frame_rx;
+  crc_ind->slot = slot_rx;
+  crc_ind->number_crcs = 0;
+  rx_ind->header.transmit_timestamp = 0;
+  rx_ind->sfn = frame_rx;
+  rx_ind->slot = slot_rx;
+  rx_ind->number_of_pdus = 0;
   int ulsch_idx_to_decode[MAX_UL_PDUS_PER_SLOT];
   int num_pusch = 0;
 
@@ -1286,8 +1595,8 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
         AssertFatal(ulsch->harq_process != NULL, "harq_pid %d is not allocated\n", ulsch->harq_pid);
         const nfapi_nr_pusch_pdu_t *pdu = &ulsch->harq_process->ulsch_pdu;
         NR_gNB_PHY_STATS_t *stats = get_phy_stats(gNB, ulsch->rnti);
-        nfapi_nr_crc_t *crc = &UL_INFO->crc_ind.crc_list[UL_INFO->crc_ind.number_crcs++];
-        nfapi_nr_rx_data_pdu_t *rx = &UL_INFO->rx_ind.pdu_list[UL_INFO->rx_ind.number_of_pdus++];
+        nfapi_nr_crc_t *crc = &crc_ind->crc_list[crc_ind->number_crcs++];
+        nfapi_nr_rx_data_pdu_t *rx = &rx_ind->pdu_list[rx_ind->number_of_pdus++];
         nr_fill_indication(gNB, ulsch->frame, ulsch->slot, pusch_vars, pdu, stats, NULL, 1, crc, rx);
         pusch_DTX++;
         gNBdumpScopeData(gNB, ulsch->slot, ulsch->frame, "ULSCH_DTX");
@@ -1295,25 +1604,21 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
     }
   }
 
-  start_meas(&gNB->ulsch_decoding_stats);
   if (num_pusch > 0) {
-    int ret_nr_ulsch_procedures = nr_ulsch_procedures(gNB, frame_rx, slot_rx, ulsch_idx_to_decode, num_pusch, UL_INFO);
+    START_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
+    nr_uci_decoding(gNB, uci_ind, num_pusch, ulsch_idx_to_decode, frame_rx, slot_rx);
+    int ret_nr_ulsch_procedures = nr_ulsch_procedures(gNB, frame_rx, slot_rx, ulsch_idx_to_decode, num_pusch, rx_ind, crc_ind);
     if (ret_nr_ulsch_procedures != 0)
       LOG_E(NR_PHY, "Error in nr_ulsch_procedures, returned %d\n", ret_nr_ulsch_procedures);
-  }
-  stop_meas(&gNB->ulsch_decoding_stats);
-
-  UL_INFO->srs_ind.sfn = frame_rx;
-  UL_INFO->srs_ind.slot = slot_rx;
-  UL_INFO->srs_ind.pdu_list = UL_INFO->srs_pdu_list;
-  UL_INFO->srs_ind.number_of_pdus = n_srs;
-  for (int i = 0; i < n_srs; ++i) {
-    start_meas(&gNB->rx_srs_stats);
-    handle_srs(now, gNB, &srs[i], &UL_INFO->srs_ind.pdu_list[i], &UL_INFO->srs_toa_vendor_ext_ind);
-    stop_meas(&gNB->rx_srs_stats);
+    STOP_MEAS_FULL_SLOT(&gNB->ulsch_decoding_stats, slot_type, NR_UPLINK_SLOT);
   }
 
-  stop_meas(&gNB->phy_proc_rx);
+  if (gNB->if_inst && crc_ind->number_crcs > 0)
+    gNB->if_inst->nr_crc_indication(crc_ind);
+  if (gNB->if_inst && rx_ind->number_of_pdus > 0)
+    gNB->if_inst->nr_rx_data_indication(rx_ind);
+
+  STOP_MEAS_FULL_SLOT(&gNB->phy_proc_rx, slot_type, NR_UPLINK_SLOT);
 
   if (n_pucch > 0 || num_pusch > 0) {
     UNUSED(ofdm_symbol_size); // only used if T activated
@@ -1322,6 +1627,15 @@ int phy_procedures_gNB_uespec_RX(PHY_VARS_gNB *gNB, int frame_rx, int slot_rx, N
       T_INT(slot_rx),
       T_BUFFER(&gNB->common_vars.rxdataF[0][0], frame_parms->symbols_per_slot * ofdm_symbol_size * 4));
   }
+
+#ifdef E3_AGENT
+  /* Hand this slot's IQ to the L1-KPM SM (RF=2) via /e3_ran_buffers. rx_func()
+   * only reaches here on UL and mixed slots, so the subscription is the only
+   * thing left to check. */
+  if (l1_kpm_sm_has_subscribers()) {
+    e3_ran_buffers_push_rxdataF(gNB, frame_rx, slot_rx);
+  }
+#endif // E3_AGENT
 
   return pusch_DTX;
 }

@@ -44,9 +44,9 @@
 #include "RRC/NR_UE/nr_mac_rrc_types.h"
 
 #define NB_CNX_UE 2//MAX_MANAGED_RG_PER_MOBILE
-#define MAX_MEAS_OBJ 64
-#define MAX_MEAS_CONFIG 64
-#define MAX_MEAS_ID 64
+#define NR_MAX_MEAS_OBJ 64
+#define NR_MAX_MEAS_CONFIG 64
+#define NR_MAX_MEAS_ID 64
 #define MAX_QUANTITY_CONFIG 2
 #define NUMBER_OF_NEIGHBORING_CELLS_MAX 8
 
@@ -105,6 +105,8 @@ typedef struct UE_RRC_SI_INFO_NR_s {
   uint32_t default_otherSI_map[MAX_SI_GROUPS];
   bool sib1_validity;
   NR_timer_t sib1_timer;
+  /// stored SIB1, to revert back to the source PCell upon T304 expiry
+  NR_SIB1_t *sib1;
   bool sib2_validity;
   NR_timer_t sib2_timer;
   bool sib3_validity;
@@ -190,15 +192,15 @@ typedef struct l3_measurements_s {
   float csi_RS_filter_coeff_rsrp;
   meas_t serving_cell;
   meas_t neighboring_cell[NUMBER_OF_NEIGHBORING_CELLS_MAX];
-  meas_report_params_t meas_report[MAX_MEAS_ID];
+  meas_report_params_t meas_report[NR_MAX_MEAS_ID];
 } l3_measurements_t;
 
 typedef struct rrcPerNB {
-  NR_MeasObjectToAddMod_t *MeasObj[MAX_MEAS_OBJ];
-  NR_ReportConfigToAddMod_t *ReportConfig[MAX_MEAS_CONFIG];
+  NR_MeasObjectToAddMod_t *MeasObj[NR_MAX_MEAS_OBJ];
+  NR_ReportConfigToAddMod_t *ReportConfig[NR_MAX_MEAS_CONFIG];
   NR_QuantityConfigNR_t *QuantityConfig[MAX_QUANTITY_CONFIG];
-  NR_MeasIdToAddMod_t *MeasId[MAX_MEAS_ID];
-  NR_VarMeasReport_t *MeasReport[MAX_MEAS_ID];
+  NR_MeasIdToAddMod_t *MeasId[NR_MAX_MEAS_ID];
+  NR_VarMeasReport_t *MeasReport[NR_MAX_MEAS_ID];
   NR_MeasGapConfig_t *measGapConfig;
   NR_UE_RRC_SI_INFO SInfo;
   NR_RSRP_Range_t s_measure;
@@ -264,6 +266,22 @@ typedef struct NR_UE_RRC_INST_s {
   notifiedFIFO_t *mac_input_nf;
   /* NAS PDU deferred until UL-DCCH exists: consumed in RRCSetupComplete/RRCResumeComplete dedicatedNAS-Message */
   as_nas_info_t pending_initial_nas;
+  /// source PCell snapshot, to revert back to the source PCell upon T304 expiry (TS 38.331 5.3.5.8.3)
+  struct {
+    bool valid;
+    uint32_t phyCellID;
+    rnti_t rnti;
+    uint8_t kgnb[32];
+    uint8_t nh[32];
+    uint64_t nhcc;
+    NR_CipheringAlgorithm_t cipheringAlgorithm;
+    e_NR_IntegrityProtAlgorithm integrityProtAlgorithm;
+    long keyToUse;
+    NR_RB_status_t Srb[NR_NUM_SRB];
+    NR_RB_status_t status_DRBs[MAX_DRBS_PER_UE];
+    NR_SIB1_t *sib1;
+    bool meas_config;
+  } ho_source;
 } NR_UE_RRC_INST_t;
 
 #define RRCLOG_D(f, ...) LOG_D(NR_RRC, "[UE %ld] RNTI 0x%04x " f, rrc->ue_id, rrc->rnti __VA_OPT__(, ) __VA_ARGS__)

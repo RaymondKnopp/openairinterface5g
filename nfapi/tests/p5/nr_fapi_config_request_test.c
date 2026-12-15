@@ -207,8 +207,8 @@ static void fill_config_request_tlv_tdd_rand(nfapi_nr_config_request_scf_t *nfap
       beam->txru_list = calloc(nb_tx , sizeof(*beam->txru_list));
       for (int j = 0; j < nb_tx; j++) {
         nfapi_nr_txru_t *txru = &beam->txru_list[j];
-        txru->dig_beam_weight_Re = rand16_range(1, 0xffff);
-        txru->dig_beam_weight_Im = rand16_range(1, 0xffff);
+        txru->dig_beam_weight_Re = (int16_t)rand16_range(1, 0xffff);
+        txru->dig_beam_weight_Im = (int16_t)rand16_range(1, 0xffff);
       }
     }
     nfapi_resp->num_tlv++;
@@ -297,8 +297,6 @@ static void test_pack_unpack(nfapi_nr_config_request_scf_t *req)
   int pack_result = fapi_nr_p5_message_pack(req, msg_len, msg_buf, sizeof(msg_buf), NULL);
   // PARAM.request message body length is 0
   DevAssert(pack_result >= 0 + NFAPI_HEADER_LENGTH);
-  // update req message_length value with value calculated in message_pack procedure
-  req->header.message_length = pack_result - NFAPI_HEADER_LENGTH;
   // test the unpacking of the header
   // copy first NFAPI_HEADER_LENGTH bytes into a new buffer, to simulate SCTP PEEK
   fapi_message_header_t header;

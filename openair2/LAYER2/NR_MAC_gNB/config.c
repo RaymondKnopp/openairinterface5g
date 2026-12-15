@@ -17,7 +17,7 @@
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
 #include "GNB_APP/gnb_config.h"
 #include "NR_MIB.h"
-#include "NR_MAC_gNB/nr_mac_gNB.h"
+#include "nr_mac_gNB.h"
 #include "NR_BCCH-BCH-Message.h"
 #include "NR_ServingCellConfigCommon.h"
 #include "NR_MIB.h"
@@ -29,12 +29,16 @@
 #include "common/utils/T/T.h"
 #include "common/utils/nr/nr_common.h"
 #include "executables/softmodem-common.h"
+#include "f1ap_interface_management.h"
 #include "f1ap_messages_types.h"
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "nfapi_interface.h"
 #include "nfapi_nr_interface.h"
 #include "nfapi_nr_interface_scf.h"
 #include "utils.h"
+#ifdef E3_AGENT
+#include "openair2/E3AP/ran_func_spectrum_extern.h"
+#endif /* E3_AGENT */
 
 c16_t convert_precoder_weight(double complex c_in)
 {
@@ -186,7 +190,7 @@ int precoding_weigths_generation(nfapi_nr_pm_list_t *mat,
   return pmiq;
 }
 
-nfapi_nr_pm_list_t init_DL_MIMO_codebook(gNB_MAC_INST *gNB, nr_pdsch_AntennaPorts_t antenna_ports)
+nfapi_nr_pm_list_t init_DL_MIMO_codebook(nr_cell_sched_t *cell, nr_pdsch_AntennaPorts_t antenna_ports)
 {
   int num_antenna_ports = antenna_ports.N1 * antenna_ports.N2 * antenna_ports.XP;
   if (num_antenna_ports < 2)
@@ -216,8 +220,8 @@ nfapi_nr_pm_list_t init_DL_MIMO_codebook(gNB_MAC_INST *gNB, nr_pdsch_AntennaPort
   for (int i = 0; i < max_mimo_layers; i++) {
     get_K1_K2(N1, N2, &K1, &K2, i + 1);
     int i2_size = i == 0 ? 4 : 2;
-    gNB->precoding_matrix_size[i] = i2_size * N1 * O1 * N2 * O2 * K1 * K2;
-    mat.num_pm_idx += gNB->precoding_matrix_size[i];
+    cell->precoding_matrix_size[i] = i2_size * N1 * O1 * N2 * O2 * K1 * K2;
+    mat.num_pm_idx += cell->precoding_matrix_size[i];
   }
 
   mat.pmi_pdu = malloc16(mat.num_pm_idx * sizeof(*mat.pmi_pdu));
@@ -403,10 +407,42 @@ int get_ul_slot_offset(const frame_structure_t *fs, int idx, bool count_mixed)
   return ul_slot_idxs[ul_slot_idx_in_period] + period_idx * fs->numb_slots_period;
 }
 
-static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR_ServingCellConfigCommon_t *scc)
+/**
+ * @brief Get the UL slot index for a slot in a TDD period using the frame structure bitmap
+ * @param fs frame structure
+ * @param slot slot
+ * @param count_mixed indicates whether counting mixed slot with UL symbols or only full UL slots
+ * @param max_period size of the vector to be indicized
+ * @return UL slot index in period
+ */
+int get_ul_period_idx_from_abs_slot(const frame_structure_t *fs, int abs_slot, bool count_mixed, int max_period)
 {
-  nfapi_nr_config_request_scf_t *cfg = &nrmac->config[0];
-  nrmac->common_channels[0].ServingCellConfigCommon = scc;
+  DevAssert(fs);
+  // FDD: every slot is UL, compacted index == raw offset
+  if (fs->frame_type == FDD)
+    return abs_slot % max_period;
+  // UL slot indexes in period (same construction as get_ul_slot_offset)
+  int ul_slot_idxs[fs->numb_slots_period];
+  int ul_slot_count = 0;
+  for (int i = 0; i < fs->numb_slots_period; i++) {
+    ul_slot_idxs[ul_slot_count] = -1; // init to invalid value
+    if ((count_mixed && is_ul_slot(i, fs)) || fs->period_cfg.tdd_slot_bitmap[i].slot_type == TDD_NR_UPLINK_SLOT)
+      ul_slot_idxs[ul_slot_count++] = i;
+  }
+  AssertFatal(fs->numb_slots_period <= max_period, "Invalid max period, smaller than TDD period\n");
+  int slot_period = abs_slot % fs->numb_slots_period;
+  int num_period = (abs_slot % max_period) / fs->numb_slots_period;
+  for (int i = 0; i < ul_slot_count; i++) {
+    if (ul_slot_idxs[i] == slot_period)
+      return i + ul_slot_count * num_period;
+  }
+  return -1; // slot_in_period is not a UL slot under this count_mixed setting
+}
+
+static void config_common(nr_cell_sched_t *cell, const nr_mac_config_t *config, NR_ServingCellConfigCommon_t *scc)
+{
+  nfapi_nr_config_request_scf_t *cfg = &cell->config;
+  cell->common_channels.ServingCellConfigCommon = scc;
   free_dbt_config(&cfg->dbt_config);
   if (config->bt.num_beams > 0) {
     AssertFatal(config->bt.beam_weights != NULL,
@@ -435,8 +471,8 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
         AssertFatal(re >= -1.0f && re <= 1.0f, "DBT real weight out of range [-1,1]: %f\n", re);
         AssertFatal(im >= -1.0f && im <= 1.0f, "DBT imag weight out of range [-1,1]: %f\n", im);
         c16_t q15 = convert_precoder_weight(config->bt.beam_weights[b][w]);
-        beam->txru_list[w].dig_beam_weight_Re = (uint16_t)q15.r;
-        beam->txru_list[w].dig_beam_weight_Im = (uint16_t)q15.i;
+        beam->txru_list[w].dig_beam_weight_Re = q15.r;
+        beam->txru_list[w].dig_beam_weight_Im = q15.i;
       }
     }
 
@@ -515,7 +551,7 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   }
 
   frame_type_t frame_type = get_frame_type(nr_band, *scc->ssbSubcarrierSpacing);
-  nrmac->common_channels[0].frame_type = frame_type;
+  cell->common_channels.frame_type = frame_type;
 
   // Cell configuration
   cfg->cell_config.phy_cell_id.value = *scc->physCellId;
@@ -633,7 +669,7 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   // compute and store prach duration in slots from rach_ConfigCommon
   NR_RACH_ConfigGeneric_t *rachConfig =
       &scc->uplinkConfigCommon->initialUplinkBWP->rach_ConfigCommon->choice.setup->rach_ConfigGeneric;
-  NR_COMMON_channels_t *cc = nrmac->common_channels;
+  NR_COMMON_channels_t *cc = &cell->common_channels;
   const uint32_t pointA = scc->downlinkConfigCommon->frequencyInfoDL->absoluteFrequencyPointA;
   const int prach_fmt = (get_nr_prach_format_from_index(rachConfig->prach_ConfigurationIndex, pointA, cc->frame_type) & 0xff);
   cc->prach_len = (prach_fmt < 4) ? get_long_prach_dur(prach_fmt, *scc->ssbSubcarrierSpacing) : 1;
@@ -661,14 +697,14 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   cfg->ssb_table.case_v3.tl.tag = NFAPI_NR_FAPI_SSB_CASE_VENDOR_EXTENSION_TAG;
   cfg->num_tlv++;
 
-  uint8_t *mib_payload = nrmac->common_channels[0].MIB_pdu;
+  uint8_t *mib_payload = cell->common_channels.MIB_pdu;
   uint32_t mib = (mib_payload[2] << 16) | (mib_payload[1] << 8) | mib_payload[0];
   cfg->ssb_table.MIB.tl.tag = NFAPI_NR_CONFIG_MIB_TAG;
   cfg->ssb_table.MIB.value = mib;
   cfg->num_tlv++;
 
-  nrmac->ssb_SubcarrierOffset = cfg->ssb_table.ssb_subcarrier_offset.value;
-  nrmac->ssb_OffsetPointA = cfg->ssb_table.ssb_offset_point_a.value;
+  cell->ssb_SubcarrierOffset = cfg->ssb_table.ssb_subcarrier_offset.value;
+  cell->ssb_OffsetPointA = cfg->ssb_table.ssb_offset_point_a.value;
   LOG_D(NR_MAC,
         "ssb_OffsetPointA %d, ssb_SubcarrierOffset %d\n",
         cfg->ssb_table.ssb_offset_point_a.value,
@@ -704,7 +740,7 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   // logical antenna ports
   nr_pdsch_AntennaPorts_t pdsch_AntennaPorts = config->pdsch_AntennaPorts;
   int num_pdsch_antenna_ports = pdsch_AntennaPorts.N1 * pdsch_AntennaPorts.N2 * pdsch_AntennaPorts.XP;
-  cfg->carrier_config.num_tx_ant.value = num_pdsch_antenna_ports * nrmac->beam_info.beams_per_period;
+  cfg->carrier_config.num_tx_ant.value = num_pdsch_antenna_ports * config->beam_config.beams_per_period;
   AssertFatal(num_pdsch_antenna_ports > 0 && num_pdsch_antenna_ports < 33, "pdsch_AntennaPorts in 1...32\n");
   cfg->carrier_config.num_tx_ant.tl.tag = NFAPI_NR_CONFIG_NUM_TX_ANT_TAG;
 
@@ -727,7 +763,7 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   }
 
   int pusch_AntennaPorts = config->pusch_AntennaPorts;
-  cfg->carrier_config.num_rx_ant.value = pusch_AntennaPorts * nrmac->beam_info.beams_per_period;
+  cfg->carrier_config.num_rx_ant.value = pusch_AntennaPorts * config->beam_config.beams_per_period;
   AssertFatal(pusch_AntennaPorts > 0 && pusch_AntennaPorts < 13, "pusch_AntennaPorts in 1...12\n");
   cfg->carrier_config.num_rx_ant.tl.tag = NFAPI_NR_CONFIG_NUM_RX_ANT_TAG;
   LOG_I(NR_MAC,
@@ -743,16 +779,42 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   cfg->num_tlv++;
   cfg->num_tlv++;
 #ifdef ENABLE_AERIAL
-  if (nrmac->beam_info.beam_mode == PRECONFIGURED_BEAM_IDX) {
-    // if we are doing BF in Aerial we need these Custom TLV
-    cfg->carrier_config.num_rx_ant.value = 64; //TOOD: Read number of baseband ports (phy ant) from Config?
-    cfg->carrier_config.num_tx_ant.value = 64; //TOOD: Read number of baseband ports (phy ant) from Config? 
-  }else{
-    // In CAT-A Mode these are equal to num_rx_ant (and Aerial ignores the value)
+  /* numTxAnt/numRxAnt advertise the TXRUs to the L1 (numRxAnt sizes e.g. the
+   * PUSCH receive combining), while numTxPort/numRxPort carry the logical
+   * antenna ports. The TXRU counts come from the Aerial config section; when
+   * not set (0) fall back to the previous behavior. */
+  const nr_aerial_config_t *aerial_cfg = &config->aerial;
+  if (NFAPI_MODE == NFAPI_MODE_AERIAL && config->beam_config.bf_method == BF_METHOD_PREDEFINED
+      && !config->beam_config.beam_id_to_ru) {
+    // if we are doing BF in Aerial we need these Custom TLV. The weights are applied
+    // per TXRU, so the count has to be configured rather than guessed
+    AssertFatal(aerial_cfg->num_tx_ant > 0 && aerial_cfg->num_rx_ant > 0,
+                "beam-index based beamforming needs the TXRU counts of the Aerial section\n");
+    cfg->carrier_config.num_rx_ant.value = aerial_cfg->num_rx_ant;
+    cfg->carrier_config.num_tx_ant.value = aerial_cfg->num_tx_ant;
+    /* with mMIMO enabled the L1 dimensions PUSCH processing from the vendor
+     * port TLVs (numRxAnt only sizes SRS); without them it falls back to a
+     * compile-time constant, so always send the logical port counts */
+    cfg->carrier_config.num_rx_port.value = pusch_AntennaPorts * config->beam_config.beams_per_period;
+    cfg->carrier_config.num_rx_port.tl.tag = NFAPI_NR_CONFIG_NUM_RX_PORT_TAG;
+    cfg->carrier_config.num_tx_port.value = num_pdsch_antenna_ports * config->beam_config.beams_per_period;
+    cfg->carrier_config.num_tx_port.tl.tag = NFAPI_NR_CONFIG_NUM_TX_PORT_TAG;
+  } else {
+    if (aerial_cfg->num_rx_ant > 0)
+      cfg->carrier_config.num_rx_ant.value = aerial_cfg->num_rx_ant;
+    if (aerial_cfg->num_tx_ant > 0)
+      cfg->carrier_config.num_tx_ant.value = aerial_cfg->num_tx_ant;
     cfg->carrier_config.num_rx_port.value = pusch_AntennaPorts;
     cfg->carrier_config.num_rx_port.tl.tag = NFAPI_NR_CONFIG_NUM_RX_PORT_TAG;
     cfg->carrier_config.num_tx_port.value = num_pdsch_antenna_ports;
     cfg->carrier_config.num_tx_port.tl.tag = NFAPI_NR_CONFIG_NUM_TX_PORT_TAG;
+    if (aerial_cfg->num_rx_ant > 0 || aerial_cfg->num_tx_ant > 0)
+      LOG_I(NR_MAC,
+            "Aerial: numTxAnt %d numRxAnt %d (numTxPort %d numRxPort %d)\n",
+            cfg->carrier_config.num_tx_ant.value,
+            cfg->carrier_config.num_rx_ant.value,
+            cfg->carrier_config.num_tx_port.value,
+            cfg->carrier_config.num_rx_port.value);
   }
 #endif
   // Frame structure configuration
@@ -763,7 +825,7 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
     cfg->tdd_table.tdd_period.value = get_tdd_period_idx(scc->tdd_UL_DL_ConfigurationCommon);
     LOG_D(NR_MAC, "Setting TDD configuration period to %d\n", cfg->tdd_table.tdd_period.value);
   }
-  frame_structure_t *fs = &nrmac->frame_structure;
+  frame_structure_t *fs = &cell->frame_structure;
   config_frame_structure(mu,
                          scc->tdd_UL_DL_ConfigurationCommon,
                          cfg->tdd_table.tdd_period.value,
@@ -773,15 +835,16 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
     set_tdd_config_nr(cfg, fs);
 
   // precoding matrix configuration (to be improved)
-  cfg->pmi_list = init_DL_MIMO_codebook(nrmac, pdsch_AntennaPorts);
+  cfg->pmi_list = init_DL_MIMO_codebook(cell, pdsch_AntennaPorts);
 
-  if (nrmac->beam_info.beam_mode != NO_BEAM_MODE) {
-    LOG_I(NR_MAC, "Configuring analog beamforming in config_request message\n");
+  if (config->beam_config.bf_method != BF_METHOD_STRAIGHT_WIRE) {
+    LOG_I(NR_MAC, "Configuring beam-index based beamforming in config_request message\n");
     cfg->analog_beamforming_ve.num_beams_period_vendor_ext.tl.tag = NFAPI_NR_FAPI_NUM_BEAMS_PERIOD_VENDOR_EXTENSION_TAG;
-    cfg->analog_beamforming_ve.num_beams_period_vendor_ext.value = nrmac->beam_info.beams_per_period;
+    cfg->analog_beamforming_ve.num_beams_period_vendor_ext.value = config->beam_config.beams_per_period;
     cfg->num_tlv++;
     cfg->analog_beamforming_ve.analog_bf_vendor_ext.tl.tag = NFAPI_NR_FAPI_ANALOG_BF_VENDOR_EXTENSION_TAG;
-    cfg->analog_beamforming_ve.analog_bf_vendor_ext.value = 1;  // analog BF enabled
+    // beam IDs for the radio or fronthaul; with a digital beam table L1 applies the weights itself
+    cfg->analog_beamforming_ve.analog_bf_vendor_ext.value = config->beam_config.beam_id_to_ru;
     cfg->num_tlv++;
   } else {
     cfg->analog_beamforming_ve.analog_bf_vendor_ext.value = 0;  // analog BF disabled
@@ -802,9 +865,11 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
     int sc_offset = (frequency_range == FR1) ?
                     cfg->ssb_table.ssb_subcarrier_offset.value >> scs :
                     cfg->ssb_table.ssb_subcarrier_offset.value;
+    const int pci = *cell->common_channels.ServingCellConfigCommon->physCellId;
     if (cfg->carrier_config.dl_frequency.value != cfg->carrier_config.uplink_frequency.value) {
       LOG_I(NR_MAC,
-            "Command line parameters for OAI UE: -C %lu --CO %ld -r %d --numerology %d --band %ld --ssb %d %s\n",
+            "Cell PCI %d command line parameters for OAI UE: -C %lu --CO %ld -r %d --numerology %d --band %ld --ssb %d %s\n",
+            pci,
             carr_dl,
             carr_ul - carr_dl,
             bw,
@@ -814,7 +879,8 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
             get_softmodem_params()->threequarter_fs ? "-E" : "");
     } else {
       LOG_I(NR_MAC,
-            "Command line parameters for OAI UE: -C %lu -r %d --numerology %d --band %ld --ssb %d %s\n",
+            "Cell PCI %d command line parameters for OAI UE: -C %lu -r %d --numerology %d --band %ld --ssb %d %s\n",
+            pci,
             carr_dl,
             bw,
             mu,
@@ -825,32 +891,68 @@ static void config_common(gNB_MAC_INST *nrmac, const nr_mac_config_t *config, NR
   }
 }
 
-static void initialize_beam_information(NR_beam_info_t *beam_info, int mu, int slots_per_frame)
+static NR_beam_info_t initialize_beam_information(const NR_beam_config_t *beam_config, int mu, int slots_per_frame)
 {
-  if (beam_info->beam_mode == NO_BEAM_MODE)
-    return;
+  NR_beam_info_t beam_info = {.config = *beam_config};
+  if (beam_config->bf_method == BF_METHOD_STRAIGHT_WIRE)
+    return beam_info;
 
   int size = mu == 0 ? slots_per_frame << 1 : slots_per_frame;
   // slots in beam duration gives the number of consecutive slots tied the the same beam
-  AssertFatal(size % beam_info->beam_duration == 0,
+  AssertFatal(size % beam_config->beam_duration == 0,
               "Beam duration %d should be divider of number of slots per frame %d\n",
-              beam_info->beam_duration,
+              beam_config->beam_duration,
               slots_per_frame);
-  beam_info->beam_allocation_size = size / beam_info->beam_duration;
-  for (int i = 0; i < beam_info->beams_per_period; i++) {
-    beam_info->beam_allocation[i] = malloc16(beam_info->beam_allocation_size * sizeof(*beam_info->beam_allocation));
-    for (int j = 0; j < beam_info->beam_allocation_size; j++)
-      beam_info->beam_allocation[i][j] = -1;
+  beam_info.beam_allocation_size = size / beam_config->beam_duration;
+  beam_info.beam_allocation = malloc16(beam_config->beams_per_period * sizeof(*beam_info.beam_allocation));
+  for (int i = 0; i < beam_config->beams_per_period; i++) {
+    beam_info.beam_allocation[i] = malloc16(beam_info.beam_allocation_size * sizeof(**beam_info.beam_allocation));
+    for (int j = 0; j < beam_info.beam_allocation_size; j++)
+      beam_info.beam_allocation[i][j] = -1;
   }
+  return beam_info;
 }
 
-static int config_sched_ctrlSIB1(gNB_MAC_INST *nr_mac)
+void free_beam_information(NR_beam_info_t *bi)
 {
-  const NR_MIB_t *mib = nr_mac->common_channels[0].mib->message.choice.mib;
-  NR_ServingCellConfigCommon_t *scc = nr_mac->common_channels[0].ServingCellConfigCommon;
+  if (!bi->beam_allocation)
+    return;
+  /* otherwise we have a beam config */
+  for (int b = 0; b < bi->config.beams_per_period; b++)
+    free(bi->beam_allocation[b]);
+  free(bi->beam_allocation);
+}
+
+void free_sched_ctrlSIB1(nr_cell_sched_t *cell)
+{
+  if (!cell->sched_ctrlSIB1)
+    return;
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  for (int i = 0; i < get_max_ssbs(cc->ServingCellConfigCommon); i++) {
+    if (!is_ssb_configured(cc->ServingCellConfigCommon, i))
+      continue;
+    free(cell->sched_ctrlSIB1->search_space[i].controlResourceSetId);
+    free(cell->sched_ctrlSIB1->search_space[i].nrofCandidates);
+    free(cell->sched_ctrlSIB1->search_space[i].monitoringSymbolsWithinSlot->buf);
+    free(cell->sched_ctrlSIB1->search_space[i].monitoringSymbolsWithinSlot);
+    free(cell->sched_ctrlSIB1->search_space[i].monitoringSlotPeriodicityAndOffset);
+    free(cell->sched_ctrlSIB1->search_space[i].duration);
+    free(cell->sched_ctrlSIB1->search_space[i].searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0);
+    free(cell->sched_ctrlSIB1->search_space[i].searchSpaceType->choice.common);
+    free(cell->sched_ctrlSIB1->search_space[i].searchSpaceType);
+  }
+  free(cell->sched_ctrlSIB1->coreset.frequencyDomainResources.buf);
+  free(cell->sched_ctrlSIB1->coreset.cce_REG_MappingType.choice.interleaved);
+  free(cell->sched_ctrlSIB1);
+}
+
+static int config_sched_ctrlSIB1(nr_cell_sched_t *cell)
+{
+  const NR_MIB_t *mib = cell->common_channels.mib->message.choice.mib;
+  NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
 
   NR_sched_ctrl_sib1_t *sched_ctrlCommon = calloc_or_fail(1, sizeof(*sched_ctrlCommon));
-  nr_mac->sched_ctrlSIB1 = sched_ctrlCommon;
+  cell->sched_ctrlSIB1 = sched_ctrlCommon;
 
   NR_SubcarrierSpacing_t scs = *scc->ssbSubcarrierSpacing;
   const long band = *scc->downlinkConfigCommon->frequencyInfoDL->frequencyBandList.list.array[0];
@@ -860,9 +962,9 @@ static int config_sched_ctrlSIB1(gNB_MAC_INST *nr_mac)
   if (ssb_period > 1)
     ssb_frame_periodicity = 1 << (ssb_period - 1);
 
-  const int8_t numb_slots_frame = nr_mac->frame_structure.numb_slots_frame;
+  const int8_t numb_slots_frame = cell->frame_structure.numb_slots_frame;
   frequency_range_t frequency_range = scc->ssb_PositionsInBurst->present == 3 ? FR2 : FR1;
-  const int prb_offset = frequency_range == FR1 ? nr_mac->ssb_OffsetPointA >> scs : nr_mac->ssb_OffsetPointA >> (scs - 2);
+  const int prb_offset = frequency_range == FR1 ? cell->ssb_OffsetPointA >> scs : cell->ssb_OffsetPointA >> (scs - 2);
 
   NR_Type0_PDCCH_CSS_config_t type0_PDCCH_CSS_config = {0};
   for (int i = 0; i < get_max_ssbs(scc); i++) {
@@ -872,7 +974,7 @@ static int config_sched_ctrlSIB1(gNB_MAC_INST *nr_mac)
                                             0,
                                             mib,
                                             numb_slots_frame,
-                                            nr_mac->ssb_SubcarrierOffset,
+                                            cell->ssb_SubcarrierOffset,
                                             ssb_start_symbol,
                                             scs,
                                             frequency_range,
@@ -886,8 +988,8 @@ static int config_sched_ctrlSIB1(gNB_MAC_INST *nr_mac)
   }
   // CSET0 doesn't depend on SSB index
   fill_coresetZero(&sched_ctrlCommon->coreset, &type0_PDCCH_CSS_config);
-  nr_mac->cset0_bwp_start = type0_PDCCH_CSS_config.cset_start_rb;
-  nr_mac->cset0_bwp_size = type0_PDCCH_CSS_config.num_rbs;
+  cell->cset0_bwp_start = type0_PDCCH_CSS_config.cset_start_rb;
+  cell->cset0_bwp_size = type0_PDCCH_CSS_config.num_rbs;
   int bwp_size = NRRIV2BW(scc->downlinkConfigCommon->initialDownlinkBWP->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
   int num_symb_cset = type0_PDCCH_CSS_config.num_symbols;
   if (type0_PDCCH_CSS_config.type0_pdcch_ss_mux_pattern > 1) {
@@ -896,10 +998,10 @@ static int config_sched_ctrlSIB1(gNB_MAC_INST *nr_mac)
     // we need to configure a commonControlResourceSet != 0
     // because CSET0 would start from a symbol != 0 and that's unwanted for anything but SIB1
     // The network configures the commonControlResourceSet in SIB1 so that it is contained in the bandwidth of CSET0
-    bool do_TCI = nr_mac->radio_config.do_TCI;
+    bool do_TCI = cell->radio_config.do_TCI;
     num_symb_cset = configure_coreset_for_mux23(scc,
-                                                nr_mac->cset0_bwp_start - bwp_start,
-                                                nr_mac->cset0_bwp_size,
+                                                cell->cset0_bwp_start - bwp_start,
+                                                cell->cset0_bwp_size,
                                                 bwp_start,
                                                 bwp_size,
                                                 do_TCI);
@@ -929,9 +1031,52 @@ static void init_ul_tda_info(const NR_PUSCH_TimeDomainResourceAllocationList_t *
   }
 }
 
-void nr_mac_config_scc(gNB_MAC_INST *nrmac, NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config)
+// 6.3.1.1.2 of 38.212
+static int estimate_max_num_csi_bits(const NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config)
 {
-  DevAssert(nrmac != NULL);
+  // SSB meas bits
+  uint64_t ssb_bitmap = get_ssb_bitmap(scc);
+  uint32_t num_ssb = count_bits64(ssb_bitmap);
+  int max_rep = config->max_num_rsrp > 0 ? config->max_num_rsrp : 4;
+  int num_rep = min(num_ssb, max_rep);
+  int ssb_bits = 7 + (num_rep - 1) * 4; // Best SSB meas 7 bits / additional diff 4 bits
+  int index_bits = (num_ssb > 1 ? ceil_log2_u32(num_ssb) : 0) * num_rep;  // ceil(log2(num_ssb))
+  int csi_bits = 0;
+  if (config->do_CSIRS) {
+    // CSI meas bits
+    // TODO assuming CQI-RI-PMI only and wideband CQI only
+    int conf_layers = config->maxMIMO_layers;
+    int layers = conf_layers > 0 ? min(NR_MAX_SUPPORTED_DL_LAYERS, conf_layers) : NR_MAX_SUPPORTED_DL_LAYERS;
+    int cqi_bits = layers > 4 ? 8 : 4;
+    int ri_bits = layers > 1 ? ceil_log2_u32(layers) : 0; // ceil(log2(layers))
+    int pmi_bits = 2;
+    int num_ant_ports = config->pdsch_AntennaPorts.N1 * config->pdsch_AntennaPorts.N2 * config->pdsch_AntennaPorts.XP;
+    if (num_ant_ports > 2) {
+      // TODO assuming codebookMode 1
+      int o1 = config->pdsch_AntennaPorts.N1 > 1 ? 4 : 1;
+      int bits_i11 = ceil_log2_u32(o1 * config->pdsch_AntennaPorts.N1);
+      int o2 = config->pdsch_AntennaPorts.N2 > 1 ? 4 : 1;
+      int bits_i12 = ceil_log2_u32(o2 * config->pdsch_AntennaPorts.N2);
+      int bits_i13 = num_ant_ports > 4 ? 2 : 1;
+      int bits_i2 = num_ant_ports < 4 ? 2 : 1;
+      pmi_bits = bits_i11 + bits_i12 + bits_i13 + bits_i2;
+    }
+    csi_bits = pmi_bits + ri_bits + cqi_bits;
+  }
+  return max(csi_bits, ssb_bits + index_bits);
+}
+
+void free_ul_vrb_map(nr_cell_sched_t *cell)
+{
+  int num_beams = 1;
+  if (cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE)
+    num_beams = cell->beam_info.config.beams_per_period;
+  for (int i = 0; i < num_beams; i++)
+    free(cell->common_channels.vrb_map_UL[i]);
+}
+
+void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config)
+{
   DevAssert(scc != NULL);
   DevAssert(config != NULL);
 
@@ -939,61 +1084,105 @@ void nr_mac_config_scc(gNB_MAC_INST *nrmac, NR_ServingCellConfigCommon_t *scc, c
               "SSB Bitmap type %d is not valid\n",
               scc->ssb_PositionsInBurst->present);
 
+  cell->common_channels.ServingCellConfigCommon = scc;
+  cell->radio_config = *config;
+  cell->common_channels.mib = get_new_MIB_NR(scc);
+  cell->first_MIB = true;
+  cell->ul_next = (fsn_t) {.f = UINT16_MAX, .mu = *scc->ssbSubcarrierSpacing};
   const int NTN_gNB_Koffset = get_NTN_Koffset(scc);
   const int n = get_slots_per_frame_from_scs(*scc->ssbSubcarrierSpacing);
-  const int size = n << (int)ceil(log2((NTN_gNB_Koffset + 13) / n + 1)); // 13 is upper limit for max_fb_time
-  nrmac->vrb_map_UL_size = size;
+  int size = n << ceil_log2_u32((NTN_gNB_Koffset + 13) / n + 1); // 13 is upper limit for max_fb_time
 
-  int num_beams = 1;
-  if(nrmac->beam_info.beam_mode != NO_BEAM_MODE)
-    num_beams = nrmac->beam_info.beams_per_period;
-  for (int i = 0; i < num_beams; i++) {
-    nrmac->common_channels[0].vrb_map_UL[i] = calloc(size * MAX_BWP_SIZE, sizeof(uint16_t));
-    AssertFatal(nrmac->common_channels[0].vrb_map_UL[i],
-                "could not allocate memory for RC.nrmac[]->common_channels[0].vrb_map_UL[%d]\n", i);
+  // If the RA is configured as 2-step, the size must be increased to accommodate more frames. This allows MsgA-PUSCH and the
+  // ACK/NACK to be scheduled within the same slot, as they reside in different frames. Consequently, multiple MsgA-PUSCH
+  // transmissions can be scheduled without overriding the ACK/NACK.
+  if (scc->uplinkConfigCommon->initialUplinkBWP->ext1
+      && scc->uplinkConfigCommon->initialUplinkBWP->ext1->msgA_ConfigCommon_r16->choice.setup->msgA_PUSCH_Config_r16
+             ->msgA_PUSCH_ResourceGroupA_r16->msgA_PUSCH_TimeDomainOffset_r16) {
+    NR_MsgA_ConfigCommon_r16_t *msgacc = scc->uplinkConfigCommon->initialUplinkBWP->ext1->msgA_ConfigCommon_r16->choice.setup;
+    int msgA_PUSCH_TimeDomainOffset = msgacc->msgA_PUSCH_Config_r16->msgA_PUSCH_ResourceGroupA_r16->msgA_PUSCH_TimeDomainOffset_r16;
+    size *= (n + msgA_PUSCH_TimeDomainOffset + (n - 1)) / n;
   }
 
-  nrmac->UL_tti_req_ahead_size = size;
-  nrmac->UL_tti_req_ahead[0] = calloc(size, sizeof(nfapi_nr_ul_tti_request_t));
-  AssertFatal(nrmac->UL_tti_req_ahead[0], "could not allocate memory for nrmac->UL_tti_req_ahead[0]\n");
+  cell->vrb_map_UL_size = size;
 
-  initialize_beam_information(&nrmac->beam_info, *scc->ssbSubcarrierSpacing, n);
+  cell->beam_info = initialize_beam_information(&config->beam_config, *scc->ssbSubcarrierSpacing, n);
+  int num_beams = 1;
+  if (cell->beam_info.config.bf_method != BF_METHOD_STRAIGHT_WIRE)
+    num_beams = cell->beam_info.config.beams_per_period;
+  for (int i = 0; i < num_beams; i++) {
+    cell->common_channels.vrb_map_UL[i] = calloc(size * MAX_BWP_SIZE, sizeof(uint16_t));
+    AssertFatal(cell->common_channels.vrb_map_UL[i], "could not allocate memory for cell->common_channels.vrb_map_UL[%d]\n", i);
+  }
+
+  cell->UL_tti_req_ahead_size = size;
+  cell->UL_tti_req_ahead = calloc(size, sizeof(nfapi_nr_ul_tti_request_t));
+  AssertFatal(cell->UL_tti_req_ahead, "could not allocate memory for cell->UL_tti_req_ahead\n");
 
   LOG_D(NR_MAC, "Configuring common parameters from NR ServingCellConfig\n");
 
-  config_common(nrmac, config, scc);
-  fill_beam_index_list(scc, config, nrmac);
-
-  if (NFAPI_MODE == NFAPI_MONOLITHIC) {
-    // nothing to be sent in the other cases
-    NR_PHY_Config_t phycfg = {.Mod_id = 0, .CC_id = 0, .cfg = &nrmac->config[0]};
-    DevAssert(nrmac->if_inst->NR_PHY_config_req);
-    nrmac->if_inst->NR_PHY_config_req(&phycfg);
+  config_common(cell, config, scc);
+  if (cell->radio_config.do_SRS == PERIODIC_SRS)
+    cell->periodic_srs_config = create_period_structure(cell, SRS);
+  fill_beam_index_list(scc, config, cell);
+  int max_csi_bits = estimate_max_num_csi_bits(scc, config);
+  int scs = *scc->ssbSubcarrierSpacing;
+  int bwp_size = NRRIV2BW(scc->uplinkConfigCommon->initialUplinkBWP->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
+  cell->pucch_res_bwp[0] = configure_pucch_radio_resources(&cell->frame_structure, bwp_size, scs, max_csi_bits);
+  LOG_I(NR_MAC,
+        "BWP 0 PUCCH resource configuration: HARQ res %d HARQ res PRBs %d Periodic res %d Perioidc res PRBs %d periodicity %d\n",
+        cell->pucch_res_bwp[0].nb_harq_res,
+        cell->pucch_res_bwp[0].nb_prb_harq_res,
+        cell->pucch_res_bwp[0].nb_periodic_res,
+        cell->pucch_res_bwp[0].nb_prb_periodic_res,
+        cell->pucch_res_bwp[0].periodicity);
+  for (int i = 0; i < config->num_additional_bwps; i++) {
+    bwp_size = NRRIV2BW(config->bwp_config[i].location_and_bw, MAX_BWP_SIZE);
+    int j = config->bwp_config[i].id;
+    cell->pucch_res_bwp[j] = configure_pucch_radio_resources(&cell->frame_structure, bwp_size, scs, max_csi_bits);
+    LOG_I(NR_MAC,
+          "BWP %d PUCCH resource configuration: HARQ res %d HARQ res PRBs %d Periodic res %d Perioidc res PRBs %d periodicity %d\n",
+          j,
+          cell->pucch_res_bwp[j].nb_harq_res,
+          cell->pucch_res_bwp[j].nb_prb_harq_res,
+          cell->pucch_res_bwp[j].nb_periodic_res,
+          cell->pucch_res_bwp[j].nb_prb_periodic_res,
+          cell->pucch_res_bwp[j].periodicity);
   }
 
-  find_SSB_and_RO_available(nrmac);
+  if (!IS_SA_MODE(get_softmodem_params())) {
+    bwp_size = scc->uplinkConfigCommon->frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
+    cell->pucch_res_bwp[1] = configure_pucch_radio_resources(&cell->frame_structure, bwp_size, scs, max_csi_bits);
+  }
+
+  find_SSB_and_RO_available(cell);
 
   int num_symb_cset = 1;
   if (IS_SA_MODE(get_softmodem_params()))
-    num_symb_cset = config_sched_ctrlSIB1(nrmac);
+    num_symb_cset = config_sched_ctrlSIB1(cell);
 
-  const nr_mac_config_t *rc = &nrmac->radio_config;
+  const nr_mac_config_t *rc = &cell->radio_config;
   const NR_DownlinkConfigCommon_t *dlcc = scc->downlinkConfigCommon;
   nr_rrc_config_dl_tda(dlcc->initialDownlinkBWP->pdsch_ConfigCommon->choice.setup->pdsch_TimeDomainAllocationList,
                        get_frame_type((int)*dlcc->frequencyInfoDL->frequencyBandList.list.array[0], *scc->ssbSubcarrierSpacing),
                        scc->tdd_UL_DL_ConfigurationCommon,
                        csi_symbols_in_slot(scc),
                        num_symb_cset);
-  nr_rrc_config_ul_tda(scc, rc->minRXTXTIME, rc->do_SRS);
-  seq_arr_init(&nrmac->ul_tda, sizeof(NR_tda_info_t));
-  init_ul_tda_info(scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList, &nrmac->ul_tda);
-  seq_arr_init(&nrmac->pos_act_ue_arr, sizeof(positioning_activation_info_t));
+  nr_rrc_config_ul_tda(scc, rc->min_k2, rc->do_SRS);
+  seq_arr_init(&cell->ul_tda, sizeof(NR_tda_info_t));
+  init_ul_tda_info(scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList, &cell->ul_tda);
+
+#ifdef E3_AGENT
+  /* The cell's frame structure is known now: let the Spectrum RAN function bind
+   * to it. It owns its configuration (E3Configuration) and state. */
+  e3_spectrum_mac_attach_cell(cell);
+#endif /* E3_AGENT */
 }
 
-bool nr_mac_configure_other_sib(gNB_MAC_INST *nrmac, int num_cu_sib, const f1ap_sib_msg_t cu_sib[num_cu_sib])
+bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1ap_sib_msg_t cu_sib[num_cu_sib])
 {
-  NR_COMMON_channels_t *cc = &nrmac->common_channels[0];
-  seq_arr_t *du_SIBs = nrmac->common_channels[0].du_SIBs;
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  seq_arr_t *du_SIBs = cell->common_channels.du_SIBs;
   int num_du_sib = 0;
   if (du_SIBs)
     num_du_sib = du_SIBs->size;
@@ -1091,29 +1280,15 @@ bool nr_mac_configure_other_sib(gNB_MAC_INST *nrmac, int num_cu_sib, const f1ap_
   return true;
 }
 
-bool nr_update_sib19(const gnb_sat_position_update_t *sat_position)
+static void nr_update_sib19_cell(nr_cell_sched_t *cell, const gnb_sat_position_update_t *sat_position)
 {
-  gNB_MAC_INST *nrmac = RC.nrmac[0];
-  NR_COMMON_channels_t *cc = &nrmac->common_channels[0];
+  NR_COMMON_channels_t *cc = &cell->common_channels;
   NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
-
-  if (!scc || !scc->ext2 || !scc->ext2->ntn_Config_r17)
-    return false;
-
   const vector_t *pos = &sat_position->position;
   const vector_t *vel = &sat_position->velocity;
 
-  LOG_D(NR_MAC, "SFN = %d, SubFrame = %d\n", sat_position->sfn, sat_position->subframe);
-  LOG_D(NR_MAC, "TA_Common: value %d, %f msec\n", sat_position->delay, sat_position->delay * 4.072e-6);
-  LOG_D(NR_MAC, "TA_CommonDrift: value %d, = %f µsec/sec\n", sat_position->drift, sat_position->drift * 0.2e-3);
-  LOG_D(NR_MAC, "TA_CommonDriftVariant: value %d, %f µsec/sec^2\n", sat_position->accel, sat_position->accel * 0.2e-4);
-  LOG_D(NR_MAC, "SAT Position: values %d/%d/%d, %.3f/%3f/%3f metres in X/Y/Z\n", pos->X, pos->Y, pos->Z, pos->X * 1.3, pos->Y * 1.3, pos->Z * 1.3);
-  LOG_D(NR_MAC, "SAT Velocity: values %d/%d/%d, %.3f/%3f/%3f m/s in X/Y/Z\n", vel->X, vel->Y, vel->Z, vel->X * 0.06, vel->Y * 0.06, vel->Z * 0.06);
-
-  NR_SCHED_LOCK(&nrmac->sched_lock);
-
   if (!scc->ext2->ntn_Config_r17->epochTime_r17)
-    scc->ext2->ntn_Config_r17->epochTime_r17 = calloc (1, sizeof(*scc->ext2->ntn_Config_r17->epochTime_r17));
+    scc->ext2->ntn_Config_r17->epochTime_r17 = calloc(1, sizeof(*scc->ext2->ntn_Config_r17->epochTime_r17));
 
   NR_EpochTime_r17_t *epoch_time_r17 = scc->ext2->ntn_Config_r17->epochTime_r17;
   epoch_time_r17->sfn_r17 = sat_position->sfn;
@@ -1124,7 +1299,6 @@ bool nr_update_sib19(const gnb_sat_position_update_t *sat_position)
 
   NR_TA_Info_r17_t *sib19_ta_info = scc->ext2->ntn_Config_r17->ta_Info_r17;
 
-  // SIB19 provides Round trip delay on feeder link (between gNB and SAT).
   sib19_ta_info->ta_Common_r17 = sat_position->delay;
 
   if (sat_position->drift) {
@@ -1141,31 +1315,70 @@ bool nr_update_sib19(const gnb_sat_position_update_t *sat_position)
   } else
     free_and_zero(sib19_ta_info->ta_CommonDriftVariant_r17);
 
-  // Currently PositionVelocity is supported and not yet the OrbitalParams
   if (!scc->ext2->ntn_Config_r17->ephemerisInfo_r17) {
     scc->ext2->ntn_Config_r17->ephemerisInfo_r17 = calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17));
     scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_NOTHING;
   }
-  if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present == NR_EphemerisInfo_r17_PR_orbital_r17) {
-    ASN_STRUCT_FREE(asn_DEF_NR_Orbital_r17, scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17);
-    scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17 = NULL;
-    scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_NOTHING;
+
+  if (sat_position->use_orbital) {
+    if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present != NR_EphemerisInfo_r17_PR_orbital_r17) {
+      if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present == NR_EphemerisInfo_r17_PR_positionVelocity_r17)
+        free_and_zero(scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17);
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17 =
+          calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17));
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_orbital_r17;
+    }
+
+    NR_Orbital_r17_t *sib19_Orbital = scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17;
+
+    long raw_sma = (long)((sat_position->semi_major_axis - 6500000.0) / 4.249e-3);
+    long raw_ecc = (long)(sat_position->eccentricity / 1.431e-8);
+    long raw_per = (long)(sat_position->periapsis / 2.341e-8);
+    long raw_lon = (long)(sat_position->longitude / 2.341e-8);
+    long raw_inc = (long)(sat_position->inclination / 2.341e-8);
+    long raw_ma = (long)(sat_position->mean_anomaly / 2.341e-8);
+
+    LOG_D(NR_MAC,
+          "orbital raw: sma=%ld ecc=%ld per=%ld lon=%ld inc=%ld M=%ld\n",
+          raw_sma,
+          raw_ecc,
+          raw_per,
+          raw_lon,
+          raw_inc,
+          raw_ma);
+
+	// Normalize mean anomaly to [0, 2*pi) before fixed-point scaling into
+	// the unsigned ASN.1 field
+    double mean_anomaly = sat_position->mean_anomaly;
+    mean_anomaly = fmod(mean_anomaly, 2.0 * M_PI);
+    if (mean_anomaly < 0)
+      mean_anomaly += 2.0 * M_PI;
+
+    asn_long2INTEGER(&sib19_Orbital->semiMajorAxis_r17, raw_sma);
+    sib19_Orbital->eccentricity_r17 = raw_ecc;
+    sib19_Orbital->periapsis_r17 = raw_per;
+    sib19_Orbital->longitude_r17 = raw_lon;
+    sib19_Orbital->inclination_r17 = raw_inc;
+    sib19_Orbital->meanAnomaly_r17 = (long)(mean_anomaly / 2.341e-8);
+    // sib19_Orbital->meanAnomaly_r17   = raw_ma;
+  } else {
+    if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present != NR_EphemerisInfo_r17_PR_positionVelocity_r17) {
+      if (scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present == NR_EphemerisInfo_r17_PR_orbital_r17)
+        ASN_STRUCT_FREE(asn_DEF_NR_Orbital_r17, scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.orbital_r17);
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17 =
+          calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17));
+      scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_positionVelocity_r17;
+    }
+    NR_PositionVelocity_r17_t *sib19_PosVel = scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17;
+    sib19_PosVel->positionX_r17 = pos->X;
+    sib19_PosVel->positionY_r17 = pos->Y;
+    sib19_PosVel->positionZ_r17 = pos->Z;
+    sib19_PosVel->velocityVX_r17 = vel->X;
+    sib19_PosVel->velocityVY_r17 = vel->Y;
+    sib19_PosVel->velocityVZ_r17 = vel->Z;
   }
-  if (!scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17)
-    scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17 =
-        calloc(1, sizeof(*scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17));
 
-  scc->ext2->ntn_Config_r17->ephemerisInfo_r17->present = NR_EphemerisInfo_r17_PR_positionVelocity_r17;
-  NR_PositionVelocity_r17_t *sib19_PosVel = scc->ext2->ntn_Config_r17->ephemerisInfo_r17->choice.positionVelocity_r17;
-
-  sib19_PosVel->positionX_r17 = pos->X;
-  sib19_PosVel->positionY_r17 = pos->Y;
-  sib19_PosVel->positionZ_r17 = pos->Z;
-  sib19_PosVel->velocityVX_r17 = vel->X;
-  sib19_PosVel->velocityVY_r17 = vel->Y;
-  sib19_PosVel->velocityVZ_r17 = vel->Z;
-
-  NR_SystemInformation_IEs_t *sysInfov17 = calloc(1, sizeof(*sysInfov17)); // for othersibs
+  NR_SystemInformation_IEs_t *sysInfov17 = calloc(1, sizeof(*sysInfov17));
   struct NR_SystemInformation_IEs__sib_TypeAndInfo__Member *type_du = calloc(1, sizeof(*type_du));
   type_du->present = NR_SystemInformation_IEs__sib_TypeAndInfo__Member_PR_sib19_v1700;
   NR_SIB19_r17_t *sib19 = get_SIB19_NR(cc->ServingCellConfigCommon);
@@ -1175,24 +1388,79 @@ bool nr_update_sib19(const gnb_sat_position_update_t *sat_position)
   cc->other_sib_bcch_length[1] = encode_sysinfo_ie(sysInfov17, cc->other_sib_bcch_pdu[1], sizeof(cc->other_sib_bcch_pdu[1]));
   AssertFatal(cc->other_sib_bcch_length[1] > 0, "could not encode SIB19\n");
   ASN_STRUCT_FREE(asn_DEF_NR_SystemInformation_IEs, sysInfov17);
+}
 
+bool nr_update_sib19(const gnb_sat_position_update_t *sat_position)
+{
+  gNB_MAC_INST *nrmac = RC.nrmac[0];
+  AssertFatal(nrmac != NULL, "no MAC instance\n");
+
+  LOG_D(NR_MAC, "SFN = %d, SubFrame = %d\n", sat_position->sfn, sat_position->subframe);
+  LOG_D(NR_MAC, "TA_Common: value %d, %f msec\n", sat_position->delay, sat_position->delay * 4.072e-6);
+  LOG_D(NR_MAC, "TA_CommonDrift: value %d, = %f µsec/sec\n", sat_position->drift, sat_position->drift * 0.2e-3);
+  LOG_D(NR_MAC, "TA_CommonDriftVariant: value %d, %f µsec/sec^2\n", sat_position->accel, sat_position->accel * 0.2e-4);
+
+  if (sat_position->use_orbital) {
+    LOG_D(NR_MAC,
+          "SAT Orbital parameters:\n"
+          "  Semi major axis: %.6f\n"
+          "  Eccentricity:	%.6f\n"
+          "  Periapsis:		%.6f\n"
+          "  Longitude:		%.6f\n"
+          "  Inclination: 	%.6f\n"
+          "  Mean anomaly:	%.6f\n",
+          sat_position->semi_major_axis,
+          sat_position->eccentricity,
+          sat_position->periapsis,
+          sat_position->longitude,
+          sat_position->inclination,
+          sat_position->mean_anomaly);
+  } else {
+    const vector_t *pos = &sat_position->position;
+    const vector_t *vel = &sat_position->velocity;
+    LOG_D(NR_MAC,
+          "SAT Position: values %d/%d/%d, %.3f/%3f/%3f metres in X/Y/Z\n",
+          pos->X,
+          pos->Y,
+          pos->Z,
+          pos->X * 1.3,
+          pos->Y * 1.3,
+          pos->Z * 1.3);
+    LOG_D(NR_MAC,
+          "SAT Velocity: values %d/%d/%d, %.3f/%3f/%3f m/s in X/Y/Z\n",
+          vel->X,
+          vel->Y,
+          vel->Z,
+          vel->X * 0.06,
+          vel->Y * 0.06,
+          vel->Z * 0.06);
+  }
+
+  NR_SCHED_LOCK(&nrmac->sched_lock);
+  bool updated = false;
+  FOR_EACH_SEQ_ARR(nr_cell_sched_t *, cell, &nrmac->cells) {
+    NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+    if (!scc || !scc->ext2 || !scc->ext2->ntn_Config_r17)
+      continue;
+    nr_update_sib19_cell(cell, sat_position);
+    updated = true;
+  }
   NR_SCHED_UNLOCK(&nrmac->sched_lock);
-
-  return true;
+  return updated;
 }
 
 bool nr_trigger_bwp_switch(uint16_t rnti, int bwp_id)
 {
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
-  NR_UE_info_t *UE = find_nr_UE(&nrmac->UE_info, rnti);
+  NR_UE_info_t *UE = find_connected_nr_ue(&nrmac->UE_info, rnti);
   bool success = false;
   if (!UE) {
     LOG_W(NR_MAC, "could not find UE for RNTI %04x\n", rnti);
   } else if (UE->current_DL_BWP.bwp_id == bwp_id) {
     LOG_W(NR_MAC, "UE %04x is already on BWP ID %d, not triggering reconfiguration\n", rnti, bwp_id);
   } else { // UE != NULL && current_DL_BWP.bwp_id != bwp_id
-    nr_mac_trigger_reconfiguration(nrmac, UE, bwp_id, -1);
+    nr_mac_trigger_reconfiguration(nrmac, UE->pcell, UE, bwp_id, -1);
     success = true;
   }
   NR_SCHED_UNLOCK(&nrmac->sched_lock);
@@ -1222,15 +1490,16 @@ void prepare_du_configuration_update(gNB_MAC_INST *mac,
     update.cell_to_modify[0].sys_info = get_sys_info(mib, sib1, NULL);
   }
   mac->mac_rrc.gnb_du_configuration_update(&update);
+  free_f1ap_du_configuration_update(&update);
 }
 
-void nr_mac_configure_sib1(gNB_MAC_INST *nrmac, const plmn_id_t *plmn, uint64_t cellID, int tac)
+void nr_mac_configure_sib1(nr_cell_sched_t *cell, const plmn_id_t *plmn, uint64_t cellID, int tac)
 {
   AssertFatal(IS_SA_MODE(get_softmodem_params()), "error: SIB1 only applicable for SA\n");
 
-  NR_COMMON_channels_t *cc = &nrmac->common_channels[0];
+  NR_COMMON_channels_t *cc = &cell->common_channels;
   NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
-  NR_BCCH_DL_SCH_Message_t *sib1 = get_SIB1_NR(scc, plmn, cellID, tac, &nrmac->radio_config);
+  NR_BCCH_DL_SCH_Message_t *sib1 = get_SIB1_NR(scc, plmn, cellID, tac, &cell->radio_config);
   cc->sib1 = sib1;
   cc->sib1_bcch_length = encode_SIB_NR(sib1, cc->sib1_bcch_pdu, sizeof(cc->sib1_bcch_pdu));
   AssertFatal(cc->sib1_bcch_length > 0, "could not encode SIB1\n");
@@ -1243,7 +1512,7 @@ static bool process_addmod_bearers_cellGroupConfig(NR_UE_sched_ctrl_t *sched_ctr
   return nr_mac_add_lcid(sched_ctrl, &c);
 }
 
-bool nr_mac_add_test_ue(gNB_MAC_INST *nrmac, uint32_t rnti, NR_CellGroupConfig_t *CellGroup)
+bool nr_mac_add_test_ue(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, uint32_t rnti, NR_CellGroupConfig_t *CellGroup)
 {
   /* ideally, instead of this function, "users" of this function should call
    * the ue context setup request function in mac_rrc_dl_handler.c */
@@ -1252,19 +1521,19 @@ bool nr_mac_add_test_ue(gNB_MAC_INST *nrmac, uint32_t rnti, NR_CellGroupConfig_t
   DevAssert(get_softmodem_params()->phy_test);
   NR_SCHED_LOCK(&nrmac->sched_lock);
 
-  NR_UE_info_t *UE = get_new_nr_ue_inst(&nrmac->UE_info.uid_allocator, rnti, CellGroup, &nrmac->radio_config);
+  NR_UE_info_t *UE = get_new_nr_ue_inst(&nrmac->UE_info.uid_allocator, rnti, CellGroup, cell);
   DevAssert(UE->uid < MAX_MOBILES_PER_GNB); // physical simulators: we assume we can always create a UE
   free_and_zero(UE->ra); // physical simulators: UE will not do RA
   UE->local_bwp_id = 1;  // for physical simulators
   bool res = add_connected_nr_ue(nrmac, UE);
   if (!res) {
     LOG_E(NR_MAC, "Error adding UE %04x\n", rnti);
-    delete_nr_ue_data(UE, &nrmac->UE_info.uid_allocator);
+    release_nr_ue_inst(&nrmac->UE_info.uid_allocator, UE);
     NR_SCHED_UNLOCK(&nrmac->sched_lock);
     return false;
   }
   int ss_type = NR_SearchSpace__searchSpaceType_PR_ue_Specific;
-  configure_UE_BWP(nrmac, nrmac->common_channels[0].ServingCellConfigCommon, UE, false, ss_type, -1, -1);
+  configure_UE_BWP(cell, cell->common_channels.ServingCellConfigCommon, UE, false, ss_type, -1, -1);
   const struct NR_CellGroupConfig__rlc_BearerToAddModList *l = CellGroup->rlc_BearerToAddModList;
   for (int i = 0; l != NULL && i < l->list.count; ++i)
     process_addmod_bearers_cellGroupConfig(&UE->UE_sched_ctrl, CellGroup->rlc_BearerToAddModList->list.array[i]);
@@ -1274,10 +1543,9 @@ bool nr_mac_add_test_ue(gNB_MAC_INST *nrmac, uint32_t rnti, NR_CellGroupConfig_t
   return true;
 }
 
-void nr_mac_prepare_ra_ue(gNB_MAC_INST *nrmac, NR_UE_info_t *UE)
+void nr_mac_prepare_ra_ue(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, NR_UE_info_t *UE)
 {
   DevAssert(nrmac != NULL);
-  NR_SCHED_ENSURE_LOCKED(&nrmac->sched_lock);
   NR_RA_t *ra = UE->ra;
   ra->cfra = true;
   NR_CellGroupConfig_t *CellGroup = UE->CellGroup;
@@ -1285,7 +1553,7 @@ void nr_mac_prepare_ra_ue(gNB_MAC_INST *nrmac, NR_UE_info_t *UE)
   struct NR_CFRA *cfra = CellGroup->spCellConfig->reconfigurationWithSync->rach_ConfigDedicated->choice.uplink->cfra;
   uint8_t num_preamble = cfra->resources.choice.ssb->ssb_ResourceList.list.count;
   ra->preambles.num_preambles = num_preamble;
-  NR_COMMON_channels_t *cc = &nrmac->common_channels[0];
+  NR_COMMON_channels_t *cc = &cell->common_channels;
   char buf[200];
   int idx = 0;
   for (int i = 0; i < cc->num_active_ssb; i++) {

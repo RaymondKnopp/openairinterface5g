@@ -31,8 +31,7 @@
 #include "gtpv1_u_messages_types.h"
 #include "intertask_interface.h"
 #include "ngap_messages_types.h"
-#include "nr_pdcp/nr_pdcp_entity.h"
-#include "nr_pdcp/nr_pdcp_oai_api.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 #include "nr_rrc_defs.h"
 #include "openair2/F1AP/f1ap_ids.h"
 #include "openair2/LAYER2/NR_MAC_gNB/mac_proto.h"
@@ -41,7 +40,6 @@
 #include "openair2/SDAP/nr_sdap/nr_sdap_entity.h"
 #include "rrc_gNB_du.h"
 #include "rrc_cell_management.h"
-#include "rlc.h"
 #include "s1ap_messages_types.h"
 #include "tree.h"
 #include "uper_decoder.h"
@@ -53,6 +51,32 @@
 #include "lib/f1ap_ue_context.h"
 #include "rrc_gNB_asn1.h"
 
+/** @brief GTP gtpCallback adapter: ignore is_poll, forward to nr_pdcp_data_req_drb */
+static bool nsa_pdcp_data_req_drb(protocol_ctxt_t *ctxt_pP,
+                                  const srb_flag_t srb_flagP,
+                                  const rb_id_t rb_id,
+                                  const mui_t muiP,
+                                  const confirm_t confirmP,
+                                  const sdu_size_t sdu_buffer_size,
+                                  unsigned char *const sdu_buffer,
+                                  const pdcp_transmission_mode_t mode,
+                                  const uint32_t *const sourceL2Id,
+                                  const uint32_t *const destinationL2Id,
+                                  bool is_poll)
+{
+  UNUSED(is_poll);
+  return nr_pdcp_data_req_drb(ctxt_pP,
+                              srb_flagP,
+                              rb_id,
+                              muiP,
+                              confirmP,
+                              sdu_buffer_size,
+                              sdu_buffer,
+                              mode,
+                              sourceL2Id,
+                              destinationL2Id);
+}
+
 // In case of phy-test and do-ra mode, read UE capabilities directly from file
 // and put it into a CG-ConfigInfo field
 static int cg_config_info_from_ue_cap_file(uint32_t maxlen, uint8_t buf[maxlen])
@@ -62,17 +86,14 @@ static int cg_config_info_from_ue_cap_file(uint32_t maxlen, uint8_t buf[maxlen])
     LOG_I(NR_RRC, "creating CG-ConfigInfo from UE capability file %s\n", uecap_file);
 
     FILE *f = fopen(uecap_file, "r");
-    if (!f) {
-      LOG_E(NR_RRC, "cannot open file %s, cannot read UE capabilities\n", uecap_file);
-      return 0;
-    }
+    AssertFatal(f, "could not open UE capabilities file \"%s\": %s\n", uecap_file, strerror(errno));
     char UE_NR_Capability_xer[65536];
     size_t size = fread(UE_NR_Capability_xer, 1, sizeof UE_NR_Capability_xer, f);
     fclose(f);
-    if (size == 0 || size == sizeof UE_NR_Capability_xer) {
-      LOG_E(NR_RRC, "UE Capabilities XER file %s could not be read (read %ld bytes)\n", uecap_file, size);
-      return 0;
-    }
+    AssertFatal(size > 0 && size < maxlen,
+                "UE Capabilities XER file %s could not be read (read %ld bytes)\n",
+                uecap_file,
+                size);
     NR_UE_NR_Capability_t *cap = calloc_or_fail(1, sizeof(*cap));
     asn_dec_rval_t dec_rval = xer_decode(0, &asn_DEF_NR_UE_NR_Capability, (void *)&cap, UE_NR_Capability_xer, size);
     DevAssert(dec_rval.code == RC_OK);
@@ -80,6 +101,7 @@ static int cg_config_info_from_ue_cap_file(uint32_t maxlen, uint8_t buf[maxlen])
 
     uint8_t *buf = NULL;
     int sizebuf = uper_encode_to_new_buffer(&asn_DEF_NR_UE_NR_Capability, NULL, cap, (void **)&buf);
+    DevAssert(sizebuf > 0);
     NR_UE_CapabilityRAT_Container_t *cont = calloc_or_fail(1, sizeof(*cont));
     cont->rat_Type = NR_RAT_Type_nr;
     cont->ue_CapabilityRAT_Container.buf = buf;
@@ -87,7 +109,9 @@ static int cg_config_info_from_ue_cap_file(uint32_t maxlen, uint8_t buf[maxlen])
     NR_UE_CapabilityRAT_ContainerList_t *clist = calloc_or_fail(1, sizeof(*clist));
     asn1cSeqAdd(&clist->list, cont);
     list_buf = calloc_or_fail(1, sizeof(*list_buf));
-    list_buf->size = uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRAT_ContainerList, NULL, clist, (void **)&list_buf->buf);
+    ssize_t encoded = uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRAT_ContainerList, NULL, clist, (void **)&list_buf->buf);
+    DevAssert(encoded > 0);
+    list_buf->size = encoded;
     ASN_STRUCT_FREE(asn_DEF_NR_UE_CapabilityRAT_ContainerList, clist);
   }
 
@@ -297,7 +321,7 @@ void rrc_add_nsa_user(gNB_RRC_INST *rrc, x2ap_ENDC_sgnb_addition_req_t *m, sctp_
       create_tunnel_req.num_tunnels    = m->nb_e_rabs_tobeadded;
       RB_INSERT(rrc_nr_ue_tree_s, &RC.nrrrc[rrc->module_id]->rrc_ue_head, ue_context_p);
       if (!IS_SOFTMODEM_NOS1) {
-        gtpv1u_create_s1u_tunnel(rrc->module_id, &create_tunnel_req, &create_tunnel_resp, nr_pdcp_data_req_drb);
+        gtpv1u_create_s1u_tunnel(rrc->module_id, &create_tunnel_req, &create_tunnel_resp, nsa_pdcp_data_req_drb);
         DevAssert(create_tunnel_resp.num_tunnels == 1);
         UE->nsa_gtp_teid[0] = create_tunnel_resp.enb_S1u_teid[0];
         UE->nsa_gtp_addrs[0] = create_tunnel_resp.enb_addr;
@@ -338,7 +362,7 @@ void rrc_add_nsa_user(gNB_RRC_INST *rrc, x2ap_ENDC_sgnb_addition_req_t *m, sctp_
         .dst_addr.length = 32,
       };
       gtpv1u_gnb_create_tunnel_resp_t resp = {0};
-      int ret = gtpv1u_create_ngu_tunnel(f1inst, &req, &resp, NULL, NULL);
+      int ret = gtpv1u_create_ngu_tunnel(f1inst, &req, &resp, NULL, NULL, NULL, NULL);
       AssertFatal(ret == 0, "gtpv1u_create_ngu_tunnel failed: ret %d\n", ret);
       AssertFatal(resp.gnb_addr.length == sizeof(in_addr_t),
                   "GTP tunnel response address length %d does not match IPv4 size %zu\n",
@@ -411,16 +435,14 @@ static NR_CG_Config_t *generate_CG_Config(const NR_RRCReconfiguration_t *reconfi
   NR_CG_Config_IEs_t *cgc_ie = calloc_or_fail(1, sizeof(*cgc_ie));
   cg_Config->criticalExtensions.choice.c1->choice.cg_Config = cgc_ie;
   cgc_ie->scg_CellGroupConfig = calloc_or_fail(1, sizeof(*cgc_ie->scg_CellGroupConfig));
-  cgc_ie->scg_CellGroupConfig->size =
-      uper_encode_to_new_buffer(&asn_DEF_NR_RRCReconfiguration, NULL, reconfig, (void **)&cgc_ie->scg_CellGroupConfig->buf);
-  AssertFatal(cgc_ie->scg_CellGroupConfig->size > 0,
-              "ASN1 message encoding of RRCReconfiguration failed (%ld)!\n",
-              cgc_ie->scg_CellGroupConfig->size);
+  ssize_t encoded = uper_encode_to_new_buffer(&asn_DEF_NR_RRCReconfiguration, NULL, reconfig, (void **)&cgc_ie->scg_CellGroupConfig->buf);
+  AssertFatal(encoded > 0, "ASN1 message encoding of RRCReconfiguration failed (%ld)!\n", encoded);
+  cgc_ie->scg_CellGroupConfig->size = encoded;
 
   cgc_ie->scg_RB_Config = calloc_or_fail(1, sizeof(*cgc_ie->scg_RB_Config));
-  cgc_ie->scg_RB_Config->size =
-      uper_encode_to_new_buffer(&asn_DEF_NR_RadioBearerConfig, NULL, rbconfig, (void **)&cgc_ie->scg_RB_Config->buf);
-  AssertFatal(cgc_ie->scg_RB_Config->size > 0, "ASN1 message encoding failed (%ld)!\n", cgc_ie->scg_RB_Config->size);
+  encoded = uper_encode_to_new_buffer(&asn_DEF_NR_RadioBearerConfig, NULL, rbconfig, (void **)&cgc_ie->scg_RB_Config->buf);
+  AssertFatal(encoded > 0, "ASN1 message encoding failed (%ld)!\n", encoded);
+  cgc_ie->scg_RB_Config->size = encoded;
 
   if (get_softmodem_params()->phy_test == 1 || get_softmodem_params()->do_ra > 0) {
     // This is for phytest only, emulate first X2 message if uecap.raw file is present

@@ -50,14 +50,6 @@ class Cmd(metaclass=abc.ABCMeta):
 	def run(self, line, timeout=300, silent=False):
 		return
 
-	def command(self, commandline, expectedline=None, timeout=300, silent=False, resync=False):
-		splitted = commandline.split(' ')
-		if splitted[0] == 'cd':
-			self.cd(' '.join(splitted[1:]), silent)
-		else:
-			self.run(commandline, timeout, silent)
-		return 0
-
 	@abc.abstractmethod
 	def close(self):
 		return
@@ -67,11 +59,7 @@ class Cmd(metaclass=abc.ABCMeta):
 		return
 
 	@abc.abstractmethod
-	def copyin(self, scpIp, scpUser, scpPw, src, tgt):
-		return
-
-	@abc.abstractmethod
-	def copyout(self, scpIp, scpUser, scpPw, src, tgt):
+	def copyin(self, src, tgt):
 		return
 
 class LocalCmd(Cmd):
@@ -130,27 +118,8 @@ class LocalCmd(Cmd):
 	def getBefore(self):
 		return self.cp.stdout
 
-	def copyin(self, src, tgt, recursive=False):
-		if src[0] != '/' or tgt[0] != '/':
-			raise Exception(f'support only absolute file paths (src {src} tgt {tgt})!')
-		if src == tgt:
-			return # nothing to copy, file is already where it should go
-		opt = '-r' if recursive else ''
-		return self.run(f'cp {opt} {src} {tgt}').returncode == 0
-
-	def copyout(self, src, tgt, recursive=False):
-		return self.copyin(src, tgt, recursive)
-
-def PutFile(client, src, tgt):
-	success = True
-	sftp = client.open_sftp()
-	try:
-		sftp.put(src, tgt)
-	except FileNotFoundError as error:
-		logging.error(f"error while putting {src}: {error}")
-		success = False
-	sftp.close()
-	return success
+	def copyin(self, src, tgt):
+		return self.run(f'cp {src} {tgt}').returncode == 0
 
 def GetFile(client, src, tgt):
 	success = True
@@ -219,10 +188,11 @@ class RemoteCmd(Cmd):
 			raise ValueError(f"redirect must be absolute, but is {redirect}")
 		p = parameters if parameters else ""
 		r = f"> {redirect}" if redirect else ""
+		cd = f"cd {self.cwd} && " if self.cwd else ""
 		if not silent:
-			logging.debug(f"local> ssh {self.hostname} bash -s {p} < {path} {r}")
+			logging.debug(f"local> ssh {self.hostname} '{cd} bash -s -- {p}' < {path} {r}")
 		bash_opt = 'BASH_XTRACEFD=1' # write bash set -x output to stdout, see bash(1)
-		stdin, stdout, stderr = self.client.exec_command(f"{bash_opt} bash -s {p} {r}", timeout=timeout)
+		stdin, stdout, stderr = self.client.exec_command(f"{cd} {bash_opt} bash -s -- {p} {r}", timeout=timeout)
 		# open() the file f at path, read() it and write() it into the stdin of the bash -s cmd
 		with open(path) as f:
 			stdin.write(f.read())
@@ -263,38 +233,7 @@ class RemoteCmd(Cmd):
 	def getBefore(self):
 		return self.cp.stdout
 
-	# if recursive is True, tgt must be a directory (and src is file or directory)
-	# if recursive is False, tgt and src must be a file name
-	def copyout(self, src, tgt, recursive=False):
-		logging.debug(f"copyout: local:{src} -> {self.hostname}:{tgt}")
-		if recursive:
-			tmpfile = f"{uuid.uuid4()}.tar"
-			abstmpfile = f"/tmp/{tmpfile}"
-			with LocalCmd() as cmd:
-				if cmd.run(f"tar -cf {abstmpfile} {src}").returncode != 0:
-					return False
-				if not PutFile(self.client, abstmpfile, abstmpfile):
-					return False
-				cmd.run(f"rm {abstmpfile}")
-				ret = self.run(f"mv {abstmpfile} {tgt}; cd {tgt} && tar -xf {tmpfile} && rm {tmpfile}")
-				return ret.returncode == 0
-		else:
-			return PutFile(self.client, src, tgt)
-
-	# if recursive is True, tgt must be a directory (and src is file or directory)
-	# if recursive is False, tgt and src must be a file name
-	def copyin(self, src, tgt, recursive=False):
+	# tgt and src must be a file name
+	def copyin(self, src, tgt):
 		logging.debug(f"copyin: {self.hostname}:{src} -> local:{tgt}")
-		if recursive:
-			tmpfile = f"{uuid.uuid4()}.tar"
-			abstmpfile = f"/tmp/{tmpfile}"
-			if self.run(f"tar -cf {abstmpfile} {src}").returncode != 0:
-				return False
-			if not GetFile(self.client, abstmpfile, abstmpfile):
-				return False
-			self.run(f"rm {abstmpfile}")
-			with LocalCmd() as cmd:
-				ret = cmd.run(f"mv {abstmpfile} {tgt}; cd {tgt} && tar -xf {tmpfile} && rm {tmpfile}")
-				return ret.returncode == 0
-		else:
-			return GetFile(self.client, src, tgt)
+		return GetFile(self.client, src, tgt)

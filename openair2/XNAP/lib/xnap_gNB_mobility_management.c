@@ -70,7 +70,9 @@ static bool decode_xnap_ul_ngu_tnl_info(const XNAP_UPTransportLayerInformation_t
   const XNAP_GTPtunnelTransportLayerInformation_t *gtp = in->choice.gtpTunnel;
   DevAssert(gtp != NULL);
 
-  BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&gtp->tnl_address, *(uint32_t *)out->addr.buffer);
+  uint32_t addr = 0;
+  BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&gtp->tnl_address, addr);
+  memcpy(out->addr.buffer, &addr, sizeof(addr));
   out->addr.length = 4;
   OCTET_STRING_TO_INT32(&gtp->gtp_teid, out->teid);
 
@@ -99,7 +101,7 @@ static bool decode_xnap_ue_history_information(const XNAP_UEHistoryInformation_t
     XNAP_LastVisitedNGRANCellInformation_t *nr = &lv->choice.nG_RAN_Cell;
     ue_history_info_t *cell = &out->ue_history_info[i];
 
-    cell->xnap_cell_type = XNAP_LastVisitedCell_Item_PR_nG_RAN_Cell;
+    cell->xnap_cell_type = XNAP_LAST_VISITED_CELL_NR;
     cell->last_visited_cell_info = create_byte_array(nr->size, nr->buf);
   }
 
@@ -191,6 +193,83 @@ static bool decode_xnap_pdcp_count(const XNAP_DRBBStatusTransferChoice_t *in, xn
 }
 
 /**
+ * @brief XnAP PDU Session Resources To Be Setup List encoding
+ */
+static void xnap_encode_pdusession_resources_to_be_setup_list(const xnap_pdusession_resources_tobe_setup_item_t *in,
+                                                               uint16_t num_pdu,
+                                                               XNAP_PDUSessionResourcesToBeSetup_List_t *out)
+{
+  for (int i = 0; i < num_pdu; i++) {
+    const xnap_pdusession_resources_tobe_setup_item_t *pdu = &in[i];
+    asn1cSequenceAdd(out->list, XNAP_PDUSessionResourcesToBeSetup_Item_t, pduItem);
+
+    pduItem->pduSessionId = pdu->pdusession_id;
+    pduItem->s_NSSAI = xnap_encode_snssai(pdu->nssai);
+    pduItem->uL_NG_U_TNLatUPF = xnap_encode_ul_ngu_tnl_info(&pdu->n3_incoming);
+    pduItem->pduSessionType = pdu->pdu_session_type;
+
+    for (int j = 0; j < pdu->num_qos; j++) {
+      const xnap_qos_flow_tobe_setup_item_t *qos = &pdu->qos_list[j];
+      asn1cSequenceAdd(pduItem->qosFlowsToBeSetup_List.list, XNAP_QoSFlowsToBeSetup_Item_t, qosItem);
+
+      qosItem->qfi = qos->qfi;
+
+      XNAP_QoSCharacteristics_t *qosChar = &qosItem->qosFlowLevelQoSParameters.qos_characteristics;
+      if (qos->qos_params.qos_type == NON_DYNAMIC) {
+        qosChar->present = XNAP_QoSCharacteristics_PR_non_dynamic;
+        asn1cCalloc(qosChar->choice.non_dynamic, nonDyn);
+        nonDyn->fiveQI = qos->qos_params.nondyn.fiveQI;
+      } else {
+        qosChar->present = XNAP_QoSCharacteristics_PR_dynamic;
+        asn1cCalloc(qosChar->choice.dynamic, dyn);
+        dyn->priorityLevelQoS = qos->qos_params.dyn.prio;
+        dyn->packetDelayBudget = qos->qos_params.dyn.pdb;
+        dyn->packetErrorRate.pER_Scalar = qos->qos_params.dyn.per.scalar;
+        dyn->packetErrorRate.pER_Exponent = qos->qos_params.dyn.per.exponent;
+      }
+
+      XNAP_AllocationandRetentionPriority_t *arp = &qosItem->qosFlowLevelQoSParameters.allocationAndRetentionPrio;
+      arp->priorityLevel = qos->qos_params.arp.priority_level;
+      arp->pre_emption_capability = qos->qos_params.arp.pre_emp_capability;
+      arp->pre_emption_vulnerability = qos->qos_params.arp.pre_emp_vulnerability;
+    }
+  }
+}
+
+/**
+ * @brief XnAP PDU Session Resources To Be Setup List decoding
+ */
+static bool decode_xnap_pdusession_resources_to_be_setup_list(const XNAP_PDUSessionResourcesToBeSetup_List_t *in,
+                                                               xnap_pdusession_resources_tobe_setup_item_t **out)
+{
+  DevAssert(in != NULL);
+  DevAssert(out != NULL);
+
+  *out = calloc_or_fail(in->list.count, sizeof(**out));
+
+  for (int p = 0; p < in->list.count; p++) {
+    XNAP_PDUSessionResourcesToBeSetup_Item_t *pdu = in->list.array[p];
+    xnap_pdusession_resources_tobe_setup_item_t *dst = &(*out)[p];
+
+    dst->pdusession_id = pdu->pduSessionId;
+
+    dst->nssai = calloc_or_fail(1, sizeof(*dst->nssai));
+    if (!decode_xnap_snssai(&pdu->s_NSSAI, dst->nssai))
+      return false;
+
+    if (!decode_xnap_ul_ngu_tnl_info(&pdu->uL_NG_U_TNLatUPF, &dst->n3_incoming))
+      return false;
+
+    dst->pdu_session_type = pdu->pduSessionType;
+
+    if (!decode_xnap_qos_flows_to_be_setup_list(&pdu->qosFlowsToBeSetup_List, dst))
+      return false;
+  }
+
+  return true;
+}
+
+/**
  * @brief XnAP Handover Request encoding
  */
 XNAP_XnAP_PDU_t *encode_xnap_handover_request(const xnap_handover_req_t *req)
@@ -232,10 +311,7 @@ XNAP_XnAP_PDU_t *encode_xnap_handover_request(const xnap_handover_req_t *req)
   ie4->id = XNAP_ProtocolIE_ID_id_GUAMI;
   ie4->criticality = XNAP_Criticality_reject;
   ie4->value.present = XNAP_HandoverRequest_IEs__value_PR_GUAMI;
-  MCC_MNC_TO_PLMNID(req->guami.plmn.mcc, req->guami.plmn.mnc, req->guami.plmn.mnc_digit_length, &ie4->value.choice.GUAMI.plmn_ID);
-  AMF_REGION_TO_BIT_STRING(req->guami.amf_region_id, &ie4->value.choice.GUAMI.amf_region_id);
-  AMF_SETID_TO_BIT_STRING(req->guami.amf_set_id, &ie4->value.choice.GUAMI.amf_set_id);
-  AMF_POINTER_TO_BIT_STRING(req->guami.amf_pointer, &ie4->value.choice.GUAMI.amf_pointer);
+  ie4->value.choice.GUAMI = encode_xnap_guami(&req->guami);
 
   /* UE Context Information (M) */
   asn1cSequenceAdd(out->protocolIEs.list, XNAP_HandoverRequest_IEs_t, ie5);
@@ -249,8 +325,9 @@ XNAP_XnAP_PDU_t *encode_xnap_handover_request(const xnap_handover_req_t *req)
 
   /* Signalling TNL association address at source NG-C side */
   ctx->cp_TNL_info_source.present = XNAP_CPTransportLayerInformation_PR_endpointIPAddress;
-  TRANSPORT_LAYER_ADDRESS_IPv4_TO_BIT_STRING(*(long *)req->ue_context.cp_tnl_ip_source.buffer,
-                                             &ctx->cp_TNL_info_source.choice.endpointIPAddress);
+  uint32_t cp_tnl_addr = 0;
+  memcpy(&cp_tnl_addr, req->ue_context.cp_tnl_ip_source.buffer, sizeof(cp_tnl_addr));
+  TRANSPORT_LAYER_ADDRESS_IPv4_TO_BIT_STRING(cp_tnl_addr, &ctx->cp_TNL_info_source.choice.endpointIPAddress);
 
   /* UE Security Capabilities */
   const xnap_security_capabilities_t *s_cap = &req->ue_context.security_capabilities;
@@ -268,50 +345,9 @@ XNAP_XnAP_PDU_t *encode_xnap_handover_request(const xnap_handover_req_t *req)
   UEAGMAXBITRTU_TO_ASN_PRIMITIVES(req->ue_context.ue_ambr.br_ul, &ctx->ue_AMBR.ul_UE_AMBR);
 
   /* PDU Session Resources To Be Setup List */
-  for (int i = 0; i < req->ue_context.num_pdu; i++) {
-    const xnap_pdusession_resources_tobe_setup_item_t *pdu = &req->ue_context.pdusession_resources_tobe_setup_list[i];
-    asn1cSequenceAdd(ctx->pduSessionResourcesToBeSetup_List.list, XNAP_PDUSessionResourcesToBeSetup_Item_t, pduItem);
-
-    /* PDU Session ID */
-    pduItem->pduSessionId = pdu->pdusession_id;
-
-    /* S-NSSAI */
-    pduItem->s_NSSAI = xnap_encode_snssai(pdu->nssai);
-
-    /* UL NG-U TNL Information */
-    pduItem->uL_NG_U_TNLatUPF.present = XNAP_UPTransportLayerInformation_PR_gtpTunnel;
-    pduItem->uL_NG_U_TNLatUPF = xnap_encode_ul_ngu_tnl_info(&pdu->n3_incoming);
-
-    /* PDU Session Type */
-    pduItem->pduSessionType = pdu->pdu_session_type;
-
-    /* QoS Flows To Be Setup */
-    for (int j = 0; j < pdu->num_qos; j++) {
-      const xnap_qos_flow_tobe_setup_item_t *qos = &pdu->qos_list[j];
-      asn1cSequenceAdd(pduItem->qosFlowsToBeSetup_List.list, XNAP_QoSFlowsToBeSetup_Item_t, qosItem);
-
-      qosItem->qfi = qos->qfi;
-
-      XNAP_QoSCharacteristics_t *qosChar = &qosItem->qosFlowLevelQoSParameters.qos_characteristics;
-      if (qos->qos_params.qos_type == NON_DYNAMIC) {
-        qosChar->present = XNAP_QoSCharacteristics_PR_non_dynamic;
-        asn1cCalloc(qosChar->choice.non_dynamic, nonDyn);
-        nonDyn->fiveQI = qos->qos_params.nondyn.fiveQI;
-      } else {
-        qosChar->present = XNAP_QoSCharacteristics_PR_dynamic;
-        asn1cCalloc(qosChar->choice.dynamic, dyn);
-        dyn->priorityLevelQoS = qos->qos_params.dyn.prio;
-        dyn->packetDelayBudget = qos->qos_params.dyn.pdb;
-        dyn->packetErrorRate.pER_Scalar = qos->qos_params.dyn.per.scalar;
-        dyn->packetErrorRate.pER_Exponent = qos->qos_params.dyn.per.exponent;
-      }
-
-      XNAP_AllocationandRetentionPriority_t *arp = &qosItem->qosFlowLevelQoSParameters.allocationAndRetentionPrio;
-      arp->priorityLevel = qos->qos_params.arp.priority_level;
-      arp->pre_emption_capability = qos->qos_params.arp.pre_emp_capability;
-      arp->pre_emption_vulnerability = qos->qos_params.arp.pre_emp_vulnerability;
-    }
-  }
+  xnap_encode_pdusession_resources_to_be_setup_list(req->ue_context.pdusession_resources_tobe_setup_list,
+                                                    req->ue_context.num_pdu,
+                                                    &ctx->pduSessionResourcesToBeSetup_List);
 
   /* UE History Information (M) */
   asn1cSequenceAdd(out->protocolIEs.list, XNAP_HandoverRequest_IEs_t, ie6);
@@ -320,14 +356,15 @@ XNAP_XnAP_PDU_t *encode_xnap_handover_request(const xnap_handover_req_t *req)
   ie6->value.present = XNAP_HandoverRequest_IEs__value_PR_UEHistoryInformation;
 
   for (int i = 0; i < req->num_last_visited_cells; i++) {
+    /* an item without a cell type would make the whole PDU invalid: skip it */
+    if (req->ue_history_info[i].xnap_cell_type != XNAP_LAST_VISITED_CELL_NR)
+      continue;
     asn1cSequenceAdd(ie6->value.choice.UEHistoryInformation.list, XNAP_LastVisitedCell_Item_t, lastVisitedCellItem);
-    if (req->ue_history_info[i].xnap_cell_type == XNAP_LastVisitedCell_Item_PR_nG_RAN_Cell) {
-      lastVisitedCellItem->present = XNAP_LastVisitedCell_Item_PR_nG_RAN_Cell;
-      XNAP_LastVisitedNGRANCellInformation_t *nrInfo = &lastVisitedCellItem->choice.nG_RAN_Cell;
-      OCTET_STRING_fromBuf(nrInfo,
-                           (const char *)req->ue_history_info[i].last_visited_cell_info.buf,
-                           req->ue_history_info[i].last_visited_cell_info.len);
-    }
+    lastVisitedCellItem->present = XNAP_LastVisitedCell_Item_PR_nG_RAN_Cell;
+    XNAP_LastVisitedNGRANCellInformation_t *nrInfo = &lastVisitedCellItem->choice.nG_RAN_Cell;
+    OCTET_STRING_fromBuf(nrInfo,
+                         (const char *)req->ue_history_info[i].last_visited_cell_info.buf,
+                         req->ue_history_info[i].last_visited_cell_info.len);
   }
 
   return pdu;
@@ -379,12 +416,7 @@ bool decode_xnap_handover_request(xnap_handover_req_t *out, const XNAP_XnAP_PDU_
 
       case XNAP_ProtocolIE_ID_id_GUAMI: {
         _EQ_CHECK_INT(ie->value.present, XNAP_HandoverRequest_IEs__value_PR_GUAMI);
-        const XNAP_GUAMI_t *guami = &ie->value.choice.GUAMI;
-        plmn_id_t *plmn = &out->guami.plmn;
-        PLMNID_TO_MCC_MNC(&guami->plmn_ID, plmn->mcc, plmn->mnc, plmn->mnc_digit_length);
-        out->guami.amf_region_id = BIT_STRING_to_uint8(&guami->amf_region_id);
-        out->guami.amf_set_id = BIT_STRING_to_uint16(&guami->amf_set_id);
-        out->guami.amf_pointer = BIT_STRING_to_uint8(&guami->amf_pointer);
+        out->guami = decode_xnap_guami(&ie->value.choice.GUAMI);
       } break;
 
       case XNAP_ProtocolIE_ID_id_UEContextInfoHORequest: {
@@ -393,8 +425,9 @@ bool decode_xnap_handover_request(xnap_handover_req_t *out, const XNAP_XnAP_PDU_
 
         asn_INTEGER2uint64(&ctx->ng_c_UE_reference, &out->ue_context.ngc_ue_sig_ref);
 
-        BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&ctx->cp_TNL_info_source.choice.endpointIPAddress,
-                                                   *(long *)out->ue_context.cp_tnl_ip_source.buffer);
+        uint32_t cp_tnl_addr = 0;
+        BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&ctx->cp_TNL_info_source.choice.endpointIPAddress, cp_tnl_addr);
+        memcpy(out->ue_context.cp_tnl_ip_source.buffer, &cp_tnl_addr, sizeof(cp_tnl_addr));
         out->ue_context.cp_tnl_ip_source.length = 4;
 
         asn_INTEGER2ulong(&ctx->ue_AMBR.ul_UE_AMBR, &out->ue_context.ue_ambr.br_ul);
@@ -410,27 +443,9 @@ bool decode_xnap_handover_request(xnap_handover_req_t *out, const XNAP_XnAP_PDU_
         out->ue_context.rrc_context = create_byte_array(ctx->rrc_Context.size, ctx->rrc_Context.buf);
 
         out->ue_context.num_pdu = ctx->pduSessionResourcesToBeSetup_List.list.count;
-        out->ue_context.pdusession_resources_tobe_setup_list =
-            calloc_or_fail(out->ue_context.num_pdu, sizeof(*out->ue_context.pdusession_resources_tobe_setup_list));
-
-        for (int p = 0; p < out->ue_context.num_pdu; p++) {
-          XNAP_PDUSessionResourcesToBeSetup_Item_t *pdu = ctx->pduSessionResourcesToBeSetup_List.list.array[p];
-          xnap_pdusession_resources_tobe_setup_item_t *dst = &out->ue_context.pdusession_resources_tobe_setup_list[p];
-
-          dst->pdusession_id = pdu->pduSessionId;
-
-          dst->nssai = calloc_or_fail(1, sizeof(*dst->nssai));
-          if (!decode_xnap_snssai(&pdu->s_NSSAI, dst->nssai))
-            return false;
-
-          if (!decode_xnap_ul_ngu_tnl_info(&pdu->uL_NG_U_TNLatUPF, &dst->n3_incoming))
-            return false;
-
-          dst->pdu_session_type = pdu->pduSessionType;
-
-          if (!decode_xnap_qos_flows_to_be_setup_list(&pdu->qosFlowsToBeSetup_List, dst))
-            return false;
-        }
+        if (!decode_xnap_pdusession_resources_to_be_setup_list(&ctx->pduSessionResourcesToBeSetup_List,
+                                                               &out->ue_context.pdusession_resources_tobe_setup_list))
+          return false;
       } break;
 
       case XNAP_ProtocolIE_ID_id_UEHistoryInformation:
@@ -559,7 +574,7 @@ bool eq_xnap_handover_request(const xnap_handover_req_t *a, const xnap_handover_
   if (!eq_xnap_ngran_cgi(&a->target_cgi, &b->target_cgi))
     return false;
 
-  if (!eq_nr_guami(&a->guami, &b->guami))
+  if (!eq_xnap_guami(&a->guami, &b->guami))
     return false;
 
   if (!eq_xnap_ue_context_info(&a->ue_context, &b->ue_context))
@@ -586,8 +601,6 @@ static void free_xnap_qos_flow_param(xnap_qos_flow_param_t *p)
  */
 static void free_xnap_qos_tobe_setup_list(xnap_qos_flow_tobe_setup_item_t *qos_list, uint8_t num_qos)
 {
-  DevAssert(qos_list && num_qos > 0);
-
   for (int i = 0; i < num_qos; i++) {
     free_xnap_qos_flow_param(&qos_list[i].qos_params);
   }
@@ -597,10 +610,8 @@ static void free_xnap_qos_tobe_setup_list(xnap_qos_flow_tobe_setup_item_t *qos_l
 /**
  * @brief Free PDU session resources to be setup list
  */
-static void free_xnap_pdusession_resources_tobe_setup_list(xnap_pdusession_resources_tobe_setup_item_t *pdu_list, uint8_t num_pdu)
+static void free_xnap_pdusession_resources_tobe_setup_list(xnap_pdusession_resources_tobe_setup_item_t *pdu_list, uint16_t num_pdu)
 {
-  DevAssert(pdu_list && num_pdu > 0);
-
   for (int i = 0; i < num_pdu; i++) {
     free(pdu_list[i].nssai);
     free_xnap_qos_tobe_setup_list(pdu_list[i].qos_list, pdu_list[i].num_qos);
@@ -627,8 +638,6 @@ static void free_xnap_ue_context_info(const xnap_ue_context_info_t *ue_context)
  */
 static void free_xnap_ue_history_info_list(ue_history_info_t *history_list, uint8_t num_cells)
 {
-  DevAssert(history_list && num_cells > 0);
-
   for (int i = 0; i < num_cells; i++) {
     free_byte_array(history_list[i].last_visited_cell_info);
   }
@@ -861,8 +870,6 @@ bool eq_xnap_handover_request_acknowledge(const xnap_handover_req_ack_t *a, cons
  */
 static void free_xnap_qos_admitted_list(xnap_qos_admitted_item_t *qos_list)
 {
-  DevAssert(qos_list);
-
   /* QoS admitted items have no dynamically allocated members */
   free(qos_list);
 }
@@ -870,10 +877,8 @@ static void free_xnap_qos_admitted_list(xnap_qos_admitted_item_t *qos_list)
 /**
  * @brief Free PDU Session Resources Admitted list
  */
-static void free_xnap_pdusession_admitted_list(xnap_pdusession_admitted_item_t *pdu_list, uint8_t num_pdu)
+static void free_xnap_pdusession_admitted_list(xnap_pdusession_admitted_item_t *pdu_list, uint16_t num_pdu)
 {
-  DevAssert(pdu_list && num_pdu > 0);
-
   for (int i = 0; i < num_pdu; i++) {
     free_xnap_qos_admitted_list(pdu_list[i].qos_list);
   }
@@ -1563,6 +1568,40 @@ XNAP_XnAP_PDU_t *encode_xnap_ran_paging(const xnap_ran_paging_t *msg)
     }
   }
 
+  /* Paging Priority (O) */
+  if (msg->paging_priority) {
+    asn1cSequenceAdd(out->protocolIEs.list, XNAP_RANPaging_IEs_t, ie5);
+    ie5->id = XNAP_ProtocolIE_ID_id_PagingPriority;
+    ie5->criticality = XNAP_Criticality_ignore;
+    ie5->value.present = XNAP_RANPaging_IEs__value_PR_PagingPriority;
+    ie5->value.choice.PagingPriority = *msg->paging_priority;
+  }
+
+  /* Assistance Data for RAN Paging (O) – RAN Paging Attempt Information */
+  if (msg->ran_paging_attempt_info) {
+    const xnap_ran_paging_attempt_info_t *info = msg->ran_paging_attempt_info;
+    asn1cSequenceAdd(out->protocolIEs.list, XNAP_RANPaging_IEs_t, ie6);
+    ie6->id = XNAP_ProtocolIE_ID_id_AssistanceDataForRANPaging;
+    ie6->criticality = XNAP_Criticality_ignore;
+    ie6->value.present = XNAP_RANPaging_IEs__value_PR_AssistanceDataForRANPaging;
+    asn1cCalloc(ie6->value.choice.AssistanceDataForRANPaging.ran_paging_attempt_info, attempt);
+    attempt->pagingAttemptCount = info->paging_attempt_count;
+    attempt->intendedNumberOfPagingAttempts = info->intended_num_paging_attempts;
+    if (info->next_paging_area_scope_changed)
+      asn1cCallocOne(attempt->nextPagingAreaScope, XNAP_RANPagingAttemptInfo__nextPagingAreaScope_changed);
+  }
+
+  /* UE Radio Capability for Paging (O) */
+  if (msg->ue_radio_cap_for_paging.buf && msg->ue_radio_cap_for_paging.len > 0) {
+    asn1cSequenceAdd(out->protocolIEs.list, XNAP_RANPaging_IEs_t, ie7);
+    ie7->id = XNAP_ProtocolIE_ID_id_UERadioCapabilityForPaging;
+    ie7->criticality = XNAP_Criticality_ignore;
+    ie7->value.present = XNAP_RANPaging_IEs__value_PR_UERadioCapabilityForPaging;
+    const byte_array_t *cap = &msg->ue_radio_cap_for_paging;
+    asn1cCalloc(ie7->value.choice.UERadioCapabilityForPaging.uERadioCapabilityForPagingOfNR, nr);
+    OCTET_STRING_fromBuf(nr, (const char *)cap->buf, cap->len);
+  }
+
   return pdu;
 }
 
@@ -1650,17 +1689,32 @@ bool decode_xnap_ran_paging(xnap_ran_paging_t *out, const XNAP_XnAP_PDU_t *pdu)
         }
       } break;
 
-      case XNAP_ProtocolIE_ID_id_PagingPriority:
-        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld not handled, skipping\n", ie->id);
-        break;
+      case XNAP_ProtocolIE_ID_id_PagingPriority: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RANPaging_IEs__value_PR_PagingPriority);
+        out->paging_priority = malloc_or_fail(sizeof(*out->paging_priority));
+        *out->paging_priority = ie->value.choice.PagingPriority;
+      } break;
 
-      case XNAP_ProtocolIE_ID_id_AssistanceDataForRANPaging:
-        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld not handled, skipping\n", ie->id);
-        break;
+      case XNAP_ProtocolIE_ID_id_AssistanceDataForRANPaging: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RANPaging_IEs__value_PR_AssistanceDataForRANPaging);
+        const XNAP_RANPagingAttemptInfo_t *attempt = ie->value.choice.AssistanceDataForRANPaging.ran_paging_attempt_info;
+        if (attempt) {
+          xnap_ran_paging_attempt_info_t *info = calloc_or_fail(1, sizeof(*info));
+          out->ran_paging_attempt_info = info;
+          info->paging_attempt_count = attempt->pagingAttemptCount;
+          info->intended_num_paging_attempts = attempt->intendedNumberOfPagingAttempts;
+          info->next_paging_area_scope_changed =
+              attempt->nextPagingAreaScope
+              && *attempt->nextPagingAreaScope == XNAP_RANPagingAttemptInfo__nextPagingAreaScope_changed;
+        }
+      } break;
 
-      case XNAP_ProtocolIE_ID_id_UERadioCapabilityForPaging:
-        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld not handled, skipping\n", ie->id);
-        break;
+      case XNAP_ProtocolIE_ID_id_UERadioCapabilityForPaging: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RANPaging_IEs__value_PR_UERadioCapabilityForPaging);
+        const OCTET_STRING_t *nr = ie->value.choice.UERadioCapabilityForPaging.uERadioCapabilityForPagingOfNR;
+        if (nr)
+          out->ue_radio_cap_for_paging = create_byte_array(nr->size, nr->buf);
+      } break;
 
       default:
         PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld unknown, skipping\n", ie->id);
@@ -1697,6 +1751,21 @@ bool eq_xnap_ran_paging(const xnap_ran_paging_t *a, const xnap_ran_paging_t *b)
     }
   }
 
+  _EQ_CHECK_OPTIONAL_IE(a, b, paging_priority, _EQ_CHECK_INT);
+
+  _EQ_CHECK_OPTIONAL_PTR(a, b, ran_paging_attempt_info);
+  if (a->ran_paging_attempt_info) {
+    const xnap_ran_paging_attempt_info_t *ia = a->ran_paging_attempt_info;
+    const xnap_ran_paging_attempt_info_t *ib = b->ran_paging_attempt_info;
+    _EQ_CHECK_INT(ia->paging_attempt_count, ib->paging_attempt_count);
+    _EQ_CHECK_INT(ia->intended_num_paging_attempts, ib->intended_num_paging_attempts);
+    _EQ_CHECK_INT(ia->next_paging_area_scope_changed, ib->next_paging_area_scope_changed);
+  }
+
+  if ((a->ue_radio_cap_for_paging.len || b->ue_radio_cap_for_paging.len)
+      && !eq_byte_array(&a->ue_radio_cap_for_paging, &b->ue_radio_cap_for_paging))
+    return false;
+
   return true;
 }
 
@@ -1709,4 +1778,579 @@ void free_xnap_ran_paging(xnap_ran_paging_t *msg)
     free(msg->ran_paging_area.cell_ids);
   else
     free(msg->ran_paging_area.ran_area_ids);
+  free(msg->paging_priority);
+  free(msg->ran_paging_attempt_info);
+  free_byte_array(msg->ue_radio_cap_for_paging);
+}
+
+/* ======================================================================
+ * 3GPP TS 38.423 – Retrieve UE Context procedure (id-retrieveUEContext)
+ *   9.1.1.8  RETRIEVE UE CONTEXT REQUEST  (initiating message)
+ *   9.1.1.9  RETRIEVE UE CONTEXT RESPONSE (successful outcome)
+ *   9.1.1.10 RETRIEVE UE CONTEXT FAILURE  (unsuccessful outcome)
+ * Only mandatory IEs are implemented.
+ * ====================================================================== */
+
+/**
+ * @brief XnAP UE Context ID (9.2.3.40) encoding
+ */
+static XNAP_UEContextID_t xnap_encode_ue_context_id(const xnap_ue_context_id_t *in)
+{
+  DevAssert(in != NULL);
+
+  XNAP_UEContextID_t out = {0};
+  if (in->choice == XNAP_UE_CONTEXT_ID_RRC_RESUME) {
+    out.present = XNAP_UEContextID_PR_rRCResume;
+    asn1cCalloc(out.choice.rRCResume, resume);
+    if (in->rrc_resume.i_rnti_type == XNAP_I_RNTI_SHORT) {
+      resume->i_rnti.present = XNAP_I_RNTI_PR_i_RNTI_short;
+      INT24_TO_BIT_STRING(in->rrc_resume.i_rnti, &resume->i_rnti.choice.i_RNTI_short);
+    } else {
+      resume->i_rnti.present = XNAP_I_RNTI_PR_i_RNTI_full;
+      IRNTI_TO_BIT_STRING(in->rrc_resume.i_rnti, &resume->i_rnti.choice.i_RNTI_full);
+    }
+    INT16_TO_BIT_STRING(in->rrc_resume.allocated_c_rnti, &resume->allocated_c_rnti);
+    /* Only the NR branch of NG-RAN-CellPCI is supported (E-UTRA is not). */
+    resume->accessPCI.present = XNAP_NG_RAN_CellPCI_PR_nr;
+    resume->accessPCI.choice.nr = in->rrc_resume.access_pci;
+  } else if (in->choice == XNAP_UE_CONTEXT_ID_RRC_REESTABLISHMENT) {
+    out.present = XNAP_UEContextID_PR_rRRCReestablishment;
+    asn1cCalloc(out.choice.rRRCReestablishment, reest);
+    INT16_TO_BIT_STRING(in->rrc_reest.c_rnti, &reest->c_rnti);
+    /* Only the NR branch of NG-RAN-CellPCI is supported (E-UTRA is not). */
+    reest->failureCellPCI.present = XNAP_NG_RAN_CellPCI_PR_nr;
+    reest->failureCellPCI.choice.nr = in->rrc_reest.failure_cell_pci;
+  } else {
+    AssertError(0, return out, "Unknown UE context ID choice %d\n", in->choice);
+  }
+
+  return out;
+}
+
+/**
+ * @brief XnAP UE Context ID (9.2.3.40) decoding
+ */
+static bool decode_xnap_ue_context_id(const XNAP_UEContextID_t *in, xnap_ue_context_id_t *out)
+{
+  DevAssert(in != NULL);
+  DevAssert(out != NULL);
+
+  switch (in->present) {
+    case XNAP_UEContextID_PR_rRCResume: {
+      const XNAP_UEContextIDforRRCResume_t *resume = in->choice.rRCResume;
+      DevAssert(resume != NULL);
+      out->choice = XNAP_UE_CONTEXT_ID_RRC_RESUME;
+      switch (resume->i_rnti.present) {
+        case XNAP_I_RNTI_PR_i_RNTI_full:
+          out->rrc_resume.i_rnti_type = XNAP_I_RNTI_FULL;
+          out->rrc_resume.i_rnti = BIT_STRING_to_uint64(&resume->i_rnti.choice.i_RNTI_full);
+          break;
+        case XNAP_I_RNTI_PR_i_RNTI_short:
+          out->rrc_resume.i_rnti_type = XNAP_I_RNTI_SHORT;
+          out->rrc_resume.i_rnti = BIT_STRING_to_uint64(&resume->i_rnti.choice.i_RNTI_short);
+          break;
+        default:
+          PRINT_ERROR("Unsupported I-RNTI choice %d\n", resume->i_rnti.present);
+          return false;
+      }
+      out->rrc_resume.allocated_c_rnti = BIT_STRING_to_uint16(&resume->allocated_c_rnti);
+      if (resume->accessPCI.present != XNAP_NG_RAN_CellPCI_PR_nr) {
+        PRINT_ERROR("Unsupported NG-RAN-CellPCI choice %d (only NR is supported, E-UTRA is not)\n", resume->accessPCI.present);
+        return false;
+      }
+      out->rrc_resume.access_pci = resume->accessPCI.choice.nr;
+    } break;
+
+    case XNAP_UEContextID_PR_rRRCReestablishment: {
+      const XNAP_UEContextIDforRRCReestablishment_t *reest = in->choice.rRRCReestablishment;
+      DevAssert(reest != NULL);
+      out->choice = XNAP_UE_CONTEXT_ID_RRC_REESTABLISHMENT;
+      out->rrc_reest.c_rnti = BIT_STRING_to_uint16(&reest->c_rnti);
+      if (reest->failureCellPCI.present != XNAP_NG_RAN_CellPCI_PR_nr) {
+        PRINT_ERROR("Unsupported NG-RAN-CellPCI choice %d (only NR is supported, E-UTRA is not)\n",
+                    reest->failureCellPCI.present);
+        return false;
+      }
+      out->rrc_reest.failure_cell_pci = reest->failureCellPCI.choice.nr;
+    } break;
+
+    default:
+      PRINT_ERROR("Unknown UEContextID.present=%d\n", in->present);
+      return false;
+  }
+
+  return true;
+}
+
+static bool eq_xnap_ue_context_id(const xnap_ue_context_id_t *a, const xnap_ue_context_id_t *b)
+{
+  _EQ_CHECK_INT(a->choice, b->choice);
+  if (a->choice == XNAP_UE_CONTEXT_ID_RRC_RESUME) {
+    _EQ_CHECK_INT(a->rrc_resume.i_rnti_type, b->rrc_resume.i_rnti_type);
+    _EQ_CHECK_UINT64(a->rrc_resume.i_rnti, b->rrc_resume.i_rnti);
+    _EQ_CHECK_INT(a->rrc_resume.allocated_c_rnti, b->rrc_resume.allocated_c_rnti);
+    _EQ_CHECK_INT(a->rrc_resume.access_pci, b->rrc_resume.access_pci);
+  } else {
+    _EQ_CHECK_INT(a->rrc_reest.c_rnti, b->rrc_reest.c_rnti);
+    _EQ_CHECK_INT(a->rrc_reest.failure_cell_pci, b->rrc_reest.failure_cell_pci);
+  }
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Request (9.1.1.8) encoding
+ */
+XNAP_XnAP_PDU_t *encode_xnap_retrieve_ue_context_request(const xnap_retrieve_ue_context_request_t *msg)
+{
+  XNAP_XnAP_PDU_t *pdu = calloc_or_fail(1, sizeof(*pdu));
+
+  pdu->present = XNAP_XnAP_PDU_PR_initiatingMessage;
+  asn1cCalloc(pdu->choice.initiatingMessage, initMsg);
+  initMsg->procedureCode = XNAP_ProcedureCode_id_retrieveUEContext;
+  initMsg->criticality = XNAP_Criticality_reject;
+  initMsg->value.present = XNAP_InitiatingMessage__value_PR_RetrieveUEContextRequest;
+
+  XNAP_RetrieveUEContextRequest_t *out = &initMsg->value.choice.RetrieveUEContextRequest;
+
+  /* New NG-RAN node UE XnAP ID (M) 9.2.3.16 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextRequest_IEs_t, ie1);
+  ie1->id = XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID;
+  ie1->criticality = XNAP_Criticality_reject;
+  ie1->value.present = XNAP_RetrieveUEContextRequest_IEs__value_PR_NG_RANnodeUEXnAPID;
+  ie1->value.choice.NG_RANnodeUEXnAPID = msg->new_ng_node_ue_xnap_id;
+
+  /* UE Context ID (M) 9.2.3.40 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextRequest_IEs_t, ie2);
+  ie2->id = XNAP_ProtocolIE_ID_id_UEContextID;
+  ie2->criticality = XNAP_Criticality_reject;
+  ie2->value.present = XNAP_RetrieveUEContextRequest_IEs__value_PR_UEContextID;
+  ie2->value.choice.UEContextID = xnap_encode_ue_context_id(&msg->ue_context_id);
+
+  /* MAC-I (M) – 16-bit integrity code */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextRequest_IEs_t, ie3);
+  ie3->id = XNAP_ProtocolIE_ID_id_MAC_I;
+  ie3->criticality = XNAP_Criticality_reject;
+  ie3->value.present = XNAP_RetrieveUEContextRequest_IEs__value_PR_MAC_I;
+  INT16_TO_BIT_STRING(msg->integrity_protection, &ie3->value.choice.MAC_I);
+
+  /* New NG-RAN Cell Identity (M) 9.2.2.9 – NR branch only */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextRequest_IEs_t, ie4);
+  ie4->id = XNAP_ProtocolIE_ID_id_new_NG_RAN_Cell_Identity;
+  ie4->criticality = XNAP_Criticality_reject;
+  ie4->value.present = XNAP_RetrieveUEContextRequest_IEs__value_PR_NG_RAN_Cell_Identity;
+  ie4->value.choice.NG_RAN_Cell_Identity.present = XNAP_NG_RAN_Cell_Identity_PR_nr;
+  NR_CELL_ID_TO_BIT_STRING(msg->new_cell_id, &ie4->value.choice.NG_RAN_Cell_Identity.choice.nr);
+
+  return pdu;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Request (9.1.1.8) decoding
+ */
+bool decode_xnap_retrieve_ue_context_request(xnap_retrieve_ue_context_request_t *out, const XNAP_XnAP_PDU_t *pdu)
+{
+  _EQ_CHECK_INT(pdu->present, XNAP_XnAP_PDU_PR_initiatingMessage);
+  AssertError(pdu->choice.initiatingMessage != NULL, return false, "initiatingMessage is NULL");
+  _EQ_CHECK_LONG(pdu->choice.initiatingMessage->procedureCode, XNAP_ProcedureCode_id_retrieveUEContext);
+  _EQ_CHECK_INT(pdu->choice.initiatingMessage->value.present, XNAP_InitiatingMessage__value_PR_RetrieveUEContextRequest);
+
+  XNAP_RetrieveUEContextRequest_t *in = &pdu->choice.initiatingMessage->value.choice.RetrieveUEContextRequest;
+  XNAP_RetrieveUEContextRequest_IEs_t *ie;
+
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextRequest_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextRequest_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_UEContextID, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextRequest_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_MAC_I, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextRequest_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_new_NG_RAN_Cell_Identity, true);
+
+  for (int i = 0; i < in->protocolIEs.list.count; i++) {
+    DevAssert(in->protocolIEs.list.array[i]);
+    ie = in->protocolIEs.list.array[i];
+
+    switch (ie->id) {
+      case XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextRequest_IEs__value_PR_NG_RANnodeUEXnAPID);
+        out->new_ng_node_ue_xnap_id = ie->value.choice.NG_RANnodeUEXnAPID;
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_UEContextID: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextRequest_IEs__value_PR_UEContextID);
+        if (!decode_xnap_ue_context_id(&ie->value.choice.UEContextID, &out->ue_context_id))
+          return false;
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_MAC_I: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextRequest_IEs__value_PR_MAC_I);
+        out->integrity_protection = BIT_STRING_to_uint16(&ie->value.choice.MAC_I);
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_new_NG_RAN_Cell_Identity: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextRequest_IEs__value_PR_NG_RAN_Cell_Identity);
+        const XNAP_NG_RAN_Cell_Identity_t *cell = &ie->value.choice.NG_RAN_Cell_Identity;
+        /* New NG-RAN Cell Identity – NR branch only */
+        if (cell->present != XNAP_NG_RAN_Cell_Identity_PR_nr) {
+          PRINT_ERROR("Unsupported NG-RAN-Cell-Identity choice %d (only NR is supported, E-UTRA is not)\n", cell->present);
+          return false;
+        }
+        BIT_STRING_TO_NR_CELL_IDENTITY(&cell->choice.nr, out->new_cell_id);
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_RRCResumeCause:
+        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld not handled, skipping\n", ie->id);
+        break;
+
+      default:
+        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld unknown, skipping\n", ie->id);
+        break;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Request (9.1.1.8) equality function
+ */
+bool eq_xnap_retrieve_ue_context_request(const xnap_retrieve_ue_context_request_t *a, const xnap_retrieve_ue_context_request_t *b)
+{
+  _EQ_CHECK_UINT32(a->new_ng_node_ue_xnap_id, b->new_ng_node_ue_xnap_id);
+  if (!eq_xnap_ue_context_id(&a->ue_context_id, &b->ue_context_id))
+    return false;
+  _EQ_CHECK_INT(a->integrity_protection, b->integrity_protection);
+  _EQ_CHECK_UINT64(a->new_cell_id, b->new_cell_id);
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Request (9.1.1.8) memory management
+ */
+void free_xnap_retrieve_ue_context_request(xnap_retrieve_ue_context_request_t *msg)
+{
+  // Nothing to free
+  UNUSED(msg);
+}
+
+/**
+ * @brief XnAP UE Context Information (Retrieve UE Context Response) encoding.
+ *        Only the mandatory sub-IEs are handled; the container shares its
+ *        layout with the Handover Request UE Context Information.
+ */
+static void xnap_encode_ue_ctx_info_retr(const xnap_ue_context_info_t *in, XNAP_UEContextInfoRetrUECtxtResp_t *out)
+{
+  DevAssert(in != NULL);
+  DevAssert(out != NULL);
+
+  /* NG-C UE associated Signalling reference (M) 9.2.3.26 */
+  asn_uint642INTEGER(&out->ng_c_UE_signalling_ref, in->ngc_ue_sig_ref);
+
+  /* Signalling TNL association address at source NG-C side (M) 9.2.3.31 */
+  out->signalling_TNL_at_source.present = XNAP_CPTransportLayerInformation_PR_endpointIPAddress;
+  uint32_t cp_tnl_addr = 0;
+  memcpy(&cp_tnl_addr, in->cp_tnl_ip_source.buffer, sizeof(cp_tnl_addr));
+  TRANSPORT_LAYER_ADDRESS_IPv4_TO_BIT_STRING(cp_tnl_addr, &out->signalling_TNL_at_source.choice.endpointIPAddress);
+
+  /* UE Security Capabilities (M) 9.2.3.49 */
+  out->ueSecurityCapabilities = xnap_encode_security_capabilities(&in->security_capabilities);
+
+  /* AS Security Information (M) 9.2.3.50 */
+  AS_KEY_STAR_TO_BIT_STRING(in->as_security_key_ranstar, &out->securityInformation.key_NG_RAN_Star);
+  out->securityInformation.ncc = in->as_security_ncc;
+
+  /* UE Aggregate Maximum Bit Rate (M) 9.2.3.17 */
+  UEAGMAXBITRTD_TO_ASN_PRIMITIVES(in->ue_ambr.br_dl, &out->ue_AMBR.dl_UE_AMBR);
+  UEAGMAXBITRTU_TO_ASN_PRIMITIVES(in->ue_ambr.br_ul, &out->ue_AMBR.ul_UE_AMBR);
+
+  /* PDU Session Resources To Be Setup List (M) 9.2.1.1 */
+  xnap_encode_pdusession_resources_to_be_setup_list(in->pdusession_resources_tobe_setup_list,
+                                                    in->num_pdu,
+                                                    &out->pduSessionResourcesToBeSetup_List);
+
+  /* RRC Context (M) TS 38.331 11.2.2 if the old and new serving NG-RAN nodes are gNBs */
+  OCTET_STRING_fromBuf(&out->rrc_Context, (const char *)in->rrc_context.buf, in->rrc_context.len);
+}
+
+/**
+ * @brief XnAP UE Context Information (Retrieve UE Context Response) decoding.
+ */
+static bool decode_xnap_ue_ctx_info_retr(const XNAP_UEContextInfoRetrUECtxtResp_t *in, xnap_ue_context_info_t *out)
+{
+  DevAssert(in != NULL);
+  DevAssert(out != NULL);
+
+  asn_INTEGER2uint64(&in->ng_c_UE_signalling_ref, &out->ngc_ue_sig_ref);
+
+  if (in->signalling_TNL_at_source.present != XNAP_CPTransportLayerInformation_PR_endpointIPAddress) {
+    PRINT_ERROR("Unsupported CPTransportLayerInformation choice %d\n", in->signalling_TNL_at_source.present);
+    return false;
+  }
+  uint32_t cp_tnl_addr = 0;
+  BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&in->signalling_TNL_at_source.choice.endpointIPAddress, cp_tnl_addr);
+  memcpy(out->cp_tnl_ip_source.buffer, &cp_tnl_addr, sizeof(cp_tnl_addr));
+  out->cp_tnl_ip_source.length = 4;
+
+  if (!decode_xnap_ue_security_capabilities(&in->ueSecurityCapabilities, &out->security_capabilities))
+    return false;
+
+  memcpy(out->as_security_key_ranstar, in->securityInformation.key_NG_RAN_Star.buf, 32);
+  out->as_security_ncc = in->securityInformation.ncc;
+
+  asn_INTEGER2ulong(&in->ue_AMBR.ul_UE_AMBR, &out->ue_ambr.br_ul);
+  asn_INTEGER2ulong(&in->ue_AMBR.dl_UE_AMBR, &out->ue_ambr.br_dl);
+
+  out->rrc_context = create_byte_array(in->rrc_Context.size, in->rrc_Context.buf);
+
+  out->num_pdu = in->pduSessionResourcesToBeSetup_List.list.count;
+  if (!decode_xnap_pdusession_resources_to_be_setup_list(&in->pduSessionResourcesToBeSetup_List,
+                                                         &out->pdusession_resources_tobe_setup_list))
+    return false;
+
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Response (9.1.1.9) encoding
+ */
+XNAP_XnAP_PDU_t *encode_xnap_retrieve_ue_context_response(const xnap_retrieve_ue_context_response_t *msg)
+{
+  XNAP_XnAP_PDU_t *pdu = calloc_or_fail(1, sizeof(*pdu));
+
+  pdu->present = XNAP_XnAP_PDU_PR_successfulOutcome;
+  asn1cCalloc(pdu->choice.successfulOutcome, succMsg);
+  succMsg->procedureCode = XNAP_ProcedureCode_id_retrieveUEContext;
+  succMsg->criticality = XNAP_Criticality_reject;
+  succMsg->value.present = XNAP_SuccessfulOutcome__value_PR_RetrieveUEContextResponse;
+
+  XNAP_RetrieveUEContextResponse_t *out = &succMsg->value.choice.RetrieveUEContextResponse;
+
+  /* New NG-RAN node UE XnAP ID (M) 9.2.3.16 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextResponse_IEs_t, ie1);
+  ie1->id = XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID;
+  ie1->criticality = XNAP_Criticality_ignore;
+  ie1->value.present = XNAP_RetrieveUEContextResponse_IEs__value_PR_NG_RANnodeUEXnAPID;
+  ie1->value.choice.NG_RANnodeUEXnAPID = msg->new_ng_node_ue_xnap_id;
+
+  /* Old NG-RAN node UE XnAP ID (M) 9.2.3.16 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextResponse_IEs_t, ie2);
+  ie2->id = XNAP_ProtocolIE_ID_id_oldNG_RANnodeUEXnAPID;
+  ie2->criticality = XNAP_Criticality_ignore;
+  ie2->value.present = XNAP_RetrieveUEContextResponse_IEs__value_PR_NG_RANnodeUEXnAPID_1;
+  ie2->value.choice.NG_RANnodeUEXnAPID_1 = msg->old_ng_node_ue_xnap_id;
+
+  /* GUAMI (M) 9.2.3.24 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextResponse_IEs_t, ie3);
+  ie3->id = XNAP_ProtocolIE_ID_id_GUAMI;
+  ie3->criticality = XNAP_Criticality_reject;
+  ie3->value.present = XNAP_RetrieveUEContextResponse_IEs__value_PR_GUAMI;
+  ie3->value.choice.GUAMI = encode_xnap_guami(&msg->guami);
+
+  /* UE Context Information – Retrieve UE Context Response (M) 9.2.1.13 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextResponse_IEs_t, ie4);
+  ie4->id = XNAP_ProtocolIE_ID_id_UEContextInfoRetrUECtxtResp;
+  ie4->criticality = XNAP_Criticality_reject;
+  ie4->value.present = XNAP_RetrieveUEContextResponse_IEs__value_PR_UEContextInfoRetrUECtxtResp;
+  xnap_encode_ue_ctx_info_retr(&msg->ue_context, &ie4->value.choice.UEContextInfoRetrUECtxtResp);
+
+  return pdu;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Response (9.1.1.9) decoding
+ */
+bool decode_xnap_retrieve_ue_context_response(xnap_retrieve_ue_context_response_t *out, const XNAP_XnAP_PDU_t *pdu)
+{
+  _EQ_CHECK_INT(pdu->present, XNAP_XnAP_PDU_PR_successfulOutcome);
+  AssertError(pdu->choice.successfulOutcome != NULL, return false, "successfulOutcome is NULL");
+  _EQ_CHECK_LONG(pdu->choice.successfulOutcome->procedureCode, XNAP_ProcedureCode_id_retrieveUEContext);
+  _EQ_CHECK_INT(pdu->choice.successfulOutcome->value.present, XNAP_SuccessfulOutcome__value_PR_RetrieveUEContextResponse);
+
+  XNAP_RetrieveUEContextResponse_t *in = &pdu->choice.successfulOutcome->value.choice.RetrieveUEContextResponse;
+  XNAP_RetrieveUEContextResponse_IEs_t *ie;
+
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextResponse_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextResponse_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_oldNG_RANnodeUEXnAPID, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextResponse_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_GUAMI, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextResponse_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_UEContextInfoRetrUECtxtResp, true);
+
+  for (int i = 0; i < in->protocolIEs.list.count; i++) {
+    DevAssert(in->protocolIEs.list.array[i]);
+    ie = in->protocolIEs.list.array[i];
+
+    switch (ie->id) {
+      case XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextResponse_IEs__value_PR_NG_RANnodeUEXnAPID);
+        out->new_ng_node_ue_xnap_id = ie->value.choice.NG_RANnodeUEXnAPID;
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_oldNG_RANnodeUEXnAPID: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextResponse_IEs__value_PR_NG_RANnodeUEXnAPID_1);
+        out->old_ng_node_ue_xnap_id = ie->value.choice.NG_RANnodeUEXnAPID_1;
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_GUAMI: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextResponse_IEs__value_PR_GUAMI);
+        out->guami = decode_xnap_guami(&ie->value.choice.GUAMI);
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_UEContextInfoRetrUECtxtResp: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextResponse_IEs__value_PR_UEContextInfoRetrUECtxtResp);
+        if (!decode_xnap_ue_ctx_info_retr(&ie->value.choice.UEContextInfoRetrUECtxtResp, &out->ue_context))
+          return false;
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_TraceActivation:
+      case XNAP_ProtocolIE_ID_id_MaskedIMEISV:
+      case XNAP_ProtocolIE_ID_id_LocationReportingInformation:
+      case XNAP_ProtocolIE_ID_id_CriticalityDiagnostics:
+      case XNAP_ProtocolIE_ID_id_NRV2XServicesAuthorized:
+      case XNAP_ProtocolIE_ID_id_LTEV2XServicesAuthorized:
+      case XNAP_ProtocolIE_ID_id_PC5QoSParameters:
+      case XNAP_ProtocolIE_ID_id_UEHistoryInformation:
+      case XNAP_ProtocolIE_ID_id_UEHistoryInformationFromTheUE:
+      case XNAP_ProtocolIE_ID_id_MDTPLMNList:
+        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld not handled, skipping\n", ie->id);
+        break;
+
+      default:
+        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld unknown, skipping\n", ie->id);
+        break;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Response (9.1.1.9) equality function
+ */
+bool eq_xnap_retrieve_ue_context_response(const xnap_retrieve_ue_context_response_t *a, const xnap_retrieve_ue_context_response_t *b)
+{
+  _EQ_CHECK_UINT32(a->new_ng_node_ue_xnap_id, b->new_ng_node_ue_xnap_id);
+  _EQ_CHECK_UINT32(a->old_ng_node_ue_xnap_id, b->old_ng_node_ue_xnap_id);
+  if (!eq_xnap_guami(&a->guami, &b->guami))
+    return false;
+  if (!eq_xnap_ue_context_info(&a->ue_context, &b->ue_context))
+    return false;
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Response (9.1.1.9) memory management
+ */
+void free_xnap_retrieve_ue_context_response(xnap_retrieve_ue_context_response_t *msg)
+{
+  free_xnap_ue_context_info(&msg->ue_context);
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Failure (9.1.1.10) encoding
+ */
+XNAP_XnAP_PDU_t *encode_xnap_retrieve_ue_context_failure(const xnap_retrieve_ue_context_failure_t *msg)
+{
+  XNAP_XnAP_PDU_t *pdu = calloc_or_fail(1, sizeof(*pdu));
+
+  pdu->present = XNAP_XnAP_PDU_PR_unsuccessfulOutcome;
+  asn1cCalloc(pdu->choice.unsuccessfulOutcome, unsuccMsg);
+  unsuccMsg->procedureCode = XNAP_ProcedureCode_id_retrieveUEContext;
+  unsuccMsg->criticality = XNAP_Criticality_reject;
+  unsuccMsg->value.present = XNAP_UnsuccessfulOutcome__value_PR_RetrieveUEContextFailure;
+
+  XNAP_RetrieveUEContextFailure_t *out = &unsuccMsg->value.choice.RetrieveUEContextFailure;
+
+  /* New NG-RAN node UE XnAP ID (M) 9.2.3.16 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextFailure_IEs_t, ie1);
+  ie1->id = XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID;
+  ie1->criticality = XNAP_Criticality_ignore;
+  ie1->value.present = XNAP_RetrieveUEContextFailure_IEs__value_PR_NG_RANnodeUEXnAPID;
+  ie1->value.choice.NG_RANnodeUEXnAPID = msg->new_ng_node_ue_xnap_id;
+
+  /* Old NG-RAN node To New NG-RAN node Resume Container (O) */
+  if (msg->old_to_new_resume_container.buf && msg->old_to_new_resume_container.len > 0) {
+    asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextFailure_IEs_t, ie_rc);
+    ie_rc->id = XNAP_ProtocolIE_ID_id_OldtoNewNG_RANnodeResumeContainer;
+    ie_rc->criticality = XNAP_Criticality_ignore;
+    ie_rc->value.present = XNAP_RetrieveUEContextFailure_IEs__value_PR_OCTET_STRING;
+    OCTET_STRING_fromBuf(&ie_rc->value.choice.OCTET_STRING,
+                         (const char *)msg->old_to_new_resume_container.buf,
+                         msg->old_to_new_resume_container.len);
+  }
+
+  /* Cause (M) 9.2.3.2 */
+  asn1cSequenceAdd(out->protocolIEs.list, XNAP_RetrieveUEContextFailure_IEs_t, ie2);
+  ie2->id = XNAP_ProtocolIE_ID_id_Cause;
+  ie2->criticality = XNAP_Criticality_ignore;
+  ie2->value.present = XNAP_RetrieveUEContextFailure_IEs__value_PR_Cause;
+  xnap_gNB_set_cause(&ie2->value.choice.Cause, &msg->cause);
+
+  return pdu;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Failure (9.1.1.10) decoding
+ */
+bool decode_xnap_retrieve_ue_context_failure(xnap_retrieve_ue_context_failure_t *out, const XNAP_XnAP_PDU_t *pdu)
+{
+  _EQ_CHECK_INT(pdu->present, XNAP_XnAP_PDU_PR_unsuccessfulOutcome);
+  AssertError(pdu->choice.unsuccessfulOutcome != NULL, return false, "unsuccessfulOutcome is NULL");
+  _EQ_CHECK_LONG(pdu->choice.unsuccessfulOutcome->procedureCode, XNAP_ProcedureCode_id_retrieveUEContext);
+  _EQ_CHECK_INT(pdu->choice.unsuccessfulOutcome->value.present, XNAP_UnsuccessfulOutcome__value_PR_RetrieveUEContextFailure);
+
+  XNAP_RetrieveUEContextFailure_t *in = &pdu->choice.unsuccessfulOutcome->value.choice.RetrieveUEContextFailure;
+  XNAP_RetrieveUEContextFailure_IEs_t *ie;
+
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextFailure_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID, true);
+  XNAP_LIB_FIND_IE(XNAP_RetrieveUEContextFailure_IEs_t, ie, &in->protocolIEs.list, XNAP_ProtocolIE_ID_id_Cause, true);
+
+  for (int i = 0; i < in->protocolIEs.list.count; i++) {
+    DevAssert(in->protocolIEs.list.array[i]);
+    ie = in->protocolIEs.list.array[i];
+
+    switch (ie->id) {
+      case XNAP_ProtocolIE_ID_id_newNG_RANnodeUEXnAPID: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextFailure_IEs__value_PR_NG_RANnodeUEXnAPID);
+        out->new_ng_node_ue_xnap_id = ie->value.choice.NG_RANnodeUEXnAPID;
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_Cause: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextFailure_IEs__value_PR_Cause);
+        out->cause = decode_xnap_cause(&ie->value.choice.Cause);
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_OldtoNewNG_RANnodeResumeContainer: {
+        _EQ_CHECK_INT(ie->value.present, XNAP_RetrieveUEContextFailure_IEs__value_PR_OCTET_STRING);
+        OCTET_STRING_t *container = &ie->value.choice.OCTET_STRING;
+        out->old_to_new_resume_container = create_byte_array(container->size, container->buf);
+      } break;
+
+      case XNAP_ProtocolIE_ID_id_CriticalityDiagnostics:
+        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld not handled, skipping\n", ie->id);
+        break;
+
+      default:
+        PRINT_ERROR("XNAP_ProtocolIE_ID_id %ld unknown, skipping\n", ie->id);
+        break;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Failure (9.1.1.10) equality function
+ */
+bool eq_xnap_retrieve_ue_context_failure(const xnap_retrieve_ue_context_failure_t *a, const xnap_retrieve_ue_context_failure_t *b)
+{
+  _EQ_CHECK_UINT32(a->new_ng_node_ue_xnap_id, b->new_ng_node_ue_xnap_id);
+  if ((a->old_to_new_resume_container.len || b->old_to_new_resume_container.len)
+      && !eq_byte_array(&a->old_to_new_resume_container, &b->old_to_new_resume_container))
+    return false;
+  if (!eq_xnap_cause(&a->cause, &b->cause))
+    return false;
+  return true;
+}
+
+/**
+ * @brief XnAP Retrieve UE Context Failure (9.1.1.10) memory management
+ */
+void free_xnap_retrieve_ue_context_failure(xnap_retrieve_ue_context_failure_t *msg)
+{
+  free_byte_array(msg->old_to_new_resume_container);
 }

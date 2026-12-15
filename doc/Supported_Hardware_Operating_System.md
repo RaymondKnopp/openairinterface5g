@@ -43,6 +43,7 @@ The below hardware can support USRPs, 7.2 FR1 or FR2 O-RUs.
 |Intel ACC100               |
 |Intel ACC200               |
 |AMD Xilinx T2 Telco Card   |
+|ORS Aurora                 |
 
 ## List of supported operating systems
 
@@ -51,8 +52,9 @@ The below hardware can support USRPs, 7.2 FR1 or FR2 O-RUs.
 |Ubuntu 22.04/24.04/26.04   |
 |Red Hat 9.X                |
 |Rocky   9.X                |
-|Fedora 43/44               |
-|Debian 11/12               |
+|CentOS Stream 9/10         |
+|Fedora 44/45               |
+|Debian 11/12/13            |
 
 ## Notes
 

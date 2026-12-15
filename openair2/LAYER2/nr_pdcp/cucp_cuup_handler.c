@@ -20,15 +20,42 @@
 #include "common/utils/oai_asn1.h"
 #include "constr_TYPE.h"
 #include "cuup_cucp_if.h"
-#include "nr_pdcp/nr_pdcp_entity.h"
-#include "nr_pdcp_oai_api.h"
+#include "openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 #include "openair2/COMMON/e1ap_messages_types.h"
 #include "openair2/E1AP/e1ap_common.h"
 #include "openair2/E1AP/lib/e1ap_bearer_context_management.h"
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/F1AP/f1ap_ids.h"
+#include "openair2/NRUP/nr_up.h"
 #include "openair2/SDAP/nr_sdap/nr_sdap.h"
+#include "openair2/NRUP/nr_up_cu.h"
 #include "openair3/ocp-gtpu/gtp_itf.h"
+
+/** @brief GTP gtpCallback adapter: ignore is_poll, forward to nr_pdcp_data_req_drb */
+static bool n3_pdcp_data_req_drb(protocol_ctxt_t *ctxt_pP,
+                                 const srb_flag_t srb_flagP,
+                                 const rb_id_t rb_id,
+                                 const mui_t muiP,
+                                 const confirm_t confirmP,
+                                 const sdu_size_t sdu_buffer_size,
+                                 unsigned char *const sdu_buffer,
+                                 const pdcp_transmission_mode_t mode,
+                                 const uint32_t *const sourceL2Id,
+                                 const uint32_t *const destinationL2Id,
+                                 bool is_poll)
+{
+  UNUSED(is_poll);
+  return nr_pdcp_data_req_drb(ctxt_pP,
+                              srb_flagP,
+                              rb_id,
+                              muiP,
+                              confirmP,
+                              sdu_buffer_size,
+                              sdu_buffer,
+                              mode,
+                              sourceL2Id,
+                              destinationL2Id);
+}
 
 static NR_DRB_ToAddMod_t *get_rrc_drb_to_addmod(const DRB_nGRAN_to_setup_t *drb,
                                                 const long sessionId,
@@ -87,16 +114,44 @@ static NR_DRB_ToAddMod_t *get_rrc_drb_to_addmod(const DRB_nGRAN_to_setup_t *drb,
   return ie;
 }
 
+static void cuup_release_pdu_session_up(uint32_t ue_id, int pdusession_id);
+
+/** @brief N3 GTP-U Error Indication callback (TS 29.281 clause 7.3.1)
+ * TS 23.527 clause 5.3.3.1: 5G-AN shall release PDU session resources immediately
+ * and initiate NGAP PDU Session Resource Notify. Release N3/F1-U/SDAP here, then
+ * signal CU-CP via Bearer Context Modification Required (TS 38.463 clause 8.3.3)
+ * through cuup_cucp_if (direct ITTI or E1AP). */
+static void n3_error_indication(const gtpv1u_error_indication_ind_t *ind)
+{
+  if (N3GTPUInst == NULL || ind->gtp_instance != *N3GTPUInst)
+    return; // Error Indication is for N3 only
+
+  cuup_release_pdu_session_up(ind->ue_id, ind->pdusession_id);
+
+  e1ap_bearer_mod_required_t req = {0};
+  req.gNB_cu_cp_ue_id = ind->ue_id;
+  req.gNB_cu_up_ue_id = ind->ue_id;
+  req.numPDUSessionsRem = 1;
+  req.pduSessionRem = calloc_or_fail(1, sizeof(*req.pduSessionRem));
+  req.pduSessionRem[0].sessionId = ind->pdusession_id;
+  req.pduSessionRem[0].cause.type = E1AP_CAUSE_TRANSPORT;
+  req.pduSessionRem[0].cause.value = E1AP_TRANSPORT_CAUSE_RESOURCE_UNAVAILABLE;
+  get_e1_if()->bearer_mod_required(&req);
+  free_e1ap_context_mod_required(&req);
+}
+
 /** @brief Fill and send request to create GTP-U tunnel (F1-U) */
 static UP_TL_information_t f1_drb_gtpu_create(const instance_t f1inst,
                                               const gtpv1u_gnb_create_tunnel_req_t *req)
 {
   UP_TL_information_t out = {0};
 
+  nr_up_add_ue(req->ue_id);
+
   LOG_I(GTPU, "Incoming DRB %d / PDU Session %d - UL TEID %d\n", req->incoming_rb_id, req->pdusession_id, req->outgoing_teid);
 
   gtpv1u_gnb_create_tunnel_resp_t resp = {0};
-  int ret = gtpv1u_create_ngu_tunnel(f1inst, req, &resp, cu_f1u_data_req, NULL);
+  int ret = gtpv1u_create_ngu_tunnel(f1inst, req, &resp, nr_up_f1u_ul_user_data_recv, NULL, NULL, nr_up_f1u_ddds_indication);
   AssertFatal(ret >= 0, "Unable to create GTP-U tunnel for F1-U\n");
   AssertFatal(resp.gnb_addr.length == sizeof(in_addr_t),
               "GTP tunnel response address length %d does not match IPv4 size %zu\n",
@@ -124,7 +179,7 @@ static UP_TL_information_t n3_gtpu_create(const gtpv1u_gnb_create_tunnel_req_t *
   LOG_I(GTPU, "N3 GTP-U tunnel: PDUSession=%d/UL TEID=0x%08x\n", req->pdusession_id, req->outgoing_teid);
 
   gtpv1u_gnb_create_tunnel_resp_t resp = {0};
-  int ret = gtpv1u_create_ngu_tunnel(n3inst, req, &resp, nr_pdcp_data_req_drb, sdap_data_req);
+  int ret = gtpv1u_create_ngu_tunnel(n3inst, req, &resp, n3_pdcp_data_req_drb, sdap_data_req, n3_error_indication, NULL);
   AssertFatal(ret >= 0, "Unable to create GTP-U tunnel for N3\n");
   AssertFatal(resp.gnb_addr.length == sizeof(in_addr_t),
               "GTP tunnel response address length %d does not match IPv4 size %zu\n",
@@ -255,7 +310,7 @@ void e1_bearer_context_setup(const e1ap_bearer_setup_req_t *req)
         up_params_t *up = &resp_drb->UpParamList[resp_drb->numUpParam++];
         up->tl_info = f1_drb_gtpu_create(f1inst, &f1_tunnel_req);
         LOG_D(E1AP,
-              "Created F1-U tunnel for DRB %ld (TEID %d tlAddress %x)\n",
+              "Created F1-U tunnel for DRB %ld (TEID %u tlAddress %x)\n",
               req_drb->id,
               up->tl_info.teId,
               up->tl_info.tlAddress);
@@ -333,6 +388,14 @@ static void release_f1_drbs(uint32_t ue_id, int pdusession_id)
   }
 }
 
+/** @brief Release UP resources for one PDU session (N3, F1-U, SDAP) */
+static void cuup_release_pdu_session_up(uint32_t ue_id, int pdusession_id)
+{
+  release_gtpu_tunnel(ue_id, pdusession_id);
+  release_f1_drbs(ue_id, pdusession_id);
+  nr_sdap_delete_entity(ue_id, pdusession_id);
+}
+
 /**
  * @brief Fill Bearer Context Modification Response and send to callback
  */
@@ -392,7 +455,7 @@ void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req)
         up_params_t *up = &resp_drb->UpParamList[resp_drb->numUpParam++];
         up->tl_info = f1_drb_gtpu_create(f1inst, &f1_tunnel_req);
         LOG_D(E1AP,
-              "Created F1-U tunnel for DRB %ld (TEID %d tlAddress %x)\n",
+              "Created F1-U tunnel for DRB %ld (TEID %u tlAddress %x)\n",
               req_drb->id,
               up->tl_info.teId,
               up->tl_info.tlAddress);
@@ -454,6 +517,21 @@ void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req)
                                 &security_parameters);
       }
 
+      /* reset PDCP COUNT
+       * PDCP AM DRBs keep their COUNT when doing reestablishment, if the
+       * field 'pdcp_count_reset' is present, force the reset.
+       * This is to be done when the gNB decides to trigger an intra-cell
+       * handover to refresh security keys when the PDCP COUNT of some
+       * PDCP entity of the UE is close to the limit. In this case, the gNB
+       * also adds the 'fullConfig' field in its RRC Reconfiguration message
+       * so that the UE also resets the COUNT (sort of; actually 'fullConfig'
+       * triggers removal and re-addition of bearers, not 'reset', which does
+       * not exist in 38.331 5.3.5.11 (neither in 38.323); let's say this
+       * 'reset' is a shortcut).
+       */
+      if (to_modif->pdcp_count_reset)
+        nr_pdcp_count_reset(req->gNB_cu_up_ue_id, to_modif->id);
+
       // PDCP Status Information requested
       if (to_modif->pdcp_sn_status_requested) {
         modified->pdcp_status = malloc_or_fail(sizeof(*modified->pdcp_status));
@@ -502,9 +580,7 @@ void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req)
   for (int i = 0; i < req->numPDUSessionsRem; i++) {
     modif.pduSessionMod[req->numPDUSessionsMod + i].id = req->pduSessionRem[i].sessionId;
     modif.numPDUSessionsMod++;
-    release_gtpu_tunnel(req->gNB_cu_up_ue_id, req->pduSessionRem[i].sessionId);
-    release_f1_drbs(req->gNB_cu_up_ue_id, req->pduSessionRem[i].sessionId);
-    nr_sdap_delete_entity(req->gNB_cu_up_ue_id, req->pduSessionRem[i].sessionId);
+    cuup_release_pdu_session_up(req->gNB_cu_up_ue_id, req->pduSessionRem[i].sessionId);
   }
 
   get_e1_if()->bearer_modif_response(&modif);
@@ -540,6 +616,14 @@ void e1_bearer_release_cmd(const e1ap_bearer_release_cmd_t *cmd)
   };
 
   get_e1_if()->bearer_release_complete(&cplt);
+}
+
+/** @brief Bearer Context Modification Confirm (TS 38.463 clause 8.3.3).
+ * UP teardown already done on Error Indication RX, Confirm is acknowledgement only. */
+void e1_bearer_context_mod_confirm(const e1ap_bearer_mod_confirm_t *conf)
+{
+  DevAssert(conf);
+  LOG_I(E1AP, "Received Bearer Context Modification Confirm for CU-CP UE E1AP ID %u\n", conf->gNB_cu_cp_ue_id);
 }
 
 void e1_reset(void)

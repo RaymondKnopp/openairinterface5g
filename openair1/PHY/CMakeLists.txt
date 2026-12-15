@@ -2,9 +2,10 @@
 
 add_subdirectory(nr_phy_common)
 add_subdirectory(TOOLS)
-add_subdirectory(NR_TRANSPORT)
 add_subdirectory(CODING)
 add_subdirectory(MODULATION)
 if (ENABLE_TESTS)
   add_subdirectory(INIT/tests)
+  add_subdirectory(NR_TRANSPORT/tests)
+  add_subdirectory(NR_UE_TRANSPORT/tests)
 endif()

@@ -5,7 +5,6 @@ SHORT_COMMIT_SHA=$(git rev-parse --short=8 HEAD)
 COMMIT_SHA=$(git rev-parse HEAD)
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 REPO_PATH=$(dirname $(realpath $0))/../
-TESTCASE=$1
 
 if [ $# -eq 0 ]
   then
@@ -26,20 +25,20 @@ set -x
 # docker build . -f docker/Dockerfile.build.ubuntu -t ran-build
 # docker build . -f docker/Dockerfile.base.ubuntu -t ran-base
 
-docker tag oai-nr-ue oai-ci/oai-nr-ue:${CURRENT_BRANCH}
-docker tag oai-gnb oai-ci/oai-gnb:${CURRENT_BRANCH}
-docker tag oai-nr-cuup oai-ci/oai-nr-cuup:${CURRENT_BRANCH}
+# an existing oai-ci/<image>:<branch> is used as is, and not overwritten
+for image in oai-nr-ue oai-gnb oai-nr-cuup; do
+  if ! docker image inspect oai-ci/${image}:${CURRENT_BRANCH} > /dev/null 2>&1; then
+    docker tag ${image} oai-ci/${image}:${CURRENT_BRANCH}
+  fi
+done
 
-python3 main.py --mode=InitiateHtml --repository=NONE --branch=${CURRENT_BRANCH} \
-    --XMLTestFile=${TESTCASE} --local --datefmt="%H:%M:%S"
+TESTCASES="$@"
 
-python3 main.py --mode=TesteNB --repository=NONE --branch=${CURRENT_BRANCH} \
-    --ranAllowMerge=false \
+python3 main.py --repository=NONE --branch=${CURRENT_BRANCH} \
     --targetBranch=NONE \
+    --logdir logs \
     --workspace=${REPO_PATH} \
-    --XMLTestFile=${TESTCASE} --local --datefmt="%H:%M:%S"
-RET=$?
+	--local --datefmt="%H:%M:%S" \
+    ${TESTCASES}
 
-python3 main.py --mode=FinalizeHtml --local --datefmt="%H:%M:%S"
-
-exit ${RET}
+exit $?

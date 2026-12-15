@@ -17,14 +17,17 @@
 #include "BIT_STRING.h"
 #include "L1_nr_paramdef.h"
 #include "MACRLC_nr_paramdef.h"
+#ifdef ENABLE_AERIAL
+#include "aerial_paramdef.h"
+#endif
 #include "PHY/INIT/nr_phy_init.h"
 #include "RRC_nr_paramsvalues.h"
 #include "T.h"
 #include "asn_SEQUENCE_OF.h"
 #include "asn_codecs.h"
 #include "asn_internal.h"
-#include "NR_MAC_gNB/nr_mac_gNB.h"
-#include "NR_MAC_gNB/mac_proto.h"
+#include "LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
+#include "LAYER2/NR_MAC_gNB/mac_proto.h"
 #include "common/5g_platform_types.h"
 #include "common/config/config_paramdesc.h"
 #include "common/config/config_userapi.h"
@@ -40,16 +43,15 @@
 #include "F1AP_CauseRadioNetwork.h"
 #include "nfapi/oai_integration/vendor_ext.h"
 #include "nfapi_pnf.h"
-#include "nfapi_vnf.h"
-#include "ngap_gNB.h"
-#include "ngap_messages_types.h"
+#include "vnf/nfapi_nr_vnf.h"
+#include "openair3/NGAP/ngap_gNB.h"
 #include "nr_common.h"
 #include "oai_asn1.h"
 #include "prs_nr_paramdef.h"
 #include "radio/ETHERNET/if_defs.h"
 #include "rrc_messages_types.h"
 #include "s1ap_messages_types.h"
-#include "sctp_default_values.h"
+#include "openair3/SCTP/sctp_default_values.h"
 #include "seq_arr.h"
 #include "common/utils/alg/find.h"
 #include "uper_encoder.h"
@@ -182,11 +184,14 @@ void prepare_msgA_scc(NR_ServingCellConfigCommon_t *scc) {
   initialUplinkBWP->ext1->msgA_ConfigCommon_r16->choice.setup =
       calloc(1, sizeof(*initialUplinkBWP->ext1->msgA_ConfigCommon_r16->choice.setup));
   NR_MsgA_ConfigCommon_r16_t *NR_MsgA_ConfigCommon_r16 = initialUplinkBWP->ext1->msgA_ConfigCommon_r16->choice.setup;
-  NR_MsgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16.rach_ConfigGenericTwoStepRA_r16.msgB_ResponseWindow_r16 =
+  NR_RACH_ConfigCommonTwoStepRA_r16_t *NR_Rach_CC_TwoStepRA = &NR_MsgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16;
+  NR_Rach_CC_TwoStepRA->rach_ConfigGenericTwoStepRA_r16.msgB_ResponseWindow_r16 =
       calloc(1, sizeof(long));
-  NR_MsgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16.msgA_RSRP_Threshold_r16 = calloc(1, sizeof(NR_RSRP_Range_t));
+  NR_Rach_CC_TwoStepRA->msgA_RSRP_Threshold_r16 = calloc(1, sizeof(NR_RSRP_Range_t));
 
-  NR_MsgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16.msgA_CB_PreamblesPerSSB_PerSharedRO_r16 = calloc(1, sizeof(long));
+  NR_Rach_CC_TwoStepRA->rach_ConfigGenericTwoStepRA_r16.msgA_PRACH_ConfigurationIndex_r16 = calloc(1, sizeof(long));
+  NR_Rach_CC_TwoStepRA->msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16 =
+      calloc_or_fail(1, sizeof(*NR_Rach_CC_TwoStepRA->msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16));
 
   NR_MsgA_ConfigCommon_r16->msgA_PUSCH_Config_r16 = calloc(1, sizeof(NR_MsgA_PUSCH_Config_r16_t));
   NR_MsgA_PUSCH_Config_r16_t *msgA_PUSCH_Config_r16 = NR_MsgA_ConfigCommon_r16->msgA_PUSCH_Config_r16;
@@ -194,6 +199,7 @@ void prepare_msgA_scc(NR_ServingCellConfigCommon_t *scc) {
   NR_MsgA_PUSCH_Resource_r16_t *msgA_PUSCH_Resource = msgA_PUSCH_Config_r16->msgA_PUSCH_ResourceGroupA_r16;
   msgA_PUSCH_Resource->startSymbolAndLengthMsgA_PO_r16 = calloc(1, sizeof(long));
   msgA_PUSCH_Config_r16->msgA_TransformPrecoder_r16 = calloc(1, sizeof(long));
+  msgA_PUSCH_Resource->mappingTypeMsgA_PUSCH_r16 = calloc(1, sizeof(long));
 }
 
 // Section 4.1 in 38.213
@@ -257,7 +263,8 @@ void fill_scc_sim(NR_ServingCellConfigCommon_t *scc, uint64_t *ssb_bitmap, int N
       tdd_UL_DL_Config->pattern1.dl_UL_TransmissionPeriodicity = NR_TDD_UL_DL_Pattern__dl_UL_TransmissionPeriodicity_ms10;
       break;
     case 1 :
-      *frequencyInfoDL->absoluteFrequencySSB = 641032;
+      // SSB on RBs 33..52; carriers narrower than that get it on RBs 2..21
+      *frequencyInfoDL->absoluteFrequencySSB = N_RB_DL < 53 ? 640288 : 641032;
       *frequencyInfoDL->frequencyBandList.list.array[0] = 78;
       frequencyInfoDL->absoluteFrequencyPointA = 640000;
       tdd_UL_DL_Config->pattern1.dl_UL_TransmissionPeriodicity = NR_TDD_UL_DL_Pattern__dl_UL_TransmissionPeriodicity_ms5;
@@ -724,6 +731,7 @@ void RCconfig_nr_prs(void)
       LOG_I(PHY, "MutingPattern1 \t\t[%s\b\b]\n", str[5]);
       LOG_I(PHY, "MutingPattern2 \t\t[%s\b\b]\n", str[6]);
       LOG_I(PHY, "-----------------------------------------\n");
+      LOG_I(PHY, "PRS is transmitted according to this configuration, not from FAPI DL_TTI.request PRS PDUs of the MAC\n");
     } // for j
   }
   else
@@ -732,12 +740,43 @@ void RCconfig_nr_prs(void)
   }
 }
 
+static nr_mac_prs_config_t *get_l1_prs_config(void)
+{
+  if (RC.nb_nr_L1_inst == 0 || RC.gNB == NULL || RC.gNB[0]->prs_vars.NumPRSResources == 0) {
+    LOG_I(GNB_APP, "No L1 PRS configuration: PRS cannot be reported over NRPPa\n");
+    return NULL;
+  }
+  const NR_gNB_PRS *prs = &RC.gNB[0]->prs_vars;
+  AssertFatal(prs->NumPRSResources <= NR_MAC_MAX_PRS_RESOURCES, "Too many PRS resources (%d)\n", prs->NumPRSResources);
+
+  const prs_config_t *c = &prs->prs_cfg[0];
+  nr_mac_prs_config_t *out = calloc_or_fail(1, sizeof(*out));
+  out->period = c->PRSResourceSetPeriod[0];
+  out->offset = c->PRSResourceSetPeriod[1];
+  out->num_rb = c->NumRB;
+  out->rb_offset = c->RBOffset;
+  out->comb_size = c->CombSize;
+  out->repetition = c->PRSResourceRepetition;
+  out->time_gap = c->PRSResourceTimeGap;
+  out->num_prs_resources = prs->NumPRSResources;
+  for (int k = 0; k < prs->NumPRSResources; k++) {
+    const prs_config_t *rc = &prs->prs_cfg[k];
+    nr_mac_prs_resource_t *r = &out->resource[k];
+    r->sequence_id = rc->NPRSID;
+    r->re_offset = rc->REOffset;
+    r->slot_offset = rc->PRSResourceOffset;
+    r->symbol_start = rc->SymbolStart;
+    r->num_symbols = rc->NumPRSSymbols;
+  }
+  return out;
+}
+
 #define ALL_SYMBOLS_TAKEN 0x3FFF
 
 /**
  * @brief Get number or blacklisted UL PRBs and their mapping from gNB config
  */
-static int get_prb_blacklist(uint16_t *prbbl)
+static int get_prb_blacklist(int idx, uint16_t *prbbl)
 {
   paramdef_t GNBSParams[] = GNBSPARAMS_DESC;
   paramlist_def_t GNBParamList = {GNB_CONFIG_STRING_GNB_LIST, NULL, 0};
@@ -748,14 +787,15 @@ static int get_prb_blacklist(uint16_t *prbbl)
   config_getlist(config_get_if(), &GNBParamList, GNBParams, sizeofArray(GNBParams), NULL);
 
   int num_prbbl = 0;
-  char *ulprbbl = *GNBParamList.paramarray[0][GNB_ULPRBBLACKLIST_IDX].strptr;
+  char *ulprbbl = *GNBParamList.paramarray[idx][GNB_ULPRBBLACKLIST_IDX].strptr;
 
   if (!ulprbbl)
     return -1;
 
   LOG_D(NR_PHY, "PRB blacklist found: %s\n", ulprbbl);
+  char *buf = strdup(ulprbbl);
   char *save = NULL;
-  char *pt = strtok_r(ulprbbl, ",", &save);
+  char *pt = strtok_r(buf, ",", &save);
 
   while (pt) {
     const int rb = atoi(pt);
@@ -765,14 +805,26 @@ static int get_prb_blacklist(uint16_t *prbbl)
     pt = strtok_r(NULL, ",", &save);
     num_prbbl++;
   }
+  free(buf);
   return num_prbbl;
 }
 
-static void set_antenna_ports(paramlist_def_t *p, int *N1, int *N2, int *XP)
+/* L1 needs bf_method for DAS. Only a PNF legitimately has no MACRLCs section to read it
+ * from, and it cannot do DAS at all; anywhere else a missing section would silently cost
+ * the operator the beamforming they asked for. */
+static nr_bf_method_e get_bf_method(int idx)
 {
-  *N1 = *p->paramarray[0][GNB_PDSCH_ANTENNAPORTS_N1_IDX].iptr;
-  *N2 = *p->paramarray[0][GNB_PDSCH_ANTENNAPORTS_N2_IDX].iptr;
-  *XP = *p->paramarray[0][GNB_PDSCH_ANTENNAPORTS_XP_IDX].iptr;
+  GET_PARAMS_LIST(MacRLC_ParamList, MacRLC_Params, MACRLCPARAMS_DESC, MACRLC_LIST, NULL, MACRLCPARAMS_CHECK);
+  if (MacRLC_ParamList.numelt == 0) {
+    AssertFatal(NFAPI_MODE == NFAPI_MODE_PNF || NFAPI_MODE == NFAPI_MODE_STANDALONE_PNF,
+                "no " MACRLC_LIST " section to read " MACRLC_BF_METHOD " from\n");
+    return BF_METHOD_STRAIGHT_WIRE;
+  }
+  if (idx >= MacRLC_ParamList.numelt)
+    return BF_METHOD_STRAIGHT_WIRE;
+  // config_get_processedint() takes only paramdef_t *, so cast const away
+  paramdef_t *p = (paramdef_t *)gpd(MacRLC_ParamList.paramarray[idx], sizeofArray(MacRLC_Params), MACRLC_BF_METHOD);
+  return config_get_processedint(config_get_if(), p);
 }
 
 void RCconfig_NR_L1(void)
@@ -791,7 +843,8 @@ void RCconfig_NR_L1(void)
 
       // PRB Blacklist
       uint16_t prbbl[MAX_BWP_SIZE] = {0};
-      int num_ulprbbl = get_prb_blacklist(prbbl);
+      int idx = 0;
+      int num_ulprbbl = get_prb_blacklist(idx, prbbl);
       if (num_ulprbbl != -1) {
         RC.gNB[j]->num_ulprbbl = num_ulprbbl;
         LOG_D(NR_PHY, "Copying %d blacklisted PRB to L1 context\n", RC.gNB[j]->num_ulprbbl);
@@ -824,7 +877,21 @@ void RCconfig_NR_L1(void)
       AssertFatal(gNB->TX_AMP > 300, "TX_AMP is too small, must be larger than 300 (is %d)\n", gNB->TX_AMP);
       gNB->phase_comp = *gpd(params, np, L1_PHASE_COMP)->uptr;
       gNB->dmrs_num_antennas_per_thread = *gpd(params, np, L1_NUM_ANTENNAS_PER_THREAD)->uptr;
-      gNB->enable_analog_das = *gpd(params, np, L1_ANALOG_DAS)->uptr;
+      AssertFatal(*gpd(params, np, L1_ANALOG_DAS_REMOVED)->iptr == -1,
+                  "enable_das removed from the L1s section, set " MACRLC_BF_METHOD " = \"das\" in the " MACRLC_LIST
+                  " section instead (not possible with a split L1, where DAS is unsupported)\n");
+      gNB->enable_analog_das = get_bf_method(j) == BF_METHOD_DAS;
+      /* A PNF keeps its own config file: the MACRLCs section it finds there is not the
+       * one the VNF schedules with, so DAS has to be refused here as well. */
+      AssertFatal(!gNB->enable_analog_das || NFAPI_MODE == NFAPI_MONOLITHIC,
+                  MACRLC_BF_METHOD " \"das\" is not supported with a split L1, the beam indices come from the VNF\n");
+      if (gNB->enable_analog_das)
+        LOG_I(NR_PHY, "L1 configured for a distributed antenna system (DAS)\n");
+      const char *mimo_rx = *gpd(params, np, L1_PUSCH_MIMO_RX)->strptr;
+      const int rx = nr_pusch_mimo_rx_from_str(mimo_rx);
+      AssertFatal(rx >= 0, "%s = \"%s\": must be lbest, mmse or ml\n", L1_PUSCH_MIMO_RX, mimo_rx);
+      gNB->pusch_mimo_rx = rx;
+      LOG_I(NR_PHY, "2-layer PUSCH receiver: %s\n", mimo_rx);
       // Midhaul configuration
       if (strcmp(*gpd(params, np, L1_TRANSPORT_N_PREFERENCE)->strptr, "local_mac") == 0) {
         // do nothing
@@ -857,7 +924,7 @@ bool is_pattern2_config(paramdef_t *param)
   return true;
 }
 
-static NR_ServingCellConfigCommon_t *get_scc_config(int minRXTXTIME, int do_SRS)
+static NR_ServingCellConfigCommon_t *get_scc_config(int idx)
 {
   NR_ServingCellConfigCommon_t *scc = calloc_or_fail(1, sizeof(*scc));
   uint64_t ssb_bitmap=0xff;
@@ -865,12 +932,12 @@ static NR_ServingCellConfigCommon_t *get_scc_config(int minRXTXTIME, int do_SRS)
   prepare_msgA_scc(scc);
 
   char aprefix[MAX_OPTNAME_SIZE*2 + 8];
-  snprintf(aprefix, sizeof(aprefix), "%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, 0);
+  snprintf(aprefix, sizeof(aprefix), "%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, idx);
   GET_PARAMS_LIST(SCCsParamList, SCCsParams, SCCPARAMS_DESC(scc), GNB_CONFIG_STRING_SERVINGCELLCONFIGCOMMON, aprefix);
   GET_PARAMS_LIST(MsgASCCsParamList, MsgASCCsParams, MSGASCCPARAMS_DESC(scc), GNB_CONFIG_STRING_SERVINGCELLCONFIGCOMMON, aprefix);
 
   if (SCCsParamList.numelt > 0 || MsgASCCsParamList.numelt > 0) {
-    snprintf(aprefix, sizeof(aprefix), "%s.[%i].%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, 0, GNB_CONFIG_STRING_SERVINGCELLCONFIGCOMMON, 0);
+    snprintf(aprefix, sizeof(aprefix), "%s.[%i].%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, idx, GNB_CONFIG_STRING_SERVINGCELLCONFIGCOMMON, 0);
     GET_PARAMS(SCCsParams, SCCPARAMS_DESC(scc), aprefix);
     GET_PARAMS(MsgASCCsParams, MSGASCCPARAMS_DESC(scc), aprefix);
     // NR_TDD-UL-DL-ConfigCommon pattern2 (optional IE)
@@ -882,7 +949,7 @@ static NR_ServingCellConfigCommon_t *get_scc_config(int minRXTXTIME, int do_SRS)
              sizeof(aprefix),
              "%s.[%i].%s.[%i].%s",
              GNB_CONFIG_STRING_GNB_LIST,
-             0,
+             idx,
              GNB_CONFIG_STRING_SERVINGCELLCONFIGCOMMON,
              0,
              SCC_PATTERN2_STRING_CONFIG);
@@ -890,7 +957,7 @@ static NR_ServingCellConfigCommon_t *get_scc_config(int minRXTXTIME, int do_SRS)
     // check validity
     bool is_pattern2 = false;
     for (int i = 0; i < sizeofArray(pattern2Params); i++) {
-      is_pattern2 |= is_pattern2_config(pattern2Params);
+      is_pattern2 |= is_pattern2_config(&pattern2Params[i]);
     }
 
     if (is_pattern2) {
@@ -952,58 +1019,26 @@ static NR_ServingCellConfigCommon_t *get_scc_config(int minRXTXTIME, int do_SRS)
   return scc;
 }
 
-static int read_du_cell_info(bool separate_du,
-                             uint32_t *gnb_id,
-                             uint64_t *gnb_du_id,
-                             char **name,
-                             f1ap_served_cell_info_t *info,
-                             int max_cell_info)
+static void read_du_ids(paramdef_t *gnb_p, bool separate_du, uint32_t *gnb_id, uint64_t *gnb_du_id, char **name)
 {
-  AssertFatal(max_cell_info == 1, "only one cell supported\n");
-  memset(info, 0, sizeof(*info));
-
-  GET_PARAMS(GNBSParams, GNBSPARAMS_DESC, NULL);
-  int num_gnbs = GNBSParams[GNB_ACTIVE_GNBS_IDX].numelt;
-  AssertFatal(num_gnbs == 1, "cannot configure DU: required config section \"gNBs\" missing\n");
-
-  GET_PARAMS_LIST(GNBParamList, GNBParams, GNBPARAMS_DESC, GNB_CONFIG_STRING_GNB_LIST, NULL);
-
   // read the gNB-ID. The DU itself only needs the gNB-DU ID, but some (e.g.,
   // E2 agent) need the gNB-ID as well if it is running in a separate process
-  AssertFatal(config_isparamset(GNBParamList.paramarray[0], GNB_GNB_ID_IDX), "%s is not defined in configuration file\n", GNB_CONFIG_STRING_GNB_ID);
-  *gnb_id = *GNBParamList.paramarray[0][GNB_GNB_ID_IDX].uptr;
-
-  AssertFatal(strcmp(GNBSParams[GNB_ACTIVE_GNBS_IDX].strlistptr[0], *GNBParamList.paramarray[0][GNB_GNB_NAME_IDX].strptr) == 0,
-              "no active gNB found/mismatch of gNBs: %s vs %s\n",
-              GNBSParams[GNB_ACTIVE_GNBS_IDX].strlistptr[0],
-              *GNBParamList.paramarray[0][GNB_GNB_NAME_IDX].strptr);
+  AssertFatal(config_isparamset(gnb_p, GNB_GNB_ID_IDX), "%s is not defined in configuration file\n", GNB_CONFIG_STRING_GNB_ID);
+  *gnb_id = *gnb_p[GNB_GNB_ID_IDX].uptr;
 
   // if fronthaul is F1, require gNB_DU_ID, else use gNB_ID
   if (separate_du) {
-    AssertFatal(config_isparamset(GNBParamList.paramarray[0], GNB_GNB_DU_ID_IDX), "%s is not defined in configuration file\n", GNB_CONFIG_STRING_GNB_DU_ID);
-    *gnb_du_id = *GNBParamList.paramarray[0][GNB_GNB_DU_ID_IDX].u64ptr;
+    AssertFatal(config_isparamset(gnb_p, GNB_GNB_DU_ID_IDX), "%s is not defined in configuration file\n", GNB_CONFIG_STRING_GNB_DU_ID);
+    *gnb_du_id = *gnb_p[GNB_GNB_DU_ID_IDX].u64ptr;
   } else {
-    AssertFatal(!config_isparamset(GNBParamList.paramarray[0], GNB_GNB_DU_ID_IDX),
+    AssertFatal(!config_isparamset(gnb_p, GNB_GNB_DU_ID_IDX),
                 "%s should not be defined in configuration file for monolithic gNB\n",
                 GNB_CONFIG_STRING_GNB_DU_ID);
     *gnb_du_id = *gnb_id; // the gNB-DU ID is equal to the gNB ID, since the config has no gNB-DU ID
   }
 
-  *name = strdup(*(GNBParamList.paramarray[0][GNB_GNB_NAME_IDX].strptr));
-  info->tac = malloc(sizeof(*info->tac));
-  AssertFatal(info->tac != NULL, "out of memory\n");
-  *info->tac = *GNBParamList.paramarray[0][GNB_TRACKING_AREA_CODE_IDX].uptr;
-
-  // PLMN
-  plmn_id_t p[PLMN_LIST_MAX_SIZE] = {0};
-  set_plmn_config(p, 0);
-  info->plmn = p[0];
-  info->nr_cellid = (uint64_t) * (GNBParamList.paramarray[0][GNB_NRCELLID_IDX].u64ptr);
-
-  // SNSSAI
-  info->num_ssi = set_snssai_config(info->nssai, MAX_NUM_SLICES, 0, 0);
-
-  return 1;
+  *name = strdup(*gnb_p[GNB_GNB_NAME_IDX].strptr);
+  LOG_I(GNB_APP, "F1AP: gNB_id %d gNB_DU_id %ld, gNB_DU_name %s\n", *gnb_id, *gnb_du_id, *name);
 }
 
 f1ap_tdd_info_t read_tdd_config(const NR_ServingCellConfigCommon_t *scc)
@@ -1035,6 +1070,58 @@ static f1ap_fdd_info_t read_fdd_config(const NR_ServingCellConfigCommon_t *scc)
   return fdd;
 }
 
+static f1ap_served_cell_info_t read_du_cell_info(int idx, const paramdef_t *gnb_p, const NR_ServingCellConfigCommon_t *scc)
+{
+  f1ap_served_cell_info_t info = {0};
+
+  info.tac = malloc(sizeof(*info.tac));
+  AssertFatal(info.tac != NULL, "out of memory\n");
+  *info.tac = *gnb_p[GNB_TRACKING_AREA_CODE_IDX].uptr;
+
+  // PLMN
+  plmn_id_t p[NR_MAX_NB_PLMNS] = {0};
+  set_plmn_config(p, 0);
+  info.plmn = p[0];
+  info.nr_cellid = (uint64_t) *gnb_p[GNB_NRCELLID_IDX].u64ptr;
+
+  // SNSSAI
+  info.num_ssi = set_snssai_config(info.nssai, MAX_NUM_SLICES, 0, 0);
+
+  info.nr_pci = *scc->physCellId;
+  if (scc->tdd_UL_DL_ConfigurationCommon) {
+    LOG_I(GNB_APP, "ngran_DU: Configuring Cell %d for TDD\n", 0);
+    info.mode = F1AP_MODE_TDD;
+    info.tdd = read_tdd_config(scc);
+  } else {
+    LOG_I(GNB_APP, "ngran_DU: Configuring Cell %d for FDD\n", 0);
+    info.mode = F1AP_MODE_FDD;
+    info.fdd = read_fdd_config(scc);
+  }
+
+  NR_MeasurementTimingConfiguration_t *mtc = get_new_MeasurementTimingConfiguration(scc);
+  uint8_t buf[1024];
+  int len = encode_MeasurementTimingConfiguration(mtc, buf, sizeof(buf));
+  DevAssert(len <= sizeof(buf));
+  free_MeasurementTimingConfiguration(mtc);
+  uint8_t *mtc_buf = calloc(len, sizeof(*mtc_buf));
+  AssertFatal(mtc_buf != NULL, "out of memory\n");
+  memcpy(mtc_buf, buf, len);
+  info.measurement_timing_config = mtc_buf;
+  info.measurement_timing_config_len = len;
+
+  LOG_I(GNB_APP,
+        "F1AP: cell idx %d TAC %d MCC/MNC/length %d/%d/%d cellID %ld PCI %d\n",
+        idx,
+        *info.tac,
+        info.plmn.mcc,
+        info.plmn.mnc,
+        info.plmn.mnc_digit_length,
+        info.nr_cellid,
+        info.nr_pci);
+
+  return info;
+}
+
 f1ap_gnb_du_system_info_t *get_sys_info(NR_BCCH_BCH_Message_t *mib, const NR_BCCH_DL_SCH_Message_t *sib1, seq_arr_t *du_SIBs)
 {
   int buf_len = 3;
@@ -1063,70 +1150,10 @@ f1ap_gnb_du_system_info_t *get_sys_info(NR_BCCH_BCH_Message_t *mib, const NR_BCC
   return sys_info;
 }
 
-static f1ap_setup_req_t *RC_read_F1Setup(uint64_t id,
-                                         const char *name,
-                                         const f1ap_served_cell_info_t *info,
-                                         const NR_ServingCellConfigCommon_t *scc,
-                                         NR_BCCH_BCH_Message_t *mib,
-                                         const NR_BCCH_DL_SCH_Message_t *sib1,
-                                         seq_arr_t *du_SIBs)
-{
-  f1ap_setup_req_t *req = calloc(1, sizeof(*req));
-  AssertFatal(req != NULL, "out of memory\n");
-  req->gNB_DU_id = id;
-  req->gNB_DU_name = strdup(name);
-  req->num_cells_available = 1;
-  req->cell = calloc_or_fail(req->num_cells_available, sizeof(*req->cell));
-  req->cell[0].info = *info;
-  LOG_I(GNB_APP,
-        "F1AP: gNB idx %d gNB_DU_id %ld, gNB_DU_name %s, TAC %d MCC/MNC/length %d/%d/%d cellID %ld\n",
-        0,
-        req->gNB_DU_id,
-        req->gNB_DU_name,
-        *req->cell[0].info.tac,
-        req->cell[0].info.plmn.mcc,
-        req->cell[0].info.plmn.mnc,
-        req->cell[0].info.plmn.mnc_digit_length,
-        req->cell[0].info.nr_cellid);
-
-  req->cell[0].info.nr_pci = *scc->physCellId;
-  if (scc->tdd_UL_DL_ConfigurationCommon) {
-    LOG_I(GNB_APP, "ngran_DU: Configuring Cell %d for TDD\n", 0);
-    req->cell[0].info.mode = F1AP_MODE_TDD;
-    req->cell[0].info.tdd = read_tdd_config(scc);
-  } else {
-    LOG_I(GNB_APP, "ngran_DU: Configuring Cell %d for FDD\n", 0);
-    req->cell[0].info.mode = F1AP_MODE_FDD;
-    req->cell[0].info.fdd = read_fdd_config(scc);
-  }
-
-  NR_MeasurementTimingConfiguration_t *mtc = get_new_MeasurementTimingConfiguration(scc);
-  uint8_t buf[1024];
-  int len = encode_MeasurementTimingConfiguration(mtc, buf, sizeof(buf));
-  DevAssert(len <= sizeof(buf));
-  free_MeasurementTimingConfiguration(mtc);
-  uint8_t *mtc_buf = calloc(len, sizeof(*mtc_buf));
-  AssertFatal(mtc_buf != NULL, "out of memory\n");
-  memcpy(mtc_buf, buf, len);
-  req->cell[0].info.measurement_timing_config = mtc_buf;
-  req->cell[0].info.measurement_timing_config_len = len;
-
-  if (IS_SA_MODE(get_softmodem_params())) {
-    // in NSA we don't transmit SIB1, so cannot fill DU system information
-    // so cannot send MIB either
-    req->cell[0].sys_info = get_sys_info(mib, sib1, du_SIBs);
-  }
-
-  int num = read_version(TO_STRING(NR_RRC_VERSION), &req->rrc_ver[0], &req->rrc_ver[1], &req->rrc_ver[2]);
-  AssertFatal(num == 3, "could not read RRC version string %s\n", TO_STRING(NR_RRC_VERSION));
-
-  return req;
-}
-
-static nr_ptrs_config_t *get_ptrs_config()
+static nr_ptrs_config_t *get_ptrs_config(int idx)
 {
   char aprefix[MAX_OPTNAME_SIZE * 2 + 8];
-  snprintf(aprefix, sizeof(aprefix), "%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, 0);
+  snprintf(aprefix, sizeof(aprefix), "%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, idx);
   GET_PARAMS_LIST(ptrs_ParamsList, ptrs_Params, GNB_PTRS_PARAMS_DESC, GNB_CONFIG_STRING_PTRS, aprefix);
   if (ptrs_ParamsList.numelt == 0) {
     LOG_I(GNB_APP, "No PTRS configuration found\n");
@@ -1267,14 +1294,40 @@ void config_rlc(configmodule_interface_t *cfg, nr_rlc_configuration_t *rlc_confi
 
 static void config_pdcp(configmodule_interface_t *cfg, nr_pdcp_configuration_t *pdcp_config)
 {
+  /* global configuration */
+  paramdef_t pdcp_global_params[] = NR_PDCP_GLOBALPARAMS_DESC;
+  int ret = config_get(cfg, pdcp_global_params, sizeofArray(pdcp_global_params), CONFIG_STRING_NR_PDCP);
+  AssertFatal(ret >= 0, "problem reading NR PDCP configuration from configuration file\n");
+  pdcp_config->max_count = *gpd(pdcp_global_params, sizeofArray(pdcp_global_params), CONFIG_NR_PDCP_MAX_COUNT)->uptr;
+
   /* DRB configuration */
   paramdef_t pdcp_params[] = NR_PDCP_DRB_GLOBALPARAMS_DESC;
-  int ret = config_get(cfg, pdcp_params, sizeofArray(pdcp_params), CONFIG_STRING_NR_PDCP_DRB);
+  ret = config_get(cfg, pdcp_params, sizeofArray(pdcp_params), CONFIG_STRING_NR_PDCP_DRB);
   AssertFatal(ret >= 0, "problem reading NR PDCP configuration from configuration file\n");
 
   pdcp_config->drb.sn_size = config_get_processedint(cfg, &pdcp_params[CONFIG_NR_PDCP_DRB_SN_SIZE_IDX]);
   pdcp_config->drb.t_reordering = config_get_processedint(cfg, &pdcp_params[CONFIG_NR_PDCP_DRB_T_REORDERING_IDX]);
   pdcp_config->drb.discard_timer = config_get_processedint(cfg, &pdcp_params[CONFIG_NR_PDCP_DRB_DISCARD_TIMER_IDX]);
+}
+
+static void config_nrdc(configmodule_interface_t *cfg, nrdc_configuration_t *nrdc_config)
+{
+  GET_PARAMS_LIST(nrdc_combination_list, nrdc_combination, NRDC_PARAMS_DESC, CONFIG_NRDC_COMBINATION_LIST, CONFIG_STRING_NRDC);
+
+  nrdc_config->combination_count = nrdc_combination_list.numelt;
+
+  LOG_I(NR_RRC, "NR-DC: %d combinations configured\n", nrdc_config->combination_count);
+
+  nrdc_config->combinations = calloc_or_fail(nrdc_config->combination_count, sizeof(nrdc_combination_t));
+  for (int i = 0; i < nrdc_combination_list.numelt; i++) {
+    const paramdef_t *combination = nrdc_combination_list.paramarray[i];
+    uint64_t mcg_cell_id = *gpd(combination, sizeofArray(nrdc_combination), CONFIG_NRDC_MCG)->u64ptr;
+    uint64_t scg_cell_id = *gpd(combination, sizeofArray(nrdc_combination), CONFIG_NRDC_SCG)->u64ptr;
+    LOG_I(NR_RRC, "NR-DC: combination %d: mcg cell ID %"PRIu64" scg cell ID %"PRIu64"\n", i, mcg_cell_id, scg_cell_id);
+
+    nrdc_config->combinations[i].mcg_cell_id = mcg_cell_id;
+    nrdc_config->combinations[i].scg_cell_id = scg_cell_id;
+  }
 }
 
 void nfapi_stop_l1()
@@ -1289,16 +1342,15 @@ void nfapi_stop_l1()
   }
 }
 
-static void get_bwp_config(nr_mac_config_t *configuration, const NR_ServingCellConfigCommon_t *scc)
+static void get_bwp_config(nr_mac_config_t *configuration, const int bw, const int idx)
 {
   char path[MAX_OPTNAME_SIZE * 2 + 8];
-  snprintf(path, sizeof(path), "%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, 0);
+  snprintf(path, sizeof(path), "%s.[%i]", GNB_CONFIG_STRING_GNB_LIST, idx);
   GET_PARAMS_LIST(BWPParamList, BWPParams, GNBBWPPARAMS_DESC, GNB_CONFIG_STRING_BWP_LIST, path, BWPPARAMS_CHECK);
   configuration->num_additional_bwps = BWPParamList.numelt;
   AssertFatal(configuration->num_additional_bwps >= 0 && configuration->num_additional_bwps <= 4,
               "Invalid number of additional BWPs %d\n",
               configuration->num_additional_bwps);
-  int bw = scc->downlinkConfigCommon->frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
   for (int i = 0; i < configuration->num_additional_bwps; i++) {
     configuration->bwp_config[i].id = i + 1;
     int bwp_start = *BWPParamList.paramarray[i][GNB_BWP_START_IDX].iptr;
@@ -1317,19 +1369,25 @@ static void get_bwp_config(nr_mac_config_t *configuration, const NR_ServingCellC
   }
 }
 
+/* sscanf() returns the number of assignments, not whether trailing literals matched, so
+ * the imaginary unit has to be checked separately: "0.5" otherwise matches "%lfi" and a
+ * purely real weight would be read as a purely imaginary one. */
 static bool parse_complex_token(const char *tok, double complex *out)
 {
   double re = 0.0;
   double im = 0.0;
-  if (sscanf(tok, "%lf%lfi", &re, &im) == 2 || sscanf(tok, "%lf%lfj", &re, &im) == 2) {
+  int n = 0;
+  if (sscanf(tok, "%lf%lf%n", &re, &im, &n) == 2 && (tok[n] == 'i' || tok[n] == 'j') && tok[n + 1] == '\0') {
     *out = re + I * im;
     return true;
   }
-  if (sscanf(tok, "%lfi", &im) == 1 || sscanf(tok, "%lfj", &im) == 1) {
+  n = 0;
+  if (sscanf(tok, "%lf%n", &im, &n) == 1 && (tok[n] == 'i' || tok[n] == 'j') && tok[n + 1] == '\0') {
     *out = I * im;
     return true;
   }
-  if (sscanf(tok, "%lf", &re) == 1) {
+  n = 0;
+  if (sscanf(tok, "%lf%n", &re, &n) == 1 && tok[n] == '\0') {
     *out = re;
     return true;
   }
@@ -1477,8 +1535,51 @@ static double complex **read_dbt_from_config(const char *prefix,
   return table;
 }
 
+/* a beam ID names at most one digital beam table entry, otherwise the entry a given
+ * ssb_beams value resolves to would depend on the row order; L1 looks the IDs up in a
+ * table of NR_MAX_DBT_BEAM_IDX entries */
+static void check_dbt_beam_ids(const nr_beam_table_t *bt)
+{
+  for (int b = 0; b < bt->num_beams; b++) {
+    const int id = bt->beam_ids ? bt->beam_ids[b] : b;
+    AssertFatal(id < NR_MAX_DBT_BEAM_IDX,
+                "digital beam table row %d has beam ID %d, the maximum supported is %d\n",
+                b,
+                id,
+                NR_MAX_DBT_BEAM_IDX - 1);
+  }
+  if (!bt->beam_ids) // no explicit IDs: the row number is the ID, unique by construction
+    return;
+  for (int a = 0; a < bt->num_beams; a++)
+    for (int b = a + 1; b < bt->num_beams; b++)
+      AssertFatal(bt->beam_ids[a] != bt->beam_ids[b],
+                  "digital beam table rows %d and %d both have beam ID %u\n",
+                  a,
+                  b,
+                  bt->beam_ids[a]);
+}
+
+/* the beam ID names a digital beam table entry by beam_idx, not by row number */
+static void check_ssb_beams_in_dbt(const int32_t *ssb_beams, int num_ssb_beams, const nr_beam_table_t *bt)
+{
+  for (int i = 0; i < num_ssb_beams; i++) {
+    bool found = false;
+    for (int b = 0; b < bt->num_beams && !found; b++)
+      found = (bt->beam_ids ? bt->beam_ids[b] : b) == ssb_beams[i];
+    AssertFatal(found,
+                MACRLC_SSB_BEAMS_LIST "[%d] = %d is not a beam of the digital beam table (%d entries)\n",
+                i,
+                ssb_beams[i],
+                bt->num_beams);
+  }
+}
+
 static void config_spatial_stream_index(const paramdef_t *param, const size_t np, nr_mac_config_t *radio_config, int num_ru_ports)
 {
+  AssertFatal(num_ru_ports <= NR_MAC_MAX_RU_ANTENNA_PORTS,
+              "Number of RU antenna ports (%d) exceeds NR_MAC_MAX_RU_ANTENNA_PORTS (%d)\n",
+              num_ru_ports,
+              NR_MAC_MAX_RU_ANTENNA_PORTS);
   const int n = gpd(param, np, MACRLC_SPATIAL_STREAM_IDX)->numelt;
   if (n == 0) {
     // No indices provided in config file. Set default indices starting from 0.
@@ -1491,24 +1592,20 @@ static void config_spatial_stream_index(const paramdef_t *param, const size_t np
   }
 }
 
-void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
+static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
+                                      int *num_tx,
+                                      int idx,
+                                      paramdef_t *gnb_p,
+                                      paramdef_t *timer_p,
+                                      const paramdef_t *macrlc_p,
+                                      int macrlc_np,
+                                      const int bw)
 {
-  int j = 0;
-
-  GET_PARAMS(GNBSParams, GNBSPARAMS_DESC, NULL);
-  GET_PARAMS_LIST(GNBParamList, GNBParams, GNBPARAMS_DESC, GNB_CONFIG_STRING_GNB_LIST, NULL, GNBPARAMS_CHECK);
-  int num_gnbs = GNBSParams[GNB_ACTIVE_GNBS_IDX].numelt;
-  AssertFatal(num_gnbs == 1,
-              "Failed to parse config file: number of gnbs for gNB %s is %d != 1\n",
-              GNB_CONFIG_STRING_ACTIVE_GNBS,
-              num_gnbs);
-
-  // MAC / RLC
-  GET_PARAMS_LIST(MacRLC_ParamList, MacRLC_Params, MACRLCPARAMS_DESC, MACRLC_LIST, NULL, MACRLCPARAMS_CHECK);
   nr_mac_config_t config = {0};
-  nr_pdsch_AntennaPorts_t *p = &config.pdsch_AntennaPorts;
-  set_antenna_ports(&GNBParamList, &p->N1, &p->N2, &p->XP);
-  config.pusch_AntennaPorts = *GNBParamList.paramarray[0][GNB_PUSCH_ANTENNAPORTS_IDX].iptr;
+  config.pdsch_AntennaPorts.N1 = *gnb_p[GNB_PDSCH_ANTENNAPORTS_N1_IDX].iptr;
+  config.pdsch_AntennaPorts.N2 = *gnb_p[GNB_PDSCH_ANTENNAPORTS_N2_IDX].iptr;
+  config.pdsch_AntennaPorts.XP = *gnb_p[GNB_PDSCH_ANTENNAPORTS_XP_IDX].iptr;
+  config.pusch_AntennaPorts = *gnb_p[GNB_PUSCH_ANTENNAPORTS_IDX].iptr;
   LOG_I(GNB_APP,
         "pdsch_AntennaPorts N1 %d N2 %d XP %d pusch_AntennaPorts %d\n",
         config.pdsch_AntennaPorts.N1,
@@ -1516,45 +1613,37 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
         config.pdsch_AntennaPorts.XP,
         config.pusch_AntennaPorts);
 
-  // RU
-  GET_PARAMS_LIST(RUParamList, RUParams, RUPARAMS_DESC, CONFIG_STRING_RU_LIST, NULL);
-  int num_tx = 0;
-  int beams_per_period;
-  if (MacRLC_ParamList.numelt > 0)
-    beams_per_period = *gpd(MacRLC_ParamList.paramarray[0], sizeofArray(MacRLC_Params), MACRLC_BEAMS_PERIOD)->u8ptr;
-  else
-    beams_per_period = 1;
-  if (RUParamList.numelt > 0) {
-    for (int i = 0; i < RUParamList.numelt; i++)
-      num_tx += *(RUParamList.paramarray[i][RU_NB_TX_IDX].uptr);
-    AssertFatal(num_tx >= p->XP * p->N1 * p->N2 * beams_per_period,
-                "Number of logical antenna ports (set in config file with pdsch_AntennaPorts and beams_per_period) cannot be "
-                "larger than physical "
-                "antennas (nb_tx)\n");
-    AssertFatal(p->XP * p->N1 * p->N2 <= NR_MAX_CSI_PORTS,
-                "Number of antenna ports set in config file exceeds the supported value of %d\n",
-                NR_MAX_CSI_PORTS);
+  int minRXTXTIME = *gnb_p[GNB_MINRXTXTIME_IDX].iptr;
+  int k1 = *gnb_p[GNB_MIN_K1_IDX].iptr;
+  if (k1 >= 0) {
+    AssertFatal(k1 >= minRXTXTIME, "Invalid K1 %d! It shouldn't be lower than minRXTXTIME %d\n", k1, minRXTXTIME);
+    config.min_k1 = k1;
   } else {
-    // TODO temporary solution for 3rd party RU or nFAPI, in which case we don't have RU section present in the config file
-    num_tx = p->XP * p->N1 * p->N2 * beams_per_period;
-    LOG_E(GNB_APP, "RU information not present in config file. Assuming physical antenna ports equal to logical antenna ports %d\n", num_tx);
+    config.min_k1 = minRXTXTIME;
   }
-  config.minRXTXTIME = *GNBParamList.paramarray[0][GNB_MINRXTXTIME_IDX].iptr;
-  LOG_I(GNB_APP, "minTXRXTIME %d\n", config.minRXTXTIME);
-  config.do_TCI = *GNBParamList.paramarray[0][GNB_DO_TCI_IDX].iptr;
-  config.do_CSIRS = *GNBParamList.paramarray[0][GNB_DO_CSIRS_IDX].iptr;
-  const char *srs_type_s = *GNBParamList.paramarray[0][GNB_DO_SRS_IDX].strptr;
-  config.do_SRS = config_get_processedint(cfg, &GNBParamList.paramarray[0][GNB_DO_SRS_IDX]);
-  config.max_num_rsrp = *GNBParamList.paramarray[0][GNB_LIMIT_RSRP_REPORT_IDX].iptr;
-  const char *report_type_s = *GNBParamList.paramarray[0][GNB_CONFIG_REP_IDX].strptr;
-  config.report_type = config_get_processedint(cfg, &GNBParamList.paramarray[0][GNB_CONFIG_REP_IDX]);
-  config.force_256qam_off = *GNBParamList.paramarray[0][GNB_FORCE256QAMOFF_IDX].iptr;
-  config.force_UL256qam_off = *GNBParamList.paramarray[0][GNB_FORCEUL256QAMOFF_IDX].iptr;
-  config.use_deltaMCS = *GNBParamList.paramarray[0][GNB_USE_DELTA_MCS_IDX].iptr != 0;
-  config.maxMIMO_layers = *GNBParamList.paramarray[0][GNB_MAXMIMOLAYERS_IDX].iptr;
-  config.disable_harq = *GNBParamList.paramarray[0][GNB_DISABLE_HARQ_IDX].iptr;
-  config.num_dlharq = *GNBParamList.paramarray[0][GNB_NUM_DL_HARQ_IDX].iptr;
-  config.num_ulharq =  *GNBParamList.paramarray[0][GNB_NUM_UL_HARQ_IDX].iptr;
+  int k2 = *gnb_p[GNB_MIN_K2_IDX].iptr;
+  if (k2 >= 0) {
+    AssertFatal(k2 >= minRXTXTIME, "Invalid K2 %d! It shouldn't be lower than minRXTXTIME %d\n", k2, minRXTXTIME);
+    config.min_k2 = k2;
+  } else {
+    config.min_k2 = minRXTXTIME;
+  }
+  LOG_I(GNB_APP, "minTXRXTIME %d min_k1 %d min_k2 %d\n", minRXTXTIME, config.min_k1, config.min_k2);
+  config.do_TCI = *gnb_p[GNB_DO_TCI_IDX].iptr;
+  config.do_CSIRS = *gnb_p[GNB_DO_CSIRS_IDX].iptr;
+  const char *srs_type_s = *gnb_p[GNB_DO_SRS_IDX].strptr;
+  config.do_SRS = config_get_processedint(cfg, &gnb_p[GNB_DO_SRS_IDX]);
+  config.max_num_rsrp = *gnb_p[GNB_LIMIT_RSRP_REPORT_IDX].iptr;
+  AssertFatal(config.max_num_rsrp <= 4, "Invalid value %d for max number of RSRP (can't be more than 4\n", config.max_num_rsrp);
+  const char *report_type_s = *gnb_p[GNB_CONFIG_REP_IDX].strptr;
+  config.report_type = config_get_processedint(cfg, &gnb_p[GNB_CONFIG_REP_IDX]);
+  config.force_256qam_off = *gnb_p[GNB_FORCE256QAMOFF_IDX].iptr;
+  config.force_UL256qam_off = *gnb_p[GNB_FORCEUL256QAMOFF_IDX].iptr;
+  config.use_deltaMCS = *gnb_p[GNB_USE_DELTA_MCS_IDX].iptr != 0;
+  config.maxMIMO_layers = *gnb_p[GNB_MAXMIMOLAYERS_IDX].iptr;
+  config.disable_harq = *gnb_p[GNB_DISABLE_HARQ_IDX].iptr;
+  config.num_dlharq = *gnb_p[GNB_NUM_DL_HARQ_IDX].iptr;
+  config.num_ulharq =  *gnb_p[GNB_NUM_UL_HARQ_IDX].iptr;
   if (config.disable_harq)
     LOG_W(GNB_APP, "\"disable_harq\" is a REL17 feature and is incompatible with REL15 and REL16 UEs!\n");
   LOG_I(GNB_APP,
@@ -1572,37 +1661,6 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
   int tot_ant = config.pdsch_AntennaPorts.N1 * config.pdsch_AntennaPorts.N2 * config.pdsch_AntennaPorts.XP;
   AssertFatal(config.maxMIMO_layers != 0 && config.maxMIMO_layers <= tot_ant, "Invalid maxMIMO_layers %d\n", config.maxMIMO_layers);
 
-  config.redcap = get_redcap_config(0);
-  config.ptrs = get_ptrs_config();
-
-  char aprefix[MAX_OPTNAME_SIZE * 2 + 8];
-  snprintf(aprefix, sizeof(aprefix), "%s.[%d].%s", GNB_CONFIG_STRING_GNB_LIST, 0, GNB_CONFIG_STRING_TIMERS_CONFIG);
-  GET_PARAMS(Timers_Params, GNB_TIMERS_PARAMS_DESC, aprefix);
-
-  config.timer_config.sr_ProhibitTimer = *Timers_Params[GNB_TIMERS_SR_PROHIBIT_TIMER_IDX].iptr;
-  config.timer_config.sr_TransMax = *Timers_Params[GNB_TIMERS_SR_TRANS_MAX_IDX].iptr;
-  config.timer_config.sr_ProhibitTimer_v1700 = *Timers_Params[GNB_TIMERS_SR_PROHIBIT_TIMER_V1700_IDX].iptr;
-  config.timer_config.t300 = *Timers_Params[GNB_TIMERS_T300_IDX].iptr;
-  config.timer_config.t301 = *Timers_Params[GNB_TIMERS_T301_IDX].iptr;
-  config.timer_config.t310 = *Timers_Params[GNB_TIMERS_T310_IDX].iptr;
-  config.timer_config.n310 = *Timers_Params[GNB_TIMERS_N310_IDX].iptr;
-  config.timer_config.t311 = *Timers_Params[GNB_TIMERS_T311_IDX].iptr;
-  config.timer_config.n311 = *Timers_Params[GNB_TIMERS_N311_IDX].iptr;
-  config.timer_config.t319 = *Timers_Params[GNB_TIMERS_T319_IDX].iptr;
-  LOG_I(GNB_APP,
-        "sr_ProhibitTimer %d, sr_TransMax %d, sr_ProhibitTimer_v1700 %d, "
-        "t300 %d, t301 %d, t310 %d, n310 %d, t311 %d, n311 %d, t319 %d\n",
-        config.timer_config.sr_ProhibitTimer,
-        config.timer_config.sr_TransMax,
-        config.timer_config.sr_ProhibitTimer_v1700,
-        config.timer_config.t300,
-        config.timer_config.t301,
-        config.timer_config.t310,
-        config.timer_config.n310,
-        config.timer_config.t311,
-        config.timer_config.n311,
-        config.timer_config.t319);
-
   // Construct default aggragation level list or read from config
   int uess_num_agg_level_candidates[NUM_PDCCH_AGG_LEVELS];
   uess_num_agg_level_candidates[PDCCH_AGG_LEVEL1] = NR_SearchSpace__nrofCandidates__aggregationLevel1_n0;
@@ -1612,9 +1670,9 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
   uess_num_agg_level_candidates[PDCCH_AGG_LEVEL16] = NR_SearchSpace__nrofCandidates__aggregationLevel16_n0;
   int* agg_level_list = uess_num_agg_level_candidates;
   int num_agg_levels = 5;
-  if (GNBParamList.paramarray[0][GNB_UESS_AGG_LEVEL_LIST_IDX].numelt > 0) {
-    agg_level_list = GNBParamList.paramarray[0][GNB_UESS_AGG_LEVEL_LIST_IDX].iptr;
-    num_agg_levels = GNBParamList.paramarray[0][GNB_UESS_AGG_LEVEL_LIST_IDX].numelt;
+  if (gnb_p[GNB_UESS_AGG_LEVEL_LIST_IDX].numelt > 0) {
+    agg_level_list = gnb_p[GNB_UESS_AGG_LEVEL_LIST_IDX].iptr;
+    num_agg_levels = gnb_p[GNB_UESS_AGG_LEVEL_LIST_IDX].numelt;
   }
   memcpy(config.num_agg_level_candidates, agg_level_list, sizeof(int) * num_agg_levels);
   LOG_I(NR_MAC,
@@ -1625,233 +1683,440 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
         config.num_agg_level_candidates[PDCCH_AGG_LEVEL8],
         config.num_agg_level_candidates[PDCCH_AGG_LEVEL16]);
 
-  NR_ServingCellConfigCommon_t *scc = get_scc_config(config.minRXTXTIME, config.do_SRS);
+  config.redcap = get_redcap_config(idx);
+  config.ptrs = get_ptrs_config(idx);
+
+  config.timer_config.sr_ProhibitTimer = *timer_p[GNB_TIMERS_SR_PROHIBIT_TIMER_IDX].iptr;
+  config.timer_config.sr_TransMax = *timer_p[GNB_TIMERS_SR_TRANS_MAX_IDX].iptr;
+  config.timer_config.sr_ProhibitTimer_v1700 = *timer_p[GNB_TIMERS_SR_PROHIBIT_TIMER_V1700_IDX].iptr;
+  config.timer_config.t300 = *timer_p[GNB_TIMERS_T300_IDX].iptr;
+  config.timer_config.t301 = *timer_p[GNB_TIMERS_T301_IDX].iptr;
+  config.timer_config.t304 = *timer_p[GNB_TIMERS_T304_IDX].iptr;
+  config.timer_config.t310 = *timer_p[GNB_TIMERS_T310_IDX].iptr;
+  config.timer_config.n310 = *timer_p[GNB_TIMERS_N310_IDX].iptr;
+  config.timer_config.t311 = *timer_p[GNB_TIMERS_T311_IDX].iptr;
+  config.timer_config.n311 = *timer_p[GNB_TIMERS_N311_IDX].iptr;
+  config.timer_config.t319 = *timer_p[GNB_TIMERS_T319_IDX].iptr;
+  LOG_I(GNB_APP,
+        "sr_ProhibitTimer %d, sr_TransMax %d, sr_ProhibitTimer_v1700 %d, "
+        "t300 %d, t301 %d, t304 %d, t310 %d, n310 %d, t311 %d, n311 %d, t319 %d\n",
+        config.timer_config.sr_ProhibitTimer,
+        config.timer_config.sr_TransMax,
+        config.timer_config.sr_ProhibitTimer_v1700,
+        config.timer_config.t300,
+        config.timer_config.t301,
+        config.timer_config.t304,
+        config.timer_config.t310,
+        config.timer_config.n310,
+        config.timer_config.t311,
+        config.timer_config.n311,
+        config.timer_config.t319);
+
+  config.pusch.target_snrx10 = *gpd(macrlc_p, macrlc_np, MACRLC_PUSCHTARGETSNRX10)->iptr;
+  config.pusch.rssi_threshold = *gpd(macrlc_p, macrlc_np, MACRLC_PUSCH_RSSI_THRESHOLD)->iptr;
+  config.pucch.rssi_threshold = *gpd(macrlc_p, macrlc_np, MACRLC_PUCCH_RSSI_THRESHOLD)->iptr;
+  config.pucch.target_snrx10 = *gpd(macrlc_p, macrlc_np, MACRLC_PUCCHTARGETSNRX10)->iptr;
+  config.ul_prbblack_SNR_threshold = *gpd(macrlc_p, macrlc_np, MACRLC_UL_PRBBLACK_SNR_THRESHOLD)->iptr;
+  config.pucch.failure_thres = *gpd(macrlc_p, macrlc_np, MACRLC_PUCCHFAILURETHRES)->iptr;
+  config.pusch.failure_thres = *gpd(macrlc_p, macrlc_np, MACRLC_PUSCHFAILURETHRES)->iptr;
+  LOG_I(NR_MAC,
+        "PUSCH Target %d RSSI thresh %d Failure %d, PUCCH Target %d RSSI thresh %d Failure %d\n",
+        config.pusch.target_snrx10,
+        config.pusch.rssi_threshold,
+        config.pusch.failure_thres,
+        config.pucch.target_snrx10,
+        config.pucch.rssi_threshold,
+        config.pucch.failure_thres);
+
   // BWP
-  get_bwp_config(&config, scc);
-  AssertFatal(config.num_additional_bwps <= 4, "Impossible to configure more than 4 additional BWPs\n");
-  config.first_active_bwp = *GNBParamList.paramarray[0][GNB_1ST_ACTIVE_BWP_IDX].iptr;
+  get_bwp_config(&config, bw, idx);
+  config.first_active_bwp = *gnb_p[GNB_1ST_ACTIVE_BWP_IDX].iptr;
   AssertFatal(config.first_active_bwp <= config.num_additional_bwps, "1st active BWP does not belog to the configured BWPs\n");
 
-  if (MacRLC_ParamList.numelt > 0) {
-    AssertFatal(MacRLC_ParamList.numelt == 1, "only one MACRLCs section supported!\n");
-    AssertFatal(MacRLC_ParamList.numelt == RC.nb_nr_macrlc_inst, "only one MACRLCs section supported!\n");
-    /* NR RLC config is needed by mac_top_init_gNB() */
-    nr_rlc_configuration_t default_rlc_config;
-    config_rlc(cfg, &default_rlc_config);
+  // read before resolving bf_method: the table decides how L1 treats the beam IDs
+  config.bt.num_beams = 0;
+  config.bt.num_weights_per_beam = 0;
+  config.bt.beam_ids = NULL;
+  config.bt.beam_weights = NULL;
+  char **fptr = gpd(macrlc_p, macrlc_np, MACRLC_DBT_FILE)->strptr;
+  if (fptr && *fptr && **fptr != '\0') {
+    LOG_I(GNB_APP, "loading DBT table from file %s\n", *fptr);
+    config.bt.beam_weights =
+        read_dbt_from_csv(*fptr, &config.bt.num_beams, &config.bt.num_weights_per_beam, &config.bt.beam_ids);
+  } else {
+    char prefix[MAX_OPTNAME_SIZE * 2 + 8];
+    snprintf(prefix, sizeof(prefix), MACRLC_LIST ".[%d]", idx);
+    config.bt.beam_weights =
+        read_dbt_from_config(prefix, &config.bt.num_beams, &config.bt.num_weights_per_beam, &config.bt.beam_ids);
+  }
+  const bool have_dbt = config.bt.num_beams > 0;
+  if (have_dbt)
+    check_dbt_beam_ids(&config.bt);
 
-    const paramdef_t *params = MacRLC_ParamList.paramarray[0];
-    const int np = sizeofArray(MacRLC_Params);
-    config.pusch.target_snrx10 = *gpd(params, np, MACRLC_PUSCHTARGETSNRX10)->iptr;
-    config.pusch.rssi_threshold = *gpd(params, np, MACRLC_PUSCH_RSSI_THRESHOLD)->iptr;
-    config.pucch.rssi_threshold = *gpd(params, np, MACRLC_PUCCH_RSSI_THRESHOLD)->iptr;
-    config.pucch.target_snrx10 = *gpd(params, np, MACRLC_PUCCHTARGETSNRX10)->iptr;
-    config.ul_prbblack_SNR_threshold = *gpd(params, np, MACRLC_UL_PRBBLACK_SNR_THRESHOLD)->iptr;
-    config.pucch.failure_thres = *gpd(params, np, MACRLC_PUCCHFAILURETHRES)->iptr;
-    config.pusch.failure_thres = *gpd(params, np, MACRLC_PUSCHFAILURETHRES)->iptr;
+  // config_get_processedint() takes only paramdef_t *, so cast const away
+  paramdef_t *p_bf = (paramdef_t *)gpd(macrlc_p, macrlc_np, MACRLC_BF_METHOD);
+  config.beam_config.bf_method = config_get_processedint(cfg, p_bf);
+  config.beam_config.beams_per_period = *gpd(macrlc_p, macrlc_np, MACRLC_BEAMS_PERIOD)->u8ptr;
+  config.beam_config.beam_duration = *gpd(macrlc_p, macrlc_np, MACRLC_BEAM_DURATION)->u8ptr;
+  // TODO config_isparamset doesn't seem to work for array types, checking numelt instead
+  int num_ssb_beams = gpd(macrlc_p, macrlc_np, MACRLC_SSB_BEAMS_LIST)->numelt;
+  switch (config.beam_config.bf_method) {
+    case BF_METHOD_STRAIGHT_WIRE:
+      AssertFatal(num_ssb_beams == 0,
+                  MACRLC_SSB_BEAMS_LIST " is only meaningful if " MACRLC_BF_METHOD " is not \"straight-wire\"\n");
+      AssertFatal(!have_dbt,
+                  "a digital beam table is only meaningful if " MACRLC_BF_METHOD " is not \"straight-wire\"\n");
+      break;
+    case BF_METHOD_DAS:
+      AssertFatal(num_ssb_beams == 0, "no need to set " MACRLC_SSB_BEAMS_LIST " in case of DAS\n");
+      AssertFatal(!have_dbt, "no need to configure a digital beam table in case of DAS\n");
+      // the beam index is the logical antenna port index, nothing to configure
+      config.beam_config.beam_id_to_ru = true;
+      break;
+    case BF_METHOD_PREDEFINED:
+      // always explicit: a digital beam table usually holds many more beams than SSBs
+      AssertFatal(num_ssb_beams > 0, "predefined beamforming needs " MACRLC_SSB_BEAMS_LIST "\n");
+      config.ssb_beams = calloc_or_fail(num_ssb_beams, sizeof(*config.ssb_beams));
+      for (int b = 0; b < num_ssb_beams; b++)
+        config.ssb_beams[b] = gpd(macrlc_p, macrlc_np, MACRLC_SSB_BEAMS_LIST)->iptr[b];
+      if (have_dbt)
+        check_ssb_beams_in_dbt(config.ssb_beams, num_ssb_beams, &config.bt);
+      else
+        config.beam_config.beam_id_to_ru = true;
+      break;
+    case BF_METHOD_DYNAMIC:
+      /* TODO static beams for control, SRS-based precoding for DLSCH/ULSCH; also has
+       * to disable CSI ports and DL precoding and take the DL layers from the SRS rank */
+      AssertFatal(false, MACRLC_BF_METHOD " \"dynamic\" is not implemented yet\n");
+      break;
+    default:
+      AssertFatal(false, "unhandled " MACRLC_BF_METHOD " %d\n", config.beam_config.bf_method);
+  }
+  /* An nFAPI PNF has no MACRLCs section, so RCconfig_NR_L1() cannot derive DAS there
+   * and the split L1 would silently run without it. Beam IDs meant for the RU or the
+   * fronthaul do travel in every FAPI PDU, so predefined without a table is fine. */
+  AssertFatal(config.beam_config.bf_method != BF_METHOD_DAS || NFAPI_MODE != NFAPI_MODE_VNF,
+              MACRLC_BF_METHOD " \"das\" is not supported with a split L1: the PNF has no " MACRLC_LIST
+              " section to read it from\n");
+  config.num_ssb_beams = num_ssb_beams;
+  LOG_I(GNB_APP,
+        "Beamforming method %s: %d beams per period, beam duration %d slot(s), %d static beam(s), %d digital beam(s)\n",
+        *gpd(macrlc_p, macrlc_np, MACRLC_BF_METHOD)->strptr,
+        config.beam_config.beams_per_period,
+        config.beam_config.beam_duration,
+        config.num_ssb_beams,
+        config.bt.num_beams);
+  char **removed_ab = gpd(macrlc_p, macrlc_np, MACRLC_ANALOG_BEAMFORMING_REMOVED)->strptr;
+  AssertFatal(removed_ab == NULL || *removed_ab == NULL,
+              MACRLC_ANALOG_BEAMFORMING_REMOVED " removed, use " MACRLC_BF_METHOD
+              " = \"straight-wire\"|\"das\"|\"predefined\"|\"dynamic\" instead\n");
+  AssertFatal(gpd(macrlc_p, macrlc_np, MACRLC_BEAM_WEIGHTS_LIST_REMOVED)->numelt == 0,
+              MACRLC_BEAM_WEIGHTS_LIST_REMOVED " removed, use " MACRLC_SSB_BEAMS_LIST
+              " instead (one beam index per transmitted SSB)\n");
 
-    LOG_I(NR_MAC,
-          "PUSCH Target %d RSSI thresh %d Failure %d, PUCCH Target %d RSSI thresh %d Failure %d\n",
-          config.pusch.target_snrx10,
-          config.pusch.rssi_threshold,
-          config.pusch.failure_thres,
-          config.pucch.target_snrx10,
-          config.pucch.rssi_threshold,
-          config.pucch.failure_thres);
+  const nr_pdsch_AntennaPorts_t *p = &config.pdsch_AntennaPorts;
+  int beams_per_period = config.beam_config.beams_per_period;
+  if (*num_tx > 0) {
+    AssertFatal(*num_tx >= p->XP * p->N1 * p->N2 * beams_per_period,
+                "Number of logical antenna ports (set in config file with pdsch_AntennaPorts and beams_per_period) cannot be "
+                "larger than physical "
+                "antennas (nb_tx)\n");
+    AssertFatal(p->XP * p->N1 * p->N2 <= NR_MAX_CSI_PORTS,
+                "Number of antenna ports set in config file exceeds the supported value of %d\n",
+                NR_MAX_CSI_PORTS);
+  } else {
+    *num_tx = p->XP * p->N1 * p->N2 * beams_per_period;
+    LOG_E(GNB_APP, "RU information not present in config file. Assuming physical antenna ports equal to logical antenna ports %d\n", *num_tx);
+  }
 
-    ngran_node_t node_type = get_node_type();
-    mac_top_init_gNB(node_type, scc, &config, &default_rlc_config);
-
-    for (j = 0; j < RC.nb_nr_macrlc_inst; j++) {
-      params = MacRLC_ParamList.paramarray[j]; // RC.nb_nr_macrlc_inst == 1 as per assert, but keep consistent
-      if (strcmp(*gpd(params, np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr, "local_RRC") == 0) {
-        // check number of instances is same as RRC/PDCP
-
-      } else if (strcmp(*gpd(params, np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr, "f1") == 0
-                 || strcmp(*gpd(params, np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr, "cudu") == 0) {
-        char **f1caddr = gpd(params, np, MACRLC_LOCAL_N_ADDRESS)->strptr;
-        char **f1uaddr = gpd(params, np, MACRLC_LOCAL_N_ADDRESS_F1U)->strptr;
-        f1ap_net_config_t nc = {
-          .CU_f1_ip_address = strdup(*gpd(params, np, MACRLC_REMOTE_N_ADDRESS)->strptr),
-          .DU_f1c_ip_address = strdup(*f1caddr),
-          .DU_f1u_ip_address = f1uaddr != NULL ? strdup(*f1uaddr) : strdup(*f1caddr),
-          .DUport = *gpd(params, np, MACRLC_LOCAL_N_PORTD)->iptr,
-          .CUport = *gpd(params, np, MACRLC_REMOTE_N_PORTD)->iptr,
-        };
-        RC.nrmac[j]->net_config = nc;
-        LOG_I(F1AP,
-              "F1-C DU IPaddr %s, connect to F1-C CU %s, binding GTP to %s ports local %d remote %d\n",
-              nc.DU_f1c_ip_address,
-              nc.CU_f1_ip_address,
-              nc.DU_f1u_ip_address,
-              nc.DUport,
-              nc.CUport);
-      } else { // other midhaul
-        AssertFatal(1 == 0, "MACRLC %d: %s unknown northbound midhaul\n", j, *gpd(params, np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr);
-      }
-
-      if (strcmp(*gpd(params, np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr, "local_L1") == 0) {
-      } else if (strcmp(*gpd(params, np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr, "nfapi") == 0) {
-        const char *vnf_addr = *gpd(params, np, MACRLC_LOCAL_S_ADDRESS)->strptr;
-        uint16_t p5_port = *gpd(params, np, MACRLC_LOCAL_S_PORTC)->iptr;
-        uint16_t p7_port = *gpd(params, np, MACRLC_LOCAL_S_PORTD)->iptr;
-        configure_nr_nfapi_vnf(vnf_addr, p5_port, p7_port);
-      } else if(strcmp(*gpd(params, np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr, "aerial") == 0){
 #ifdef ENABLE_AERIAL
-        nvipc_params_t nvipc_p = {
-          .nvipc_shm_prefix = strdup(*gpd(params, np, MACRLC_TRANSPORT_S_SHM_PREFIX)->strptr),
-          .nvipc_poll_core = *gpd(params, np, MACRLC_TRANSPORT_S_POLL_CORE)->i8ptr,
-        };
-        RC.nrmac[j]->nvipc_params_s = nvipc_p;
-        LOG_I(GNB_APP, "Configuring VNF for Aerial connection with prefix %s\n", nvipc_p.nvipc_shm_prefix);
-        // parameters are for socket-based communication, irrelevant for Aerial
-        configure_nr_nfapi_vnf(NULL, 0xffff, 0xffff);
+  // Aerial: TXRU counts advertised to the L1 in CONFIG.request, decoupled
+  // from the logical antenna ports above
+  // NOTE: this is not an array: for each cell, we fill identical information
+  // from the (single) "Aerial" section
+  GET_PARAMS(Aerial_Params, AERIALPARAMS_DESC, CONFIG_STRING_AERIAL);
+  config.aerial.num_tx_ant = *gpd(Aerial_Params, sizeofArray(Aerial_Params), AERIAL_NUM_TX_ANT)->iptr;
+  config.aerial.num_rx_ant = *gpd(Aerial_Params, sizeofArray(Aerial_Params), AERIAL_NUM_RX_ANT)->iptr;
+  AssertFatal(config.aerial.num_tx_ant >= 0 && config.aerial.num_tx_ant <= 64
+                  && config.aerial.num_rx_ant >= 0 && config.aerial.num_rx_ant <= 64,
+              "Aerial num_tx_ant (%d) and num_rx_ant (%d) must be in 0..64\n",
+              config.aerial.num_tx_ant,
+              config.aerial.num_rx_ant);
+  if (config.aerial.num_tx_ant > 0 || config.aerial.num_rx_ant > 0)
+    LOG_I(GNB_APP, "Aerial TXRUs: num_tx_ant %d num_rx_ant %d\n", config.aerial.num_tx_ant, config.aerial.num_rx_ant);
+
+  /* Aerial applies the beam weights, and the SRS-based precoder, per TXRU and
+   * cannot derive that count from the logical antenna ports. */
+  if (NFAPI_MODE == NFAPI_MODE_AERIAL
+      && (config.beam_config.bf_method == BF_METHOD_PREDEFINED || config.beam_config.bf_method == BF_METHOD_DYNAMIC))
+    AssertFatal(config.aerial.num_tx_ant > 0 && config.aerial.num_rx_ant > 0,
+                MACRLC_BF_METHOD " \"%s\" needs the TXRU counts, set " CONFIG_STRING_AERIAL
+                "." AERIAL_NUM_TX_ANT " and " CONFIG_STRING_AERIAL "." AERIAL_NUM_RX_ANT "\n",
+                *gpd(macrlc_p, macrlc_np, MACRLC_BF_METHOD)->strptr);
+#endif
+
+  // Read spatial stream indices
+  config_spatial_stream_index(macrlc_p, macrlc_np, &config, *num_tx);
+
+  return config;
+}
+
+/*
+ * \brief update some parameters in cell directly. All these parameters most
+ * likely should be moved into nr_mac_config_t and be read in get_mac_config().
+ */
+static void config_nr_mac_update_cell(nr_cell_sched_t *cell,
+                                      const nr_mac_config_t *config,
+                                      const NR_BWP_UplinkCommon_t *bwp,
+                                      int idx,
+                                      const paramdef_t *macrlc_p,
+                                      int macrlc_np)
+{
+  cell->ulsch_max_frame_inactivity = *gpd(macrlc_p, macrlc_np, MACRLC_ULSCH_MAX_FRAME_INACTIVITY)->uptr;
+  NR_bler_options_t *dl_bler_options = &cell->dl_bler;
+  dl_bler_options->upper = *gpd(macrlc_p, macrlc_np, MACRLC_DL_BLER_TARGET_UPPER)->dblptr;
+  dl_bler_options->lower = *gpd(macrlc_p, macrlc_np, MACRLC_DL_BLER_TARGET_LOWER)->dblptr;
+  dl_bler_options->min_mcs = *gpd(macrlc_p, macrlc_np, MACRLC_DL_MIN_MCS)->u8ptr;
+  dl_bler_options->max_mcs = *gpd(macrlc_p, macrlc_np, MACRLC_DL_MAX_MCS)->u8ptr;
+  if (config->disable_harq)
+    dl_bler_options->harq_round_max = 1;
+  else
+    dl_bler_options->harq_round_max = *gpd(macrlc_p, macrlc_np, MACRLC_DL_HARQ_ROUND_MAX)->u8ptr;
+  NR_bler_options_t *ul_bler_options = &cell->ul_bler;
+  ul_bler_options->upper = *gpd(macrlc_p, macrlc_np, MACRLC_UL_BLER_TARGET_UPPER)->dblptr;
+  ul_bler_options->lower = *gpd(macrlc_p, macrlc_np, MACRLC_UL_BLER_TARGET_LOWER)->dblptr;
+  ul_bler_options->min_mcs = *gpd(macrlc_p, macrlc_np, MACRLC_UL_MIN_MCS)->u8ptr;
+  ul_bler_options->max_mcs = *gpd(macrlc_p, macrlc_np, MACRLC_UL_MAX_MCS)->u8ptr;
+  if (config->disable_harq)
+    ul_bler_options->harq_round_max = 1;
+  else
+    ul_bler_options->harq_round_max = *gpd(macrlc_p, macrlc_np, MACRLC_UL_HARQ_ROUND_MAX)->u8ptr;
+  cell->min_grant_prb = *gpd(macrlc_p, macrlc_np, MACRLC_MIN_GRANT_PRB)->u16ptr;
+  long sc_fdma = NR_PUSCH_Config__transformPrecoder_enabled;
+  if (bwp->rach_ConfigCommon->choice.setup->msg3_transformPrecoder != NULL)
+    sc_fdma = *bwp->rach_ConfigCommon->choice.setup->msg3_transformPrecoder;
+  int new_min = check_sc_fdma_rbsize(sc_fdma, cell->min_grant_prb);
+  // NR_PUSCH_Config__transformPrecoder_enabled	= 0 |	NR_PUSCH_Config__transformPrecoder_disabled	= 1, so !uses_sc_fdma should
+  // be used
+  if (sc_fdma == NR_PUSCH_Config__transformPrecoder_enabled && cell->min_grant_prb != new_min) {
+    LOG_W(NR_MAC,
+          "min_rb value is set as %d. In SC-FDMA, it should be under format 2^x*3^y*5^z and has been automatically decreased "
+          "to %d.\n",
+          cell->min_grant_prb,
+          new_min);
+   cell->min_grant_prb = new_min;
+  }
+  cell->identity_pm = *gpd(macrlc_p, macrlc_np, MACRLC_IDENTITY_PM)->u8ptr;
+  // PRB Blacklist
+  uint16_t prbbl[MAX_BWP_SIZE] = {0};
+  int num_ulprbbl = get_prb_blacklist(idx, prbbl);
+  if (num_ulprbbl != -1) {
+    LOG_D(NR_PHY, "Copying %d blacklisted PRB to L1 context\n", num_ulprbbl);
+    memcpy(cell->ulprbbl, prbbl, MAX_BWP_SIZE * sizeof(prbbl[0]));
+  }
+}
+
+void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
+{
+
+  GET_PARAMS(GNBSParams, GNBSPARAMS_DESC, NULL);
+  GET_PARAMS_LIST(GNBParamList, GNBParams, GNBPARAMS_DESC, GNB_CONFIG_STRING_GNB_LIST, NULL, GNBPARAMS_CHECK);
+  int num_gnbs = GNBParamList.numelt;
+  // gNB-wide parameters (AMF, SCTP) must only appear in the first gNBs[] entry
+  for (int j = 1; j < num_gnbs; j++) {
+    char aprefix[MAX_OPTNAME_SIZE * 2 + 8];
+    snprintf(aprefix, sizeof(aprefix), "%s.[%d]", GNB_CONFIG_STRING_GNB_LIST, j);
+    verify_section_notset(cfg, aprefix, GNB_CONFIG_STRING_AMF_IP_ADDRESS);
+    verify_section_notset(cfg, aprefix, GNB_CONFIG_STRING_NETWORK_INTERFACES_CONFIG);
+    verify_section_notset(cfg, aprefix, GNB_CONFIG_STRING_SCTP_CONFIG);
+    snprintf(aprefix, sizeof(aprefix), "%s.[%d]", MACRLC_LIST, j);
+    verify_section_notset(cfg, aprefix, MACRLC_TRANSPORT_N_PREFERENCE);
+    verify_section_notset(cfg, aprefix, MACRLC_LOCAL_N_ADDRESS);
+    verify_section_notset(cfg, aprefix, MACRLC_LOCAL_N_ADDRESS_F1U);
+    verify_section_notset(cfg, aprefix, MACRLC_REMOTE_N_ADDRESS);
+    verify_section_notset(cfg, aprefix, MACRLC_LOCAL_N_PORTD);
+    verify_section_notset(cfg, aprefix, MACRLC_REMOTE_N_PORTD);
+    verify_section_notset(cfg, aprefix, MACRLC_TRANSPORT_S_PREFERENCE);
+    verify_section_notset(cfg, aprefix, MACRLC_TRANSPORT_S_SHM_PREFIX);
+    verify_section_notset(cfg, aprefix, MACRLC_TRANSPORT_S_POLL_CORE);
+    verify_section_notset(cfg, aprefix, MACRLC_LOCAL_S_ADDRESS);
+    verify_section_notset(cfg, aprefix, MACRLC_REMOTE_S_ADDRESS);
+    verify_section_notset(cfg, aprefix, MACRLC_LOCAL_S_PORTC);
+    verify_section_notset(cfg, aprefix, MACRLC_LOCAL_S_PORTD);
+  }
+  // MAC / RLC
+  GET_PARAMS_LIST(MacRLC_ParamList, MacRLC_Params, MACRLCPARAMS_DESC, MACRLC_LIST, NULL, MACRLCPARAMS_CHECK);
+
+  // RU
+  GET_PARAMS_LIST(RUParamList, RUParams, RUPARAMS_DESC, CONFIG_STRING_RU_LIST, NULL);
+  // TODO -1 means "don't know": temporary solution for 3rd party RU or nFAPI,
+  // in which case we don't have RU section present in the config file
+  int num_tx = -1;
+  if (RUParamList.numelt > 0) {
+    num_tx = 0;
+    for (int i = 0; i < RUParamList.numelt; i++)
+      num_tx += *(RUParamList.paramarray[i][RU_NB_TX_IDX].uptr);
+  }
+
+  nr_rlc_configuration_t default_rlc_config;
+  config_rlc(cfg, &default_rlc_config);
+
+  ngran_node_t node_type = get_node_type();
+  gNB_MAC_INST *nrmac = mac_top_init_gNB(node_type, &default_rlc_config);
+
+  uint64_t gnb_du_id = 0;
+  uint32_t gnb_id = 0;
+  char *name = NULL;
+  // ONLY for first cell index!
+  read_du_ids(GNBParamList.paramarray[0], NODE_IS_DU(node_type), &gnb_id, &gnb_du_id, &name);
+
+  // prepare F1 setup request into which we store all read cells
+  f1ap_setup_req_t *req = calloc(1, sizeof(*req));
+  AssertFatal(req != NULL, "out of memory\n");
+  req->gNB_DU_id = gnb_du_id;
+  req->gNB_DU_name = strdup(name);
+  int num = read_version(TO_STRING(NR_RRC_VERSION), &req->rrc_ver[0], &req->rrc_ver[1], &req->rrc_ver[2]);
+  AssertFatal(num == 3, "could not read RRC version string %s\n", TO_STRING(NR_RRC_VERSION));
+
+  req->num_cells_available = num_gnbs;
+  req->cell = calloc_or_fail(req->num_cells_available, sizeof(*req->cell));
+
+  const paramdef_t *macrlc_p = NULL;
+  const int macrlc_np = sizeofArray(MacRLC_Params);
+  AssertFatal(MacRLC_ParamList.numelt == num_gnbs,
+              "Number of MACRLCs entries (%d) must match number of gNBs entries (%d)\n",
+              MacRLC_ParamList.numelt,
+              num_gnbs);
+  for (int idx = 0; idx < num_gnbs; idx++) {
+    char aprefix[MAX_OPTNAME_SIZE * 2 + 8];
+    snprintf(aprefix, sizeof(aprefix), "%s.[%d].%s", GNB_CONFIG_STRING_GNB_LIST, idx, GNB_CONFIG_STRING_TIMERS_CONFIG);
+    GET_PARAMS(Timers_Params, GNB_TIMERS_PARAMS_DESC, aprefix);
+    NR_ServingCellConfigCommon_t *scc = get_scc_config(idx);
+    nr_cell_sched_t *cell = nr_mac_cell_alloc(nrmac, scc);
+    const int bw = scc->downlinkConfigCommon->frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
+
+    macrlc_p = MacRLC_ParamList.paramarray[idx];
+    nr_mac_config_t config =
+        get_mac_config(cfg, &num_tx, idx, GNBParamList.paramarray[idx], Timers_Params, macrlc_p, macrlc_np, bw);
+
+    nrmac->stats_max_ue = *gpd(macrlc_p, macrlc_np, MACRLC_STATS_MAX_UE)->iptr;
+    nrmac->print_ue_stats = nrmac->stats_max_ue > 0;
+    config_nr_mac_update_cell(cell, &config, scc->uplinkConfigCommon->initialUplinkBWP, idx, macrlc_p, macrlc_np);
+
+  nr_mac_cell_config_scc(cell, scc, &config);
+
+  f1ap_served_cell_info_t info = read_du_cell_info(idx, GNBParamList.paramarray[idx], scc);
+  cell->nr_cellid = info.nr_cellid;
+  cell->plmn = info.plmn;
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  cc->du_SIBs = fill_du_sibs(GNBParamList.paramarray[idx]);
+  // read F1 Setup information from config and generated MIB/SIB1
+  // and store it at MAC for sending later
+  req->cell[idx].info = info;
+  if (IS_SA_MODE(get_softmodem_params())) {
+    // in NSA we don't transmit SIB1, so cannot fill DU system information
+    // so cannot send MIB either
+    nr_mac_configure_sib1(cell, &info.plmn, info.nr_cellid, *info.tac);
+    req->cell[idx].sys_info = get_sys_info(cc->mib, cc->sib1, cc->du_SIBs);
+  }
+
+  /* The weights are applied per TXRU: a native L1 takes that count from the RU
+   * section, Aerial from num_tx_ant, which is required just above. */
+  const bool have_dbt = config.bt.num_beams > 0;
+  if (have_dbt) {
+    if (RUParamList.numelt > 0) {
+      AssertFatal(config.bt.num_weights_per_beam == num_tx,
+                  "digital beam table has %d weight(s) per beam but %d TXRU(s) are configured "
+                  "(sum of nb_tx over the " CONFIG_STRING_RU_LIST " section)\n",
+                  config.bt.num_weights_per_beam,
+                  num_tx);
+    }
+#ifdef ENABLE_AERIAL
+      else {
+        AssertFatal(config.bt.num_weights_per_beam == config.aerial.num_tx_ant,
+                    "digital beam table has %d weight(s) per beam but " CONFIG_STRING_AERIAL "." AERIAL_NUM_TX_ANT " is %d\n",
+                    config.bt.num_weights_per_beam,
+                    config.aerial.num_tx_ant);
+      }
+#endif
+      /* The scheduler repeats the same beam ID on every beamforming port of a PDU
+       * (the dig_bf_interface_list loops), so with more than one CSI port a single
+       * beam's weights would be applied to all of them instead of one vector per
+       * port. */
+      const nr_pdsch_AntennaPorts_t *ap = &config.pdsch_AntennaPorts;
+      const int csi_ports = ap->N1 * ap->N2 * ap->XP;
+      AssertFatal(csi_ports == 1,
+                  "a digital beam table is only supported with one CSI port, but pdsch_AntennaPorts N1 %d N2 %d XP %d give "
+                  "%d: the same beam ID is signalled for every FAPI beamforming port\n",
+                  ap->N1,
+                  ap->N2,
+                  ap->XP,
+                  csi_ports);
+    }
+
+  }
+  nrmac->positioning_config = RCconfig_nr_positioning();
+  nrmac->prs_config = get_l1_prs_config();
+
+  // Transport related parameters we only read from the first MACRLC instance
+  macrlc_p = MacRLC_ParamList.paramarray[0];
+  if (strcmp(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr, "local_RRC") == 0) {
+    // check number of instances is same as RRC/PDCP
+
+  } else if (strcmp(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr, "f1") == 0
+             || strcmp(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr, "cudu") == 0) {
+    char **f1caddr = gpd(macrlc_p, macrlc_np, MACRLC_LOCAL_N_ADDRESS)->strptr;
+    char **f1uaddr = gpd(macrlc_p, macrlc_np, MACRLC_LOCAL_N_ADDRESS_F1U)->strptr;
+    f1ap_net_config_t nc = {
+      .CU_f1_ip_address = strdup(*gpd(macrlc_p, macrlc_np, MACRLC_REMOTE_N_ADDRESS)->strptr),
+      .DU_f1c_ip_address = strdup(*f1caddr),
+      .DU_f1u_ip_address = f1uaddr != NULL ? strdup(*f1uaddr) : strdup(*f1caddr),
+      .DUport = *gpd(macrlc_p, macrlc_np, MACRLC_LOCAL_N_PORTD)->iptr,
+      .CUport = *gpd(macrlc_p, macrlc_np, MACRLC_REMOTE_N_PORTD)->iptr,
+    };
+    nrmac->net_config = nc;
+    LOG_I(F1AP,
+          "F1-C DU IPaddr %s, connect to F1-C CU %s, binding GTP to %s ports local %d remote %d\n",
+          nc.DU_f1c_ip_address,
+          nc.CU_f1_ip_address,
+          nc.DU_f1u_ip_address,
+          nc.DUport,
+          nc.CUport);
+  } else { // other midhaul
+    AssertFatal(1 == 0, "MACRLC %d: %s unknown northbound midhaul\n", 0, *gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_N_PREFERENCE)->strptr);
+  }
+
+  if (strcmp(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr, "local_L1") == 0) {
+    // triggers also PHY initialization in case we have L1 via FAPI
+    const int phy_id = 0;
+    nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(nrmac, phy_id);
+    nr_mac_send_config_req(nrmac, &cell->config, phy_id);
+  } else if (strcmp(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr, "nfapi") == 0) {
+    const char *vnf_addr = *gpd(macrlc_p, macrlc_np, MACRLC_LOCAL_S_ADDRESS)->strptr;
+    uint16_t p5_port = *gpd(macrlc_p, macrlc_np, MACRLC_LOCAL_S_PORTC)->iptr;
+    uint16_t p7_port = *gpd(macrlc_p, macrlc_np, MACRLC_LOCAL_S_PORTD)->iptr;
+    configure_nr_nfapi_vnf(vnf_addr, p5_port, p7_port);
+  } else if(strcmp(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr, "aerial") == 0){
+#ifdef ENABLE_AERIAL
+    nvipc_params_t nvipc_p = {
+      .nvipc_shm_prefix = strdup(*gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_S_SHM_PREFIX)->strptr),
+      .nvipc_poll_core = *gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_S_POLL_CORE)->i8ptr,
+      .num_phys = num_gnbs,
+    };
+    nrmac->nvipc_params_s = nvipc_p;
+    LOG_I(GNB_APP, "Configuring VNF for Aerial connection with prefix %s\n", nvipc_p.nvipc_shm_prefix);
+    // parameters are for socket-based communication, irrelevant for Aerial
+    configure_nr_nfapi_vnf(NULL, 0xffff, 0xffff);
 
 #endif
-      } else { // other midhaul
-        AssertFatal(1 == 0, "MACRLC %d: %s unknown southbound midhaul\n", j, *gpd(params, np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr);
-      }
-      RC.nrmac[j]->ulsch_max_frame_inactivity = *gpd(params, np, MACRLC_ULSCH_MAX_FRAME_INACTIVITY)->uptr;
-      RC.nrmac[j]->stats_max_ue = *gpd(params, np, MACRLC_STATS_MAX_UE)->iptr;
-      RC.nrmac[j]->print_ue_stats = RC.nrmac[j]->stats_max_ue > 0;
-      NR_bler_options_t *dl_bler_options = &RC.nrmac[j]->dl_bler;
-      dl_bler_options->upper = *gpd(params, np, MACRLC_DL_BLER_TARGET_UPPER)->dblptr;
-      dl_bler_options->lower = *gpd(params, np, MACRLC_DL_BLER_TARGET_LOWER)->dblptr;
-      dl_bler_options->min_mcs = *gpd(params, np, MACRLC_DL_MIN_MCS)->u8ptr;
-      dl_bler_options->max_mcs = *gpd(params, np, MACRLC_DL_MAX_MCS)->u8ptr;
-      if (config.disable_harq)
-        dl_bler_options->harq_round_max = 1;
-      else
-        dl_bler_options->harq_round_max = *gpd(params, np, MACRLC_DL_HARQ_ROUND_MAX)->u8ptr;
-      NR_bler_options_t *ul_bler_options = &RC.nrmac[j]->ul_bler;
-      ul_bler_options->upper = *gpd(params, np, MACRLC_UL_BLER_TARGET_UPPER)->dblptr;
-      ul_bler_options->lower = *gpd(params, np, MACRLC_UL_BLER_TARGET_LOWER)->dblptr;
-      ul_bler_options->min_mcs = *gpd(params, np, MACRLC_UL_MIN_MCS)->u8ptr;
-      ul_bler_options->max_mcs = *gpd(params, np, MACRLC_UL_MAX_MCS)->u8ptr;
-      if (config.disable_harq)
-        ul_bler_options->harq_round_max = 1;
-      else
-        ul_bler_options->harq_round_max = *gpd(params, np, MACRLC_UL_HARQ_ROUND_MAX)->u8ptr;
-      RC.nrmac[j]->min_grant_prb = *gpd(params, np, MACRLC_MIN_GRANT_PRB)->u16ptr;
-      long sc_fdma = NR_PUSCH_Config__transformPrecoder_enabled;
-      NR_BWP_UplinkCommon_t *bwp = RC.nrmac[j]->common_channels[0].ServingCellConfigCommon->uplinkConfigCommon->initialUplinkBWP;
-      if (bwp->rach_ConfigCommon->choice.setup->msg3_transformPrecoder != NULL)
-        sc_fdma = *bwp->rach_ConfigCommon->choice.setup->msg3_transformPrecoder;
-      int new_min = check_sc_fdma_rbsize(sc_fdma, RC.nrmac[j]->min_grant_prb);
-      // NR_PUSCH_Config__transformPrecoder_enabled	= 0 |	NR_PUSCH_Config__transformPrecoder_disabled	= 1, so !uses_sc_fdma should
-      // be used
-      if (sc_fdma == NR_PUSCH_Config__transformPrecoder_enabled && RC.nrmac[j]->min_grant_prb != new_min) {
-        LOG_W(NR_MAC,
-              "min_rb value is set as %d. In SC-FDMA, it should be under format 2^x*3^y*5^z and has been automatically decreased "
-              "to %d.\n",
-              RC.nrmac[j]->min_grant_prb,
-              new_min);
-        RC.nrmac[j]->min_grant_prb = new_min;
-      }
-      RC.nrmac[j]->identity_pm = *gpd(params, np, MACRLC_IDENTITY_PM)->u8ptr;
-      // PRB Blacklist
-      uint16_t prbbl[MAX_BWP_SIZE] = {0};
-      int num_ulprbbl = get_prb_blacklist(prbbl);
-      if (num_ulprbbl != -1) {
-        LOG_I(NR_PHY, "Copying %d blacklisted PRB to L1 context\n", num_ulprbbl);
-        memcpy(RC.nrmac[j]->ulprbbl, prbbl, MAX_BWP_SIZE * sizeof(prbbl[0]));
-      }
-      // config_get_processedint() takes only paramdef_t *, so cast const away
-      paramdef_t *p_ab = (paramdef_t *)gpd(params, np, MACRLC_ANALOG_BEAMFORMING);
-      NR_beam_info_t *beam_info = &RC.nrmac[j]->beam_info;
-      beam_info->beam_mode = config_get_processedint(cfg, p_ab);
-      beam_info->beams_per_period = beams_per_period;
-      if (RC.nrmac[j]->beam_info.beam_mode != NO_BEAM_MODE) {
-        if (RC.nrmac[j]->beam_info.beam_mode == PRECONFIGURED_BEAM_IDX)
-          AssertFatal(NFAPI_MODE == NFAPI_MONOLITHIC, "Analog beamforming only supported for monolithic scenario\n");
-        beam_info->beam_allocation = malloc16(beams_per_period * sizeof(beam_info->beam_allocation));
-        beam_info->beam_duration = *gpd(params, np, MACRLC_BEAM_DURATION)->u8ptr;
-        beam_info->beam_allocation_size = -1; // to be initialized once we have information on frame configuration
-      }
-      bool das_enabled = false;
-      if (NFAPI_MODE == NFAPI_MONOLITHIC) {
-        GET_PARAMS_LIST(L1_ParamList, L1_Params, L1PARAMS_DESC, CONFIG_STRING_L1_LIST, NULL);
-        const paramdef_t *l1_params = L1_ParamList.paramarray[j];
-        const int l1_np = sizeofArray(L1_Params);
-        das_enabled =  *gpd(l1_params, l1_np, L1_ANALOG_DAS)->uptr;
-      }
-      // TODO config_isparamset doesn't seem to work for array types, checking numelt instead
-      int n = gpd(params, np, MACRLC_BEAM_WEIGHTS_LIST)->numelt;
-      if (n > 0) {
-        AssertFatal(!das_enabled, "No need to set beam weights in case of DAS\n");
-        int num_beam = n;
-        if (RC.nrmac[j]->beam_info.beam_mode == PRECONFIGURED_BEAM_IDX) {
-          AssertFatal(n % num_tx == 0, "Error! Number of beam input needs to be multiple of TX antennas\n");
-          num_beam = n / num_tx;
-        }
-        // each beam is described by a set of weights (one for each antenna)
-        // in case of analog beamforming an index to the RU beam identifier is provided
-        // (one for each beam regardless of the number of antennas per beam)
-        config.nb_bfw[0] = num_tx;  // number of tx antennas
-        config.nb_bfw[1] = num_beam; // number of beams weights/indices
-        config.bw_list = calloc_or_fail(n, sizeof(*config.bw_list));
-        for (int b = 0; b < n; b++)
-          config.bw_list[b] = gpd(params, np, MACRLC_BEAM_WEIGHTS_LIST)->iptr[b];
-      } else if (das_enabled) {
-        n = *gpd(params, np, MACRLC_BEAMS_PERIOD)->u8ptr;
-        config.nb_bfw[0] = num_tx;  // number of tx antennas
-        config.nb_bfw[1] = n; // number of beams weights/indices
-        config.bw_list = calloc_or_fail(n, sizeof(*config.bw_list));
-        for (int b = 0; b < n; b++)
-          config.bw_list[b] = b;
-      }
-      config.bt.num_beams = 0;
-      config.bt.num_weights_per_beam = 0;
-      config.bt.beam_ids = NULL;
-      config.bt.beam_weights = NULL;
-      char **fptr = gpd(params, np, MACRLC_DBT_FILE)->strptr;
-      if (fptr && *fptr && **fptr != '\0') {
-        LOG_I(GNB_APP, "loading DBT table from file %s\n", *fptr);
-        config.bt.beam_weights =
-            read_dbt_from_csv(*fptr, &config.bt.num_beams, &config.bt.num_weights_per_beam, &config.bt.beam_ids);
-      } else {
-        char prefix[MAX_OPTNAME_SIZE * 2 + 8];
-        snprintf(prefix, sizeof(prefix), MACRLC_LIST ".[%d]", j);
-        config.bt.beam_weights =
-            read_dbt_from_config(prefix, &config.bt.num_beams, &config.bt.num_weights_per_beam, &config.bt.beam_ids);
-      }
-
-      // Read spatial stream indices
-      config_spatial_stream_index(params, np, &RC.nrmac[j]->radio_config, num_tx);
-
-      // triggers also PHY initialization in case we have L1 via FAPI
-      nr_mac_config_scc(RC.nrmac[j], scc, &config);
-      RC.nrmac[j]->positioning_config = RCconfig_nr_positioning();
-    } //  for (j=0;j<RC.nb_nr_macrlc_inst;j++)
-
-    uint64_t gnb_du_id = 0;
-    uint32_t gnb_id = 0;
-    char *name = NULL;
-    f1ap_served_cell_info_t info;
-    read_du_cell_info(NODE_IS_DU(node_type), &gnb_id, &gnb_du_id, &name, &info, 1);
-
-    NR_COMMON_channels_t *cc = &RC.nrmac[0]->common_channels[0];
-    cc->du_SIBs = fill_du_sibs(GNBParamList.paramarray[0]);
-
-    if (IS_SA_MODE(get_softmodem_params()))
-      nr_mac_configure_sib1(RC.nrmac[0], &info.plmn, info.nr_cellid, *info.tac);
-
-    // read F1 Setup information from config and generated MIB/SIB1
-    // and store it at MAC for sending later
-    NR_BCCH_BCH_Message_t *mib = RC.nrmac[0]->common_channels[0].mib;
-    const NR_BCCH_DL_SCH_Message_t *sib1 = RC.nrmac[0]->common_channels[0].sib1;
-    seq_arr_t *du_SIBs = RC.nrmac[0]->common_channels[0].du_SIBs;
-    f1ap_setup_req_t *req = RC_read_F1Setup(gnb_du_id, name, &info, scc, mib, sib1, du_SIBs);
-    AssertFatal(req != NULL, "could not read F1 Setup information\n");
-    LOG_I(GNB_APP, "Configured DU: cell ID %ld, PCI %d\n", req->cell[0].info.nr_cellid, req->cell[0].info.nr_pci);
-    RC.nrmac[0]->f1_config.setup_req = req;
-    RC.nrmac[0]->f1_config.gnb_id = gnb_id;
-
-    free(name); /* read_du_cell_info() allocated memory */
-
-  } else { // MacRLC_ParamList.numelt > 0
-    LOG_E(PHY, "No %s configuration found\n", MACRLC_LIST);
-    // AssertFatal (0,"No " MACRLC_LIST " configuration found");
+  } else { // other midhaul
+    AssertFatal(1 == 0, "MACRLC %d: %s unknown southbound midhaul\n", 0, *gpd(macrlc_p, macrlc_np, MACRLC_TRANSPORT_S_PREFERENCE)->strptr);
   }
+
+  nrmac->f1_config.setup_req = req;
+  nrmac->f1_config.gnb_id = gnb_id;
+
+  free(name); /* read_du_cell_info() allocated memory */
 }
 
 void config_security(gNB_RRC_INST *rrc)
@@ -2459,6 +2724,8 @@ gNB_RRC_INST *RCconfig_NRRRC()
 
   config_rlc(config_get_if(), &rrc->rlc_config);
   config_pdcp(config_get_if(), &rrc->pdcp_config);
+
+  config_nrdc(config_get_if(), &rrc->nrdc_config);
 
   return rrc;
 }

@@ -24,11 +24,6 @@ softmodem_params_t *get_softmodem_params(void)
 {
   return &softmodem_params;
 }
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  fprintf(stderr, "FATAL: %s at %s:%s:%d\n", s, file, function, line);
-  exit(EXIT_FAILURE);
-}
 }
 
 struct mock_taps_client_t {
@@ -44,6 +39,7 @@ struct mock_taps_client_t {
     channel_desc_t desc;
     std::vector<struct complexf *> ch_ps_ptrs;
     bool has_data = false;
+    bool updated = false;
   } data[4];
   std::mutex mutex;
 };
@@ -84,14 +80,17 @@ void taps_client_stop(void *handle)
   delete client;
 }
 
-channel_desc_t *taps_client_get_model(void *handle, int id)
+channel_desc_t *taps_client_get_model(void *handle, int id, bool *updated)
 {
   auto *client = static_cast<mock_taps_client_t *>(handle);
   std::lock_guard<std::mutex> lock(client->mutex);
+  *updated = false;
   if (id < 0 || id >= 4)
     return nullptr;
   if (!client->data[id].has_data)
     return nullptr;
+  *updated = client->data[id].updated;
+  client->data[id].updated = false;
   return &client->data[id].desc;
 }
 }
@@ -130,6 +129,7 @@ class TapsProducer {
         d.desc.path_loss_dB = 0;
         d.desc.ch_ps = (struct complexf **)d.ch_ps_ptrs.data();
         d.has_data = true;
+        d.updated = true;
         break;
       }
     }

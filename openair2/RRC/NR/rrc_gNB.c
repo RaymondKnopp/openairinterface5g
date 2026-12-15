@@ -49,8 +49,7 @@
 #include "intertask_interface.h"
 #include "linear_alloc.h"
 #include "ngap_messages_types.h"
-#include "nr_pdcp/nr_pdcp_entity.h"
-#include "nr_pdcp/nr_pdcp_oai_api.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 #include "nr_rrc_defs.h"
 #include "oai_asn1.h"
 #include "openair2/F1AP/f1ap_common.h"
@@ -72,6 +71,10 @@
 #include "uper_encoder.h"
 #include "utils.h"
 #include "x2ap_messages_types.h"
+#include "rrc_gNB_XNAP.h"
+#include "openair3/NGAP/ngap_gNB_mobility_management.h"
+#include "openair2/XNAP/lib/xnap_gNB_mobility_management.h"
+#include "openair2/XNAP/xnap_ids.h"
 #include "xer_encoder.h"
 #include "E1AP/lib/e1ap_bearer_context_management.h"
 #include "E1AP/lib/e1ap_interface_management.h"
@@ -84,6 +87,8 @@
 #include "openair2/F1AP/lib/f1ap_positioning.h"
 #include "openair3/NRPPA/nrppa_gNB_location_information_transfer.h"
 #include "openair3/NRPPA/nrppa_gNB_measurement_information_transfer.h"
+#include "rrc_gNB_measurements.h"
+#include "rrc_gNB_nrdc.h"
 
 #ifdef E2_AGENT
 #include "openair2/E2AP/RAN_FUNCTION/O-RAN/ran_func_rc_extern.h"
@@ -286,6 +291,42 @@ const nr_neighbour_cell_t *get_neighbour_cell_by_pci(const neighbour_cell_config
   return NULL;
 }
 
+static bool eq_nr_cell_id(const void *vval, const void *vit)
+{
+  const uint64_t *nrcell_id = (const uint64_t *)vval;
+  const nr_neighbour_cell_t *neighbour = (const nr_neighbour_cell_t *)vit;
+  return neighbour->nrcell_id == *nrcell_id;
+}
+
+const nr_neighbour_cell_t *get_neighbour_cell_by_cell_id(const neighbour_cell_configuration_t *cell, uint64_t nrcell_id)
+{
+  DevAssert(cell);
+  elm_arr_t e = find_if((seq_arr_t *)&cell->neighbour_cells, &nrcell_id, eq_nr_cell_id);
+  if (e.found) {
+    const nr_neighbour_cell_t *neighbour = (const nr_neighbour_cell_t *)e.it;
+    LOG_D(NR_RRC, "Found matching neighbour cell with Cell ID %ld and PCI %d\n", neighbour->nrcell_id, neighbour->physicalCellId);
+    return neighbour;
+  }
+  LOG_E(NR_RRC, "No matching neighbour cell found for NR Cell Identity: %lu\n", nrcell_id);
+  return NULL;
+}
+
+void nr_rrc_mark_ho_completed(const gNB_RRC_INST *rrc, const uint64_t from_cell_id, const uint64_t to_cell_id)
+{
+  const neighbour_cell_configuration_t *cfg = get_neighbour_cell_config(rrc, from_cell_id);
+  if (!cfg)
+    return;
+  const nr_neighbour_cell_t *nc = get_neighbour_cell_by_cell_id(cfg, to_cell_id);
+  if (!nc)
+    return;
+  ((nr_neighbour_cell_t *)nc)->stats.ho_success_count++;
+  LOG_I(NR_RRC,
+        "marking neighbour relation cell %lu -> cell %lu as HO-completed (count %d)\n",
+        from_cell_id,
+        to_cell_id,
+        ((nr_neighbour_cell_t *)nc)->stats.ho_success_count);
+}
+
 typedef struct deliver_dl_rrc_message_data_s {
   const gNB_RRC_INST *rrc;
   f1ap_dl_rrc_message_t *dl_rrc;
@@ -304,12 +345,12 @@ static void rrc_deliver_dl_rrc_message(void *deliver_pdu_data, ue_id_t ue_id, in
   data->rrc->mac_rrc.dl_rrc_message_transfer(data->assoc_id, data->dl_rrc);
 }
 
-static void nr_rrc_transfer_protected_rrc_message(const gNB_RRC_INST *rrc,
-                                                  const gNB_RRC_UE_t *ue_p,
-                                                  uint8_t srb_id,
-                                                  const uint32_t message_id,
-                                                  const uint8_t *buffer,
-                                                  int size)
+void nr_rrc_transfer_protected_rrc_message(const gNB_RRC_INST *rrc,
+                                           const gNB_RRC_UE_t *ue_p,
+                                           uint8_t srb_id,
+                                           const uint32_t message_id,
+                                           const uint8_t *buffer,
+                                           int size)
 {
   DevAssert(size > 0);
   f1_ue_data_t ue_data = cu_get_f1_ue_data(ue_p->rrc_ue_id);
@@ -343,8 +384,8 @@ static void rrc_deliver_ue_context_modif_confirm(void *deliver_pdu_data, ue_id_t
   UNUSED(sdu_id);
   DevAssert(deliver_pdu_data != NULL);
   deliver_ue_context_modif_confirm_t *data = (deliver_ue_context_modif_confirm_t *)deliver_pdu_data;
-  data->confirm->rrc_container = (uint8_t *)buf;
-  data->confirm->rrc_container_length = size;
+  byte_array_t rrc_container = {.buf = (uint8_t *)buf, .len = size};
+  data->confirm->rrc_container = &rrc_container;
   data->rrc->mac_rrc.ue_context_modification_confirm(data->assoc_id, data->confirm);
 }
 
@@ -407,6 +448,7 @@ void openair_rrc_gNB_configuration(gNB_RRC_INST *rrc, nr_rrc_config_t *configura
   RB_INIT(&rrc->cuups);
   RB_INIT(&rrc->dus);
   RB_INIT(&rrc->cells);
+  RB_INIT(&rrc->xn_candidates);
   rrc->configuration = *configuration;
 }
 
@@ -465,7 +507,7 @@ static NR_SDAP_Config_t *nr_rrc_build_sdap_config_ie(const int pdusession_id,
                                                      pdusession_level_qos_parameter_t *qos,
                                                      const nr_sdap_configuration_t *sdap_config)
 {
-  DevAssert(n_flows < MAX_QOS_FLOWS);
+  DevAssert(n_flows <= MAX_QOS_FLOWS);
   // SDAP
   NR_SDAP_Config_t *sc = calloc_or_fail(1, sizeof(*sc));
   sc->defaultDRB = defaultDRB;
@@ -703,10 +745,10 @@ static nr_a3_event_t *get_a3_configuration(gNB_RRC_INST *rrc, int pci)
   return NULL;
 }
 
-static NR_ReportConfigToAddMod_t *prepare_periodic_event_report(const nr_per_event_t *per_event)
+static NR_ReportConfigToAddMod_t *prepare_periodic_event_report(gNB_RRC_UE_t *ue, const nr_per_event_t *per_event)
 {
   NR_ReportConfigToAddMod_t *rc = calloc(1, sizeof(*rc));
-  rc->reportConfigId = 1;
+  rc->reportConfigId = allocate_report_config_id(ue);
   rc->reportConfig.present = NR_ReportConfigToAddMod__reportConfig_PR_reportConfigNR;
 
   NR_PeriodicalReportConfig_t *prc = calloc(1, sizeof(*prc));
@@ -732,10 +774,10 @@ static NR_ReportConfigToAddMod_t *prepare_periodic_event_report(const nr_per_eve
   return rc;
 }
 
-static NR_ReportConfigToAddMod_t *prepare_a2_event_report(const nr_a2_event_t *a2_event)
+static NR_ReportConfigToAddMod_t *prepare_a2_event_report(gNB_RRC_UE_t *ue, const nr_a2_event_t *a2_event)
 {
   NR_ReportConfigToAddMod_t *rc_A2 = calloc(1, sizeof(*rc_A2));
-  rc_A2->reportConfigId = 2;
+  rc_A2->reportConfigId = allocate_report_config_id(ue);
   rc_A2->reportConfig.present = NR_ReportConfigToAddMod__reportConfig_PR_reportConfigNR;
   NR_EventTriggerConfig_t *etrc_A2 = calloc(1, sizeof(*etrc_A2));
   etrc_A2->eventId.present = NR_EventTriggerConfig__eventId_PR_eventA2;
@@ -803,7 +845,7 @@ void free_RRCReconfiguration_params(nr_rrc_reconfig_param_t params)
     FREE_AND_ZERO_BYTE_ARRAY(params.dedicated_NAS_msg_list[i]);
 }
 
-NR_MeasConfig_t *nr_rrc_get_measconfig(const gNB_RRC_INST *rrc, uint64_t nr_cellid)
+NR_MeasConfig_t *nr_rrc_get_measconfig(const gNB_RRC_INST *rrc, uint64_t nr_cellid, gNB_RRC_UE_t *ue)
 {
   nr_rrc_cell_container_t *cell = get_cell_by_cell_id(&((gNB_RRC_INST *)rrc)->cells, nr_cellid);
   DevAssert(cell != NULL);
@@ -837,6 +879,7 @@ NR_MeasConfig_t *nr_rrc_get_measconfig(const gNB_RRC_INST *rrc, uint64_t nr_cell
       */
       LOG_D(NR_RRC, "Preparing A3 Event Measurement Configuration!\n");
       bool default_a3_added = false; // To ensure that the default configuration is only added once
+      int default_a3_report_config_id = -1;
       int i = 0;
       FOR_EACH_SEQ_ARR(nr_neighbour_cell_t *, neighbourCell, neighbour_cells) {
         seq_arr_push_back(&neigh_seq, neighbourCell, sizeof(nr_neighbour_cell_t));
@@ -845,7 +888,7 @@ NR_MeasConfig_t *nr_rrc_get_measconfig(const gNB_RRC_INST *rrc, uint64_t nr_cell
           /* no A3 event configured for this neighbour, let's try the default one, if it exists */
           if (default_a3_added) {
             /* default A3 exists and is already added, use it for this neighbour */
-            neigh_a3_id[i] = 3;
+            neigh_a3_id[i] = default_a3_report_config_id;
             i++;
             continue;
           }
@@ -857,12 +900,13 @@ NR_MeasConfig_t *nr_rrc_get_measconfig(const gNB_RRC_INST *rrc, uint64_t nr_cell
             i++;
             continue;
           }
+          /* allocated default A3 report config ID */
+          default_a3_report_config_id = allocate_report_config_id(ue);
+          neigh_a3_id[i] = default_a3_report_config_id;
           default_a3_added = true;
-          /* default A3 report config ID is 3 */
-          neigh_a3_id[i] = 3;
         } else {
-          /* specific A3 report config ID are 4, 5, ... */
-          neigh_a3_id[i] = i + 4;
+          /* allocate specific A3 report config ID */
+          neigh_a3_id[i] = allocate_report_config_id(ue);
         }
         NR_ReportConfigId_t reportConfigId = neigh_a3_id[i];
         seq_arr_push_back(&rc_A3_seq, prepare_a3_event_report(a3Event, reportConfigId), sizeof(NR_ReportConfigToAddMod_t));
@@ -870,11 +914,11 @@ NR_MeasConfig_t *nr_rrc_get_measconfig(const gNB_RRC_INST *rrc, uint64_t nr_cell
       }
     }
     if (meas_cfg->per_event)
-      rc_PER = prepare_periodic_event_report(meas_cfg->per_event);
+      rc_PER = prepare_periodic_event_report(ue, meas_cfg->per_event);
     if (meas_cfg->a2_event)
-      rc_A2 = prepare_a2_event_report(meas_cfg->a2_event);
+      rc_A2 = prepare_a2_event_report(ue, meas_cfg->a2_event);
 
-    NR_MeasConfig_t *result = get_MeasConfig(mt, band, cell->info.pci, rc_PER, rc_A2, &rc_A3_seq, &neigh_seq, neigh_a3_id);
+    NR_MeasConfig_t *result = get_MeasConfig(ue, mt, band, cell->info.pci, rc_PER, rc_A2, &rc_A3_seq, &neigh_seq, neigh_a3_id);
 
     // Clean up sequence arrays
     seq_arr_free(&rc_A3_seq, NULL);
@@ -914,7 +958,7 @@ nr_rrc_reconfig_param_t get_RRCReconfiguration_params(gNB_RRC_INST *rrc, gNB_RRC
       LOG_D(NR_RRC, "Transfer NAS info with size %ld to RRCReconfiguration params\n", session->nas_pdu.len);
     }
     // Collect DRBs to release for PDU sessions marked for release
-    if (item->status == PDU_SESSION_STATUS_TORELEASE) {
+    if (item->status == PDU_SESSION_STATUS_TORELEASE || item->status == PDU_SESSION_STATUS_NOTIFYONRELEASE) {
       if (!params.drb_rel)
         params.drb_rel = calloc_or_fail(MAX_DRBS_PER_UE, sizeof(int));
       FOR_EACH_SEQ_ARR (drb_t *, drb, &UE->drbs) {
@@ -965,12 +1009,15 @@ static void cuup_notify_reestablishment(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue_p);
   } while (0)
 
 /** @brief Set xid for all PDU sessions and derive RRC transaction action from
- * session statuses. At most one active status (NEW, TOMODIFY, TORELEASE) or reestablishment.
+ * session statuses. At most one active status (NEW, TOMODIFY, TORELEASE,
+ * NOTIFYONRELEASE) or reestablishment.
  * Status vs procedures (F1AP UE Context Setup/Modification Response only):
  * - NEW: Initial Context Setup or PDU Session Resource Setup Request;
  *   E1 then F1 Setup/Modification.
  * - TORELEASE: NGAP PDU Session Release Command -> E1 Bearer Context
  *   Modification (release) -> F1 Modification (release DRBs).
+ * - NOTIFYONRELEASE: N3 GTP-U Error Indication (TS 23.527) -> same teardown chain
+     (E1/F1) -> PDU Session Resource Notify.
  * - ESTABLISHED: Bystander when adding/releasing others.
  * - TOMODIFY: NGAP PDU Session Modify Request -> E1 Bearer Context
  *   Modification (if CU-UP) -> F1 Modification Response.
@@ -979,7 +1026,7 @@ static rrc_action_t rrc_gNB_action_from_pdusession_status(gNB_RRC_UE_t *ue_p,
                                                           const nr_rrc_reconfig_param_t *params,
                                                           bool is_reestablishment)
 {
-  rrc_action_t action = is_reestablishment ? RRC_REESTABLISH_COMPLETE : RRC_ACTION_NONE;
+  rrc_action_t action = RRC_ACTION_NONE;
   FOR_EACH_SEQ_ARR (rrc_pdu_session_param_t *, item, &ue_p->pduSessions) {
     /* Only sessions that participate in this transaction get the current xid. */
     if (item->status != PDU_SESSION_STATUS_FAILED && item->status != PDU_SESSION_STATUS_ESTABLISHED) {
@@ -999,14 +1046,17 @@ static rrc_action_t rrc_gNB_action_from_pdusession_status(gNB_RRC_UE_t *ue_p,
     } else if (item->status == PDU_SESSION_STATUS_TORELEASE) {
       DevAssert(params->n_drb_rel > 0);
       ASSERT_PDU_ACTION_SINGLE(action, RRC_PDUSESSION_RELEASE);
-      LOG_I(NR_RRC,
-            "PDU Session Release: setting PDU Session status to TORELEASE for PDU Session %d \n",
-            item->param.pdusession_id);
+      LOG_I(NR_RRC, "PDU Session Release: setting PDU Session status to TORELEASE for PDU Session %d\n", item->param.pdusession_id);
       action = RRC_PDUSESSION_RELEASE;
+    } else if (item->status == PDU_SESSION_STATUS_NOTIFYONRELEASE) {
+      DevAssert(params->n_drb_rel > 0);
+      ASSERT_PDU_ACTION_SINGLE(action, RRC_PDUSESSION_RESOURCE_NOTIFY);
+      LOG_I(NR_RRC, "Released PDU Session %d to be notified (NOTIFYONRELEASE)\n", item->param.pdusession_id);
+      action = RRC_PDUSESSION_RESOURCE_NOTIFY;
     }
     /* ESTABLISHED and FAILED do not drive transaction action */
   }
-  return action;
+  return action == RRC_ACTION_NONE && is_reestablishment ? RRC_REESTABLISH_COMPLETE : action;
 }
 
 /** @brief Generate and send RRC Reconfiguration message.
@@ -1069,6 +1119,18 @@ static void fill_security_info(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, security_inf
   secInfo->integrityProtectionAlgorithm = rrc->security.do_drb_integrity ? UE->integrity_algorithm : 0;
   nr_derive_key(UP_ENC_ALG, secInfo->cipheringAlgorithm, UE->kgnb, (uint8_t *)secInfo->encryptionKey);
   nr_derive_key(UP_INT_ALG, secInfo->integrityProtectionAlgorithm, UE->kgnb, (uint8_t *)secInfo->integrityProtectionKey);
+}
+
+/** @brief Send E1 bearer context modification request to CU-UP */
+static void e1_send_bearer_modification_request(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, e1ap_bearer_mod_req_t *req)
+{
+  if (req->numPDUSessionsMod == 0) {
+    LOG_W(NR_RRC, "UE %d: No PDU sessions to modify in E1 bearer update\n", UE->rrc_ue_id);
+    return;
+  }
+
+  sctp_assoc_t assoc_id = get_existing_cuup_for_ue(UE);
+  rrc->cucp_cuup.bearer_context_mod(assoc_id, req);
 }
 
 /** @brief Add DRB modification to E1AP bearer modification request
@@ -1158,6 +1220,14 @@ static void cuup_notify_reestablishment(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue_p)
   FOR_EACH_SEQ_ARR(drb_t *, drb, &ue_p->drbs) {
     bearer_context_pdcp_config_t pdcp = set_bearer_context_pdcp_config(drb->pdcp_config, um_on_default_drb, ue_p->redcap_cap);
     DRB_nGRAN_to_mod_t drb_e1 = get_e1_drb_mod_reestablishment(drb, &pdcp);
+    /* full config is used to reset PDCP COUNT, in which case we must
+     * set 'pdcp_count_reset' to true
+     * Note: in the future, if 'do_full_config' is to be used for another
+     * procedure, the logic here needs to be adapted.
+     */
+    if (ue_p->ho_context && ue_p->ho_context->do_full_config) {
+      drb_e1.pdcp_count_reset = true;
+    }
     if (!append_e1_drb_mod_req(&req, ue_p, drb->drb_id, &drb_e1)) {
       LOG_W(NR_RRC, "UE %d: Failed to append E1 DRB mod for reestablishment (DRB=%d)\n", ue_p->rrc_ue_id, drb->drb_id);
     }
@@ -1168,9 +1238,7 @@ static void cuup_notify_reestablishment(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue_p)
   req.secInfo = malloc_or_fail(sizeof(*req.secInfo));
   fill_security_info(rrc, ue_p, req.secInfo);
 
-  /* Send E1 Bearer Context Modification Request (3GPP TS 38.463) */
-  sctp_assoc_t assoc_id = get_existing_cuup_for_ue(ue_p);
-  rrc->cucp_cuup.bearer_context_mod(assoc_id, &req);
+  e1_send_bearer_modification_request(rrc, ue_p, &req);
   free_e1ap_context_mod_request(&req);
 }
 
@@ -1335,6 +1403,47 @@ static void store_cgc(gNB_RRC_UE_t *UE, const byte_array_t *cgc)
     dump_cgc(UE->mcg.buf, UE->mcg.len);
 }
 
+/** @brief Complete a new UE context (RRCSetupRequest, or re-establishment that falls back to RRC setup)
+ *         and send the RRCSetup, or reject the UE */
+static void rrc_gNB_setup_new_ue(gNB_RRC_INST *rrc, rrc_gNB_ue_context_t *ue_context_p, const f1ap_initial_ul_rrc_message_t *msg)
+{
+  // If the DU to CU RRC Container IE is not included in the INITIAL UL RRC MESSAGE TRANSFER,
+  // the gNB-CU should reject the UE under the assumption that the gNB-DU is not able to serve such UE
+  if (msg->du2cu_rrc_container == NULL) {
+    // this will remove the UE context
+    rrc_gNB_generate_RRCReject(rrc, ue_context_p);
+    return;
+  }
+
+  gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+  byte_array_t cgc = {.buf = msg->du2cu_rrc_container, .len = msg->du2cu_rrc_container_length};
+  store_cgc(UE, &cgc);
+  // Add PCell to serving_cells array
+  nr_rrc_cell_container_t *cell = get_cell_by_cell_id(&rrc->cells, msg->nr_cellid);
+  if (!cell) {
+    LOG_E(NR_RRC, "Cell %ld not found, rejecting UE\n", msg->nr_cellid);
+    rrc_gNB_generate_RRCReject(rrc, ue_context_p);
+    return;
+  }
+  /* Update PCell in serving_cells array */
+  ue_serving_cell_t *added = rrc_update_ue_pcell(UE, cell);
+  if (added == NULL) {
+    LOG_E(NR_RRC, "RRCSetup: failed to add PCell (cell %ld)\n", cell->info.cell_id);
+    rrc_gNB_generate_RRCReject(rrc, ue_context_p);
+    return;
+  }
+  LOG_UE_EVENT(UE,
+               "Create UE context: CU UE ID %u DU UE ID %u (rnti: %04x, random ue id %lx)\n",
+               UE->rrc_ue_id,
+               msg->gNB_DU_ue_id,
+               UE->rnti,
+               UE->random_ue_identity);
+  UE->ongoing_reconfiguration = false;
+  UE->measConfig = nr_rrc_get_measconfig(rrc, msg->nr_cellid, UE);
+  activate_srb(UE, 1);
+  rrc_gNB_generate_RRCSetup(0, ue_context_p, msg->du2cu_rrc_container, msg->du2cu_rrc_container_length);
+}
+
 static void rrc_handle_RRCSetupRequest(gNB_RRC_INST *rrc,
                                        sctp_assoc_t assoc_id,
                                        const NR_RRCSetupRequest_IEs_t *rrcSetupRequest,
@@ -1390,36 +1499,8 @@ static void rrc_handle_RRCSetupRequest(gNB_RRC_INST *rrc,
     return;
   }
 
-  // If the DU to CU RRC Container IE is not included in the INITIAL UL RRC MESSAGE TRANSFER,
-  // the gNB-CU should reject the UE under the assumption that the gNB-DU is not able to serve such UE
-  if (msg->du2cu_rrc_container == NULL) {
-    // this will remove the UE context
-    rrc_gNB_generate_RRCReject(rrc, ue_context_p);
-    return;
-  }
-
-  gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
-  byte_array_t cgc = {.buf = msg->du2cu_rrc_container, .len = msg->du2cu_rrc_container_length};
-  store_cgc(UE, &cgc);
-  UE->establishment_cause = rrcSetupRequest->establishmentCause;
-  // Add PCell to serving_cells array
-  nr_rrc_cell_container_t *cell = get_cell_by_cell_id(&rrc->cells, msg->nr_cellid);
-  if (!cell) {
-    LOG_E(NR_RRC, "Cell %ld not found, rejecting UE\n", msg->nr_cellid);
-    rrc_gNB_generate_RRCReject(rrc, ue_context_p);
-    return;
-  }
-  /* Update PCell in serving_cells array */
-  ue_serving_cell_t *added = rrc_update_ue_pcell(UE, cell);
-  if (added == NULL) {
-    LOG_E(NR_RRC, "RRCSetup: failed to add PCell (cell %ld)\n", cell->info.cell_id);
-    rrc_gNB_generate_RRCReject(rrc, ue_context_p);
-    return;
-  }
-  UE->ongoing_reconfiguration = false;
-  UE->measConfig = nr_rrc_get_measconfig(rrc, msg->nr_cellid);
-  activate_srb(UE, 1);
-  rrc_gNB_generate_RRCSetup(0, ue_context_p, msg->du2cu_rrc_container, msg->du2cu_rrc_container_length);
+  ue_context_p->ue_context.establishment_cause = rrcSetupRequest->establishmentCause;
+  rrc_gNB_setup_new_ue(rrc, ue_context_p, msg);
 }
 
 static const char *get_reestab_cause(NR_ReestablishmentCause_t c)
@@ -1464,28 +1545,6 @@ static void f1u_dl_gtp_rollback(gNB_RRC_UE_t *UE)
     drb->du_tunnel_config = UE->ho_context->source->old_du_tunnel_config;
     LOG_W(NR_RRC, "DRB id %d rollback to tunnel TEID %x\n", drb->drb_id, drb->du_tunnel_config.teid);
   }
-}
-
-/** @brief Resolve previous/old cell (UE identity physCellId): same cell, else neighbor
- * of current cell, else any cell with that PCI in this DU. */
-static const nr_rrc_cell_container_t *get_previous_cell_by_pci_in_du(gNB_RRC_INST *rrc,
-                                                                     const nr_rrc_cell_container_t *current_cell,
-                                                                     const nr_rrc_du_container_t *du,
-                                                                     uint16_t pci)
-{
-  if (current_cell->info.pci == pci)
-    return current_cell;
-
-  const neighbour_cell_configuration_t *neigh_config = get_neighbour_cell_config(rrc, current_cell->info.cell_id);
-  if (neigh_config != NULL) {
-    const nr_neighbour_cell_t *neighbour = get_neighbour_cell_by_pci(neigh_config, pci);
-    if (neighbour != NULL) {
-      nr_rrc_cell_container_t *c = get_cell_by_cell_id(&rrc->cells, neighbour->nrcell_id);
-      if (c != NULL && c->assoc_id == du->assoc_id)
-        return c;
-    }
-  }
-  return rrc_get_cell_by_pci_for_du(&du->cells, pci);
 }
 
 /** @brief Process RRCReestablishmentRequest on CCCH (TS 38.331 clause 5.3.7.4).
@@ -1542,6 +1601,9 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
           msg->nr_cellid,
           assoc_id);
     return;
+  } else {
+    if (current_cell->info.pci != physCellId)
+      LOG_I(NR_RRC, "Reestablishment request received (PCI %d) and UE was attached to cell %ld\n", current_cell->info.pci, physCellId);
   }
 
   if (current_cell->mtc == NULL) {
@@ -1553,25 +1615,15 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
     goto fallback_rrc_setup;
   }
 
-  const nr_rrc_cell_container_t *cell = get_previous_cell_by_pci_in_du(rrc, current_cell, du, (uint16_t)physCellId);
-  if (cell == NULL) {
-    LOG_E(NR_RRC, "received CCCH message, but no corresponding cell found for PCI %ld in DU (assoc_id %d)\n", physCellId, assoc_id);
-    return;
-  }
-
   /* TS 38.331 §5.3.7.1: retrieve UE context (C-RNTI + physCellId): if it cannot be
    * retrieved, respond with RRCSetup (Fig. 5.3.7.1-2). */
-  ue_context_p = rrc_gNB_get_ue_context_by_rnti(rrc, assoc_id, old_rnti);
+  ue_context_p = rrc_gNB_get_ue_context_by_rnti_any_du(rrc, old_rnti, physCellId);
   if (ue_context_p == NULL) {
-    // Fallback 1: Try to find UE by RNTI only (re-establishment on different DU scenario)
-    ue_context_p = rrc_gNB_get_ue_context_by_rnti_any_du(rrc, old_rnti);
+    // Fallback: Try to find UE by source cell (handover scenario)
+    ue_context_p = rrc_gNB_get_ue_context_source_cell(rrc, physCellId, old_rnti);
     if (ue_context_p == NULL) {
-      // Fallback 2: Try to find UE by source cell (handover scenario)
-      ue_context_p = rrc_gNB_get_ue_context_source_cell(rrc, physCellId, old_rnti);
-      if (ue_context_p == NULL) {
-        LOG_E(NR_RRC, "NR_RRCReestablishmentRequest without UE context, fallback to RRC setup\n");
-        goto fallback_rrc_setup;
-      }
+      LOG_E(NR_RRC, "NR_RRCReestablishmentRequest without UE context, fallback to RRC setup\n");
+      goto fallback_rrc_setup;
     }
   }
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
@@ -1580,6 +1632,18 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
     /* no active security context, need to restart entire connection */
     LOG_E(NR_RRC, "UE requested Reestablishment without activated AS security\n");
     ngap_cause = NGAP_CAUSE_RADIO_NETWORK_RELEASE_DUE_TO_NGRAN_GENERATED_REASON;
+    goto fallback_rrc_setup;
+  }
+
+  /* TS 38.331 5.3.7.4, TS 33.501 6.11: verify the shortMAC-I before using the context. If it
+   * does not match, the UE context cannot be retrieved: do RRCSetup for the requesting UE and
+   * leave the existing UE untouched. */
+  const BIT_STRING_t *short_mac_i = &req->ue_Identity.shortMAC_I;
+  const uint16_t expected_short_mac_i =
+      nr_derive_short_mac_i(UE->integrity_algorithm, UE->kgnb, physCellId, current_cell->info.cell_id, old_rnti);
+  if (short_mac_i->size != 2 || ((short_mac_i->buf[0] << 8) | short_mac_i->buf[1]) != expected_short_mac_i) {
+    LOG_E(NR_RRC, "UE %d: shortMAC-I verification failed, fallback to RRC setup\n", UE->rrc_ue_id);
+    ue_context_p = NULL;
     goto fallback_rrc_setup;
   }
 
@@ -1592,12 +1656,20 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
     goto fallback_rrc_setup;
   }
 
+  /* The core already commanded the release of this UE (NGAP UE Context Release
+   * Command): the context is only kept until the F1 release completes, and the
+   * DU might have removed the UE already, so it cannot be re-established. */
+  if (UE->an_release) {
+    LOG_E(NR_RRC, "UE %d: release already commanded by core, fallback to RRC setup\n", UE->rrc_ue_id);
+    goto fallback_rrc_setup;
+  }
+
   f1_ue_data_t ue_data = cu_get_f1_ue_data(UE->rrc_ue_id);
 
   nr_ho_source_cu_t *source_ctx = UE->ho_context ? UE->ho_context->source : NULL;
   DevAssert(!source_ctx || source_ctx->cell != NULL);
   const nr_rrc_cell_container_t *source_cell = source_ctx ? source_ctx->cell : NULL;
-  bool ho_reestab_on_source = source_cell ? cell->info.cell_id == source_cell->info.cell_id : false;
+  bool ho_reestab_on_source = source_cell && current_cell->info.cell_id == source_cell->info.cell_id;
 
   if (ho_reestab_on_source) {
     /* the UE came back on the source DU while doing handover, release at
@@ -1610,7 +1682,7 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
         UE->xids[i] = RRC_ACTION_NONE;
     }
 
-    source_ctx->ho_cancel(rrc, UE);
+    source_ctx->ho_cancel(rrc, UE, HO_CAUSE_RADIO_INTERFACE_FAILURE);
     f1u_dl_gtp_rollback(UE);
 
     /* we need the original CellGroupConfig */
@@ -1621,7 +1693,7 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
     bool success = cu_update_f1_ue_data(UE->rrc_ue_id, &ue_data);
     DevAssert(success);
     nr_rrc_finalize_ho(UE);
-  } else if (physCellId != cell->info.pci) {
+  } else if (physCellId != current_cell->info.pci) {
     /* Check if this is a different DU scenario or "too fast movement" scenario */
     if (assoc_id != ue_data.du_assoc_id) {
       /* Different DU scenario - physCellId differs because UE is re-establishing on a different DU.
@@ -1630,10 +1702,10 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
       const sctp_assoc_t old_du_assoc_id = ue_data.du_assoc_id;
       const uint32_t old_du_ue_id = ue_data.secondary_ue;
       LOG_I(NR_RRC,
-            "UE %d: Re-establishment on different DU (physCellId %ld from old cell != %d from new DU, du_assoc_id %d -> %d)\n",
+            "UE %d: Re-establishment on different DU (physCellId %ld from old cell != %d from new DU, du_assoc_id %d -> %d) releasing UE on old DU\n",
             UE->rrc_ue_id,
             physCellId,
-            cell->info.pci,
+            current_cell->info.pci,
             ue_data.du_assoc_id,
             assoc_id);
 
@@ -1672,7 +1744,7 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
       LOG_I(NR_RRC,
             "RRC Reestablishment Request from different physCellId (%ld) than current physCellId (%d), fallback to RRC setup\n",
             physCellId,
-            cell->info.pci);
+            current_cell->info.pci);
       ngap_cause = NGAP_CAUSE_RADIO_NETWORK_RELEASE_DUE_TO_NGRAN_GENERATED_REASON;
       goto fallback_rrc_setup;
     }
@@ -1684,10 +1756,11 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
   UE->rnti = msg->crnti;
 
   /* Update PCell in serving_cells array */
-  DevAssert(cell->info.cell_id == msg->nr_cellid);
-  added = rrc_update_ue_pcell(UE, cell);
+  // use current_cell (where the request arrived), not the previous cell
+  DevAssert(current_cell->info.cell_id == msg->nr_cellid);
+  added = rrc_update_ue_pcell(UE, current_cell);
   if (added == NULL) {
-    LOG_E(NR_RRC, "Reestablishment: failed to add PCell (cell %ld)\n", cell->info.cell_id);
+    LOG_E(NR_RRC, "Reestablishment: failed to add PCell (cell %ld)\n", current_cell->info.cell_id);
     return;
   }
 
@@ -1695,7 +1768,13 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
   bool success = cu_update_f1_ue_data(UE->rrc_ue_id, &ue_data);
   DevAssert(success);
 
-  rrc_gNB_generate_RRCReestablishment(ue_context_p, old_rnti, cell);
+  for (int xid = 0; xid < NR_RRC_TRANSACTION_IDENTIFIER_NUMBER; ++xid) {
+    if (UE->xids[xid] == RRC_PDUSESSION_ESTABLISH || UE->xids[xid] == RRC_PDUSESSION_MODIFY
+        || UE->xids[xid] == RRC_PDUSESSION_RELEASE || UE->xids[xid] == RRC_PDUSESSION_RESOURCE_NOTIFY) {
+      UE->xids[xid] = RRC_ACTION_NONE;
+    }
+  }
+  rrc_gNB_generate_RRCReestablishment(ue_context_p, old_rnti, current_cell);
   return;
 
 fallback_rrc_setup:
@@ -1703,18 +1782,15 @@ fallback_rrc_setup:
   random_value = random_value & NR_RRC_RANDOM_VALUE_39_BIT_MASK;
 
   ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = ngap_cause};
-  /* request release of the "old" UE in case it exists */
-  if (ue_context_p != NULL)
+  /* request release of the "old" UE in case it exists, unless the core
+   * already commanded it */
+  if (ue_context_p != NULL && !ue_context_p->ue_context.an_release)
     rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(0, ue_context_p, cause);
 
   rrc_gNB_ue_context_t *new = rrc_gNB_create_ue_context(assoc_id, msg->crnti, rrc, random_value, msg->gNB_DU_ue_id);
   if (!new)
     return;
-  activate_srb(&new->ue_context, 1);
-  added = rrc_update_ue_pcell(&new->ue_context, current_cell);
-  DevAssert(added);
-  rrc_gNB_generate_RRCSetup(0, new, msg->du2cu_rrc_container, msg->du2cu_rrc_container_length);
-  return;
+  rrc_gNB_setup_new_ue(rrc, new, msg);
 }
 
 static void nr_rrc_count_ss_sinr_dist(gNB_RRC_INST *rrc, const NR_MeasResults_t *mr)
@@ -1751,6 +1827,27 @@ static void process_Periodical_Measurement_Report(gNB_RRC_UE_t *ue_ctxt, NR_Meas
   measurementReport->criticalExtensions.choice.measurementReport = NULL;
 }
 
+/* Reads the PCI and cell RSRP (in dBm) of a measurement result. physCellId, the SSB and
+ * CSI-RS cell results and their RSRP are all optional (TS 38.331 MeasResultNR and
+ * MeasQuantityResults): returns false if one of them is missing. */
+static bool get_meas_result_pci_rsrp(const NR_MeasResultNR_t *mr, int *pci, int *rsrp)
+{
+  if (!mr->physCellId)
+    return false;
+  const struct NR_MeasResultNR__measResult__cellResults *cr = &mr->measResult.cellResults;
+  const NR_RSRP_Range_t *r = NULL;
+  if (cr->resultsSSB_Cell && cr->resultsSSB_Cell->rsrp)
+    r = cr->resultsSSB_Cell->rsrp;
+  else if (cr->resultsCSI_RS_Cell && cr->resultsCSI_RS_Cell->rsrp)
+    r = cr->resultsCSI_RS_Cell->rsrp;
+  if (!r)
+    return false;
+  *pci = *mr->physCellId;
+  // TS 38.133 Table 10.1.6.1-1: SS-RSRP and CSI-RSRP measurement report mapping
+  *rsrp = *r - 157;
+  return true;
+}
+
 static void process_Event_Based_Measurement_Report(gNB_RRC_INST *rrc,
                                                    gNB_RRC_UE_t *ue,
                                                    NR_ReportConfigNR_t *report,
@@ -1778,12 +1875,13 @@ static void process_Event_Based_Measurement_Report(gNB_RRC_INST *rrc,
 
       for (int serving_cell_idx = 0; serving_cell_idx < measResults->measResultServingMOList.list.count; serving_cell_idx++) {
         const NR_MeasResultServMO_t *meas_result_serv_MO = measResults->measResultServingMOList.list.array[serving_cell_idx];
-        scell_pci = *(meas_result_serv_MO->measResultServingCell.physCellId);
-        if (meas_result_serv_MO->measResultServingCell.measResult.cellResults.resultsSSB_Cell) {
-          servingCellRSRP = *(meas_result_serv_MO->measResultServingCell.measResult.cellResults.resultsSSB_Cell->rsrp) - 157;
-        } else {
-          servingCellRSRP = *(meas_result_serv_MO->measResultServingCell.measResult.cellResults.resultsCSI_RS_Cell->rsrp) - 157;
+        int pci, rsrp;
+        if (!get_meas_result_pci_rsrp(&meas_result_serv_MO->measResultServingCell, &pci, &rsrp)) {
+          LOG_W(NR_RRC, "UE %d: A3 report: serving cell result without PCI or RSRP, ignoring it\n", ue->rrc_ue_id);
+          continue;
         }
+        scell_pci = pci;
+        servingCellRSRP = rsrp;
         LOG_D(NR_RRC, "Serving Cell RSRP: %d\n", servingCellRSRP);
       }
 
@@ -1796,15 +1894,10 @@ static void process_Event_Based_Measurement_Report(gNB_RRC_INST *rrc,
       const NR_MeasResultListNR_t *measResultListNR = measResults->measResultNeighCells->choice.measResultListNR;
       for (int neigh_meas_idx = 0; neigh_meas_idx < measResultListNR->list.count; neigh_meas_idx++) {
         const NR_MeasResultNR_t *meas_result_neigh_cell = (measResultListNR->list.array[neigh_meas_idx]);
-        const int neighbour_pci = *(meas_result_neigh_cell->physCellId);
-
-        // TS 138 133 Table 10.1.6.1-1: SS-RSRP and CSI-RSRP measurement report mapping
-        const struct NR_MeasResultNR__measResult__cellResults *cellResults = &(meas_result_neigh_cell->measResult.cellResults);
-
-        if (cellResults->resultsSSB_Cell) {
-          neighbourCellRSRP = *(cellResults->resultsSSB_Cell->rsrp) - 157;
-        } else {
-          neighbourCellRSRP = *(cellResults->resultsCSI_RS_Cell->rsrp) - 157;
+        int neighbour_pci;
+        if (!get_meas_result_pci_rsrp(meas_result_neigh_cell, &neighbour_pci, &neighbourCellRSRP)) {
+          LOG_W(NR_RRC, "UE %d: A3 report: neighbour result without PCI or RSRP, ignoring it\n", ue->rrc_ue_id);
+          continue;
         }
 
         LOG_I(NR_RRC,
@@ -1846,17 +1939,31 @@ static void process_Event_Based_Measurement_Report(gNB_RRC_INST *rrc,
           if (!a3_event_configuration)
             a3_event_configuration = get_a3_configuration(rrc, -1);
           // Additional check - This part can be modified according to additional cell specific Handover Margin
-          // a3-Offset: The actual value is field value * 0.5 dB.
+          // a3-Offset and Hysteresis: the actual value is field value * 0.5 dB (TS 38.331 6.3.2)
           if (a3_event_configuration
-              && ((a3_event_configuration->a3_offset * 0.5 + a3_event_configuration->hysteresis)
+              && ((a3_event_configuration->a3_offset + a3_event_configuration->hysteresis) * 0.5
                   < (neighbourCellRSRP - servingCellRSRP))) {
             if (neighbourCellRSRP > best_rsrp) {
               // UE can send multiple neighbour cells A3 event report in 1 Meas Report. So, we need to find the best neighbour
               best_rsrp = neighbourCellRSRP;
-              LOG_I(NR_RRC, "HO LOG: Serving Cell RSRP: %d - Best Neighbor RSRP: %d ! Trigger N2 HO\n", servingCellRSRP, best_rsrp);
-              nr_rrc_trigger_n2_ho(rrc, ue, neighbour);
+              const rrc_xn_candidate_t *xn_cand = rrc_find_xn_candidate(rrc, neighbour->gNB_ID);
+              if (xn_cand) {
+                LOG_I(NR_RRC,
+                      "Xn HO source: UE %d: A3 serving RSRP %d, neighbour RSRP %d, trigger to gNB_ID 0x%x (assoc_id %d)\n",
+                      ue->rrc_ue_id,
+                      servingCellRSRP,
+                      best_rsrp,
+                      neighbour->gNB_ID,
+                      xn_cand->assoc_id);
+                nr_rrc_trigger_xn_ho(rrc, ue, neighbour);
+                LOG_D(NR_RRC, "HO LOG: Trigger Xn HO for the neighbour gnb: %u cell: %lu\n", neighbour->gNB_ID, neighbour->nrcell_id);
+              } else {
+                LOG_I(NR_RRC, "HO LOG: Serving RSRP: %d Best Neighbour RSRP: %d — Trigger N2 HO (no Xn)\n",
+                      servingCellRSRP, best_rsrp);
+                nr_rrc_trigger_n2_ho(rrc, ue, neighbour);
+                LOG_D(NR_RRC, "HO LOG: Trigger N2 HO for the neighbour gnb: %u cell: %lu\n", neighbour->gNB_ID, neighbour->nrcell_id);
+              }
             }
-            LOG_D(NR_RRC, "HO LOG: Trigger N2 HO for the neighbour gnb: %u cell: %lu\n", neighbour->gNB_ID, neighbour->nrcell_id);
           }
         } else if (target_cell && neighbour) {
           /* we know the cell and are connected to the DU! */
@@ -1892,6 +1999,12 @@ static void rrc_gNB_process_MeasurementReport(gNB_RRC_INST *rrc, gNB_RRC_UE_t *U
 
   NR_MeasurementReport_IEs_t *measurementReport_IEs = measurementReport->criticalExtensions.choice.measurementReport;
   const NR_MeasId_t measId = measurementReport_IEs->measResults.measId;
+
+  /* check NR-DC measurement */
+  if (measId == get_scg_measurement_id(UE)) {
+    rrc_gnb_nrdc_measurement_received(rrc, UE, measurementReport);
+    return;
+  }
 
   NR_MeasIdToAddMod_t *meas_id_s = NULL;
   for (int meas_idx = 0; meas_idx < meas_config->measIdToAddModList->list.count; meas_idx++) {
@@ -1983,6 +2096,12 @@ static void handle_ueCapabilityInformation(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, 
   int xid = ue_cap_info->rrc_TransactionIdentifier;
   rrc_action_t a = UE->xids[xid];
   UE->xids[xid] = RRC_ACTION_NONE;
+
+  if (a == RRC_F1_NRDC_IN_PROGRESS) {
+    rrc_gnb_nrdc_ue_capabilities_received(rrc, UE, ue_cap_info);
+    return;
+  }
+
   if (a != RRC_UECAPABILITY_ENQUIRY) {
     LOG_E(NR_RRC, "UE %d: received unsolicited UE Capability Information, aborting procedure\n", UE->rrc_ue_id);
     return;
@@ -2001,14 +2120,15 @@ static void handle_ueCapabilityInformation(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, 
 
     /* Encode UE-CapabilityRAT-ContainerList for sending to the DU */
     FREE_AND_ZERO_BYTE_ARRAY(UE->ue_cap_buffer);
-    UE->ue_cap_buffer.len = uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRAT_ContainerList,
+    ssize_t encoded =  uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRAT_ContainerList,
                                                       NULL,
                                                       ue_CapabilityRAT_ContainerList,
                                                       (void **)&UE->ue_cap_buffer.buf);
-    if (UE->ue_cap_buffer.len <= 0) {
+    if (encoded <= 0) {
       LOG_E(NR_RRC, "could not encode UE-CapabilityRAT-ContainerList, abort handling capabilities\n");
       return;
     }
+    UE->ue_cap_buffer.len = encoded;
     LOG_UE_UL_EVENT(UE, "Received UE capabilities\n");
 
     for (int i = 0; i < ue_CapabilityRAT_ContainerList->list.count; i++) {
@@ -2186,9 +2306,15 @@ static void handle_rrcReconfigurationComplete(gNB_RRC_INST *rrc, gNB_RRC_UE_t *U
   UE->ue_reconfiguration_counter++;
   UE->ongoing_reconfiguration = false;
 
+  bool start_nrdc = false;
+
   switch (UE->xids[xid]) {
     case RRC_PDUSESSION_RELEASE: {
       rrc_gNB_send_NGAP_PDUSESSION_RELEASE_RESPONSE(rrc, UE, xid);
+      reset_delayed_action(&UE->delayed_action);
+    } break;
+    case RRC_PDUSESSION_RESOURCE_NOTIFY: {
+      rrc_gNB_send_NGAP_PDUSESSION_RESOURCE_NOTIFY(rrc, UE, xid);
       reset_delayed_action(&UE->delayed_action);
     } break;
     case RRC_PDUSESSION_ESTABLISH:
@@ -2205,6 +2331,8 @@ static void handle_rrcReconfigurationComplete(gNB_RRC_INST *rrc, gNB_RRC_UE_t *U
               "UE %d: RRC Reconfiguration Complete for PDU session establishment, but no PDU sessions were setup\n",
               UE->rrc_ue_id);
       reset_delayed_action(&UE->delayed_action);
+      /* once a PDU session is established, we can start NR-DC */
+      start_nrdc = true;
       break;
     case RRC_PDUSESSION_MODIFY:
       rrc_gNB_send_NGAP_PDUSESSION_MODIFY_RESP(rrc, UE, xid);
@@ -2216,6 +2344,10 @@ static void handle_rrcReconfigurationComplete(gNB_RRC_INST *rrc, gNB_RRC_UE_t *U
       break;
     case RRC_ACTION_NONE:
       LOG_E(RRC, "UE %d: Received RRC Reconfiguration Complete with xid %d while no transaction is ongoing\n", UE->rrc_ue_id, xid);
+      break;
+    case RRC_F1_NRDC_IN_PROGRESS:
+      rrc_gnb_nrdc_rrc_reconfiguration_complete_received(rrc, UE, xid);
+      reset_delayed_action(&UE->delayed_action);
       break;
     default:
       LOG_E(RRC, "UE %d: Received unexpected transaction type %d for xid %d\n", UE->rrc_ue_id, UE->xids[xid], xid);
@@ -2247,6 +2379,9 @@ static void handle_rrcReconfigurationComplete(gNB_RRC_INST *rrc, gNB_RRC_UE_t *U
   };
   rrc->mac_rrc.ue_context_modification_request(ue_data.du_assoc_id, &req);
   /* nothing to be freed */
+
+  if (start_nrdc)
+    rrc_gnb_nrdc_start(rrc, UE);
 }
 
 static void rrc_gNB_generate_UECapabilityEnquiry(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue)
@@ -2256,8 +2391,13 @@ static void rrc_gNB_generate_UECapabilityEnquiry(gNB_RRC_INST *rrc, gNB_RRC_UE_t
   T(T_ENB_RRC_UE_CAPABILITY_ENQUIRY, T_INT(rrc->module_id), T_INT(0), T_INT(0), T_INT(ue->rrc_ue_id));
   uint8_t xid = rrc_gNB_get_next_transaction_identifier(rrc->module_id);
   ue->xids[xid] = RRC_UECAPABILITY_ENQUIRY;
-  int size = do_NR_SA_UECapabilityEnquiry(buffer, xid);
-  LOG_I(NR_RRC, "UE %d: Logical Channel DL-DCCH, Generate NR UECapabilityEnquiry (bytes %d, xid %d)\n", ue->rrc_ue_id, size, xid);
+  nr_rrc_cell_container_t *pcell = rrc_get_pcell_for_ue(rrc, ue);
+  DevAssert(pcell != NULL);
+  const int band = pcell->info.mode == NR_MODE_TDD ? pcell->info.tdd.dlul.band : pcell->info.fdd.dl.band;
+
+  int size = do_NR_SA_UECapabilityEnquiry(buffer, xid, band);
+  LOG_I(NR_RRC, "UE %d: Logical Channel DL-DCCH, Generate NR UECapabilityEnquiry for band %d (bytes %d, xid %d)\n", 
+    ue->rrc_ue_id, band, size, xid);
 
   AssertFatal(!NODE_IS_DU(rrc->node_type), "illegal node type DU!\n");
 
@@ -2331,8 +2471,15 @@ static int rrc_gNB_decode_dcch(gNB_RRC_INST *rrc, const f1ap_ul_rrc_message_t *m
         rrc_gNB_send_NGAP_UPLINK_NAS(rrc, UE, ul_dcch_msg);
         break;
 
-      case NR_UL_DCCH_MessageType__c1_PR_securityModeComplete:
+      case NR_UL_DCCH_MessageType__c1_PR_securityModeComplete: {
         LOG_UE_UL_EVENT(UE, "Received Security Mode Complete\n");
+        /* only accept the answer to a SecurityModeCommand we sent */
+        const long xid = ul_dcch_msg->message.choice.c1->choice.securityModeComplete->rrc_TransactionIdentifier;
+        if (UE->xids[xid] != RRC_SECURITY_MODE_COMMAND) {
+          LOG_E(NR_RRC, "UE %d: SecurityModeComplete with xid %ld without SecurityModeCommand, ignoring\n", UE->rrc_ue_id, xid);
+          break;
+        }
+        UE->xids[xid] = RRC_ACTION_NONE;
         /* configure ciphering */
         nr_rrc_pdcp_config_security(UE, true);
         UE->as_security_active = true;
@@ -2363,6 +2510,7 @@ static int rrc_gNB_decode_dcch(gNB_RRC_INST *rrc, const f1ap_ul_rrc_message_t *m
           rrc_forward_ue_nas_message(rrc, UE);
         }
         break;
+      }
 
       case NR_UL_DCCH_MessageType__c1_PR_securityModeFailure:
         LOG_E(NR_RRC, "UE %d: received securityModeFailure\n", ue_context_p->ue_context.rrc_ue_id);
@@ -2377,6 +2525,10 @@ static int rrc_gNB_decode_dcch(gNB_RRC_INST *rrc, const f1ap_ul_rrc_message_t *m
         LOG_UE_UL_EVENT(UE, "Received RRCReestablishmentComplete\n");
         const NR_RRCReestablishmentComplete_t *rc = ul_dcch_msg->message.choice.c1->choice.rrcReestablishmentComplete;
         handle_rrcReestablishmentComplete(rrc, UE, rc);
+        break;
+
+      case NR_UL_DCCH_MessageType__c1_PR_scgFailureInformation:
+        nrdc_handle_scg_failure_information(rrc, UE, ul_dcch_msg->message.choice.c1->choice.scgFailureInformation);
         break;
 
       default:
@@ -2491,12 +2643,12 @@ static gtpu_tunnel_t f1u_gtp_update(uint32_t teid, const in_addr_t addr)
 /**
  * @brief Update DRB TEID information in RRC storage from received DRB list
  */
-static void store_du_f1u_tunnel(const f1ap_drb_setup_t *drbs, int n, gNB_RRC_UE_t *ue)
+void store_du_f1u_tunnel(const f1ap_drb_setup_t *drbs, int n, gNB_RRC_UE_t *ue)
 {
   for (int i = 0; i < n; i++) {
     const f1ap_drb_setup_t *drb_f1 = &drbs[i];
     AssertFatal(drb_f1->up_dl_tnl_len == 1, "can handle only one UP param\n");
-    AssertFatal(drb_f1->id < MAX_DRBS_PER_UE, "illegal DRB ID %d\n", drb_f1->id);
+    AssertFatal(drb_f1->id > 0 && drb_f1->id <= MAX_DRBS_PER_UE, "illegal DRB ID %d\n", drb_f1->id);
     drb_t *drb = get_drb(&ue->drbs, drb_f1->id);
     DevAssert(drb);
     drb->du_tunnel_config = f1u_gtp_update(drb_f1->up_dl_tnl[0].teid, drb_f1->up_dl_tnl[0].tl_address);
@@ -2505,7 +2657,7 @@ static void store_du_f1u_tunnel(const f1ap_drb_setup_t *drbs, int n, gNB_RRC_UE_
 
 static DRB_nGRAN_to_mod_t get_e1_drb_mod_pdcp_status(const drb_t *drb,
                                                      bearer_context_pdcp_config_t *pdcp_config,
-                                                     const ngap_drb_status_t *drb_status)
+                                                     const rrc_drb_pdcp_status_t *drb_status)
 {
   DevAssert(drb_status);
   DevAssert(pdcp_config);
@@ -2518,30 +2670,14 @@ static DRB_nGRAN_to_mod_t get_e1_drb_mod_pdcp_status(const drb_t *drb,
   *drb_to_mod.pdcp_config = *pdcp_config;
   drb_to_mod.pdcp_status = calloc_or_fail(1, sizeof(*drb_to_mod.pdcp_status));
   drb_to_mod.pdcp_status->dl_count.hfn = drb_status->dl_count.hfn;
-  drb_to_mod.pdcp_status->dl_count.sn = drb_status->dl_count.pdcp_sn;
+  drb_to_mod.pdcp_status->dl_count.sn = drb_status->dl_count.sn;
   drb_to_mod.pdcp_status->ul_count.hfn = drb_status->ul_count.hfn;
-  drb_to_mod.pdcp_status->ul_count.sn = drb_status->ul_count.pdcp_sn;
+  drb_to_mod.pdcp_status->ul_count.sn = drb_status->ul_count.sn;
   return drb_to_mod;
 }
 
-/** @brief Send E1 bearer context modification request to CU-UP */
-static void e1_send_bearer_modification_request(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, e1ap_bearer_mod_req_t *req)
-{
-  if (req->numPDUSessionsMod == 0) {
-    LOG_W(NR_RRC, "UE %d: No PDU sessions to modify in E1 bearer update\n", UE->rrc_ue_id);
-    return;
-  }
-
-  DevAssert(req->numPDUSessions == 0);
-  req->secInfo = malloc_or_fail(sizeof(*req->secInfo));
-  fill_security_info(rrc, UE, req->secInfo);
-
-  sctp_assoc_t assoc_id = get_existing_cuup_for_ue(UE);
-  rrc->cucp_cuup.bearer_context_mod(assoc_id, req);
-}
-
 /** @brief Send E1 bearer updates for DRBs to setup from F1 UE Context Modification Response */
-static void e1_send_bearer_updates(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, int n, f1ap_drb_setup_t *drbs)
+void e1_send_bearer_updates(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, int n, f1ap_drb_setup_t *drbs)
 {
   if (!is_cuup_associated(rrc) || n <= 0)
     return;
@@ -2596,11 +2732,19 @@ static void e1_request_pdcp_status(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
   free_e1ap_context_mod_request(&req);
 }
 
-/** @brief Notify CU-UP with PDCP status during handover */
-void e1_notify_pdcp_status(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, const ngap_drb_status_t *drb_status)
+/** @brief Notify CU-UP with PDCP status during handover (N2 or Xn) */
+void e1_notify_pdcp_status(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, const rrc_drb_pdcp_status_t *drb_status)
 {
   if (!is_cuup_associated(rrc) || !drb_status)
     return;
+
+  /* the DRB ID comes from the peer (SN/RAN Status Transfer): check it before the lookup */
+  const int drb_id = drb_status->drb_id;
+  drb_t *drb = drb_id >= 1 && drb_id <= MAX_DRBS_PER_UE ? get_drb(&UE->drbs, drb_id) : NULL;
+  if (!drb) {
+    LOG_E(NR_RRC, "UE %d: cannot forward PDCP status, unknown DRB %d\n", UE->rrc_ue_id, drb_id);
+    return;
+  }
 
   e1ap_bearer_mod_req_t req = {
       .gNB_cu_cp_ue_id = UE->rrc_ue_id,
@@ -2610,12 +2754,10 @@ void e1_notify_pdcp_status(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, const ngap_drb_s
   DevAssert(num_pdu_sessions > 0);
   req.pduSessionMod = calloc_or_fail(num_pdu_sessions, sizeof(*req.pduSessionMod));
 
-  FOR_EACH_SEQ_ARR(drb_t *, drb, &UE->drbs) {
-    LOG_I(NR_RRC, "Forward PDCP Status to CU-UP (drb_id=%d)\n", drb->drb_id);
-    bearer_context_pdcp_config_t pdcp_config = set_bearer_context_pdcp_config(drb->pdcp_config, rrc->configuration.um_on_default_drb, UE->redcap_cap);
-    DRB_nGRAN_to_mod_t drb_to_mod = get_e1_drb_mod_pdcp_status(drb, &pdcp_config, drb_status);
-    append_e1_drb_mod_req(&req, UE, drb->drb_id, &drb_to_mod);
-  }
+  LOG_I(NR_RRC, "Forward PDCP Status to CU-UP (drb_id=%d)\n", drb_id);
+  bearer_context_pdcp_config_t pdcp_config = set_bearer_context_pdcp_config(drb->pdcp_config, rrc->configuration.um_on_default_drb, UE->redcap_cap);
+  DRB_nGRAN_to_mod_t drb_to_mod = get_e1_drb_mod_pdcp_status(drb, &pdcp_config, drb_status);
+  append_e1_drb_mod_req(&req, UE, drb_id, &drb_to_mod);
 
   e1_send_bearer_modification_request(rrc, UE, &req);
   free_e1ap_context_mod_request(&req);
@@ -2688,6 +2830,9 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
   UE->f1_ue_context_active = true;
 
+  if (UE->nrdc && rrc_gnb_nrdc_wait_for_f1_context_setup_response(UE))
+    return nrdc_rrc_CU_process_ue_context_setup_response(UE, rrc, resp);
+
   // Store the encoded CellGroupConfig for transparent forwarding
   byte_array_t *cgc = &resp->du_to_cu_rrc_info.cell_group_config;
   store_cgc(UE, cgc);
@@ -2703,6 +2848,19 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
     return;
   }
 
+  /* full config is used to reset PDCP COUNT, in which case we must
+   * derive a new K_gNB from the current one
+   * Note: in the future, if 'do_full_config' is to be used for another
+   * procedure, the logic here needs to be adapted.
+   */
+  if (UE->ho_context && UE->ho_context->do_full_config) {
+    nr_rrc_cell_container_t *ue_cell = rrc_get_pcell_for_ue(rrc, UE);
+    AssertFatal(ue_cell != NULL, "cannot get source cell for UE %u\n", UE->rrc_ue_id);
+    uint32_t ssb_arfcn = get_ssb_arfcn(ue_cell);
+    const uint8_t *base_key = UE->kgnb;
+    nr_derive_key_ng_ran_star(ue_cell->info.pci, ssb_arfcn, base_key, UE->kgnb);
+  }
+
   if (resp->drbs_len > 0) {
     int num_drb = seq_arr_size(&UE->drbs);
     DevAssert(num_drb == 0 || num_drb == resp->drbs_len);
@@ -2711,7 +2869,7 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
      * seems buggy and does not ack, so simply check that locally we activated */
     AssertFatal(UE->Srb[1].Active && UE->Srb[2].Active, "SRBs 1 and 2 must be active during DRB Establishment");
     store_du_f1u_tunnel(resp->drbs, resp->drbs_len, UE);
-    if (num_drb == 0)
+    if (UE->ho_context == NULL)
       e1_send_bearer_updates(rrc, UE, resp->drbs_len, resp->drbs);
     else
       cuup_notify_reestablishment(rrc, UE);
@@ -2757,6 +2915,11 @@ static void rrc_CU_process_ue_context_release_request(MessageDef *msg_p, sctp_as
   }
 
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+
+  if (UE->nrdc != NULL)
+    /* UE has NR-DC connection, send release to the SCG DU */
+    nrdc_scg_ue_release(rrc, UE);
+
   if (UE->ho_context != NULL) {
     nr_ho_source_cu_t *source_ctx = UE->ho_context->source;
     bool from_source_du = source_ctx && source_ctx->cell->assoc_id == assoc_id;
@@ -2794,7 +2957,10 @@ static void rrc_CU_process_ue_context_release_request(MessageDef *msg_p, sctp_as
   }
 
   /* TODO: marshall types correctly */
-  LOG_I(NR_RRC, "received UE Context Release Request for UE %u, forwarding to AMF\n", req->gNB_CU_ue_id);
+  LOG_I(NR_RRC,
+        "received UE Context Release Request for UE %u from DU (assoc_id %d), forwarding to AMF\n",
+        req->gNB_CU_ue_id,
+        assoc_id);
   ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_RADIO_CONNECTION_WITH_UE_LOST};
   rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(instance, ue_context_p, cause);
 }
@@ -2809,11 +2975,14 @@ static void rrc_delete_ue_data(gNB_RRC_UE_t *UE)
   ASN_STRUCT_FREE(asn_DEF_NR_MeasResults, UE->measResults);
   FREE_AND_ZERO_BYTE_ARRAY(UE->ue_cap_buffer);
   free_MeasConfig(UE->measConfig);
+  reset_all_measurement_ids(UE);
   free(UE->redcap_cap);
   UE->redcap_cap = NULL;
   seq_arr_free(&UE->pduSessions, free_pdusession);
   seq_arr_free(&UE->drbs, free_drb);
   seq_arr_free(&UE->serving_cells, NULL);
+  if (UE->nrdc)
+    rrc_gnb_free_nrdc(UE);
 }
 
 void rrc_remove_ue(gNB_RRC_INST *rrc, rrc_gNB_ue_context_t *ue_context_p)
@@ -2823,6 +2992,13 @@ void rrc_remove_ue(gNB_RRC_INST *rrc, rrc_gNB_ue_context_t *ue_context_p)
    * are in E1, we also need to free the UE in the CU-CP, so call it twice to
    * cover all cases */
   nr_pdcp_remove_UE(UE->rrc_ue_id);
+  /* Xn handover source: tell the target to release the UE prepared for this handover */
+  xn_ue_data_t xn_ue;
+  if (UE->ho_context && UE->ho_context->source && xn_get_ue(XN_ROLE_SOURCE, UE->rrc_ue_id, &xn_ue))
+    UE->ho_context->source->ho_cancel(rrc, UE, HO_CAUSE_UNSPECIFIED);
+  /* the rrc_ue_id is reused: drop the Xn handover of this UE, if any */
+  if (xn_remove_ue(UE->rrc_ue_id))
+    LOG_W(NR_RRC, "UE %u: removed during an Xn handover\n", UE->rrc_ue_id);
   LOG_I(NR_RRC, "removed UE CU UE ID %u/RNTI %04x \n", UE->rrc_ue_id, UE->rnti);
   rrc_delete_ue_data(UE);
   rrc_gNB_remove_ue_context(rrc, ue_context_p);
@@ -2840,11 +3016,24 @@ static void rrc_CU_process_ue_context_release_complete(MessageDef *msg_p)
   }
 
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+
+  /* check if this message is for NR-DC */
+  if (UE->nrdc) {
+    /* if the message is handled by the NR-DC module, do nothing more */
+    if (nrdc_handle_f1_context_release_complete(rrc, UE, complete))
+      return;
+  }
+
   if (UE->an_release) {
     /* only trigger release if it has been requested by core
      * otherwise, it might be CU that requested release on a DU during normal
      * operation (i.e, handover) */
     rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_COMPLETE(0, UE->rrc_ue_id, &UE->pduSessions);
+    rrc_remove_ue(RC.nrrrc[0], ue_context_p);
+  } else if (UE->xn_released && cu_get_f1_ue_data(UE->rrc_ue_id).du_assoc_id == msg_p->ittiMsgHeader.originInstance) {
+    /* Xn handover source: the UE is served by the target, release the NGAP context locally,
+     * without AMF signalling. Only on the completion from the DU the release was sent to */
+    rrc_gNB_send_NGAP_UE_CONTEXT_LOCAL_RELEASE(UE->rrc_ue_id);
     rrc_remove_ue(RC.nrrrc[0], ue_context_p);
   }
 }
@@ -2859,6 +3048,12 @@ static void rrc_CU_process_ue_context_modification_response(MessageDef *msg_p, i
     return;
   }
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+
+  if (UE->nrdc && rrc_gnb_nrdc_wait_for_f1_context_modification_response(UE))
+    return nrdc_rrc_CU_process_ue_context_modification_response(UE, rrc, resp);
+
+  if (UE->nrdc && rrc_gnb_nrdc_wait_for_scg_failure_context_modification_response(UE))
+    return nrdc_scg_failure_context_modification_response(UE, rrc, resp);
 
   bool is_inter_cu_ho = UE->ho_context && UE->ho_context->source && !UE->ho_context->target;
   if (resp->drbs_len > 0) { // DRB to setup
@@ -2958,7 +3153,12 @@ static void rrc_CU_process_ue_modification_required(MessageDef *msg_p, instance_
     return;
   }
 
-  if (required->du_to_cu_rrc_information && required->du_to_cu_rrc_information->cellGroupConfig) {
+  if (required->du_to_cu_rrc_information && required->du_to_cu_rrc_information->meas_gap_config)
+    LOG_W(NR_RRC, "UE %d: handling of measGapConfig not implemented, ignoring it\n", UE->rrc_ue_id);
+  if (required->du_to_cu_rrc_information && required->du_to_cu_rrc_information->requested_p_max_fr1)
+    LOG_W(NR_RRC, "UE %d: handling of requestedP_MaxFR1 not implemented, ignoring it\n", UE->rrc_ue_id);
+
+  if (required->du_to_cu_rrc_information && required->du_to_cu_rrc_information->cell_group_config.len > 0) {
     gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
     LOG_I(RRC,
           "UE Context Modification Required: new CellGroupConfig for UE ID %d/RNTI %04x, triggering reconfiguration\n",
@@ -2966,11 +3166,7 @@ static void rrc_CU_process_ue_modification_required(MessageDef *msg_p, instance_
           UE->rnti);
 
     // Store the encoded CellGroupConfig for transparent forwarding
-    uint8_t *cgc_buf = required->du_to_cu_rrc_information->cellGroupConfig;
-    size_t cgc_len = required->du_to_cu_rrc_information->cellGroupConfig_length;
-
-    byte_array_t temp_cgc = {.buf = cgc_buf, .len = cgc_len};
-    store_cgc(UE, &temp_cgc);
+    store_cgc(UE, &required->du_to_cu_rrc_information->cell_group_config);
 
     /* trigger reconfiguration */
     if (!UE->ongoing_reconfiguration) {
@@ -2995,7 +3191,7 @@ unsigned int mask_flip(unsigned int x) {
 /** @brief Get F1AP QoS flow parameters from PDU session QoS parameters
  * @param qos_param PDU session level QoS parameters from NGAP
  * @return F1AP QoS flow parameters */
-static f1ap_qos_flow_param_t nr_rrc_get_f1_qos_flow_param(const pdusession_level_qos_parameter_t *qos_param)
+f1ap_qos_flow_param_t nr_rrc_get_f1_qos_flow_param(const pdusession_level_qos_parameter_t *qos_param)
 {
   f1ap_qos_flow_param_t qos_char = {0};
 
@@ -3172,7 +3368,7 @@ static int fill_f1_drbs_from_e1(const gNB_RRC_INST *rrc,
       qfis[j] = drb_config->qosFlows[j].qfi;
     drbs[nb_drb++] = fill_f1_drb_to_be_setup(rrc, rrc_drb, pdu, qfis, nb_qos_flows);
   }
-  DevAssert(nb_drb < MAX_DRBS_PER_UE);
+  DevAssert(nb_drb <= MAX_DRBS_PER_UE);
   return nb_drb;
 }
 
@@ -3191,7 +3387,7 @@ static int fill_drb_to_be_setup_from_e1_resp(const gNB_RRC_INST *rrc,
     DevAssert(pdu);
     nb_drb += fill_f1_drbs_from_e1(rrc, UE, pdu, session->DRBnGRanList, session->numDRBSetup, &drbs[nb_drb]);
   }
-  DevAssert(nb_drb < MAX_DRBS_PER_UE);
+  DevAssert(nb_drb <= MAX_DRBS_PER_UE);
   return nb_drb;
 }
 
@@ -3213,6 +3409,27 @@ static void rrc_send_f1_ue_context_modification_request(const gNB_RRC_INST *rrc,
 
   f1_ue_data_t ue_data = cu_get_f1_ue_data(ue_p->rrc_ue_id);
   RETURN_IF_INVALID_ASSOC_ID(ue_data.du_assoc_id);
+
+  /* check if one of the bearers to remove is the NR-DC one, remove it if yes */
+  if (n_rel_drbs) {
+    int nrdc_bearer_index;
+    for (nrdc_bearer_index = 0; nrdc_bearer_index < n_rel_drbs; nrdc_bearer_index++) {
+      if (is_nrdc_bearer(ue_p, rel_drbs[nrdc_bearer_index].id)) {
+        nrdc_release_bearer(rrc, ue_p, rel_drbs[nrdc_bearer_index].id);
+        break;
+      }
+    }
+
+    if (nrdc_bearer_index != n_rel_drbs) {
+      /* nrdc bearer was removed, do not remove it again */
+      n_rel_drbs--;
+      /* do nothing else if no add/rel to do */
+      if (!n_rel_drbs && !n_drbs)
+        return;
+      memcpy(&rel_drbs[nrdc_bearer_index], &rel_drbs[nrdc_bearer_index + 1],
+             sizeof(*rel_drbs) * (n_rel_drbs - nrdc_bearer_index));
+    }
+  }
 
   f1ap_ue_context_mod_req_t req = {
       .gNB_CU_ue_id = ue_p->rrc_ue_id,
@@ -3255,6 +3472,60 @@ static void rrc_send_f1_ue_context_modification_request(const gNB_RRC_INST *rrc,
         ue_p->rrc_ue_id,
         n_drbs,
         n_rel_drbs);
+}
+
+/** @brief Mark PDU sessions to remove and start local teardown.
+ * NGAP PDU Session Resource Notify is sent after RRCReconfigurationComplete. */
+static void rrc_gNB_trigger_pdu_session_notify_on_release(gNB_RRC_INST *rrc,
+                                                          gNB_RRC_UE_t *UE,
+                                                          const pdu_session_to_remove_t *rem,
+                                                          int n_rem)
+{
+  DevAssert(rrc);
+  DevAssert(UE);
+  DevAssert(rem || n_rem == 0);
+
+  f1ap_drb_to_release_t f1_drbs_rel[MAX_DRBS_PER_UE] = {0};
+  int n_f1_drbs_rel = 0;
+
+  for (int i = 0; i < n_rem; i++) {
+    rrc_pdu_session_param_t *pduSession = find_pduSession(&UE->pduSessions, rem[i].sessionId);
+    if (!pduSession) {
+      LOG_W(NR_RRC, "UE %u: Bearer Context Modification Required: PDU session %ld not found\n", UE->rrc_ue_id, rem[i].sessionId);
+      continue;
+    }
+    if (pduSession->status == PDU_SESSION_STATUS_NOTIFYONRELEASE) {
+      LOG_W(NR_RRC, "UE %u: PDU Session %d already set to be released\n", UE->rrc_ue_id, pduSession->param.pdusession_id);
+      continue;
+    }
+
+    const int pdusession_id = pduSession->param.pdusession_id;
+    int n_session_drbs = 0;
+    FOR_EACH_SEQ_ARR (drb_t *, drb, &UE->drbs) {
+      if (drb->pdusession_id != pdusession_id)
+        continue;
+      DevAssert(n_f1_drbs_rel < MAX_DRBS_PER_UE);
+      f1_drbs_rel[n_f1_drbs_rel++].id = drb->drb_id;
+      n_session_drbs++;
+    }
+    if (n_session_drbs == 0) {
+      LOG_E(NR_RRC, "UE %d: no DRBs to release for PDU session %d\n", UE->rrc_ue_id, pdusession_id);
+      continue;
+    }
+
+    LOG_I(NR_RRC, "UE %u: Bearer Context Modification Required: release PDU session %d\n", UE->rrc_ue_id, pdusession_id);
+    pduSession->status = PDU_SESSION_STATUS_NOTIFYONRELEASE;
+  }
+
+  if (n_f1_drbs_rel == 0)
+    return;
+  if (!UE->f1_ue_context_active) {
+    LOG_W(NR_RRC, "UE %d: DRB(s) to release but F1 UE context is not active\n", UE->rrc_ue_id);
+    return;
+  }
+
+  rrc_send_f1_ue_context_modification_request(rrc, UE, 0, NULL, n_f1_drbs_rel, f1_drbs_rel);
+  init_delayed_action(&UE->delayed_action);
 }
 
 /**
@@ -3431,9 +3702,9 @@ void rrc_gNB_process_e1_bearer_context_modif_resp(const e1ap_bearer_modif_resp_t
     }
   }
 
-  // Trigger UL RAN Status Transfer if PDCP status is available
+  // Send the status transfer (N2: UL RAN Status Transfer, Xn: SN Status Transfer) if PDCP status is available
   if (n_drb_mod) {
-    LOG_I(NR_RRC, "UE %d: received PDU Status Info - send UL RAN Status Transfer\n", resp->gNB_cu_cp_ue_id);
+    LOG_I(NR_RRC, "UE %d: received PDCP Status Info - send status transfer\n", resp->gNB_cu_cp_ue_id);
     if (ue->ho_context && ue->ho_context->source)
       ue->ho_context->source->ho_status_transfer(rrc, ue, n_drb_mod, drb_ids, pdcp_status);
   }
@@ -3475,6 +3746,61 @@ static void rrc_gNB_process_e1_bearer_context_modif_fail(const e1ap_bearer_conte
         fail->cause.value);
 }
 
+static void trigger_intra_cell_handover_for_pdcp_count_wrap(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue)
+{
+  nr_rrc_trigger_f1_ho_for_pdcp_count_wrap(rrc, ue);
+}
+
+/* Check if at least one of the PDU session has a DRB to modify
+ * for "PDCP COUNT wrap around" reason.
+ * If yes, trigger handover (N2 or intra-cell, depending on
+ * configuration file).
+ */
+static void rrc_gNB_check_pdcp_count_wrap_for_drb(gNB_RRC_INST *rrc,
+                                                  gNB_RRC_UE_t *UE,
+                                                  int num_pdu_sessions,
+                                                  pdu_session_required_to_mod_t *pdu_sessions)
+{
+  bool pdcp_count_wrap_wanted = false;
+  for (int i = 0; i < num_pdu_sessions; i++) {
+    pdu_session_required_to_mod_t *p = &pdu_sessions[i];
+    for (int j = 0; j < p->numDRB2Modify; j++) {
+      if (p->DRBnGRanModList[j].cause.type == E1AP_CAUSE_RADIO_NETWORK
+          && p->DRBnGRanModList[j].cause.value == E1AP_RADIO_CAUSE_PDCP_COUNT_WRAP_AROUND)
+        pdcp_count_wrap_wanted = true;
+    }
+  }
+  if (!pdcp_count_wrap_wanted)
+    return;
+
+  trigger_intra_cell_handover_for_pdcp_count_wrap(rrc, UE);
+}
+
+/** @brief E1AP Bearer Context Modification Required processing on CU-CP */
+static void rrc_gNB_process_e1_bearer_context_mod_required(sctp_assoc_t assoc_id, const e1ap_bearer_mod_required_t *req)
+{
+  DevAssert(req);
+  gNB_RRC_INST *rrc = RC.nrrrc[0];
+  rrc_gNB_ue_context_t *ue_context_p = rrc_gNB_get_ue_context(rrc, req->gNB_cu_cp_ue_id);
+  if (ue_context_p == NULL) {
+    LOG_E(NR_RRC, "No UE with CU-CP UE ID %d found (Bearer Context Modification Required)\n", req->gNB_cu_cp_ue_id);
+  } else if (ue_context_p->ue_context.amf_ue_ngap_id == 0) {
+    LOG_W(NR_RRC,
+          "UE %u: Bearer Context Modification Required but UE not NGAP-associated, skip release\n",
+          ue_context_p->ue_context.rrc_ue_id);
+  } else {
+    gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+    rrc_gNB_trigger_pdu_session_notify_on_release(rrc, UE, req->pduSessionRem, req->numPDUSessionsRem);
+    rrc_gNB_check_pdcp_count_wrap_for_drb(rrc, UE, req->numPDUSessionsMod, req->pduSessionMod);
+  }
+
+  e1ap_bearer_mod_confirm_t conf = {
+      .gNB_cu_cp_ue_id = req->gNB_cu_cp_ue_id,
+      .gNB_cu_up_ue_id = req->gNB_cu_up_ue_id,
+  };
+  rrc->cucp_cuup.bearer_context_mod_confirm(assoc_id, &conf);
+}
+
 /**
  * @brief E1AP Bearer Context Release processing
  */
@@ -3485,6 +3811,18 @@ void rrc_gNB_process_e1_bearer_context_release_cplt(const e1ap_bearer_release_cp
   // UE context release complete arrived from the DU first, after which we free
   // the UE context
   LOG_I(RRC, "UE %d: received bearer release complete\n", cplt->gNB_cu_cp_ue_id);
+}
+
+static void srb_max_count_reached(gNB_RRC_INST *rrc, const nr_rrc_pdcp_srb_max_count_reached_t *msg)
+{
+  rrc_gNB_ue_context_t *ue_context_p = rrc_gNB_get_ue_context(rrc, msg->ue_id);
+  if (ue_context_p == NULL) {
+    LOG_W(NR_RRC, "UE %ld not found for SRB PDCP max COUNT reached\n", msg->ue_id);
+    return;
+  }
+  gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+
+  trigger_intra_cell_handover_for_pdcp_count_wrap(rrc, UE);
 }
 
 static void print_meas_result_quantity(FILE *f, const NR_MeasQuantityResults_t *mqr)
@@ -3550,6 +3888,8 @@ static const char *get_pdusession_status_text(pdu_session_status_t status)
     case PDU_SESSION_STATUS_TOMODIFY: return "to-modify";
     case PDU_SESSION_STATUS_FAILED: return "failed";
     case PDU_SESSION_STATUS_TORELEASE: return "to-release";
+    case PDU_SESSION_STATUS_NOTIFYONRELEASE:
+      return "notify-on-release";
     default: AssertFatal(false, "illegal PDU status code %d\n", status); return "illegal";
   }
   return "illegal";
@@ -3727,6 +4067,7 @@ void *rrc_gnb_task(void *args_p)
 
       case F1AP_UE_CONTEXT_MODIFICATION_REQUIRED:
         rrc_CU_process_ue_modification_required(msg_p, instance, msg_p->ittiMsgHeader.originInstance);
+        free_ue_context_modif_required(&F1AP_UE_CONTEXT_MODIFICATION_REQUIRED(msg_p));
         break;
 
       case F1AP_UE_CONTEXT_RELEASE_REQ:
@@ -3811,6 +4152,12 @@ void *rrc_gnb_task(void *args_p)
         rrc_gNB_process_e1_bearer_context_modif_fail(&E1AP_BEARER_CONTEXT_MODIFICATION_FAIL(msg_p));
         break;
 
+      case E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED:
+        rrc_gNB_process_e1_bearer_context_mod_required(msg_p->ittiMsgHeader.originInstance,
+                                                       &E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED(msg_p));
+        free_e1ap_context_mod_required(&E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED(msg_p));
+        break;
+
       case E1AP_BEARER_CONTEXT_RELEASE_CPLT:
         rrc_gNB_process_e1_bearer_context_release_cplt(&E1AP_BEARER_CONTEXT_RELEASE_CPLT(msg_p));
         break;
@@ -3880,6 +4227,54 @@ void *rrc_gnb_task(void *args_p)
         rrc_CU_process_positioning_measurement_failure(&F1AP_POSITIONING_MEASUREMENT_FAILURE(msg_p));
         break;
 
+      case NR_RRC_NRDC_TIMEOUT:
+        rrc_gnb_nrdc_timeout(RC.nrrrc[instance], &NR_RRC_NRDC_TIMEOUT(msg_p));
+        break;
+
+      case NGAP_PATH_SWITCH_REQ_ACK:
+        rrc_gNB_process_NGAP_PATH_SWITCH_REQUEST_ACKNOWLEDGE(RC.nrrrc[instance], instance, &NGAP_PATH_SWITCH_REQ_ACK(msg_p));
+        free_ng_path_switch_req_ack(&NGAP_PATH_SWITCH_REQ_ACK(msg_p));
+        break;
+
+      /* Messages from XNAP task */
+      case XNAP_SETUP_IND:
+        rrc_add_xn_candidate(RC.nrrrc[instance], XNAP_SETUP_IND(msg_p).gnb_id, XNAP_SETUP_IND(msg_p).assoc_id);
+        break;
+
+      case XNAP_PEER_SHUTDOWN_IND:
+        rrc_remove_xn_candidate(RC.nrrrc[instance], XNAP_PEER_SHUTDOWN_IND(msg_p).gnb_id);
+        break;
+
+      case XNAP_HANDOVER_REQ:
+        rrc_gNB_process_XNAP_HANDOVER_REQUEST(RC.nrrrc[instance], &XNAP_HANDOVER_REQ(msg_p));
+        free_xnap_handover_request(&XNAP_HANDOVER_REQ(msg_p));
+        break;
+
+      case XNAP_HANDOVER_REQ_ACK:
+        rrc_gNB_process_XNAP_HANDOVER_REQ_ACK(RC.nrrrc[instance], &XNAP_HANDOVER_REQ_ACK(msg_p));
+        free_xnap_handover_request_acknowledge(&XNAP_HANDOVER_REQ_ACK(msg_p));
+        break;
+
+      case XNAP_HANDOVER_PREP_FAILURE:
+        rrc_gNB_process_XNAP_HANDOVER_PREP_FAILURE(RC.nrrrc[instance], &XNAP_HANDOVER_PREP_FAILURE(msg_p));
+        break;
+
+      case XNAP_SN_STATUS_TRANSFER:
+        rrc_gNB_process_XNAP_SN_STATUS_TRANSFER(RC.nrrrc[instance], instance, &XNAP_SN_STATUS_TRANSFER(msg_p));
+        break;
+
+      case XNAP_UE_CONTEXT_RELEASE:
+        rrc_gNB_process_XNAP_UE_CONTEXT_RELEASE(RC.nrrrc[instance], instance, &XNAP_UE_CONTEXT_RELEASE(msg_p));
+        break;
+
+      case XNAP_HANDOVER_CANCEL:
+        rrc_gNB_process_XNAP_HANDOVER_CANCEL(RC.nrrrc[instance], &XNAP_HANDOVER_CANCEL(msg_p));
+        break;
+
+      case NR_RRC_PDCP_SRB_MAX_COUNT_REACHED:
+        srb_max_count_reached(RC.nrrrc[instance], &NR_RRC_PDCP_SRB_MAX_COUNT_REACHED(msg_p));
+        break;
+
       default:
         LOG_E(NR_RRC, "[gNB %ld] Received unexpected message %s\n", instance, msg_name_p);
         break;
@@ -3900,10 +4295,9 @@ void rrc_gNB_generate_SecurityModeCommand(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue_p)
 
   T(T_ENB_RRC_SECURITY_MODE_COMMAND, T_INT(0), T_INT(0), T_INT(0), T_INT(ue_p->rrc_ue_id));
   NR_IntegrityProtAlgorithm_t integrity_algorithm = (NR_IntegrityProtAlgorithm_t)ue_p->integrity_algorithm;
-  int size = do_NR_SecurityModeCommand(buffer,
-                                       rrc_gNB_get_next_transaction_identifier(rrc->module_id),
-                                       ue_p->ciphering_algorithm,
-                                       integrity_algorithm);
+  uint8_t xid = rrc_gNB_get_next_transaction_identifier(rrc->module_id);
+  ue_p->xids[xid] = RRC_SECURITY_MODE_COMMAND;
+  int size = do_NR_SecurityModeCommand(buffer, xid, ue_p->ciphering_algorithm, integrity_algorithm);
   LOG_DUMPMSG(NR_RRC, DEBUG_RRC, (char *)buffer, size, "[MSG] RRC Security Mode Command\n");
   LOG_I(NR_RRC, "UE %u Logical Channel DL-DCCH, Generate SecurityModeCommand (bytes %d)\n", ue_p->rrc_ue_id, size);
 
@@ -3934,6 +4328,10 @@ void rrc_gNB_generate_RRCRelease(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
   };
   deliver_ue_ctxt_release_data_t data = {.rrc = rrc, .release_cmd = &ue_context_release_cmd, .assoc_id = ue_data.du_assoc_id};
   nr_pdcp_data_req_srb(UE->rrc_ue_id, DL_SCH_LCID_DCCH, rrc_gNB_mui++, size, buffer, rrc_deliver_ue_ctxt_release_cmd, &data);
+
+  /* if the UE is in NR-DC, release it from SCG DU */
+  if (UE->nrdc)
+    nrdc_scg_ue_release(rrc, UE);
 
 #ifdef E2_AGENT
   E2_AGENT_SIGNAL_DL_DCCH_RRC_MSG(buffer, size, NR_DL_DCCH_MessageType__c1_PR_rrcRelease);
@@ -4026,7 +4424,8 @@ void rrc_f1_ue_context_setup_for_target_du(const gNB_RRC_INST *rrc,
 
   /* Update measurement config for target DU */
   free_MeasConfig(ue->measConfig);
-  ue->measConfig = nr_rrc_get_measconfig(rrc, cell->info.cell_id);
+  reset_all_measurement_ids(ue);
+  ue->measConfig = nr_rrc_get_measconfig(rrc, cell->info.cell_id, ue);
   byte_array_t *meas_config = calloc_or_fail(1, sizeof(*meas_config));
   meas_config->buf = calloc_or_fail(1, NR_RRC_BUF_SIZE);
   meas_config->len = do_NR_MeasConfig(ue->measConfig, meas_config->buf, NR_RRC_BUF_SIZE);

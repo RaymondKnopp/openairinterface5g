@@ -6,24 +6,22 @@ ColNames :
   - Average vs Reference Deviation (Reference Value; Acceptability Deviation Threshold)
 Ref : 
   feprx : 40.0
-  feptx_prec : 13.0
   feptx_ofdm : 30.0
   feptx_total : 45.0
-  L1 Tx processing : 145.0
-  DLSCH encoding : 90.0
-  L1 Rx processing : 223.0
+  L1 gNB TX procedures : 63.0
+  DLSCH encoding : 38.0
+  L1 Rx processing : 335.0
   PUSCH inner-receiver : 115.0
   DL & UL scheduling timing : 4.0
   Slot Indication : 5.0
-  feprx : 36.0
-  feptx_ofdm (per port, half_slot) : 30
-  feptx_total : 43
+  feprx : 27.0
+  feptx_ofdm (per port, half_slot) : 20
+  feptx_total : 29
 DeviationThreshold :
   feprx : 0.25
-  feptx_prec : 0.25
   feptx_ofdm : 0.25
   feptx_total : 0.25
-  L1 Tx processing : 0.25
+  L1 gNB TX procedures : 0.25
   DLSCH encoding : 0.25
   L1 Rx processing : 0.25
   PUSCH inner-receiver : 0.25

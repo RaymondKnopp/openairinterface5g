@@ -69,21 +69,9 @@ struct zmq_state_t {
 static void tx_poll_thread(zmq_tx_channel *chan, size_t i, std::atomic<bool> *poll_thread_running)
 {
   zmq_pollitem_t item = {chan->socket_, 0, ZMQ_POLLIN, 0};
-  bool reply_requested = false;
 
   while (*poll_thread_running) {
-    if (reply_requested) {
-      zmq_msg_t msg;
-      if (chan->pop_message(&msg)) {
-        int rc = zmq_msg_send(&msg, chan->socket_, 0);
-        if (rc < 0) {
-          LOG_E(HW, "[ZMQ] tx_poll_thread zmq_msg_send for TX antenna %d failed: %s\n", (int)i, zmq_strerror(errno));
-        }
-        zmq_msg_close(&msg);
-        reply_requested = false;
-      }
-    }
-
+    // Wait for a REQ from the peer.
     int rc = zmq_poll(&item, 1, 10); // 10ms timeout
     if (rc < 0) {
       if (errno == EINTR)
@@ -91,21 +79,30 @@ static void tx_poll_thread(zmq_tx_channel *chan, size_t i, std::atomic<bool> *po
       LOG_E(HW, "[ZMQ] tx_poll_thread zmq_poll failed for TX antenna %d: %s\n", (int)i, zmq_strerror(errno));
       break;
     }
-    if (rc == 0) {
-      continue; // timeout
+    if (rc == 0 || !(item.revents & ZMQ_POLLIN)) {
+      continue; // timeout, no request
+    }
+    char dummy;
+    rc = zmq_recv(chan->socket_, &dummy, 1, 0);
+    if (rc < 0) {
+      LOG_E(HW, "[ZMQ] tx_poll_thread zmq_recv for TX antenna %d failed: %s\n", (int)i, zmq_strerror(errno));
+      continue;
     }
 
-    if (item.revents & ZMQ_POLLIN) {
-      char dummy;
-      rc = zmq_recv(chan->socket_, &dummy, 1, 0);
-      if (rc < 0) {
-        LOG_E(HW, "[ZMQ] tx_poll_thread zmq_recv for TX antenna %d failed: %s\n", (int)i, zmq_strerror(errno));
-        continue;
+    // Got a REQ: block until a message is ready (woken by queue_cvar_ the moment
+    // transmit()/align() enqueues one), then reply. Replaces re-checking the queue
+    // only on the 10ms poll timeout, which stalled every slot the PHY was briefly
+    // behind the peer's prefetched request.
+    zmq_msg_t msg;
+    while (*poll_thread_running) {
+      if (chan->wait_and_pop_message(&msg, std::chrono::milliseconds(10), poll_thread_running)) {
+        rc = zmq_msg_send(&msg, chan->socket_, 0);
+        if (rc < 0) {
+          LOG_E(HW, "[ZMQ] tx_poll_thread zmq_msg_send for TX antenna %d failed: %s\n", (int)i, zmq_strerror(errno));
+        }
+        zmq_msg_close(&msg);
+        break;
       }
-      if (reply_requested) {
-        LOG_E(HW, "[ZMQ] Error, unexpected REQ before REP on TX antenna %d\n", (int)i);
-      }
-      reply_requested = true;
     }
   }
 }
@@ -264,6 +261,21 @@ static int zmq_stop(openair0_device_t *device)
 {
   zmq_state_t *s = static_cast<zmq_state_t *>(device->priv);
   s->rx_stream.stop();
+  // Stop and join the poll threads here so a stop->end sequence is idempotent:
+  // zmq_end() skips its join block once poll_thread_running is false.
+  if (s->poll_thread_running) {
+    s->poll_thread_running = false;
+    for (auto &t : s->tx_poll_threads) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+    for (auto &t : s->rx_poll_threads) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
   return 0;
 }
 
@@ -315,6 +327,9 @@ extern "C" __attribute__((__visibility__("default"))) int device_init(openair0_d
       AssertFatal(socket != NULL, "zmq_socket(ZMQ_REP) for TX antenna %d failed", i);
       int linger = 0;
       zmq_setsockopt(socket, ZMQ_LINGER, &linger, sizeof(linger));
+      int timeout = 1000; // ms: bound socket calls so poll threads can exit on shutdown
+      zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
+      zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
       AssertFatal(zmq_bind(socket, tx_channels[i]) == 0, "zmq_bind for TX antenna %d failed on %s", i, tx_channels[i]);
       auto channel = new zmq_tx_channel(socket, openair0_cfg->sample_rate);
       LOG_I(HW, "[ZMQ] TX socket for antenna %d bound to %s\n", i, tx_channels[i]);
@@ -331,6 +346,9 @@ extern "C" __attribute__((__visibility__("default"))) int device_init(openair0_d
       AssertFatal(socket != NULL, "zmq_socket(ZMQ_REQ) for RX antenna %d failed", i);
       int linger = 0;
       zmq_setsockopt(socket, ZMQ_LINGER, &linger, sizeof(linger));
+      int timeout = 1000; // ms: bound socket calls so poll threads can exit on shutdown
+      zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
+      zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
       AssertFatal(zmq_connect(socket, rx_channels[i]) == 0, "zmq_connect for RX antenna %d failed on %s", i, rx_channels[i]);
       auto channel = new zmq_rx_channel(socket, openair0_cfg->sample_rate);
       LOG_I(HW, "[ZMQ] RX socket for antenna %d connected to %s\n", i, rx_channels[i]);

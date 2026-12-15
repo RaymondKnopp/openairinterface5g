@@ -41,7 +41,6 @@
 // Simulator role
 typedef enum { ROLE_SERVER = 1, ROLE_CLIENT } role;
 
-#define MAX_NUM_ANTENNAS_TX 8
 #define SAVED_SAMPLES_LEN 256
 #define MAX_NUM_UES MAX_MOBILES_PER_GNB
 
@@ -77,7 +76,7 @@ typedef enum { ROLE_SERVER = 1, ROLE_CLIENT } role;
      {"cirdb_yaml",             "Absolute path to CIR DB YAML file (optional, overrides cirdb-path)", 0, .strptr = &vrtsim_state->cirdb_yaml, .defstrval = NULL, TYPE_STRING, 0}, \
      {"cirdb_file",             "Absolute path to CIR DB binary file (optional, overrides cirdb-path)", 0, .strptr = &vrtsim_state->cirdb_file, .defstrval = NULL, TYPE_STRING, 0}, \
      /* CIR DB selection knobs */ \
-     {"cirdb_model_id",         "Preferred TDL model id 0..4", 0, .iptr  = &vrtsim_state->cirdb_model_id,  .defintval = 0,    TYPE_INT,    0}, \
+     {"cirdb_model_id",         "Preferred TDL/RT model id 0..5 (5=RT-Beam-forming)", 0, .iptr  = &vrtsim_state->cirdb_model_id,  .defintval = 0,    TYPE_INT,    0}, \
      {"cirdb_ds_ns",            "Desired RMS delay spread in ns", 0, .dblptr = &vrtsim_state->cirdb_ds_ns, .defdblval = 10.0, TYPE_DOUBLE, 0}, \
      {"cirdb_speed_mps",        "Desired speed in m/s", 0, .dblptr = &vrtsim_state->cirdb_speed_mps, .defdblval = 1.5, TYPE_DOUBLE, 0}, \
      {"cirdb_aoa_deg",          "Desired AoA in degrees (TDL-D/E only)", 0, .dblptr = &vrtsim_state->cirdb_aoa_deg, .defdblval = 0.0, TYPE_DOUBLE, 0}, \
@@ -85,6 +84,7 @@ typedef enum { ROLE_SERVER = 1, ROLE_CLIENT } role;
      {"ue_id",                  "UE slot index 0..num_ues-1 (client only)\n", 0, .iptr = &vrtsim_state->ue_id, .defintval = 0,                  TYPE_INT,    0}, \
      {"thread-pool",            TPOOL_HLP, .strptr = &vrtsim_state->thread_pool_cores, .defstrval = "-1,-1,-1,-1", TYPE_STRING, 0}, \
      {"shm_channel_name",       "Shared memory channel name\n", 0, .strptr = &vrtsim_state->shm_channel_name, .defstrval = DEFAULT_CHANNEL_NAME, TYPE_STRING, 0}, \
+     {"timing-thread-core",     "clock core", 0, .iptr = &vrtsim_state->timing_thread_core, .defintval = -1, TYPE_INT, 0}, \
      {"disable-timing-thread",  "Disable timing thread for testing", 0, .iptr = &vrtsim_state->disable_timing_thread, .defintval = 0, TYPE_INT, 0} \
   };
 // clang-format on
@@ -171,9 +171,14 @@ typedef struct {
 
   tpool_t tpool;
   void *channel_pipeline_context;
+#ifndef CHANNEL_SIM_CUDA
+  // Channel of each chan_desc, set again when its taps change.
+  channel_pipeline_channel_t *pipeline_channel[MAX_NUM_UES];
+#endif
   char *thread_pool_cores;
   char *shm_channel_name;
   int disable_timing_thread;
+  int timing_thread_core;
 
   client_info_t client_info;
   pthread_t ipc_thread;
@@ -217,12 +222,13 @@ static void load_channel_model(vrtsim_state_t *vrtsim_state, int nb_rx)
         channel_desc->channel_length);
   random_channel(channel_desc, 0);
   channel_desc->ch_ps = malloc(sizeof(*channel_desc->ch_ps) * channel_desc->nb_tx * channel_desc->nb_rx);
+  allocCast3D(ch, struct complexd, channel_desc->ch, channel_desc->nb_tx, channel_desc->nb_rx, channel_desc->channel_length, false);
   for (int aarx = 0; aarx < channel_desc->nb_rx; aarx++) {
     for (int aatx = 0; aatx < channel_desc->nb_tx; aatx++) {
       cf_t *channel_ps = (cf_t *)malloc(sizeof(cf_t) * channel_desc->channel_length);
       channel_desc->ch_ps[aarx + (aatx * channel_desc->nb_rx)] = channel_ps;
       for (int i = 0; i < channel_desc->channel_length; i++) {
-        struct complexd src = channel_desc->ch[aarx + (aatx * channel_desc->nb_rx)][i];
+        struct complexd src = ch[aatx][aarx][i];
         channel_ps[i] = (cf_t){src.r, src.i};
       }
     }
@@ -409,6 +415,17 @@ static client_info_t client_read_info(char *socket_path, uint32_t connection_tim
   return client_info;
 }
 
+// 0..4: TDL-A..E; 5: RT-Beam-forming (ray-traced CIR from the raytracing-channel-emulator)
+static const char *cirdb_model_id_label(int model_id)
+{
+  static const char *tdl_labels[] = {"TDL-A", "TDL-B", "TDL-C", "TDL-D", "TDL-E"};
+  if (model_id >= 0 && model_id <= 4)
+    return tdl_labels[model_id];
+  if (model_id == 5)
+    return "RT-Beam-forming";
+  return "unknown";
+}
+
 static void parse_ue_config(vrtsim_state_t *vrtsim_state)
 {
   AssertFatal(vrtsim_state->num_ues > 0 && vrtsim_state->num_ues <= MAX_NUM_UES,
@@ -428,7 +445,13 @@ static void parse_ue_config(vrtsim_state_t *vrtsim_state)
 
     paramdef_t ue_params[] = {
         {"antennas", "Antenna config e.g. \"1x2\"", 0, .strptr = &antennas, .defstrval = NULL, TYPE_STRING, 0},
-        {"model_id", "TDL model id 0..4", 0, .iptr = &model_id, .defintval = vrtsim_state->cirdb_model_id, TYPE_INT, 0},
+        {"model_id",
+         "TDL/RT model id 0..5 (5=RT-Beam-forming)",
+         0,
+         .iptr = &model_id,
+         .defintval = vrtsim_state->cirdb_model_id,
+         TYPE_INT,
+         0},
         {"ds_ns", "Delay spread in ns", 0, .dblptr = &ds_ns, .defdblval = vrtsim_state->cirdb_ds_ns, TYPE_DOUBLE, 0},
         {"speed_mps", "Speed in m/s", 0, .dblptr = &speed_mps, .defdblval = vrtsim_state->cirdb_speed_mps, TYPE_DOUBLE, 0},
         {"aoa_deg",
@@ -448,8 +471,16 @@ static void parse_ue_config(vrtsim_state_t *vrtsim_state)
                   "Invalid antenna format '%s' for UE %d, use e.g. '1x2'\n",
                   antennas,
                   i);
-      AssertFatal(tx_ant > 0 && tx_ant <= MAX_NUM_ANTENNAS_TX, "Invalid TX antenna count %d for UE %d\n", tx_ant, i);
-      AssertFatal(rx_ant > 0 && rx_ant <= MAX_NUM_ANTENNAS_TX, "Invalid RX antenna count %d for UE %d\n", rx_ant, i);
+      AssertFatal(tx_ant > 0 && tx_ant <= OPENAIR0_MAX_ANTENNAS,
+                  "Invalid TX antenna count %d for UE %d (max %d)\n",
+                  tx_ant,
+                  i,
+                  OPENAIR0_MAX_ANTENNAS);
+      AssertFatal(rx_ant > 0 && rx_ant <= OPENAIR0_MAX_ANTENNAS,
+                  "Invalid RX antenna count %d for UE %d (max %d)\n",
+                  rx_ant,
+                  i,
+                  OPENAIR0_MAX_ANTENNAS);
       vrtsim_state->ue_conf[i].tx_ant = tx_ant;
       vrtsim_state->ue_conf[i].rx_ant = rx_ant;
     } else {
@@ -457,7 +488,7 @@ static void parse_ue_config(vrtsim_state_t *vrtsim_state)
       vrtsim_state->ue_conf[i].rx_ant = 1;
     }
 
-    AssertFatal(model_id >= 0 && model_id <= 4, "Invalid model_id %d for UE %d (must be 0-4)\n", model_id, i);
+    AssertFatal(model_id >= 0 && model_id <= 5, "Invalid model_id %d for UE %d (must be 0-5)\n", model_id, i);
     AssertFatal(ds_ns > 0, "Invalid ds_ns %.1f for UE %d (must be > 0)\n", ds_ns, i);
     AssertFatal(speed_mps >= 0, "Invalid speed_mps %.1f for UE %d (must be >= 0)\n", speed_mps, i);
 
@@ -467,12 +498,12 @@ static void parse_ue_config(vrtsim_state_t *vrtsim_state)
     vrtsim_state->ue_conf[i].cir_conf.aoa_deg = aoa_deg;
 
     LOG_I(HW,
-          "VRTSIM: UE %d configuration: UE_tx=%d UE_rx=%d, Model %d (TDL-%c), DS %.1fns, Speed %.1fm/s, AoA %.1fdeg\n",
+          "VRTSIM: UE %d configuration: UE_tx=%d UE_rx=%d, Model %d (%s), DS %.1fns, Speed %.1fm/s, AoA %.1fdeg\n",
           i,
           vrtsim_state->ue_conf[i].tx_ant,
           vrtsim_state->ue_conf[i].rx_ant,
           model_id,
-          'A' + model_id,
+          cirdb_model_id_label(model_id),
           ds_ns,
           speed_mps,
           aoa_deg);
@@ -539,7 +570,12 @@ static int vrtsim_connect(openair0_device_t *device)
     vrtsim_state->last_received_sample = shm_td_iq_channel_get_current_sample(vrtsim_state->channel);
     if (!vrtsim_state->disable_timing_thread) {
       vrtsim_state->run_timing_thread = true;
-      threadCreate(&vrtsim_state->timing_thread, vrtsim_timing_job, vrtsim_state, "vrtsim_timing", -1, OAI_PRIORITY_RT_MAX);
+      threadCreate(&vrtsim_state->timing_thread,
+                   vrtsim_timing_job,
+                   vrtsim_state,
+                   "vrtsim_timing",
+                   vrtsim_state->timing_thread_core,
+                   OAI_PRIORITY_RT_MAX);
     }
   } else {
     client_info_t client_info = client_read_info(vrtsim_state->connection_descriptor, vrtsim_state->connection_timeout);
@@ -574,10 +610,10 @@ static int vrtsim_connect(openair0_device_t *device)
       vrtsim_state->cirdb_aoa_deg = vrtsim_state->ue.cir_conf.aoa_deg;
 
       LOG_I(HW,
-            "VRTSIM: UE %d channel - Model %d (TDL-%c), DS %.1fns, Speed %.1fm/s, AoA %.1fdeg\n",
+            "VRTSIM: UE %d channel - Model %d (%s), DS %.1fns, Speed %.1fm/s, AoA %.1fdeg\n",
             vrtsim_state->ue_id,
             vrtsim_state->cirdb_model_id,
-            'A' + vrtsim_state->cirdb_model_id,
+            cirdb_model_id_label(vrtsim_state->cirdb_model_id),
             vrtsim_state->cirdb_ds_ns,
             vrtsim_state->cirdb_speed_mps,
             vrtsim_state->cirdb_aoa_deg);
@@ -629,8 +665,8 @@ static int vrtsim_connect(openair0_device_t *device)
       cirdb_select_opts_t sel = (cirdb_select_opts_t){0};
       sel.yaml_path = yaml_path;
       sel.bin_path = bin_path;
-      AssertFatal(vrtsim_state->cirdb_model_id >= 0 && vrtsim_state->cirdb_model_id <= 4,
-                  "Invalid cirdb_model_id=%d (valid: 0..4)\n",
+      AssertFatal(vrtsim_state->cirdb_model_id >= 0 && vrtsim_state->cirdb_model_id <= 5,
+                  "Invalid cirdb_model_id=%d (valid: 0..5)\n",
                   vrtsim_state->cirdb_model_id);
       sel.want_model_id = vrtsim_state->cirdb_model_id;
       sel.want_ds_ns = (float)(vrtsim_state->cirdb_ds_ns > 0.0 ? vrtsim_state->cirdb_ds_ns : -1.0);
@@ -651,7 +687,7 @@ static int vrtsim_connect(openair0_device_t *device)
           ue_sel.want_speed_mps = vrtsim_state->ue_conf[u].cir_conf.speed_mps;
           ue_sel.want_aoa_deg = (float)vrtsim_state->ue_conf[u].cir_conf.aoa_deg;
 
-          AssertFatal(ue_sel.want_model_id >= 0 && ue_sel.want_model_id <= 4,
+          AssertFatal(ue_sel.want_model_id >= 0 && ue_sel.want_model_id <= 5,
                       "Invalid CIRDB model_id=%d for UE %d\n",
                       ue_sel.want_model_id,
                       u);
@@ -679,12 +715,12 @@ static int vrtsim_connect(openair0_device_t *device)
                 cd->nb_rx);
           LOG_I(HW,
                 "VRTSIM: UE %d channel model configuration: channel model antenna dimension %dx%d (RU_tx x UE_rx), Model %d "
-                "(TDL-%c), DS %.1fns, Speed %.1fm/s, AoA %.1fdeg\n",
+                "(%s), DS %.1fns, Speed %.1fm/s, AoA %.1fdeg\n",
                 u,
                 device->openair0_cfg[0].tx_num_channels,
                 vrtsim_state->ue_conf[u].rx_ant,
                 ue_sel.want_model_id,
-                'A' + ue_sel.want_model_id,
+                cirdb_model_id_label(ue_sel.want_model_id),
                 ue_sel.want_ds_ns,
                 ue_sel.want_speed_mps,
                 ue_sel.want_aoa_deg);
@@ -697,6 +733,25 @@ static int vrtsim_connect(openair0_device_t *device)
     } else {
       load_channel_model(vrtsim_state, vrtsim_state->peer_rx_ant);
     }
+#ifdef CHANNEL_SIM_CUDA
+    // RX / TX antenna config known per UE config -> init with optimized config rather than worst case config (64TX64RX)
+    int max_rx_ant = vrtsim_state->peer_rx_ant;
+    // Taps supplied by the taps client are dynamic and no channel descriptor is available here.
+    int max_channel_length = vrtsim_state->taps_socket
+                                 ? MAX_TAPS_LEN
+                                 : (vrtsim_state->channel_desc[0] ? vrtsim_state->channel_desc[0]->channel_length : 1);
+    if (vrtsim_state->role == ROLE_SERVER && vrtsim_state->num_ues > 1) {
+      for (int u = 0; u < vrtsim_state->num_ues; u++) {
+        if (vrtsim_state->ue_conf[u].rx_ant > max_rx_ant)
+          max_rx_ant = vrtsim_state->ue_conf[u].rx_ant;
+        if (vrtsim_state->channel_desc[u] && vrtsim_state->channel_desc[u]->channel_length > max_channel_length)
+          max_channel_length = vrtsim_state->channel_desc[u]->channel_length;
+      }
+    }
+    size_t samples_in_one_ms = device->openair0_cfg->sample_rate / 1000;
+    vrtsim_state->channel_pipeline_context =
+        cuda_channel_pipeline_init(samples_in_one_ms, device->openair0_cfg[0].tx_num_channels, max_rx_ant, max_channel_length);
+#endif
   }
   vrtsim_state->tx_timing.tx_histogram.min_samples = 100;
   // Set the histogram range to 3000uS. Anything above that is not interesting
@@ -728,6 +783,27 @@ static int vrtsim_write_internal(vrtsim_state_t *vrtsim_state, openair0_timestam
   return nsamps;
 }
 
+// Taps of chan_desc in pipeline order, ptrs[aarx * nb_tx + aatx], each of channel_length taps in
+// buf; the path loss of a channel model is applied.
+static void get_taps(vrtsim_state_t *vrtsim_state, channel_desc_t *chan_desc, int nb_tx, cf_t *buf, cf_t **ptrs)
+{
+  const int nb_rx = chan_desc->nb_rx;
+  const int L = chan_desc->channel_length;
+  const bool model = !vrtsim_state->taps_socket && !vrtsim_state->use_cirdb;
+  const float path_gain_linear = model ? powf(10, -chan_desc->path_loss_dB / 20.0) : 1.0f;
+  for (int aarx = 0; aarx < nb_rx; aarx++) {
+    for (int aatx = 0; aatx < nb_tx; aatx++) {
+      const cf_t *taps = chan_desc->ch_ps[aarx + (aatx * nb_rx)];
+      cf_t *out = buf + (size_t)(aarx * nb_tx + aatx) * L;
+      for (int k = 0; k < L; k++) {
+        out[k].r = taps[k].r * path_gain_linear;
+        out[k].i = taps[k].i * path_gain_linear;
+      }
+      ptrs[aarx * nb_tx + aatx] = out;
+    }
+  }
+}
+
 static int vrtsim_write_with_chanmod(vrtsim_state_t *vrtsim_state,
                                      openair0_timestamp_t timestamp,
                                      void **samplesVoid,
@@ -735,14 +811,15 @@ static int vrtsim_write_with_chanmod(vrtsim_state_t *vrtsim_state,
                                      int nbAnt)
 {
   // Sample history for channel impulse response
-  static c16_t saved_samples[MAX_NUM_ANTENNAS_TX][SAVED_SAMPLES_LEN] __attribute__((aligned(32))) = {0};
+  static c16_t saved_samples[OPENAIR0_MAX_ANTENNAS][SAVED_SAMPLES_LEN] __attribute__((aligned(32))) = {0};
+  bool taps_changed[MAX_NUM_UES] = {0};
   if (vrtsim_state->use_cirdb) {
     double seconds = (double)timestamp / vrtsim_state->sample_rate;
     uint64_t elapsed_ns = (uint64_t)(seconds * 1e9 + 0.5);
     int num_providers = (vrtsim_state->role == ROLE_SERVER && vrtsim_state->num_ues > 1) ? vrtsim_state->num_ues : 1;
     for (int p = 0; p < num_providers; p++) {
       if (vrtsim_state->cirdb_providers[p]) {
-        cirdb_update(vrtsim_state->cirdb_providers[p], elapsed_ns);
+        taps_changed[p] = cirdb_update(vrtsim_state->cirdb_providers[p], elapsed_ns);
       }
     }
   }
@@ -763,7 +840,7 @@ static int vrtsim_write_with_chanmod(vrtsim_state_t *vrtsim_state,
     channel_desc_t *chan_desc = NULL;
 #ifdef OAI_VRTSIM_TAPS_CLIENT
     if (vrtsim_state->taps_client) {
-      chan_desc = taps_client_get_model(vrtsim_state->taps_client, i);
+      chan_desc = taps_client_get_model(vrtsim_state->taps_client, i, &taps_changed[i]);
     } else {
       chan_desc = vrtsim_state->channel_desc[i];
     }
@@ -779,30 +856,21 @@ static int vrtsim_write_with_chanmod(vrtsim_state_t *vrtsim_state,
                 "Need to ensure at least %ld samples are saved between calls\n",
                 channel_length - 1);
 
-    cf_t channel_impulse_response[nb_rx * nb_tx][channel_length] __attribute__((aligned(32)));
-    cf_t *channel_impulse_response_p[nb_rx * nb_tx] __attribute__((aligned(32)));
-    int channel_index = 0;
-    if (!vrtsim_state->taps_socket && !vrtsim_state->use_cirdb) {
-      const float pathloss_linear = powf(10, chan_desc->path_loss_dB / 20.0);
-      for (int aarx = 0; aarx < nb_rx; aarx++) {
-        for (int aatx = 0; aatx < nb_tx; aatx++) {
-          const cf_t *channelModel = chan_desc->ch_ps[aarx + (aatx * chan_desc->nb_rx)];
-          for (int i = 0; i < channel_length; i++) {
-            channel_impulse_response[channel_index][i].r = channelModel[i].r * pathloss_linear;
-            channel_impulse_response[channel_index][i].i = channelModel[i].i * pathloss_linear;
-          }
-          channel_impulse_response_p[channel_index] = channel_impulse_response[channel_index];
-          channel_index++;
-        }
-      }
-    } else {
-      for (int aarx = 0; aarx < nb_rx; aarx++) {
-        for (int aatx = 0; aatx < nb_tx; aatx++) {
-          struct complexf *channelModel = chan_desc->ch_ps[aarx + (aatx * chan_desc->nb_rx)];
-          channel_impulse_response_p[channel_index++] = channelModel;
-        }
-      }
+#ifdef CHANNEL_SIM_CUDA
+    cf_t channel_impulse_response[nb_rx * nb_tx * channel_length] __attribute__((aligned(32)));
+    cf_t *channel_impulse_response_p[nb_rx * nb_tx];
+    get_taps(vrtsim_state, chan_desc, nb_tx, channel_impulse_response, channel_impulse_response_p);
+#else
+    channel_pipeline_channel_t **pipeline_channel = &vrtsim_state->pipeline_channel[i];
+    if (!*pipeline_channel || taps_changed[i]) {
+      if (!*pipeline_channel)
+        *pipeline_channel = channel_pipeline_channel_init();
+      cf_t channel_impulse_response[nb_rx * nb_tx * channel_length];
+      cf_t *channel_impulse_response_p[nb_rx * nb_tx];
+      get_taps(vrtsim_state, chan_desc, nb_tx, channel_impulse_response, channel_impulse_response_p);
+      channel_pipeline_channel_set(*pipeline_channel, (const cf_t **)channel_impulse_response_p, nb_tx, nb_rx, channel_length);
     }
+#endif
     c16_t output[nb_rx][nsamps] __attribute__((aligned(32)));
     c16_t *output_ptr[nb_rx] __attribute__((aligned(32)));
     for (int aarx = 0; aarx < nb_rx; aarx++) {
@@ -833,8 +901,9 @@ static int vrtsim_write_with_chanmod(vrtsim_state_t *vrtsim_state,
                           nb_rx,
                           noise_power);
 #else
-    channel_pipeline(&vrtsim_state->tpool,
-                     (const cf_t **)channel_impulse_response_p,
+    channel_pipeline(vrtsim_state->channel_pipeline_context,
+                     &vrtsim_state->tpool,
+                     *pipeline_channel,
                      (const c16_t **)saved_samples_ptr,
                      (const c16_t **)input_ptr,
                      saved_samples_input_len,
@@ -842,9 +911,6 @@ static int vrtsim_write_with_chanmod(vrtsim_state_t *vrtsim_state,
                      NULL,
                      nsamps,
                      nsamps,
-                     channel_length,
-                     nb_tx,
-                     nb_rx,
                      noise_power);
 #endif
 
@@ -878,10 +944,10 @@ static int vrtsim_write(openair0_device_t *device,
                         int flags)
 {
   AssertFatal(nsamps > 0, "Number of samples must be greater than 0\n");
-  AssertFatal(nbAnt > 0 && nbAnt <= MAX_NUM_ANTENNAS_TX,
+  AssertFatal(nbAnt > 0 && nbAnt <= OPENAIR0_MAX_ANTENNAS,
               "Number of antennas %d must be between 1 and %d\n",
               nbAnt,
-              MAX_NUM_ANTENNAS_TX);
+              OPENAIR0_MAX_ANTENNAS);
   AssertFatal(timestamp >= 0, "Timestamp must be non-negative, got %ld\n", timestamp);
   timestamp -= device->openair0_cfg->command_line_sample_advance;
   vrtsim_state_t *vrtsim_state = (vrtsim_state_t *)device->priv;
@@ -1015,6 +1081,9 @@ static void vrtsim_end(openair0_device_t *device)
     cuda_channel_pipeline_shutdown(vrtsim_state->channel_pipeline_context);
 #else
     abortTpool(&vrtsim_state->tpool);
+    channel_pipeline_shutdown(vrtsim_state->channel_pipeline_context);
+    for (int u = 0; u < MAX_NUM_UES; u++)
+      channel_pipeline_channel_free(vrtsim_state->pipeline_channel[u]);
 #endif
     if (vrtsim_state->use_cirdb) {
       for (int p = 0; p < MAX_NUM_UES; p++) {
@@ -1116,6 +1185,9 @@ __attribute__((__visibility__("default"))) int device_init(openair0_device_t *de
   device->trx_write_func = vrtsim_write;
   device->trx_read_func = vrtsim_read;
   device->trx_set_beams = vrtsim_set_beams;
+  if (vrtsim_state->role == ROLE_SERVER) {
+    device->get_timestamp = vrtsim_get_timestamp;
+  }
 
   device->type = RFSIMULATOR;
   device->openair0_cfg = &openair0_cfg[0];
@@ -1135,11 +1207,8 @@ __attribute__((__visibility__("default"))) int device_init(openair0_device_t *de
     int noise_power_dBFS = get_noise_power_dBFS();
     int16_t noise_power = noise_power_dBFS == INVALID_DBFS_VALUE ? 0 : (int16_t)(32767.0 / powf(10.0, .05 * -noise_power_dBFS));
     LOG_A(HW, "VRTSIM: Noise power %d sample value\n", noise_power);
-#ifdef CHANNEL_SIM_CUDA
-    size_t samples_in_one_ms = openair0_cfg->sample_rate / 1000 / 1000;
-    vrtsim_state->channel_pipeline_context = cuda_channel_pipeline_init(openair0_cfg->tx_num_channels * samples_in_one_ms);
-#else
-    channel_pipeline_init(noise_power);
+#ifndef CHANNEL_SIM_CUDA
+    vrtsim_state->channel_pipeline_context = channel_pipeline_init(noise_power);
     initNamedTpool(vrtsim_state->thread_pool_cores, &vrtsim_state->tpool, false, "vrtsim_chanmod");
 #endif
   }

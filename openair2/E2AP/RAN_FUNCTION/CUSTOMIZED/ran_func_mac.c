@@ -3,6 +3,7 @@
  */
 
 #include "ran_func_mac.h"
+#include "openair2/LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
 #include <assert.h>
 
 static
@@ -18,12 +19,10 @@ bool read_mac_sm(void* data)
 
   mac->msg.tstamp = time_now_us();
 
-  NR_UEs_t *UE_info = &RC.nrmac[mod_id]->UE_info;
-  size_t num_ues = 0;
-  UE_iterator(UE_info->connected_ue_list, ue) {
-    if (ue)
-      num_ues += 1;
-  }
+  gNB_MAC_INST *mac_inst = RC.nrmac[0];
+  NR_SCHED_LOCK(&mac_inst->sched_lock);
+  NR_UEs_t *UE_info = &mac_inst->UE_info;
+  size_t num_ues = get_num_connected_ue(UE_info);
 
   mac->msg.len_ue_stats = num_ues;
   if(mac->msg.len_ue_stats > 0){
@@ -31,10 +30,8 @@ bool read_mac_sm(void* data)
     assert(mac->msg.ue_stats != NULL && "Memory exhausted" );
   }
 
-  gNB_MAC_INST *mac_inst = RC.nrmac[0];
-  NR_SCHED_LOCK(&mac_inst->sched_lock);
   size_t i = 0; //TODO
-  UE_iterator(UE_info->connected_ue_list, UE) {
+  FOR_EACH_CONNECTED_UE(UE_info, UE) {
     const NR_UE_sched_ctrl_t* sched_ctrl = &UE->UE_sched_ctrl;
     mac_ue_stats_impl_t* rd = &mac->msg.ue_stats[i];
 
@@ -45,11 +42,11 @@ bool read_mac_sm(void* data)
     rd->dl_aggr_tbs = UE->mac_stats.dl.total_bytes;
     rd->ul_aggr_tbs = UE->mac_stats.ul.total_bytes;
 
-    if (is_dl_slot(rd->slot, &RC.nrmac[mod_id]->frame_structure)) {
+    if (is_dl_slot(rd->slot, &UE->pcell->frame_structure)) {
       rd->dl_curr_tbs = UE->mac_stats.dl.current_bytes;
       rd->dl_sched_rb = UE->mac_stats.dl.current_rbs;
     }
-    if (is_ul_slot(rd->slot, &RC.nrmac[mod_id]->frame_structure)) {
+    if (is_ul_slot(rd->slot, &UE->pcell->frame_structure)) {
       rd->ul_curr_tbs = UE->mac_stats.ul.current_bytes;
       rd->ul_sched_rb = UE->mac_stats.ul.current_rbs;
     }

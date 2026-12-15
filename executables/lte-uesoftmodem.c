@@ -12,7 +12,7 @@
 #include "assertions.h"
 
 #include "PHY/types.h"
-#include "pdcp.h"
+#include "openair2/LAYER2/PDCP_v10.1.0/pdcp.h"
 
 #include "PHY/defs_UE.h"
 #include "common/oai_version.h"
@@ -125,8 +125,6 @@ eth_params_t *eth_params;
 
 openair0_config_t openair0_cfg_g[MAX_CARDS] = {};
 
-double cpuf;
-
 extern char uecap_xer[1024];
 char uecap_xer_in=0;
 
@@ -153,31 +151,6 @@ unsigned int build_rfdc(int dcoff_i_rxfe, int dcoff_q_rxfe) {
   return (dcoff_i_rxfe + (dcoff_q_rxfe<<8));
 }
 
-
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert) {
-  int CC_id;
-  logClean();
-  printf("%s:%d %s() Exiting OAI softmodem: %s\n",file,line, function, ((s==NULL)?"":s));
-  oai_exit = 1;
-
-  for(CC_id=0; CC_id<MAX_NUM_CCs; CC_id++) {
-    if (PHY_vars_UE_g)
-      if (PHY_vars_UE_g[0])
-        if (PHY_vars_UE_g[0][CC_id])
-          if (PHY_vars_UE_g[0][CC_id]->rfdevice.trx_end_func)
-            PHY_vars_UE_g[0][CC_id]->rfdevice.trx_end_func(&PHY_vars_UE_g[0][CC_id]->rfdevice);
-  }
-
-  if(PHY_vars_UE_g != NULL )
-    itti_terminate_tasks (TASK_UNKNOWN);
-
-  if (assert) {
-    abort();
-  } else {
-    sleep(1); // allow lte-softmodem threads to exit first
-    exit(EXIT_SUCCESS);
-  }
-}
 
 extern int16_t dlsch_demod_shift;
 uint16_t node_number;
@@ -434,7 +407,8 @@ int main( int argc, char **argv ) {
   uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY);
 
   if (uniqCfg == NULL) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return 1;
   }
 
   mode = normal_txrx;
@@ -458,7 +432,6 @@ int main( int argc, char **argv ) {
   T_Config_Init();
 #endif
   set_taus_seed (0);
-  cpuf=get_cpu_freq_GHz();
   pthread_cond_init(&sync_cond,NULL);
   pthread_mutex_init(&sync_mutex, NULL);
 
@@ -509,8 +482,6 @@ int main( int argc, char **argv ) {
     }
   } else init_openair0(frame_parms[0],(int)rx_gain[0][0]);
 
-
-  cpuf=get_cpu_freq_GHz();
 
   if (create_tasks_ue(NB_UE_INST) < 0) {
     printf("cannot create ITTI tasks\n");
@@ -658,8 +629,7 @@ void init_bler_table(void)
         continue;
       }
 
-      if (nlines > NUM_SINR)
-      {
+      if (nlines >= NUM_SINR) {
         LOG_E(MAC, "BLER FILE ERROR - num lines greater than expected - file: %s\n", fName);
         abort();
       }
@@ -668,8 +638,7 @@ void init_bler_table(void)
       int ncols = 0;
       while (token != NULL)
       {
-        if (ncols > NUM_BLER_COL)
-        {
+        if (ncols >= NUM_BLER_COL) {
           LOG_E(MAC, "BLER FILE ERROR - num of cols greater than expected\n");
           abort();
         }
@@ -684,4 +653,5 @@ void init_bler_table(void)
     bler_data[i].length = nlines;
     fclose(pFile);
   }
+  free(line);
 }

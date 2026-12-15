@@ -1,15 +1,25 @@
 # SPDX-License-Identifier: LicenseRef-CSSL-1.0
 
 add_library(noise_device noise_device.c)
-target_link_libraries(noise_device PRIVATE log_headers SIMU)
+target_link_libraries(noise_device PRIVATE log_headers m)
 target_include_directories(noise_device PUBLIC ./)
-add_library(channel_pipeline channel_pipeline.c)
-if (ENABLE_CHANNEL_SIM_CUDA)
-  target_sources(channel_pipeline PRIVATE channel_pipeline_v2.cu)
+add_subdirectory(batched_fft)
+add_library(channel_pipeline channel_pipeline.c channel_pipeline_simd.c)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+  target_sources(channel_pipeline PRIVATE channel_pipeline_neon.c)
+elseif (AVX512)
+  target_sources(channel_pipeline PRIVATE channel_pipeline_avx512.c)
+else()
+  target_sources(channel_pipeline PRIVATE channel_pipeline_avx2.c)
 endif()
-target_link_libraries(channel_pipeline PUBLIC thread-pool noise_device)
 if (ENABLE_CHANNEL_SIM_CUDA)
-  target_link_libraries(channel_pipeline PUBLIC CUDA::toolkit)
+  target_sources(channel_pipeline PRIVATE
+    channel_pipeline_gpu.cu
+  )
+endif()
+target_link_libraries(channel_pipeline PUBLIC thread-pool noise_device PRIVATE batched_fft)
+if (ENABLE_CHANNEL_SIM_CUDA)
+  target_link_libraries(channel_pipeline PUBLIC CUDA::toolkit CUDA::cufft)
 endif()
 
 if(ENABLE_CHANNEL_SIM_CUDA)

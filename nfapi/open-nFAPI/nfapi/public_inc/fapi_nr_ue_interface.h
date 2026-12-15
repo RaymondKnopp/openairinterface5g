@@ -72,7 +72,7 @@ typedef struct {
   uint8_t CceRegMappingType; //  interleaved or noninterleaved
   uint8_t RegBundleSize;     //  valid if CCE to REG mapping type is interleaved type
   uint8_t InterleaverSize;   //  valid if CCE to REG mapping type is interleaved type
-  uint8_t ShiftIndex;        //  valid if CCE to REG mapping type is interleaved type
+  uint16_t ShiftIndex;       //  valid if CCE to REG mapping type is interleaved type
   uint8_t CoreSetType;
   uint8_t precoder_granularity;
   uint16_t pdcch_dmrs_scrambling_id;
@@ -98,7 +98,7 @@ typedef struct {
   int ss_type;
   // n_CCE index of first CCE for PDCCH reception
   int n_CCE;
-  // N_CCE is L, or number of CCEs for DCI
+  // N_CCE number of CCEs in the CORESET of the PDCCH reception (TS 38.213 9.2.1, used for r_PUCCH)
   int N_CCE;
   int cset_start;
   uint8_t payloadSize;
@@ -117,7 +117,7 @@ typedef struct {
 
 typedef struct {
   uint8_t harq_pid;
-  uint8_t cw_idx;
+  uint8_t tb_idx;
   uint8_t ack_nack;
   uint32_t pdu_length;
   uint8_t* pdu;
@@ -458,6 +458,10 @@ typedef struct {
   uint8_t power_control_offset;     // Ratio of PDSCH EPRE to NZP CSI-RSEPRE [3GPP TS 38.214, sec 5.2.2.3.1], Value: 0->23 representing -8 to 15 dB in 1dB steps; 255: L1 is configured with ProfileSSS
   uint8_t power_control_offset_ss;  // Ratio of NZP CSI-RS EPRE to SSB/PBCH block EPRE [3GPP TS 38.214, sec 5.2.2.3.1], Values: 0: -3dB; 1: 0dB; 2: 3dB; 3: 6dB; 255: L1 is configured with ProfileSSS
   uint8_t measurement_bitmap;       // bit 0 RSRP, bit 1 RI, bit 2 LI, bit 3 PMI, bit 4 CQI, bit 5 i1
+  uint8_t codebook_n1;              // N1 of the Type I single-panel codebook used for PMI [3GPP TS 38.214 table 5.2.2.2.1-2], 1 for 2 ports
+  uint8_t codebook_n2;              // N2 of the Type I single-panel codebook used for PMI [3GPP TS 38.214 table 5.2.2.2.1-2], 1 for 2 ports
+  uint8_t ri_restriction; // bit r: rank r + 1 allowed [3GPP TS 38.214 sec 5.2.2.2.1]
+  uint64_t codebook_subset[2]; // codebook subset restriction, a_k = bit k % 64 of word k / 64 [3GPP TS 38.214 sec 5.2.2.2.1]
   uint8_t last_trs_slot;            // indicates to PHY if the slot is end of TRS burst
 } fapi_nr_dl_config_csirs_pdu_rel15_t;
 
@@ -472,6 +476,7 @@ typedef struct {
   uint32_t TBS;
   uint8_t ldpcBaseGraph;
   uint8_t Nl;
+  uint8_t tb_idx; // HARQ transport block: a lone TB2 is transmitted as codeword 0
 } fapi_nr_dl_cw_info_t;
 
 typedef struct {
@@ -524,6 +529,7 @@ typedef struct {
   uint16_t dlDataScramblingId;
   uint16_t pduBitmap;
   uint32_t k1_feedback;
+  bool harq_feedback_disabled; ///< no HARQ-ACK for this PDSCH (downlinkHARQ-FeedbackDisabled-r17)
   uint8_t numCsiRsForRateMatching;
   fapi_nr_dl_config_csirs_pdu_rel15_t csiRsForRateMatching[NFAPI_MAX_NUM_CSI_RATEMATCH];
 } fapi_nr_dl_config_dlsch_pdu_rel15_t;
@@ -552,6 +558,22 @@ typedef struct {
 typedef struct {
   fapi_nr_dl_config_csiim_pdu_rel15_t csiim_config_rel15;
 } fapi_nr_dl_config_csiim_pdu;
+
+typedef struct {
+  uint8_t subcarrier_spacing; // subcarrierSpacing, Value:0->4
+  uint8_t cyclic_prefix;      // Cyclic prefix type, 0: Normal; 1: Extended
+  uint16_t nid_prs;           // n_ID,seq^PRS, Value: 0->4095
+  uint8_t comb_size;          // Transmission comb size, Value: 2, 4, 6, 12
+  uint8_t comb_offset;        // Transmission comb offset, Value: 0->(comb_size - 1)
+  uint8_t num_symbols;        // Number of symbols, Value: 2, 4, 6, 12
+  uint8_t first_symbol;       // Symbol offset, Value: 0->12
+  uint16_t num_rbs;           // PRS bandwidth in RBs, Value: 24->272, multiples of 4
+  uint16_t start_rb; // PRB offset with respect to subcarrier 0 (dl-PRS-StartPRB), Value: 0->2176
+} fapi_nr_dl_config_prs_pdu_rel16_t;
+
+typedef struct {
+  fapi_nr_dl_config_prs_pdu_rel16_t prs_config_rel16;
+} fapi_nr_dl_config_prs_pdu;
 
 typedef struct {
  int ta_frame;
@@ -597,6 +619,7 @@ typedef struct {
     fapi_nr_dl_config_dlsch_pdu dlsch_config_pdu;
     fapi_nr_dl_config_csirs_pdu csirs_config_pdu;
     fapi_nr_dl_config_csiim_pdu csiim_config_pdu;
+    fapi_nr_dl_config_prs_pdu prs_config_pdu;
     fapi_nr_ta_command_pdu ta_command_pdu;
   };
 } fapi_nr_dl_config_request_pdu_t;
@@ -635,7 +658,7 @@ typedef struct
 
 typedef struct 
 {
-  uint8_t phy_cell_id;//Physical Cell ID, 𝑁_{𝐼𝐷}^{𝑐𝑒𝑙𝑙} [38.211, sec 7.4.2.1] Value: 0 ->1007
+  uint16_t phy_cell_id;//Physical Cell ID, 𝑁_{𝐼𝐷}^{𝑐𝑒𝑙𝑙} [38.211, sec 7.4.2.1] Value: 0 ->1007
   uint8_t frame_duplex_type;//Frame duplex type Value: 0 = FDD 1 = TDD
   uint32_t N_TA_offset;
 } fapi_nr_cell_config_t;
@@ -676,12 +699,13 @@ typedef struct
 
 typedef struct 
 {
-  uint8_t slot_config; //For each symbol in each slot a uint8_t value is provided indicating: 0: DL slot 1: UL slot 2: Guard slot
-} fapi_nr_max_num_of_symbol_per_slot_t;
+  uint8_t num_dl; // Number of DL symbols in slot.
+  uint8_t num_ul; // Number of UL symbols in slot.
+} fapi_nr_num_dl_ul_symbols_t;
 
 typedef struct 
 {
-  fapi_nr_max_num_of_symbol_per_slot_t *max_num_of_symbol_per_slot_list;
+  fapi_nr_num_dl_ul_symbols_t num_dl_ul_symbols_list;
 } fapi_nr_max_tdd_periodicity_t;
 
 typedef struct 

@@ -16,17 +16,11 @@
 #endif
 
 #include "defs_nr_common.h"
-#include "CODING/nrPolar_tools/nr_polar_pbch_defs.h"
 #include "PHY/defs_nr_sl_UE.h"
 #include "openair1/PHY/nr_phy_common/inc/nr_ue_phy_meas.h"
 #include "common/utils/threadPool/task_ans.h"
-#include <stdio.h>
-#include <stdlib.h>
 #include <malloc.h>
-#include <string.h>
-#include <math.h>
 #include "fapi_nr_ue_interface.h"
-#include "assertions.h"
 #include "common/utils/barrier/barrier.h"
 #include "common/utils/actor/actor.h"
 //#include "openair1/SCHED_NR_UE/defs.h"
@@ -62,6 +56,8 @@
 #define TRS_CFO_THRESH 500
 
 #include "impl_defs_nr.h"
+// This is for ULSCH RX structures used for Sidelink
+#include "defs_gNB.h"
 #include "time_meas.h"
 #include "PHY/CODING/coding_defs.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
@@ -75,7 +71,8 @@
 #endif
 
 #include <pthread.h>
-#include "NR_IF_Module.h"
+#include <string.h>
+#include "NR_UE_PHY_INTERFACE/NR_IF_Module.h"
 
 /// Context data structure for gNB subframe processing
 typedef struct {
@@ -158,6 +155,8 @@ typedef struct {
   _Atomic(bool) search_new_cells_pending;
   int last_blind_slot;
   int last_slot;
+  /// slot of the frame cycle (frame * slots_per_frame + slot) of the last neighboring cell measurement, -1 if none
+  int last_meas_slot;
 } PHY_NR_MEASUREMENTS;
 
 typedef struct {
@@ -208,7 +207,11 @@ typedef struct {
 
 #define NR_PSBCH_DMRS_LENGTH 297 // in mod symbols
 #define NR_PSBCH_DMRS_LENGTH_DWORD 20 // ceil(2(QPSK)*NR_PBCH_DMRS_LENGTH/32)
+
 #define PBCH_A 24
+#define NR_SLSCH_RX_MAX 32 // max sl-NrOfHARQ-Processes-r16 per TS 38.321 S5.22.1.4
+                           // TODO: for multi-peer reception this pool must be sized
+                           // as num_peers * NR_MAX_SLSCH_HARQ_PROCESSES
 
 typedef struct {
   bool active;
@@ -246,6 +249,28 @@ typedef struct UE_NR_SCAN_INFO_s {
 } UE_NR_SCAN_INFO_t;
 
 typedef struct {
+  bool active;
+  int band;
+  uint64_t rf_frequency;
+  int64_t rf_freq_offset;
+  int numerology;
+  int N_RB_DL;
+  int ssb_start;
+  int used_by_ue;
+  NR_DL_FRAME_PARMS *fp;
+} nrUE_cell_params_t;
+
+typedef struct {
+  pthread_mutex_t mread;
+  pthread_cond_t cread; // signaled when the oldest client timestamp advances
+  uint64_t *last_timestamp;
+  c16_t **rxbuf;
+  int sz;
+  int grain;
+  uint64_t last_ts;
+} read_data_t;
+
+typedef struct {
   unsigned int nb_tx;
   unsigned int nb_rx;
   unsigned int att_tx;
@@ -259,21 +284,41 @@ typedef struct {
   double tune_offset;
   uint64_t if_frequency;
   int if_freq_offset;
-  int used_by_cell;
+  int nb_cells;
+  nrUE_cell_params_t *cell;
+  int nb_clients;
+  read_data_t rd;
 } nrUE_RU_params_t;
 
-typedef struct {
-  int ru_id;
-  int band;
-  uint64_t rf_frequency;
-  int64_t rf_freq_offset;
-  int numerology;
-  int N_RB_DL;
-  int ssb_start;
-  int used_by_ue;
-} nrUE_cell_params_t;
+typedef struct UE_nr_rxtx_proc_s UE_nr_rxtx_proc_t;
+
+/// FD-UE interface device, see executables/nr-ue-fd.h
+typedef struct nr_ue_fd_ifdevice_s nr_ue_fd_ifdevice_t;
+
+// forward declarations for PSSCH reusing PUSCH
+struct NR_gNB_ULSCH_s;
+struct NR_gNB_PUSCH_s;
 
 /// Top-level PHY Data Structure for UE
+/// Multi-layer PDSCH detector. MMSE is 0 so an unconfigured UE gets the default.
+typedef enum {
+  NR_PDSCH_RX_MMSE = 0, ///< linear MMSE, all layer counts and modulations
+  NR_PDSCH_RX_ML, ///< 2-layer exact max-log ML for QPSK/16QAM/64QAM; MMSE otherwise
+  NR_PDSCH_RX_LBEST, ///< 2-layer reduced-search near-ML up to 256QAM; MMSE for 3 and 4 layers
+} nr_pdsch_mimo_rx_t;
+
+/// Parses "mmse" | "ml" | "lbest"; returns -1 if unknown.
+static inline int nr_pdsch_mimo_rx_from_str(const char *s)
+{
+  if (!strcmp(s, "mmse"))
+    return NR_PDSCH_RX_MMSE;
+  if (!strcmp(s, "ml"))
+    return NR_PDSCH_RX_ML;
+  if (!strcmp(s, "lbest"))
+    return NR_PDSCH_RX_LBEST;
+  return -1;
+}
+
 typedef struct PHY_VARS_NR_UE_s {
   /// \brief Module ID indicator for this instance
   uint8_t Mod_id;
@@ -281,6 +326,8 @@ typedef struct PHY_VARS_NR_UE_s {
   uint8_t CC_id;
   /// \brief Mapping of CC_id antennas to cards
   openair0_rf_map_t rf_map;
+  /// index of this UE among the clients of its RU (rf_map.card)
+  int ru_client;
   /// \brief Indicator that UE should perform band scanning
   int UE_scan;
   /// \brief Indicator that UE should perform coarse scanning around carrier
@@ -344,6 +391,7 @@ typedef struct PHY_VARS_NR_UE_s {
   uint8_t prs_active_gNBs;
   NR_DL_UE_HARQ_t dl_harq_processes[2][NR_MAX_HARQ_PROCESSES];
   NR_UL_UE_HARQ_t ul_harq_processes[NR_MAX_HARQ_PROCESSES];
+  NR_UL_UE_HARQ_t sl_harq_processes[NR_MAX_HARQ_PROCESSES];
 
   // Scrambling IDs used in PUSCH DMRS
   c16_t X_u[64][839];
@@ -372,10 +420,10 @@ typedef struct PHY_VARS_NR_UE_s {
   int dlsch_received[NUMBER_OF_CONNECTED_gNB_MAX];
   int dlsch_received_last[NUMBER_OF_CONNECTED_gNB_MAX];
   int dlsch_fer[NUMBER_OF_CONNECTED_gNB_MAX];
-  uint8_t init_sync_frame;
   /// temporary offset during cell search prior to MIB decoding
   int ssb_offset;
   uint16_t symbol_offset; /// offset in terms of symbols for detected ssb in sync
+  int rx_offset;      /// Timing offset
   int64_t max_pos_iir; /// Timing offset IIR filter
   int max_pos_acc; /// Timing offset accumuluated error for PI filter
 
@@ -391,10 +439,12 @@ typedef struct PHY_VARS_NR_UE_s {
   /// Timing advance update computed from the TA command signalled from gNB
   int timing_advance; /// corresponds to N_TA
   int timing_advance_ntn; /// corresponds to N_common_TA_adj + N_UE_TA_adj
+  position_t position; /// configured UE position in ECEF coordinates, in metres
   int N_TA_offset; ///timing offset used in TDD
   int ta_frame;
   int ta_slot;
   int ta_command;
+  bool ta_command_is_rar; /// Pending TA command originated from a Random Access Response
 
   /// Flag to initialize averaging of PHY measurements
   int init_averaging;
@@ -419,9 +469,8 @@ typedef struct PHY_VARS_NR_UE_s {
   /// Phase precompensation flag
   bool no_phase_pre_comp;
 
-  /// Enable ML-based LLR computation for 2-layer MIMO (QPSK/16QAM/64QAM).
-  /// When false (default), MMSE equalization is used for all configurations.
-  bool do_ml;
+  /// multi-layer PDSCH receiver (nr-uesoftmodem --pdsch-mimo-receiver, nr_dlsim -E)
+  nr_pdsch_mimo_rx_t pdsch_mimo_rx;
 
   void* scopeData;
   // Pointers to hold PDSCH data only for phy simulators
@@ -435,30 +484,44 @@ typedef struct PHY_VARS_NR_UE_s {
   uint8_t *phy_sim_test_buf;
 
   dynamic_barrier_t process_slot_tx_barriers[NUM_PROCESS_SLOT_TX_BARRIERS];
+  // Accessed atomically; counts every TX job return, including cancelled work.
+  uint64_t tx_jobs_completed;
 
   // Gain change required for automation RX gain change
   int adjust_rxgain;
 
+  /// FD-UE interface device; NULL: FFT/IFFT on the radio's samples
+  nr_ue_fd_ifdevice_t *fd_ifdevice;
+
   // Sidelink parameters
   sl_nr_sidelink_mode_t sl_mode;
   sl_nr_ue_phy_params_t SL_UE_PHY_PARAMS;
-  Actor_t sync_actor;
-  Actor_t *dl_actors;
-  Actor_t *ul_actors;
+  int max_nb_slsch;
+  // we use the gNB ULSCH context for SLSCH reception
+  struct NR_gNB_ULSCH_s *slsch;
+  /// PSSCH demodulation scratch, one per DL actor as for the PDSCH
+  int pssch_num_actors;
+  struct NR_gNB_PUSCH_s *pssch_vars;
+  /// PSSCH signal detection threshold
+  int pssch_thres;
+  // PUCCH0 Look-up table for cyclic-shifts (used by PSFCH reception)
+  NR_PUCCH0_LUT_t pucch0_lut;
   pthread_t main_thread;
   pthread_t stat_thread;
   // Per-DL-actor pre-allocated PDSCH scratch buffers (one set per actor to avoid races)
   struct pdsch_scratch_s {
-    c16_t   *rxdataF_comp;          // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *dl_ch_mag;             // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *dl_ch_magb;            // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *dl_ch_magr;            // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *rho_dl;                // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS*NR_MAX_NB_LAYERS][pdsch_buf_size_max]
+    // 1-symbol-wide: channel compensation writes into these and LLR+demapping consumes
+    // them within the same nr_rx_pdsch() call, so no per-symbol slot-wide storage is kept.
+    c16_t   *rxdataF_comp;          // [max_layers][pdsch_buf_size_max]
+    c16_t   *dl_ch_mag;             // [max_layers][pdsch_buf_size_max]
+    c16_t   *dl_ch_magb;            // [max_layers][pdsch_buf_size_max]
+    c16_t   *dl_ch_magr;            // [max_layers][pdsch_buf_size_max]
+    c16_t   *rho_dl;                // [max_layers*max_layers][pdsch_buf_size_max], allocated when more than one layer is possible
     int32_t *pdsch_dl_ch_estimates; // [nb_antennas_rx*NR_MAX_NB_LAYERS][pdsch_est_size]
     int16_t *llr[2];               // [2 codewords][llr_buf_max]
 #ifdef LDPC_CUDA
-    // gpu mapped version (cudaDeviceGetHostPointer), typically the same for Jetson/GH/GB
-    int16_t *llr_dev[10][2];
+    // gpu mapped version (gpuHostGetDevicePointer), typically the same for Jetson/GH/GB
+    int16_t *llr_dev[2];
 #endif
     uint32_t pdsch_buf_size_max;
     uint32_t pdsch_est_size;
@@ -468,7 +531,7 @@ typedef struct PHY_VARS_NR_UE_s {
 } PHY_VARS_NR_UE;
 typedef struct pdsch_scratch_s pdsch_scratch_t;
 
-typedef struct {
+typedef struct UE_nr_rxtx_proc_s {
   openair0_timestamp_t timestamp_tx;
   int gNB_id;
   /// NR slot index within frame_tx [0 .. slots_per_frame - 1] to act upon for transmission
@@ -490,7 +553,6 @@ typedef struct {
 typedef struct {
   bool cell_detected;
   int rx_offset;
-  int frame_id;
 } nr_initial_sync_t;
 
 typedef struct {
@@ -501,7 +563,6 @@ typedef struct {
   int rxdata_sz;
   NR_DL_FRAME_PARMS *fp;
   UE_nr_rxtx_proc_t *proc;
-  int nFrames;
   int halfFrameBit;
   int symbolOffset;
   int ssbIndex;
@@ -528,7 +589,6 @@ typedef struct {
 typedef struct {
   bool success;
   int nid_cell; // detected PCI
-  int32_t metric; // SSS detection metric
   int freq_offset; // SSS frequency offset estimate
   int phase; // SSS phase
 } sss_detection_result_t;
@@ -544,7 +604,6 @@ typedef struct {
   uint ofdm_offset_divisor;
   int nb_antennas_rx;
   int symbols_per_slot;
-  int first_carrier_offset;
   int N_RB_DL;
   uint32_t rxdata_size;
   c16_t **rxdata;
@@ -573,6 +632,8 @@ typedef struct nr_phy_data_tx_s {
   // Sidelink Rx action decided by MAC
   sl_nr_tx_config_type_enum_t sl_tx_action;
   sl_nr_tx_config_psbch_pdu_t psbch_vars;
+  sl_nr_tx_config_pscch_pssch_pdu_t nr_sl_pssch_pscch_pdu;
+  uint32_t pscch_Nid;
 } nr_phy_data_tx_t;
 
 typedef struct nr_phy_data_s {
@@ -582,6 +643,15 @@ typedef struct nr_phy_data_s {
   int n_dlsch_codewords;
   // Sidelink Rx action decided by MAC
   sl_nr_rx_config_type_enum_t sl_rx_action;
+  uint64_t sl_sci1_payload;
+  uint16_t sl_sci1_payload_len;
+  uint16_t sl_sci1_subchannel;
+  sl_nr_rx_config_pscch_pdu_t nr_sl_pscch_pdu;
+  sl_nr_rx_config_pssch_sci_pdu_t nr_sl_pssch_sci_pdu;
+  sl_nr_rx_config_pssch_pdu_t nr_sl_pssch_pdu;
+  sl_nr_tx_rx_config_psfch_pdu_t *psfch_pdu_list;
+  uint8_t num_psfch_pdus;
+
   int num_csirs;
   NR_UE_CSI_RS csirs_vars[MAX_CSI_RES_SLOT];
   NR_UE_CSI_IM csiim_vars;
@@ -598,6 +668,7 @@ typedef struct nr_rxtx_thread_data_s {
   nr_phy_data_t phy_data;
   dynamic_barrier_t* next_barrier;
   uint64_t absolute_deadline_us;
+  Actor_t *ul_actors;
 } nr_rxtx_thread_data_t;
 
 typedef struct LDPCDecode_ue_s {
@@ -617,8 +688,6 @@ typedef struct LDPCDecode_ue_s {
   int offset;
   int Tbslbrm;
   int decodeIterations;
-  time_stats_t ts_deinterleave;
-  time_stats_t ts_rate_unmatch;
   time_stats_t ts_ldpc_decode;
   task_ans_t *ans;
 } ldpcDecode_ue_t;

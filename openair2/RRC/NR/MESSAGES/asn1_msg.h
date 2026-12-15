@@ -55,6 +55,7 @@ typedef struct {
   byte_array_t dedicated_NAS_msg_list[MAX_DRBS_PER_UE];
   int num_nas_msg;
   byte_array_t *cgc;
+  bool fullConfig;
   bool masterKeyUpdate;
   int nextHopChainingCount;
   byte_array_t ue_cap;
@@ -88,7 +89,7 @@ int do_NR_SecurityModeCommand(uint8_t *const buffer,
                               const uint8_t cipheringAlgorithm,
                               NR_IntegrityProtAlgorithm_t integrityProtAlgorithm);
 
-int do_NR_SA_UECapabilityEnquiry(uint8_t *const buffer, const uint8_t Transaction_id);
+int do_NR_SA_UECapabilityEnquiry(uint8_t *const buffer, const uint8_t Transaction_id, const int band);
 
 int do_NR_RRCRelease(uint8_t *buffer, size_t buffer_size, uint8_t Transaction_id);
 
@@ -102,8 +103,6 @@ int do_RRCSetupComplete(uint8_t *buffer,
                         uint64_t fiveG_S_TMSI,
                         const int dedicatedInfoNASLength,
                         const char *dedicatedInfoNAS);
-
-int do_NR_HandoverPreparationInformation(const uint8_t *uecap_buf, int uecap_buf_size, uint8_t *buf, int buf_size);
 
 int do_NR_MeasConfig(const NR_MeasConfig_t *measconfig, uint8_t *buf, int buf_size);
 
@@ -143,7 +142,10 @@ int do_RRCReestablishment(int8_t nh_ncc, uint8_t *const buffer, size_t buffer_si
 
 int do_RRCReestablishmentComplete(uint8_t *buffer, size_t buffer_size, int64_t rrc_TransactionIdentifier);
 
-NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
+#include "openair2/RRC/NR/nr_rrc_defs.h"
+
+NR_MeasConfig_t *get_MeasConfig(gNB_RRC_UE_t *ue,
+                                const NR_MeasTiming_t *mt,
                                 int band,
                                 int nr_pci,
                                 NR_ReportConfigToAddMod_t *rc_PER,
@@ -176,6 +178,7 @@ int nr_pcch_decode(const byte_array_t pcch, nr_paging_params_t *out_params, int 
 byte_array_t get_HandoverPreparationInformation(nr_rrc_reconfig_param_t *params);
 byte_array_t get_HandoverCommandMessage(nr_rrc_reconfig_param_t *params);
 void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *measConfig, byte_array_t prep_info);
+byte_array_t extract_ue_cap_from_HandoverPreparationInformation(byte_array_t prep_info);
 byte_array_t doRRCReconfiguration_from_HandoverCommand(byte_array_t handoverCommand);
 
 struct NR_UE_NR_Capability *get_ue_nr_capability(int rnti, uint8_t *buf, uint32_t len);

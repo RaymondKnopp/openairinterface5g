@@ -45,6 +45,12 @@
 #include "sctp_messages_types.h"
 #include "tree.h"
 
+#ifdef E2_AGENT
+#include "openair2/E2AP/RAN_FUNCTION/setup_msg_store.h"
+#endif
+
+_Static_assert(NR_MAX_NB_PLMNS == NGAP_maxnoofBPLMNs, "NGAP broadcast PLMN limit must match ASN.1");
+
 static int ngap_gNB_generate_ng_setup_request(
   ngap_gNB_instance_t *instance_p, ngap_gNB_amf_data_t *ngap_amf_data_p);
 
@@ -65,7 +71,7 @@ uint32_t ngap_generate_gNB_id(void)
   uint8_t out[32] = {0};
   kdf(key, data, 32, out);
 
-  uint32_t const gNB_id = ((out[0] << 24) | (out[1] << 16) | (out[2] << 8) | out[3]);
+  uint32_t const gNB_id = (((uint32_t)out[0] << 24) | (out[1] << 16) | (out[2] << 8) | out[3]);
   return gNB_id;
 }
 
@@ -86,7 +92,7 @@ static void ngap_gNB_redial_amf(ngap_gNB_amf_data_t *amf_desc_p)
 
   ngap_gNB_instance_t *inst = amf_desc_p->ngap_gNB_instance;
 
-  memcpy(&req->remote_address, &amf_desc_p->amf_s1_ip, sizeof(req->remote_address));
+  memcpy(&req->remote_address, &amf_desc_p->amf_ng_ip, sizeof(req->remote_address));
   memcpy(&req->local_address, &inst->gNB_ng_ip, sizeof(req->local_address));
 
   NGAP_INFO("[gNB %ld] Re-dial AMF cnx_id=%u (streams in=%u out=%u)\n",
@@ -102,18 +108,20 @@ static void ngap_gNB_redial_amf(ngap_gNB_amf_data_t *amf_desc_p)
 }
 
 static void ngap_gNB_register_amf(ngap_gNB_instance_t *instance_p,
-                                  net_ip_address_t    *amf_ip_address,
-                                  net_ip_address_t    *local_ip_addr,
-                                  uint16_t             in_streams,
-                                  uint16_t             out_streams,
-                                  uint8_t              broadcast_plmn_num,
-                                  uint8_t              broadcast_plmn_index[PLMN_LIST_MAX_SIZE]) {
+                                  net_ip_address_t *amf_ip_address,
+                                  net_ip_address_t *local_ip_addr,
+                                  uint16_t in_streams,
+                                  uint16_t out_streams,
+                                  uint8_t broadcast_plmn_num,
+                                  uint8_t broadcast_plmn_index[NR_MAX_NB_PLMNS])
+{
   MessageDef                 *message_p                   = NULL;
   sctp_new_association_req_t *sctp_new_association_req_p  = NULL;
   ngap_gNB_amf_data_t        *ngap_amf_data_p             = NULL;
 
   DevAssert(instance_p != NULL);
   DevAssert(amf_ip_address != NULL);
+  DevAssert(broadcast_plmn_num > 0 && broadcast_plmn_num <= NR_MAX_NB_PLMNS);
   message_p = itti_alloc_new_message(TASK_NGAP, 0, SCTP_NEW_ASSOCIATION_REQ);
   sctp_new_association_req_p = &message_p->ittiMsg.sctp_new_association_req;
   sctp_new_association_req_p->port = NGAP_PORT_NUMBER;
@@ -135,11 +143,13 @@ static void ngap_gNB_register_amf(ngap_gNB_instance_t *instance_p,
   sctp_new_association_req_p->ulp_cnx_id = ngap_amf_data_p->cnx_id;
   ngap_amf_data_p->assoc_id          = -1;
   ngap_amf_data_p->broadcast_plmn_num = broadcast_plmn_num;
-  memcpy(&ngap_amf_data_p->amf_s1_ip,
+  memcpy(&ngap_amf_data_p->amf_ng_ip,
         amf_ip_address,
         sizeof(*amf_ip_address));
-  for (int i = 0; i < broadcast_plmn_num; ++i)
+  for (int i = 0; i < broadcast_plmn_num; ++i) {
+    DevAssert(broadcast_plmn_index[i] < instance_p->num_plmn);
     ngap_amf_data_p->broadcast_plmn_index[i] = broadcast_plmn_index[i];
+  }
 
   ngap_amf_data_p->ngap_gNB_instance = instance_p;
   STAILQ_INIT(&ngap_amf_data_p->served_guami);
@@ -158,6 +168,7 @@ void ngap_gNB_handle_register_gNB(instance_t instance, ngap_register_gnb_req_t *
   ngap_gNB_instance_t *new_instance;
   uint8_t index;
   DevAssert(ngap_register_gNB != NULL);
+  DevAssert(ngap_register_gNB->num_plmn > 0 && ngap_register_gNB->num_plmn <= NR_MAX_NB_PLMNS);
   /* Look if the provided instance already exists */
   new_instance = ngap_gNB_get_instance(instance);
 
@@ -225,10 +236,10 @@ void ngap_gNB_handle_register_gNB(instance_t instance, ngap_register_gnb_req_t *
     RB_FOREACH(amf, ngap_amf_map, &new_instance->ngap_amf_head) {
       /* Compare whether IPv4 and IPv6 information is already present, in which
        * wase we do not register again */
-      if (amf->amf_s1_ip.ipv4 == amf_ip->ipv4 && (!amf_ip->ipv4
-              || strncmp(amf->amf_s1_ip.ipv4_address, amf_ip->ipv4_address, 16) == 0)
-          && amf->amf_s1_ip.ipv6 == amf_ip->ipv6 && (!amf_ip->ipv6
-              || strncmp(amf->amf_s1_ip.ipv6_address, amf_ip->ipv6_address, 46) == 0))
+      if (amf->amf_ng_ip.ipv4 == amf_ip->ipv4 && (!amf_ip->ipv4
+              || strncmp(amf->amf_ng_ip.ipv4_address, amf_ip->ipv4_address, 16) == 0)
+          && amf->amf_ng_ip.ipv6 == amf_ip->ipv6 && (!amf_ip->ipv6
+              || strncmp(amf->amf_ng_ip.ipv6_address, amf_ip->ipv6_address, 46) == 0))
         break;
     }
     if (amf)
@@ -655,12 +666,20 @@ void *ngap_gNB_process_itti_msg(void *notUsed)
         ngap_ue_context_release_complete(instance, &NGAP_UE_CONTEXT_RELEASE_COMPLETE(received_msg));
         break;
 
+      case NGAP_UE_CONTEXT_LOCAL_RELEASE:
+        ngap_ue_context_local_release(&NGAP_UE_CONTEXT_LOCAL_RELEASE(received_msg));
+        break;
+
       case NGAP_UE_CONTEXT_RELEASE_REQ:
         ngap_ue_context_release_req(instance, &NGAP_UE_CONTEXT_RELEASE_REQ(received_msg));
         break;
 
       case NGAP_PDUSESSION_RELEASE_RESPONSE:
         ngap_gNB_pdusession_release_resp(instance, &NGAP_PDUSESSION_RELEASE_RESPONSE(received_msg));
+        break;
+
+      case NGAP_PDUSESSION_RESOURCE_NOTIFY:
+        ngap_gNB_pdusession_resource_notify(instance, &NGAP_PDUSESSION_RESOURCE_NOTIFY(received_msg));
         break;
 
       case NGAP_PATH_SWITCH_REQ:
@@ -840,6 +859,9 @@ static int ngap_gNB_generate_ng_setup_request(
     return -1;
   }
 
+#ifdef E2_AGENT
+  e2ap_store_setup_req(E2AP_SETUP_MSG_NGAP, buffer, len);
+#endif
   /* Non UE-Associated signalling -> stream = 0 */
   ngap_gNB_itti_send_sctp_data_req(instance_p->instance, ngap_amf_data_p->assoc_id, buffer, len, 0);
   ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NGAP_NGAP_PDU, &pdu);

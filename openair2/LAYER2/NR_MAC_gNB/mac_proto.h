@@ -10,11 +10,14 @@
 #define __LAYER2_NR_MAC_PROTO_H__
 
 #include "LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
+#include "LAYER2/NR_MAC_gNB/nr_mac_cell.h"
 #include "LAYER2/NR_MAC_gNB/gNB_scheduler_dlsch_default_policies.h"
 #include "LAYER2/NR_MAC_gNB/gNB_scheduler_ulsch_default_policies.h"
 #include "NR_TAG-Id.h"
 #include "common/ngran_types.h"
 #include "openair2/LAYER2/nr_pdcp/nr_pdcp_configuration.h"
+
+#define NR_MAX_SUPPORTED_DL_LAYERS 4
 
 void set_cset_offset(uint16_t);
 void get_K1_K2(int N1, int N2, int *K1, int *K2, int layers);
@@ -28,50 +31,53 @@ int get_dl_slots_per_period(const frame_structure_t *fs);
 int get_full_ul_slots_per_period(const frame_structure_t *fs);
 int get_full_dl_slots_per_period(const frame_structure_t *fs);
 int get_ul_slot_offset(const frame_structure_t *fs, int idx, bool count_mixed);
-void delete_nr_ue_data(NR_UE_info_t *UE, uid_allocator_t *uia);
-
-void mac_top_init_gNB(ngran_node_t node_type,
-                      NR_ServingCellConfigCommon_t *scc,
-                      const nr_mac_config_t *conf,
-                      const nr_rlc_configuration_t *default_rlc_config);
+int get_ul_period_idx_from_abs_slot(const frame_structure_t *fs, int slot, bool count_mixed, int max_period);
+NR_UE_info_t **get_periodic_ue(periodic_ue_sched_t *p, int ul_idx, int index);
+gNB_MAC_INST *mac_top_init_gNB(ngran_node_t node_type, const nr_rlc_configuration_t *default_rlc_config);
 void mac_top_destroy_gNB(gNB_MAC_INST *mac);
 void nr_mac_send_f1_setup_req(void);
-int get_ssbidx_from_beam(const gNB_MAC_INST *mac, int beam_idx);
-void nr_mac_config_scc(gNB_MAC_INST *nrmac, NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *mac_config);
-void nr_mac_configure_sib1(gNB_MAC_INST *nrmac, const plmn_id_t *plmn, uint64_t cellID, int tac);
-bool nr_mac_configure_other_sib(gNB_MAC_INST *nrmac, int num_cu_sib, const f1ap_sib_msg_t cu_sib[num_cu_sib]);
-bool nr_mac_add_test_ue(gNB_MAC_INST *nrmac, uint32_t rnti, NR_CellGroupConfig_t *CellGroup);
-void nr_mac_prepare_ra_ue(gNB_MAC_INST *nrmac, NR_UE_info_t *UE);
+int get_ssbidx_from_beam(const nr_cell_sched_t *cell, int beam_idx);
+void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *mac_config);
+void nr_mac_send_config_req(gNB_MAC_INST *nrmac, nfapi_nr_config_request_scf_t *cfg, const int phy_id);
+void nr_mac_configure_sib1(nr_cell_sched_t *cell, const plmn_id_t *plmn, uint64_t cellID, int tac);
+bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1ap_sib_msg_t cu_sib[num_cu_sib]);
+bool nr_mac_add_test_ue(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, uint32_t rnti, NR_CellGroupConfig_t *CellGroup);
+void nr_mac_prepare_ra_ue(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, NR_UE_info_t *UE);
+nr_cell_sched_t *nr_mac_get_cell_by_phy_id(gNB_MAC_INST *mac, uint16_t phy_id);
+nr_cell_sched_t *nr_mac_get_cell_by_cgi(gNB_MAC_INST *mac, plmn_id_t plmn, uint64_t nr_cellid);
 bool add_new_UE_RA(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE);
 int nr_mac_get_reconfig_delay_slots(NR_SubcarrierSpacing_t scs);
 
+void free_beam_information(NR_beam_info_t *bi);
+
 int nr_transmission_action_indicator_stop(gNB_MAC_INST *mac, NR_UE_info_t *UE_info);
 
-void clear_nr_nfapi_information(gNB_MAC_INST *gNB, int CC_idP, frame_t frameP, slot_t slotP);
+void clear_nr_nfapi_information(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP);
 
-void nr_mac_update_timers(module_id_t module_id);
+void nr_mac_update_timers(gNB_MAC_INST *gNB, nr_cell_sched_t *cell);
 
-void gNB_dlsch_ulsch_scheduler(module_id_t module_idP, frame_t frame_rxP, slot_t slot_rxP, NR_Sched_Rsp_t *sched_info);
+void gNB_dlsch_ulsch_scheduler(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frame, slot_t slot, NR_Sched_Rsp_t *sched_info);
 
 /* \brief main DL scheduler function. Calls a preprocessor to decide on
  * resource allocation, then "post-processes" resource allocation (nFAPI
  * messages, statistics, HARQ handling, CEs, ... */
-void nr_schedule_ue_spec(module_id_t module_id,
+void nr_schedule_ue_spec(gNB_MAC_INST *mac,
+                         nr_cell_sched_t *cell,
                          frame_t frame,
                          slot_t slot,
                          nfapi_nr_dl_tti_request_t *DL_req,
                          nfapi_nr_tx_data_request_t *TX_req);
 
 /* \brief default DL preprocessor */
-void nr_dlsch_preprocessor(gNB_MAC_INST *mac, post_process_pdsch_t *pp_pdsch);
+void nr_dlsch_preprocessor(gNB_MAC_INST *mac, nr_cell_sched_t *cell, post_process_pdsch_t *pp_pdsch);
 
-void schedule_nr_sib1(module_id_t module_idP,
+void schedule_nr_sib1(nr_cell_sched_t *cell,
                       frame_t frameP,
                       slot_t slotP,
                       nfapi_nr_dl_tti_request_t *DL_req,
                       nfapi_nr_tx_data_request_t *TX_req);
 
-void schedule_nr_other_sib(module_id_t module_idP,
+void schedule_nr_other_sib(nr_cell_sched_t *cell,
                            frame_t frame,
                            slot_t slot,
                            nfapi_nr_dl_tti_request_t *DL_req,
@@ -79,22 +85,23 @@ void schedule_nr_other_sib(module_id_t module_idP,
 
 struct NR_SchedulingInfo2_r17* find_sib19_sched_info(const struct NR_SI_SchedulingInfo_v1700*);
 
-void schedule_nr_mib(module_id_t module_idP, frame_t frameP, slot_t slotP, nfapi_nr_dl_tti_request_t *DL_req);
+void schedule_nr_mib(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, nfapi_nr_dl_tti_request_t *DL_req);
 
 /* \brief main UL scheduler function. Calls a preprocessor to decide on
  * resource allocation, then "post-processes" resource allocation (nFAPI
  * messages, statistics, HARQ handling, ... */
-void nr_schedule_ulsch(module_id_t module_id, frame_t frame, slot_t slot, nfapi_nr_ul_dci_request_t *ul_dci_req);
+void nr_schedule_ulsch(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t frame, slot_t slot, nfapi_nr_ul_dci_request_t *ul_dci_req);
 
 /* \brief default UL preprocessor */
-void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, post_process_pusch_t *pp_pusch);
+void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pusch_t *pp_pusch);
 
 int check_sc_fdma_rbsize(long transform_precoding, uint16_t rb);
 
 void nr_mac_pcch_queue_init(NR_COMMON_channels_t *cc);
 void nr_mac_pcch_queue_free(NR_COMMON_channels_t *cc);
-void nr_mac_pcch_enqueue(module_id_t module_id, uint64_t fiveg_s_tmsi, uint16_t ue_id);
+void nr_mac_pcch_enqueue(gNB_MAC_INST *mac, nr_cell_sched_t *cell, uint64_t fiveg_s_tmsi, uint16_t ue_id);
 void schedule_nr_pcch(gNB_MAC_INST *gNB_mac,
+                      nr_cell_sched_t *cell,
                       frame_t frameP,
                       slot_t slotP,
                       nfapi_nr_dl_tti_request_t *DL_req,
@@ -102,15 +109,16 @@ void schedule_nr_pcch(gNB_MAC_INST *gNB_mac,
 
 ////// Random Access MAC-PHY interface functions and primitives ///////
 
-void nr_schedule_RA(module_id_t module_idP,
+void nr_schedule_RA(gNB_MAC_INST *mac,
+                    nr_cell_sched_t *cell,
                     frame_t frameP,
                     slot_t slotP,
                     nfapi_nr_ul_dci_request_t *ul_dci_req,
                     nfapi_nr_dl_tti_request_t *DL_req,
                     nfapi_nr_tx_data_request_t *TX_req);
 
-void nr_initiate_ra_proc(module_id_t module_idP,
-                         int CC_id,
+void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
+                         nr_cell_sched_t *cell,
                          frame_t frameP,
                          int slotP,
                          uint16_t preamble_index,
@@ -121,7 +129,7 @@ void nr_initiate_ra_proc(module_id_t module_idP,
 
 int nr_allocate_CCEs(int module_idP, int CC_idP, frame_t frameP, slot_t slotP, int test_only);
 
-void schedule_nr_prach(module_id_t module_idP, frame_t frameP, slot_t slotP);
+void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP, slot_t slotP);
 
 uint16_t nr_mac_compute_RIV(uint16_t N_RB_DL, uint16_t RBstart, uint16_t Lcrbs);
 
@@ -129,16 +137,18 @@ uint16_t nr_mac_compute_RIV(uint16_t N_RB_DL, uint16_t RBstart, uint16_t Lcrbs);
 
 /* \brief preprocessor for phytest: schedules UE_id 0 with fixed MCS on all
  * freq resources */
-void nr_preprocessor_phytest(gNB_MAC_INST *mac, post_process_pdsch_t *pp_pdsch);
+void nr_preprocessor_phytest(gNB_MAC_INST *mac, nr_cell_sched_t *cell, post_process_pdsch_t *pp_pdsch);
 /* \brief UL preprocessor for phytest: schedules UE_id 0 with fixed MCS on a
  * fixed set of resources */
-void nr_ul_preprocessor_phytest(gNB_MAC_INST *nr_mac, post_process_pusch_t *pp_pusch);
+void nr_ul_preprocessor_phytest(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pusch_t *pp_pusch);
 
-void handle_nr_uci_pucch_0_1(module_id_t mod_id,
+void handle_nr_uci_pucch_0_1(gNB_MAC_INST *nrmac,
+                             nr_cell_sched_t *cell,
                              frame_t frame,
                              slot_t slot,
                              const nfapi_nr_uci_pucch_pdu_format_0_1_t *uci_01);
-void handle_nr_uci_pucch_2_3_4(module_id_t mod_id,
+void handle_nr_uci_pucch_2_3_4(gNB_MAC_INST *nrmac,
+                               nr_cell_sched_t *cell,
                                frame_t frame,
                                slot_t slot,
                                const nfapi_nr_uci_pucch_pdu_format_2_3_4_t *uci_234);
@@ -153,7 +163,7 @@ void config_uldci(const NR_UE_ServingCell_Info_t *sc_info,
                   uint8_t ndi,
                   NR_UE_UL_BWP_t *ul_bwp,
                   NR_SearchSpace__searchSpaceType_PR ss_type);
-dci_pdu_rel15_t prepare_dci_dl_payload(const gNB_MAC_INST *gNB_mac,
+dci_pdu_rel15_t prepare_dci_dl_payload(const nr_cell_sched_t *cell,
                                        const NR_UE_info_t *UE,
                                        nr_rnti_type_t rnti_type,
                                        NR_SearchSpace__searchSpaceType_PR ss_type,
@@ -174,50 +184,40 @@ nfapi_nr_dl_dci_pdu_t *prepare_dci_pdu(nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_
                                        int beam_index,
                                        int rnti);
 
-void nr_schedule_pucch(gNB_MAC_INST *nrmac, frame_t frameP, slot_t slotP);
+void nr_schedule_pucch(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t frameP, slot_t slotP);
 
 void nr_srs_ri_computation(const nfapi_nr_srs_normalized_channel_iq_matrix_t *nr_srs_normalized_channel_iq_matrix,
                            const NR_UE_UL_BWP_t *current_BWP,
                            uint8_t *ul_ri);
 
-int get_pucch_resourceid(NR_PUCCH_Config_t *pucch_Config, int O_uci, int pucch_resource);
+void nr_schedule_periodic_srs(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t frame, int slot);
+bool nr_schedule_aperiodic_srs(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, NR_UE_info_t *UE, int sched_frame, int sched_slot, int k2, int sched_srs);
+void nr_csirs_scheduling(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t frame, slot_t slot, nfapi_nr_dl_tti_request_t *DL_req);
+uint16_t configure_csi_pdu(nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csi_pdu,
+                           uint8_t csi_type,
+                           uint16_t csi_index,
+                           long scramblingID,
+                           long powerControlOffset,
+                           long *powerControlOffsetSS,
+                           const NR_CSI_RS_ResourceMapping_t *resourceMapping,
+                           const NR_UE_DL_BWP_t *dl_bwp,
+                           const int stream_index,
+                           const uint16_t fapi_beam);
+void nr_csi_meas_reporting(gNB_MAC_INST *mac, nr_cell_sched_t *cell, frame_t frameP, slot_t slotP);
+uint16_t get_fapi_csi_index(nfapi_nr_dl_tti_request_body_t *dl_req, nfapi_nr_dl_tti_pdsch_pdu_rel15_t *pdsch_pdu);
+void nr_measgap_scheduling(gNB_MAC_INST *nr_mac, const nr_cell_sched_t *cell, frame_t frame, sub_frame_t slot);
 
-void nr_schedule_periodic_srs(int module_id, frame_t frame, int slot);
-bool nr_schedule_aperiodic_srs(gNB_MAC_INST *nrmac, NR_UE_info_t *UE, int sched_frame, int sched_slot, int k2, int sched_srs);
-void nr_csirs_scheduling(int Mod_idP, frame_t frame, slot_t slot, nfapi_nr_dl_tti_request_t *DL_req);
-
-void nr_csi_meas_reporting(int Mod_idP, frame_t frameP, slot_t slotP);
-
-void nr_measgap_scheduling(gNB_MAC_INST *nr_mac, frame_t frame, sub_frame_t slot);
-
-int nr_acknack_scheduling(gNB_MAC_INST *mac,
+int nr_acknack_scheduling(nr_cell_sched_t *cell,
                           NR_UE_info_t *UE,
                           frame_t frameP,
                           slot_t slotP,
                           int beam_index,
                           int r_pucch,
-                          int do_common);
-
-int get_pdsch_to_harq_feedback(NR_PUCCH_Config_t *pucch_Config,
-                               nr_dci_format_t dci_format,
-                               uint8_t *pdsch_to_harq_feedback);
+                          int is_common);
 
 int nr_get_pucch_resource(NR_ControlResourceSet_t *coreset,
                           NR_PUCCH_Config_t *pucch_Config,
                           int CCEIndex);
-
-void nr_configure_pucch(nfapi_nr_pucch_pdu_t *pucch_pdu,
-                        NR_ServingCellConfigCommon_t *scc,
-                        NR_UE_info_t *UE,
-                        uint8_t pucch_resource,
-                        uint16_t O_csi,
-                        uint16_t O_ack,
-                        uint8_t O_sr,
-                        int r_pucch,
-                        nr_beam_mode_t mode,
-                        uint16_t ant_port_idx,
-                        uint16_t *ssi,
-                        uint16_t num_ant);
 
 void find_search_space(int ss_type,
                        NR_BWP_Downlink_t *bwp,
@@ -225,7 +225,7 @@ void find_search_space(int ss_type,
 
 void nr_configure_pdcch(nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu, NR_ControlResourceSet_t *coreset, NR_sched_pdcch_t *pdcch);
 
-NR_sched_pdcch_t set_pdcch_structure(gNB_MAC_INST *gNB_mac,
+NR_sched_pdcch_t set_pdcch_structure(nr_cell_sched_t *cell,
                                      NR_SearchSpace_t *ss,
                                      NR_ControlResourceSet_t *coreset,
                                      NR_ServingCellConfigCommon_t *scc,
@@ -234,8 +234,7 @@ NR_sched_pdcch_t set_pdcch_structure(gNB_MAC_INST *gNB_mac,
 
 bool is_type0_occasion(NR_ServingCellConfigCommon_t *scc, const NR_Type0_PDCCH_CSS_config_t *type0, int frame, uint32_t slot);
 
-int find_pdcch_candidate(const gNB_MAC_INST *mac,
-                         int cc_id,
+int find_pdcch_candidate(const nr_cell_sched_t *cell,
                          int aggregation,
                          int nr_of_candidates,
                          int beam_idx,
@@ -243,8 +242,7 @@ int find_pdcch_candidate(const gNB_MAC_INST *mac,
                          const NR_ControlResourceSet_t *coreset,
                          uint32_t Y);
 
-void fill_pdcch_vrb_map(gNB_MAC_INST *mac,
-                        int CC_id,
+void fill_pdcch_vrb_map(nr_cell_sched_t *cell,
                         NR_sched_pdcch_t *pdcch,
                         int first_cce,
                         int aggregation,
@@ -264,16 +262,8 @@ void fill_dci_pdu_rel15(const NR_UE_ServingCell_Info_t *servingCellInfo,
                         long pdsch_HARQ_ACK_Codebook,
                         uint16_t cset0_bwp_size);
 
-void set_r_pucch_parms(int rsetindex,
-                       int r_pucch,
-                       int bwp_size,
-                       int *prb_start,
-                       int *second_hop_prb,
-                       int *nr_of_symbols,
-                       int *start_symbol_index);
-
 /* find coreset within the search space */
-NR_ControlResourceSet_t *get_coreset(gNB_MAC_INST *nrmac,
+NR_ControlResourceSet_t *get_coreset(nr_cell_sched_t *cell,
                                      NR_ServingCellConfigCommon_t *scc,
                                      NR_BWP_DownlinkDedicated_t *bwp_dedicated,
                                      NR_ControlResourceSetId_t coreset_id);
@@ -295,19 +285,7 @@ int NRRIV2BW(int locationAndBandwidth,int N_RB);
 
 int NRRIV2PRBOFFSET(int locationAndBandwidth,int N_RB);
 
-/* Functions to manage an NR_list_t */
-void create_nr_list(NR_list_t *listP, int len);
-void resize_nr_list(NR_list_t *list, int new_len);
-void destroy_nr_list(NR_list_t *list);
-void add_nr_list(NR_list_t *listP, int id);
-void remove_nr_list(NR_list_t *listP, int id);
-void add_tail_nr_list(NR_list_t *listP, int id);
-void add_front_nr_list(NR_list_t *listP, int id);
-void remove_front_nr_list(NR_list_t *listP);
-void nr_release_ra_UE(gNB_MAC_INST *mac, rnti_t rnti);
-NR_UE_info_t * find_nr_UE(NR_UEs_t* UEs, rnti_t rntiP);
-NR_UE_info_t *find_ra_UE(NR_UEs_t *UEs, rnti_t rntiP);
-void configure_UE_BWP(gNB_MAC_INST *nr_mac,
+void configure_UE_BWP(nr_cell_sched_t *cell,
                       NR_ServingCellConfigCommon_t *scc,
                       NR_UE_info_t *UE,
                       bool is_RA,
@@ -315,11 +293,27 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
                       int dl_bwp_switch,
                       int ul_bwp_switch);
 
+/* functions for creating/deleting UE data */
+NR_UE_info_t *get_new_nr_ue_inst(uid_allocator_t *uia, rnti_t rnti, NR_CellGroupConfig_t *CellGroup, nr_cell_sched_t *cell);
+void release_nr_ue_inst(uid_allocator_t *uia, NR_UE_info_t *UE);
+void delete_nr_ue_data(void *UE); /* void * so can pass into collections */
+
+/* remove a UE, whether in "access mode" or "connected mode" */
+void mac_remove_nr_ue(gNB_MAC_INST *nr_mac, rnti_t rnti);
+
+/* functions for UEs in "access mode" */
+NR_UE_info_t *find_ra_ue(NR_UEs_t *UEs, rnti_t rntiP);
+bool add_new_ra_ue(NR_UEs_t *UEs, NR_UE_info_t *UE);
+NR_UE_info_t *remove_ra_ue(NR_UEs_t *UEs, rnti_t rnti);
+
+/* functions for UEs in "connected mode" */
+size_t get_num_connected_ue(NR_UEs_t *UEs);
+NR_UE_info_t *find_connected_nr_ue(NR_UEs_t* UEs, rnti_t rntiP);
 bool transition_ra_connected_nr_ue(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE);
 bool add_connected_nr_ue(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE);
-bool nr_check_Msg4_MsgB_Ack(module_id_t module_id, frame_t frame, slot_t slot, NR_UE_info_t *UE, bool success);
-void mac_remove_nr_ue(gNB_MAC_INST *nr_mac, rnti_t rnti);
-NR_UE_info_t *get_new_nr_ue_inst(uid_allocator_t *uia, rnti_t rnti, NR_CellGroupConfig_t *CellGroup, const nr_mac_config_t *config);
+NR_UE_info_t *remove_connected_nr_ue(NR_UEs_t *UEs, rnti_t rnti);
+
+bool nr_check_Msg4_MsgB_Ack(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t frame, slot_t slot, NR_UE_info_t *UE, bool success);
 nfapi_nr_pusch_pdu_t *prepare_pusch_pdu(nfapi_nr_ul_tti_request_t *future_ul_tti_req,
                                         const NR_UE_info_t *UE,
                                         const NR_ServingCellConfigCommon_t *scc,
@@ -329,9 +323,9 @@ nfapi_nr_pusch_pdu_t *prepare_pusch_pdu(nfapi_nr_ul_tti_request_t *future_ul_tti
                                         int harq_round,
                                         int fh,
                                         int rnti,
-                                        nr_beam_mode_t beam_mode);
+                                        const NR_beam_info_t *beam_info);
 nfapi_nr_dl_tti_pdsch_pdu_rel15_t *prepare_pdsch_pdu(nfapi_nr_dl_tti_request_pdu_t *dl_tti_pdsch_pdu,
-                                                     const gNB_MAC_INST *mac,
+                                                     const nr_cell_sched_t *cell,
                                                      const NR_UE_info_t *UE,
                                                      const NR_sched_pdsch_t *sched_pdsch,
                                                      const NR_PDSCH_Config_t *pdsch_Config,
@@ -341,60 +335,67 @@ nfapi_nr_dl_tti_pdsch_pdu_rel15_t *prepare_pdsch_pdu(nfapi_nr_dl_tti_request_pdu
                                                      int beam_index,
                                                      int nl_tbslbrm,
                                                      int pdu_index);
-int nr_write_ce_dlsch_pdu(module_id_t module_idP,
+int nr_write_ce_dlsch_pdu(gNB_MAC_INST *gNB,
                           const NR_UE_sched_ctrl_t *ue_sched_ctl,
                           unsigned char *mac_pdu,
                           unsigned char drx_cmd,
                           unsigned char *ue_cont_res_id);
 
-/* \brief Function to indicate a received SDU on ULSCH.
-@param Mod_id Instance ID of gNB
-@param CC_id Component carrier index
-@param rnti RNTI of UE transmitting the SDU
-@param sdu Pointer to received SDU
-@param sdu_len Length of SDU
-@param timing_advance timing advance adjustment after this pdu
-@param ul_cqi Uplink CQI estimate after this pdu (SNR quantized to 8 bits, -64 ... 63.5 dB in .5dB steps)
-*/
-void nr_rx_sdu(const module_id_t gnb_mod_idP,
-               const int CC_idP,
-               const frame_t frameP,
-               const slot_t subframeP,
-               const rnti_t rntiP,
-               uint8_t * sduP,
-               const uint32_t sdu_lenP,
-               const int8_t harq_pid,
-               const uint16_t timing_advance,
-               const uint8_t ul_cqi,
-               const uint16_t rssi);
+/* \brief Handle a CRC.indication PDU (UL measurements, DTX/UL failure detection).
+   Must precede nr_rx_sdu_rx() of the same PUSCH: the RX part advances RA state
+   (Msg3 done/retx, CFRA completion), after which RA UE measurements (TA, SNR,
+   Msg3 TPC) would be dropped, and frees the UL HARQ process whose sched_pusch
+   is read here. In monolithic mode, NR_UL_indication() guarantees the order;
+   with (n)FAPI the indications are handled in order of arrival, which FAPI does
+   not guarantee, so an L1 sending RX_Data.indication first degrades RA and
+   PUSCH power control. */
+void nr_rx_sdu_crc(gNB_MAC_INST *gNB_mac,
+                   nr_cell_sched_t *cell,
+                   const frame_t frameP,
+                   const slot_t slotP,
+                   const nfapi_nr_crc_t *crc);
+
+/* Upper bound of RLC PDUs collected from one RX_DATA.indication */
+#define MAX_NUM_DATA_IND 1024
+struct nr_rlc_data_ind;
+
+/* \brief Handle an RX_DATA.indication PDU (MAC PDU decoding, UL HARQ, RA
+   progression).
+   \return the RNTI under which the appended RLC PDUs are to be delivered */
+rnti_t nr_rx_sdu_rx(gNB_MAC_INST *gNB_mac,
+                    nr_cell_sched_t *cell,
+                    const frame_t frameP,
+                    const slot_t slotP,
+                    const nfapi_nr_rx_data_pdu_t *rx,
+                    struct nr_rlc_data_ind *data_ind,
+                    int *num_data_ind);
 
 void reset_dl_harq_list(NR_UE_sched_ctrl_t *sched_ctrl);
-
-void reset_ul_harq_list(NR_UE_sched_ctrl_t *sched_ctrl);
 
 uint8_t *allocate_transportBlock_buffer(byte_array_t *tb, uint32_t needed);
 void free_transportBlock_buffer(byte_array_t *tb);
 
-void handle_nr_srs_measurements(const module_id_t module_id,
+void handle_nr_srs_measurements(gNB_MAC_INST *nrmac,
+                                nr_cell_sched_t *cell,
                                 const frame_t frame,
                                 const slot_t slot,
-                                nfapi_nr_srs_indication_pdu_t *srs_ind);
+                                const nfapi_nr_srs_indication_pdu_t *srs_ind);
 
-void handle_nr_srs_toa_vendor_ext_measurements(const module_id_t module_id,
+void handle_nr_srs_toa_vendor_ext_measurements(gNB_MAC_INST *nrmac,
                                                const frame_t frame,
                                                const slot_t slot,
                                                const uint8_t num_ta,
                                                const int16_t *ta_offset_nsec,
                                                const rnti_t rnti);
 
-void find_SSB_and_RO_available(gNB_MAC_INST *nrmac);
+void find_SSB_and_RO_available(nr_cell_sched_t *cell);
 
 NR_pdsch_dmrs_t get_dl_dmrs_params(const NR_ServingCellConfigCommon_t *scc,
                                    const NR_UE_DL_BWP_t *BWP,
                                    const NR_tda_info_t *tda_info,
                                    const int Layers);
 
-uint16_t get_pm_index(const gNB_MAC_INST *nrmac,
+uint16_t get_pm_index(const nr_cell_sched_t *cell,
                       const NR_UE_info_t *UE,
                       nr_dci_format_t dci_format,
                       int layers,
@@ -406,11 +407,9 @@ uint8_t get_mcs_from_cqi(int mcs_table, int cqi_table, int cqi_idx);
 uint8_t get_dl_nrOfLayers(const NR_UE_sched_ctrl_t *sched_ctrl, const nr_dci_format_t dci_format);
 
 void free_sched_pucch_list(NR_UE_sched_ctrl_t *sched_ctrl);
-bool add_UE_to_list(int list_size, NR_UE_info_t *list[list_size], NR_UE_info_t *UE);
-NR_UE_info_t *remove_UE_from_list(int list_size, NR_UE_info_t *list[list_size], rnti_t rnti);
-int get_dl_tda(const gNB_MAC_INST *nrmac, int slot);
-int get_num_ul_tda(gNB_MAC_INST *nrmac, int slot, int k2, const NR_tda_info_t **first_idx);
-const NR_tda_info_t *get_best_ul_tda(const gNB_MAC_INST *nrmac,
+int get_dl_tda(const gNB_MAC_INST *nrmac, const nr_cell_sched_t *cell, int slot);
+int get_num_ul_tda(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, int slot, int k2, const NR_tda_info_t **first_idx);
+const NR_tda_info_t *get_best_ul_tda(const nr_cell_sched_t *cell,
                                      int beam,
                                      const NR_tda_info_t *tdas,
                                      int n_tda,
@@ -419,8 +418,7 @@ const NR_tda_info_t *get_best_ul_tda(const gNB_MAC_INST *nrmac,
                                      int *rb_start,
                                      int *rb_len);
 
-int get_cce_index(const gNB_MAC_INST *nrmac,
-                  const int CC_id,
+int get_cce_index(const nr_cell_sched_t *cell,
                   const int slot,
                   const rnti_t rnti,
                   int *aggregation_level,
@@ -506,26 +504,26 @@ bool commit_alloc(const nr_dl_sched_params_t *params, nr_dl_candidate_t *cand);
   } while (0)
 
 int ul_buffer_index(int frame, int slot, int slots_per_frame, int size);
-void UL_tti_req_ahead_initialization(gNB_MAC_INST *gNB, int n, int CCid, frame_t frameP, int slotP);
+void UL_tti_req_ahead_initialization(nr_cell_sched_t *cell, int n, frame_t frameP, int slotP);
 uint64_t get_ssb_bitmap(const NR_ServingCellConfigCommon_t *scc);
 uint64_t get_ssb_bitmap_and_len(const NR_ServingCellConfigCommon_t *scc, uint8_t *len);
-void fill_beam_index_list(NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config, gNB_MAC_INST *mac);
-int get_beam_from_ssbidx(gNB_MAC_INST *mac, int ssb_idx);
+void fill_beam_index_list(NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config, nr_cell_sched_t *cell);
+int get_beam_from_ssbidx(nr_cell_sched_t *cell, int ssb_idx);
 int16_t get_allocated_beam(const NR_beam_info_t *beam_info, int frame, int slot, int slots_per_frame, int beam_number_in_period);
-uint16_t convert_to_fapi_beam(const uint16_t beam_idx, const nr_beam_mode_t mode);
+uint16_t convert_to_fapi_beam(const uint16_t beam_idx, const NR_beam_info_t *beam_info);
 NR_beam_alloc_t beam_allocation_procedure(NR_beam_info_t *beam_info, int frame, int slot, int16_t beam_index, int slots_per_frame);
 void reset_beam_status(NR_beam_info_t *beam_info, int frame, int slot, int16_t beam_index, int slots_per_frame, bool new_beam);
-int beam_selection_procedures(gNB_MAC_INST *mac, NR_UE_info_t *UE);
-void beam_switching_procedure(gNB_MAC_INST *mac, NR_UE_info_t *UE, int new_beam_index);
-void nr_sr_reporting(gNB_MAC_INST *nrmac, frame_t frameP, slot_t slotP);
-bwp_info_t get_pdsch_bwp_start_size(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE);
+int beam_selection_procedures(nr_cell_sched_t *cell, NR_UE_info_t *UE);
+void beam_switching_procedure(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR_UE_info_t *UE, int new_beam_index);
+void nr_sr_reporting(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, frame_t frameP, slot_t slotP);
+bwp_info_t get_pdsch_bwp_start_size(nr_cell_sched_t *cell, NR_UE_info_t *UE);
 bwp_info_t get_pusch_bwp_start_size(NR_UE_info_t *UE);
-size_t dump_mac_stats(gNB_MAC_INST *gNB, char *output, size_t strlen, bool reset_rsrp);
-
+size_t dump_mac_stats(gNB_MAC_INST *gNB, const nr_cell_sched_t *cell, char *output, size_t strlen, bool reset_rsrp);
+periodic_ue_sched_t create_period_structure(nr_cell_sched_t *cell, nr_periodic_channel_t channel);
 long get_lcid_from_drbid(int drb_id);
 long get_lcid_from_srbid(int srb_id);
 
-bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, NR_UE_info_t *UE);
+bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR_UE_info_t *UE);
 void send_initial_ul_rrc_message(int rnti, const uint8_t *sdu, sdu_size_t sdu_len, void *data);
 
 void finish_nr_dl_harq(NR_UE_sched_ctrl_t *sched_ctrl, int harq_pid);
@@ -535,22 +533,21 @@ void nr_mac_trigger_release_timer(NR_UE_sched_ctrl_t *sched_ctrl, NR_SubcarrierS
 bool nr_mac_check_release(NR_UE_sched_ctrl_t *sched_ctrl);
 void nr_mac_trigger_release_complete(gNB_MAC_INST *mac, int rnti);
 void nr_mac_release_ue(gNB_MAC_INST *mac, int rnti);
-bool nr_mac_request_release_ue(const gNB_MAC_INST *nrmac, int rnti);
+bool nr_mac_request_release_ue(const gNB_MAC_INST *nrmac, NR_UE_info_t *UE);
 void clean_bwp_structures(NR_SpCellConfig_t *spCellConfig);
-
 bool nr_mac_ue_is_active(const NR_UE_info_t *ue);
 
-void nr_mac_trigger_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl, NR_SubcarrierSpacing_t subcarrier_spacing);
-void nr_mac_reset_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl);
-bool nr_mac_check_ul_failure(gNB_MAC_INST *nrmac, int rnti, NR_UE_sched_ctrl_t *sched_ctrl);
+void nr_mac_trigger_link_failure(NR_UE_info_t *UE);
+void nr_mac_reset_link_failure(NR_UE_sched_ctrl_t *sched_ctrl);
+bool nr_mac_check_link_failure(gNB_MAC_INST *nrmac, NR_UE_info_t *UE);
 
-void nr_mac_trigger_reconfiguration(const gNB_MAC_INST *nrmac, NR_UE_info_t *UE, int new_bwp_id, int new_beam);
+void nr_mac_trigger_reconfiguration(const gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, NR_UE_info_t *UE, int new_bwp_id, int new_beam);
 void reset_sc_info(NR_UE_ServingCell_Info_t *sc_info);
 bool nr_mac_add_lcid(NR_UE_sched_ctrl_t *sched_ctrl, const nr_lc_config_t *c);
 nr_lc_config_t *nr_mac_get_lc_config(NR_UE_sched_ctrl_t* sched_ctrl, int lcid);
 bool nr_mac_remove_lcid(NR_UE_sched_ctrl_t *sched_ctrl, long lcid);
 
-bool nr_mac_get_new_rnti(NR_UEs_t *UEs, rnti_t *rnti);
+bool nr_mac_get_new_rnti(NR_UEs_t *UEs, const NR_ServingCellConfigCommon_t *scc, rnti_t *rnti);
 void nr_mac_update_pdcch_closed_loop_adjust(NR_UE_sched_ctrl_t *sched_ctrl, bool feedback_not_detected);
 
 void prepare_du_configuration_update(gNB_MAC_INST *mac,
@@ -559,13 +556,16 @@ void prepare_du_configuration_update(gNB_MAC_INST *mac,
                                      const NR_BCCH_DL_SCH_Message_t *sib1);
 
 void nr_mac_clean_cellgroup(NR_CellGroupConfig_t *cell_group);
-
+void free_sched_ctrlSIB1(nr_cell_sched_t *cell);
+void free_ul_vrb_map(nr_cell_sched_t *cell);
 void post_process_dlsch(gNB_MAC_INST *nr_mac,
+                        nr_cell_sched_t *cell,
                         post_process_pdsch_t *pdsch,
                         NR_UE_info_t *UE,
                         NR_sched_pdsch_t *sched_pdsch,
                         const nr_dl_candidate_t *candidate);
 void post_process_ulsch(gNB_MAC_INST *nr_mac,
+                        nr_cell_sched_t *cell,
                         post_process_pusch_t *pusch,
                         NR_UE_info_t *UE,
                         NR_sched_pusch_t *sched_pusch,
@@ -611,4 +611,5 @@ bool nr_ul_check_phr(const nr_ul_sched_params_t *params,
                      uint16_t rbSize,
                      uint8_t mcs,
                      nr_ul_phr_advice_t *advice);
+fsn_t get_fb_frame_slot(int frame, int slot, int K, int n_slots_frame, int NTN_gNB_Koffset);
 #endif /*__LAYER2_NR_MAC_PROTO_H__*/

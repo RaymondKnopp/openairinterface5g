@@ -6,7 +6,6 @@
  */
 
 #include "PHY/defs_nr_UE.h"
-#include "SCHED_NR_UE/harq_nr.h"
 #include "PHY/CODING/coding_extern.h"
 #include "PHY/CODING/coding_defs.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
@@ -18,6 +17,7 @@
 #include "common/utils/nr/nr_common.h"
 #include "openair1/PHY/TOOLS/phy_scope_interface.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/nfapi_nr_interface.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 
 static extended_kpi_ue kpiStructure = {0};
 
@@ -63,7 +63,12 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
   int harq_pid = dlsch_config->harq_process_nbr;
   AssertFatal(dmrs_Type == 0 || dmrs_Type == 1, "Illegal dmrs_type %d\n", dmrs_Type);
   fapi_nr_dl_cw_info_t *cw_info = &dlsch->cw_info;
-  NR_DL_UE_HARQ_t *harq_process = &phy_vars_ue->dl_harq_processes[cw_idx][dlsch_config->harq_process_nbr];
+  NR_DL_UE_HARQ_t *harq_process = &phy_vars_ue->dl_harq_processes[cw_info->tb_idx][dlsch_config->harq_process_nbr];
+  if (harq_process->activated_frame != proc->frame_rx || harq_process->activated_slot != proc->nr_slot_rx) {
+    LOG_W(PHY, "%d.%d DLSCH harq %d late decode aborted, re-armed %d.%d\n",
+          proc->frame_rx, proc->nr_slot_rx, harq_pid, harq_process->activated_frame, harq_process->activated_slot);
+    return;
+  }
   LOG_D(PHY, "Round %d RV idx %d\n", harq_process->DLround, cw_info->rv);
   uint8_t nb_re_dmrs;
   if (dmrs_Type == NFAPI_NR_DMRS_TYPE1)
@@ -72,7 +77,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
     nb_re_dmrs = 4 * dlsch_config->n_dmrs_cdm_groups;
   uint16_t dmrs_length = get_num_dmrs(dlsch_config->dlDmrsSymbPos);
 
-  TB_parameters.harq_unique_pid = 2 * harq_pid + cw_idx;
+  TB_parameters.harq_unique_pid = 2 * harq_pid + cw_info->tb_idx;
   TB_parameters.G = G;
   TB_parameters.nb_rb = number_rbs;
   TB_parameters.Qm = cw_info->qamModOrder;
@@ -117,7 +122,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
     harq_process->Z = TB_parameters.Z;
     harq_process->F = TB_parameters.F;
 
-    if (harq_process->C > MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * TB_parameters.nb_layers) {
+    if (harq_process->C > MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * TB_parameters.nb_layers) {
       LOG_E(PHY, "nr_segmentation.c: too many segments %d, A %d\n", harq_process->C, TB_parameters.A);
       return;
     }
@@ -135,6 +140,12 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
   if (LOG_DEBUGFLAG(DEBUG_DLSCH_DECOD))
     LOG_I(PHY, "Segmentation: C %d, K %d\n", harq_process->C, harq_process->K);
 
+  TB_parameters.d_to_be_cleared = harq_process->first_rx == 1;
+  /* Buffer now holds this TB. Clear first_rx only after that, so a skipped decode still re-segments. */
+  harq_process->first_rx = 0;
+  /* Restart llrLen when the buffer is cleared, even if DLround is already non-zero. */
+  const int llr_round = TB_parameters.d_to_be_cleared ? 0 : harq_process->DLround;
+
   TB_parameters.max_ldpc_iterations = dlsch->max_ldpc_iterations;
   TB_parameters.rv_index = cw_info->rv;
   TB_parameters.tbslbrm = dlsch_config->tbslbrm;
@@ -150,7 +161,13 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
   int E = nr_get_E(TB_parameters.G, TB_parameters.C, TB_parameters.Qm, TB_parameters.nb_layers, 0);
   if (E < 0)
     return;
-  TB_parameters.c = harq_process->c;
+#ifdef LDPC_CUDA
+  uint8_t *c = harq_process->c; // written by the GPU: mapped memory
+#else
+  // decoded segments, segment r at r * K / 8: only used during this call
+  uint8_t c[TB_parameters.C * (TB_parameters.K >> 3)] __attribute__((aligned(32)));
+#endif
+  TB_parameters.c = c;
   TB_parameters.d = harq_process->d;
   TB_parameters.E = E;
   TB_parameters.E2 = TB_parameters.E;
@@ -168,16 +185,12 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
                                           TB_parameters.BG,
                                           TB_parameters.Z,
                                           &harq_process->llrLen,
-                                          harq_process->DLround);
-  TB_parameters.d_to_be_cleared = harq_process->first_rx == 1;
+                                          llr_round);
   for (int r = 0; r < TB_parameters.C; r++)
     TB_parameters.decodeSuccess[r] = false;
-  reset_meas(&TB_parameters.ts_deinterleave);
-  reset_meas(&TB_parameters.ts_rate_unmatch);
-  reset_meas(&TB_parameters.ts_seg_prep);
-  reset_meas(&TB_parameters.ts_ldpc_decode);
 
   for (int r = 0; r < TB_parameters.C; r++) {
+    reset_single_meas(&TB_parameters.ts_ldpc_decode[r]);
     int Etmp = nr_get_E(TB_parameters.G, TB_parameters.C, TB_parameters.Qm, TB_parameters.nb_layers, r);
     if (Etmp != TB_parameters.E) {
       TB_parameters.E2 = Etmp;
@@ -186,7 +199,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
                                                TB_parameters.BG,
                                                TB_parameters.Z,
                                                &harq_process->llrLen,
-                                               harq_process->DLround);
+                                               llr_round);
       TB_parameters.first_rE2 = r;
       break;
     }
@@ -200,16 +213,18 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
   }
 
   bool crcok = true;
-  for (int r = 0; r < TB_parameters.C; r++)
-    if (TB_parameters.decodeSuccess[r] == false) {
+  for (int r = 0; r < TB_parameters.C; r++) {
+    merge_single_meas(&phy_vars_ue->phy_cpu_stats.cpu_time_stats[DLSCH_LDPC_DECODING_STATS], &TB_parameters.ts_ldpc_decode[r]);
+
+    if (TB_parameters.decodeSuccess[r] == false && crcok) {
       LOG_D(PHY, "downlink segment error %d/%d\n", r, harq_process->C);
       crcok = false;
-      break;
     }
+  }
 
   if (crcok) {
     uint8_t *output = b;
-    const uint8_t *in = harq_process->c;
+    const uint8_t *in = c;
     const int sz = (harq_process->K - harq_process->F) / 8 - (harq_process->C > 1 ? 3 : 0);
     for (int r = 0; r < TB_parameters.C; r++) {
       memcpy(output, in, sz);
@@ -217,13 +232,9 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
       in += harq_process->K / 8;
     }
   } else {
-    LOG_D(PHY, "frame=%d, slot=%d, first_rx=%d, rv_index=%d\n", proc->frame_rx, proc->nr_slot_rx, harq_process->first_rx, cw_info->rv);
+    LOG_D(PHY, "frame=%d, slot=%d, first_rx=%d, rv_index=%d\n",
+          proc->frame_rx, proc->nr_slot_rx, TB_parameters.d_to_be_cleared, cw_info->rv);
   }
-
-  merge_meas(&phy_vars_ue->phy_cpu_stats.cpu_time_stats[DLSCH_DEINTERLEAVING_STATS], &TB_parameters.ts_deinterleave);
-  merge_meas(&phy_vars_ue->phy_cpu_stats.cpu_time_stats[DLSCH_RATE_UNMATCHING_STATS], &TB_parameters.ts_rate_unmatch);
-  merge_meas(&phy_vars_ue->phy_cpu_stats.cpu_time_stats[DLSCH_LDPC_DECODING_STATS], &TB_parameters.ts_ldpc_decode);
-  merge_meas(&phy_vars_ue->phy_cpu_stats.cpu_time_stats[DLSCH_SEG_PREP_STATS], &TB_parameters.ts_seg_prep);
 
   kpiStructure.nb_total++;
   kpiStructure.blockSize = cw_info->TBS;
@@ -288,9 +299,22 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
     }
   }
 
+  /* LOG_D only: this runs on a SCHED_FIFO thread; LOG_I formatting was enough to miss slot deadlines. */
+  if (harq_process->DLround > 0 || !harq_process->decodeResult)
+    LOG_D(PHY, "%d.%d DL HARQ combine harq %d r%d rv %d %s cleared %d llrLen %d E %d G %d\n",
+          proc->frame_rx, proc->nr_slot_rx, harq_pid, harq_process->DLround, TB_parameters.rv_index,
+          harq_process->decodeResult ? "ok" : "nok", TB_parameters.d_to_be_cleared,
+          harq_process->llrLen, TB_parameters.E, TB_parameters.G);
+
   if (harq_process->decodeResult) {
     LOG_D(PHY, "%d.%d DLSCH received ok \n", proc->frame_rx, proc->nr_slot_rx);
-    harq_process->status = NR_SCH_IDLE;
+    /* Only retire if this decode still owns the PID; a late finish must not idle a newer grant. */
+    if (harq_process->activated_frame == proc->frame_rx && harq_process->activated_slot == proc->nr_slot_rx) {
+      harq_process->status = NR_SCH_IDLE;
+    } else {
+      LOG_W(PHY, "%d.%d DLSCH harq %d decoded ok but re-armed %d.%d, not retiring\n",
+            proc->frame_rx, proc->nr_slot_rx, harq_pid, harq_process->activated_frame, harq_process->activated_slot);
+    }
     dlsch->last_iteration_cnt = dlsch->max_ldpc_iterations - 1;
   } else {
     LOG_D(PHY, "%d.%d DLSCH received nok \n", proc->frame_rx, proc->nr_slot_rx);

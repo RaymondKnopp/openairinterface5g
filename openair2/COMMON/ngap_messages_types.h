@@ -36,6 +36,7 @@
 #define NGAP_INITIAL_CONTEXT_SETUP_REQ(mSGpTR)  (mSGpTR)->ittiMsg.ngap_initial_context_setup_req
 #define NGAP_UE_CONTEXT_RELEASE_COMMAND(mSGpTR) (mSGpTR)->ittiMsg.ngap_ue_release_command
 #define NGAP_UE_CONTEXT_RELEASE_COMPLETE(mSGpTR) (mSGpTR)->ittiMsg.ngap_ue_release_complete
+#define NGAP_UE_CONTEXT_LOCAL_RELEASE(mSGpTR) (mSGpTR)->ittiMsg.ngap_ue_local_release
 #define NGAP_PDUSESSION_SETUP_REQ(mSGpTR)              (mSGpTR)->ittiMsg.ngap_pdusession_setup_req
 #define NGAP_PDUSESSION_MODIFY_REQ(mSGpTR)              (mSGpTR)->ittiMsg.ngap_pdusession_modify_req
 #define NGAP_PAGING_IND(mSGpTR)                 (mSGpTR)->ittiMsg.ngap_paging_ind
@@ -53,6 +54,7 @@
 #define NGAP_UE_CONTEXT_RELEASE_REQ(mSGpTR)     (mSGpTR)->ittiMsg.ngap_ue_release_req
 #define NGAP_PDUSESSION_RELEASE_COMMAND(mSGpTR)      (mSGpTR)->ittiMsg.ngap_pdusession_release_command
 #define NGAP_PDUSESSION_RELEASE_RESPONSE(mSGpTR)     (mSGpTR)->ittiMsg.ngap_pdusession_release_resp
+#define NGAP_PDUSESSION_RESOURCE_NOTIFY(mSGpTR)      (mSGpTR)->ittiMsg.ngap_pdusession_resource_notify
 
 #define NGAP_UL_RAN_STATUS_TRANSFER(mSGpTR) (mSGpTR)->ittiMsg.ngap_ul_ran_status_transfer
 #define NGAP_DL_RAN_STATUS_TRANSFER(mSGpTR) (mSGpTR)->ittiMsg.ngap_dl_ran_status_transfer
@@ -303,7 +305,23 @@ typedef struct ngap_cause_s {
 
 typedef enum { FOREACH_CAUSE_RADIO_NETWORK(TO_ENUM) } ngap_cause_radio_network_t;
 
-/** NGAP protocol cause values (9.3.1.2 of 3GPP TS 38.413) */
+/* Transport Cause (9.3.1.2 of 3GPP TS 38.413) */
+#define FOREACH_CAUSE_TRANSPORT(CAUSE_DEF)                \
+  CAUSE_DEF(NGAP_CAUSE_TRANSPORT_RESOURCE_UNAVAILABLE, 0) \
+  CAUSE_DEF(NGAP_CAUSE_TRANSPORT_UNSPECIFIED, 1)
+
+typedef enum { FOREACH_CAUSE_TRANSPORT(TO_ENUM) } ngap_cause_transport_t;
+
+/* NAS Cause (9.3.1.2 of 3GPP TS 38.413) */
+#define FOREACH_CAUSE_NAS(CAUSE_DEF)                  \
+  CAUSE_DEF(NGAP_CAUSE_NAS_NORMAL_RELEASE, 0)         \
+  CAUSE_DEF(NGAP_CAUSE_NAS_AUTHENTICATION_FAILURE, 1) \
+  CAUSE_DEF(NGAP_CAUSE_NAS_DEREGISTER, 2)             \
+  CAUSE_DEF(NGAP_CAUSE_NAS_UNSPECIFIED, 3)
+
+typedef enum { FOREACH_CAUSE_NAS(TO_ENUM) } ngap_cause_nas_t;
+
+/* Protocol Cause (9.3.1.2 of 3GPP TS 38.413) */
 #define FOREACH_CAUSE_PROTOCOL(CAUSE_DEF)                                  \
   CAUSE_DEF(NGAP_CAUSE_PROTOCOL_TRANSFER_SYNTAX_ERROR, 0)                  \
   CAUSE_DEF(NGAP_CAUSE_PROTOCOL_ABSTRACT_SYNTAX_ERROR_REJECT, 1)           \
@@ -314,6 +332,17 @@ typedef enum { FOREACH_CAUSE_RADIO_NETWORK(TO_ENUM) } ngap_cause_radio_network_t
   CAUSE_DEF(NGAP_CAUSE_PROTOCOL_UNSPECIFIED, 6)
 
 typedef enum { FOREACH_CAUSE_PROTOCOL(TO_ENUM) } ngap_cause_protocol_t;
+
+/* Misc Cause (9.3.1.2 of 3GPP TS 38.413) */
+#define FOREACH_CAUSE_MISC(CAUSE_DEF)                                      \
+  CAUSE_DEF(NGAP_CAUSE_MISC_CONTROL_PROCESSING_OVERLOAD, 0)                \
+  CAUSE_DEF(NGAP_CAUSE_MISC_NOT_ENOUGH_USER_PLANE_PROCESSING_RESOURCES, 1) \
+  CAUSE_DEF(NGAP_CAUSE_MISC_HARDWARE_FAILURE, 2)                           \
+  CAUSE_DEF(NGAP_CAUSE_MISC_OM_INTERVENTION, 3)                            \
+  CAUSE_DEF(NGAP_CAUSE_MISC_UNKNOWN_PLMN, 4)                               \
+  CAUSE_DEF(NGAP_CAUSE_MISC_UNSPECIFIED, 5)
+
+typedef enum { FOREACH_CAUSE_MISC(TO_ENUM) } ngap_cause_misc_t;
 
 typedef struct pdusession_failed_s {
   /* Unique pdusession_id for the UE. */
@@ -363,12 +392,11 @@ typedef struct ngap_register_gnb_req_s {
   /* Tracking area code */
   uint32_t tac;
 
-#define PLMN_LIST_MAX_SIZE 6
   /* Mobile Country Code
    * Mobile Network Code
    */
   uint8_t  num_plmn;
-  ngap_plmn_t plmn[PLMN_LIST_MAX_SIZE];
+  ngap_plmn_t plmn[NR_MAX_NB_PLMNS];
 
   /* Default Paging DRX of the gNB as defined in TS 38.304 */
   ngap_paging_drx_t default_drx;
@@ -381,7 +409,7 @@ typedef struct ngap_register_gnb_req_s {
   /* List of AMF to connect to */
   net_ip_address_t amf_ip_address[NGAP_MAX_NB_AMF_IP_ADDRESS];
   uint8_t          broadcast_plmn_num[NGAP_MAX_NB_AMF_IP_ADDRESS];
-  uint8_t          broadcast_plmn_index[NGAP_MAX_NB_AMF_IP_ADDRESS][PLMN_LIST_MAX_SIZE];
+  uint8_t broadcast_plmn_index[NGAP_MAX_NB_AMF_IP_ADDRESS][NR_MAX_NB_PLMNS];
 
   /* Number of SCTP streams used for a amf association */
   uint16_t sctp_in_streams;
@@ -390,9 +418,23 @@ typedef struct ngap_register_gnb_req_s {
 
 //-------------------------------------------------------------------------------------------//
 // NGAP -> gNB application layer messages
+
+typedef struct ngap_amf_region_info_s {
+  plmn_id_t plmn;
+  uint8_t amf_region_id;
+} ngap_amf_region_info_t;
+
+#define NGAP_MAX_NB_AMF_REGIONS 16
+
 typedef struct ngap_register_gnb_cnf_s {
   /* Nb of AMF connected */
   uint8_t          nb_amf;
+  uint32_t gNB_id;
+  uint32_t tac;
+  uint8_t num_plmn;
+  ngap_plmn_t plmn[NR_MAX_NB_PLMNS];
+  uint8_t num_amf_regions;
+  ngap_amf_region_info_t amf_region_info[NGAP_MAX_NB_AMF_REGIONS];
 } ngap_register_gnb_cnf_t;
 
 typedef struct ngap_deregistered_gnb_ind_s {
@@ -798,6 +840,9 @@ typedef struct ngap_downlink_nas_s {
   uint64_t amf_ue_ngap_id;
   /* NAS pdu */
   byte_array_t nas_pdu;
+  /* UE Aggregate Maximum Bit Rate (optional, TS 38.413 9.2.5.2) */
+  bool has_ue_ambr;
+  ngap_ambr_t ue_ambr;
 } ngap_downlink_nas_t;
 
 /* PDU Session Resource Setup/Modify Request Item */
@@ -813,6 +858,9 @@ typedef struct ngap_initial_context_setup_req_s {
   uint32_t gNB_ue_ngap_id;
 
   uint64_t amf_ue_ngap_id;
+
+  /* Serving AMF's NG-C IP address, forwarded to RRC for use in Xn HO Request */
+  net_ip_address_t amf_ng_ip;
 
   /* UE aggregate maximum bitrate */
   bool has_ue_ambr;
@@ -843,6 +891,14 @@ typedef struct ngap_initial_context_setup_req_s {
   /* Nas Pdu */
   uint8_t                        nas_pdu_flag;
   byte_array_t nas_pdu;
+
+  /* Core Network Assistance Information for Inactive (optional)
+   * TS 38.413 UEIdentityIndexValue = 5G-S-TMSI mod 1024 */
+  bool has_ue_identity_index;
+  uint16_t ue_identity_index;
+  /* Optional UE Specific DRX (Paging DRX), radio frames */
+  bool has_ue_specific_drx;
+  uint16_t ue_specific_drx_rf;
 } ngap_initial_context_setup_req_t;
 
 typedef struct ngap_pdusession_setup_req_s {
@@ -909,6 +965,13 @@ typedef struct {
   // PDU Session ID (mandatory)
   uint8_t pdu_session_id[NR_MAX_NB_PDU_SESSIONS];
 } ngap_ue_release_complete_t;
+
+/* Remove the UE context in NGAP without signalling to the AMF
+ * (e.g. Xn handover source after UE Context Release from the target) */
+typedef struct {
+  // RAN UE NGAP ID (mandatory)
+  uint32_t gNB_ue_ngap_id;
+} ngap_ue_local_release_t;
 
 /* QoS Flow to Release Item (9.3.1.13 3GPP TS 38.413) */
 typedef struct qos_flow_to_release_s {
@@ -994,6 +1057,18 @@ typedef struct ngap_pdusession_release_resp_s {
   uint16_t nb_of_pdusessions_released;
   pdusession_release_t pdusession_release[NR_MAX_NB_PDU_SESSIONS];
 } ngap_pdusession_release_resp_t;
+
+typedef struct ngap_pdusession_notify_item_s {
+  uint8_t pdu_session_id;
+  ngap_cause_t cause;
+} ngap_pdusession_notify_item_t;
+
+/** NGAP PDU Session Resource Notify (8.2.4 of 3GPP TS 38.413) */
+typedef struct ngap_pdusession_resource_notify_s {
+  uint32_t gNB_ue_ngap_id;
+  int nb_pdu_sessions_released;
+  ngap_pdusession_notify_item_t pdu_sessions[NR_MAX_NB_PDU_SESSIONS];
+} ngap_pdusession_resource_notify_t;
 
 /** NG PAGING PROCEDURES (9.2.4. of 3GPP TS 38.413) */
 

@@ -1,0 +1,162 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ */
+
+#include "PHY/defs_gNB.h"
+#include "PHY/impl_defs_nr.h"
+#include "phy_ofdm_mod.h"
+#include "nr_modulation.h"
+#include "common/utils/LOG/log.h"
+//#define DEBUG_OFDM_MOD
+
+void nr_normal_prefix_mod_shifted(c16_t *txdataF,
+                                  c16_t *txdata,
+                                  uint8_t nsymb,
+                                  const NR_DL_FRAME_PARMS *frame_parms,
+                                  uint32_t slot,
+                                  bool was_symbol_used[NR_SYMBOLS_PER_SLOT],
+                                  int nbins)
+{
+  // This function works only slot wise. For more generic symbol generation refer nr_feptx0()
+  if (frame_parms->numerology_index != 0) { // case where numerology != 0
+    if (!(slot%(frame_parms->slots_per_subframe/2))) {
+      if (was_symbol_used[0]) {
+        PHY_ofdm_mod_shifted((int *)txdataF,
+                             (int *)txdata,
+                             frame_parms->ofdm_symbol_size,
+                             1,
+                             frame_parms->nb_prefix_samples0,
+                             CYCLIC_PREFIX,
+                             nbins);
+      } else {
+        memset(txdata, 0, (frame_parms->nb_prefix_samples0 +  frame_parms->ofdm_symbol_size) * sizeof(c16_t));
+      }
+      for (int i = 1; i < nsymb; i++) {
+        c16_t* tx_data_ptr = txdata + (i - 1) * (frame_parms->ofdm_symbol_size + frame_parms->nb_prefix_samples) +
+                            frame_parms->ofdm_symbol_size + frame_parms->nb_prefix_samples0;
+        if (was_symbol_used[i]) {
+          PHY_ofdm_mod_shifted((int *)txdataF + frame_parms->ofdm_symbol_size * i,
+                               (int *)tx_data_ptr,
+                               frame_parms->ofdm_symbol_size,
+                               1,
+                               frame_parms->nb_prefix_samples,
+                               CYCLIC_PREFIX,
+                               nbins);
+        } else {
+          memset(tx_data_ptr, 0, (frame_parms->nb_prefix_samples + frame_parms->ofdm_symbol_size) * sizeof(c16_t));
+        }
+      }
+    }
+    else {
+      for (int i = 0; i < nsymb; i++) {
+        c16_t* tx_data_ptr = txdata + i * (frame_parms->ofdm_symbol_size + frame_parms->nb_prefix_samples);
+        if (was_symbol_used[i]) {
+          PHY_ofdm_mod_shifted((int *)txdataF + frame_parms->ofdm_symbol_size * i,
+                               (int *)tx_data_ptr,
+                               frame_parms->ofdm_symbol_size,
+                               1,
+                               frame_parms->nb_prefix_samples,
+                               CYCLIC_PREFIX,
+                               nbins);
+        } else {
+          memset(tx_data_ptr, 0, (frame_parms->nb_prefix_samples + frame_parms->ofdm_symbol_size) * sizeof(c16_t));
+        }
+      }
+    }
+  } else { // numerology = 0, longer CP for symbols 0 and 7
+    c16_t *tx_data_ptr = txdata;
+    for (int i = 0; i < nsymb; i++) {
+      const int cp = (i % 7) == 0 ? frame_parms->nb_prefix_samples0 : frame_parms->nb_prefix_samples;
+      if (was_symbol_used[i])
+        PHY_ofdm_mod_shifted((int *)txdataF + frame_parms->ofdm_symbol_size * i,
+                             (int *)tx_data_ptr,
+                             frame_parms->ofdm_symbol_size,
+                             1,
+                             cp,
+                             CYCLIC_PREFIX,
+                             nbins);
+      else
+        memset(tx_data_ptr, 0, (cp + frame_parms->ofdm_symbol_size) * sizeof(c16_t));
+      tx_data_ptr += cp + frame_parms->ofdm_symbol_size;
+    }
+  }
+}
+
+// Cyclic prefix of a normal-CP symbol: the long one starts every half subframe.
+static int nr_symbol_cp(const NR_DL_FRAME_PARMS *fp, int slot, int symbol)
+{
+  if (fp->numerology_index == 0)
+    return symbol % 7 == 0 ? fp->nb_prefix_samples0 : fp->nb_prefix_samples;
+  return symbol == 0 && slot % (fp->slots_per_subframe / 2) == 0 ? fp->nb_prefix_samples0 : fp->nb_prefix_samples;
+}
+
+void nr_ofdm_mod_symbol(const NR_DL_FRAME_PARMS *fp,
+                        const c16_t *symbol_rotation,
+                        int nb_rb,
+                        int slot,
+                        int symbol,
+                        c16_t *txdataF,
+                        c16_t *txdata)
+{
+  const int n_re = nb_rb * NR_NB_SC_PER_RB;
+  if (symbol_rotation) {
+    const c16_t rot = symbol_rotation[(slot % fp->slots_per_subframe) * fp->symbols_per_slot + symbol];
+    rotate_cpx_vector(txdataF, rot, txdataF, n_re, 15);
+  }
+  // txdataF is FFT shifted: the band-limited IDFT reads that layout directly
+  const int cp = nr_symbol_cp(fp, slot, symbol);
+  PHY_ofdm_mod_shifted((const int *)txdataF, (int *)txdata, fp->ofdm_symbol_size, 1, cp, CYCLIC_PREFIX, n_re);
+}
+
+void nr_prach_ofdm_mod(const c16_t *prachF, int dftlen, int ncp, int repetitions, c16_t *scratch, c16_t *txdata)
+{
+  idft(get_idft(dftlen), (int16_t *)prachF, (int16_t *)scratch, 1);
+  memcpy(txdata, scratch + dftlen - ncp, ncp * sizeof(c16_t));
+  txdata += ncp;
+  for (int i = 0; i < repetitions; i++) {
+    memcpy(txdata, scratch, dftlen * sizeof(c16_t));
+    txdata += dftlen;
+  }
+}
+
+/* txdataF is FFT shifted, i.e. the REs of the carrier are contiguous starting at index 0. */
+void apply_nr_rotation_TX(const NR_DL_FRAME_PARMS *fp,
+                          c16_t *txdataF,
+                          const c16_t *symbol_rotation,
+                          int slot,
+                          int nb_rb,
+                          int first_symbol,
+                          int nsymb)
+{
+  int symb_offset = (slot % fp->slots_per_subframe) * fp->symbols_per_slot;
+
+  symbol_rotation += symb_offset;
+
+  for (int sidx = first_symbol; sidx < first_symbol + nsymb; sidx++) {
+    const c16_t this_rotation = symbol_rotation[sidx];
+    c16_t *this_symbol = txdataF + sidx * fp->ofdm_symbol_size;
+
+    LOG_D(PHY,"Rotating symbol %d, slot %d, symbol_subframe_index %d (%d,%d)\n",
+      sidx,
+      slot,
+      sidx + symb_offset,
+      this_rotation.r,
+      this_rotation.i);
+
+    rotate_cpx_vector(this_symbol, this_rotation, this_symbol, nb_rb * NR_NB_SC_PER_RB, 15);
+  }
+}
+
+void fftshift_inplace(c16_t *in, int nbins, int fft_size)
+{
+  const int half = nbins / 2; // half bw
+
+  c16_t tmp[half]; // holds the negative half
+
+  // save negative bins (they sit at the tail: indices N-half .. N-1)
+  memcpy(tmp, in + fft_size - half, half * sizeof(c16_t));
+  // slide DC + positive (and trailing zeros) to the right by half
+  memmove(in + half, in, (fft_size - half) * sizeof(c16_t));
+  // place negative bins at the front
+  memcpy(in, tmp, half * sizeof(c16_t));
+}

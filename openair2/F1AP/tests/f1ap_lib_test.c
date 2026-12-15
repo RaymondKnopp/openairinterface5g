@@ -12,20 +12,14 @@
 
 #include "f1ap_messages_types.h"
 #include "F1AP_F1AP-PDU.h"
+#include "F1AP_TimeToWait.h"
 
-#include "lib/f1ap_lib_common.h"
-#include "lib/f1ap_rrc_message_transfer.h"
-#include "lib/f1ap_interface_management.h"
-#include "lib/f1ap_ue_context.h"
-#include "lib/f1ap_positioning.h"
-#include "lib/f1ap_paging.h"
-
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  UNUSED(assert);
-  printf("detected error at %s:%d:%s: %s\n", file, line, function, s);
-  abort();
-}
+#include "f1ap_lib_common.h"
+#include "f1ap_rrc_message_transfer.h"
+#include "f1ap_interface_management.h"
+#include "f1ap_ue_context.h"
+#include "f1ap_positioning.h"
+#include "f1ap_paging.h"
 
 static F1AP_F1AP_PDU_t *f1ap_encode_decode(const F1AP_F1AP_PDU_t *enc_pdu)
 {
@@ -53,6 +47,19 @@ static F1AP_F1AP_PDU_t *f1ap_encode_decode(const F1AP_F1AP_PDU_t *enc_pdu)
 static void f1ap_msg_free(F1AP_F1AP_PDU_t *pdu)
 {
   ASN_STRUCT_FREE(asn_DEF_F1AP_F1AP_PDU, pdu);
+}
+
+/** @brief Decode an F1AP PDU given in hex, e.g., a malformed message from a peer */
+static F1AP_F1AP_PDU_t *f1ap_decode_hex(const char *hex)
+{
+  const size_t len = strlen(hex) / 2;
+  uint8_t buf[len];
+  for (size_t i = 0; i < len; i++)
+    AssertFatal(sscanf(&hex[2 * i], "%2hhx", &buf[i]) == 1, "invalid hex string\n");
+  F1AP_F1AP_PDU_t *pdu = NULL;
+  asn_dec_rval_t dec = aper_decode(NULL, &asn_DEF_F1AP_F1AP_PDU, (void **)&pdu, buf, len, 0, 0);
+  AssertFatal(dec.code == RC_OK, "aper_decode() failed\n");
+  return pdu;
 }
 
 /**
@@ -278,6 +285,38 @@ static void test_f1ap_setup_request(void)
   free_f1ap_setup_request(&cp);
   // free original message
   free_f1ap_setup_request(&orig);
+
+  // gNB-DU Served Cells item with an unexpected IE ID
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex(
+        "00010048000004004e00020002002a00020001002c00270000004e0021080000011000001e2400000000000100000110410009c40000004d002500"
+        "02300000ab000a80000000c74003000000");
+    f1ap_setup_req_t msg = {0};
+    AssertFatal(!decode_f1ap_setup_request(pdu, &msg), "decoded malformed gNB-DU Served Cells item\n");
+    free_f1ap_setup_request(&msg);
+    f1ap_msg_free(pdu);
+  }
+
+  // Served PLMN with only an NPN Support Information extension: no slices
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex(
+        "0001004a000004004e00020001002a0003200e00002c00310000002b002b000000f110123456780000000800f11000000180000700000000012340"
+        "410009c40800004d00270002300000ab000120");
+    f1ap_setup_req_t msg = {0};
+    AssertFatal(decode_f1ap_setup_request(pdu, &msg), "could not decode served PLMN with NPN Support Information\n");
+    AssertFatal(msg.cell[0].info.num_ssi == 0, "unexpected slices: %d\n", msg.cell[0].info.num_ssi);
+    free_f1ap_setup_request(&msg);
+    f1ap_msg_free(pdu);
+  }
+
+  // gNB-DU RRC Version with an unknown extension
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex("0001002000000300ab000ad0000077cc80037d51ad004e00020013002a4005608ad13451");
+    f1ap_setup_req_t msg = {0};
+    AssertFatal(decode_f1ap_setup_request(pdu, &msg), "could not decode RRC Version with unknown extension\n");
+    free_f1ap_setup_request(&msg);
+    f1ap_msg_free(pdu);
+  }
 }
 
 /**
@@ -337,19 +376,25 @@ static void test_f1ap_setup_response(void)
   AssertFatal(ret, "eq_f1ap_setup_response(): copied message doesn't match\n");
   free_f1ap_setup_response(&cp);
   free_f1ap_setup_response(&orig);
+
+  // gNB-CU RRC Version with an unknown extension
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex(
+        "400100400000030003002500000004001f20a22427226377cc700000007600104002030af08a44000000ef00033451de00aa000ad000009f2d0003"
+        "9860af004e000200a2");
+    f1ap_setup_resp_t msg = {0};
+    AssertFatal(decode_f1ap_setup_response(pdu, &msg), "could not decode RRC Version with unknown extension\n");
+    free_f1ap_setup_response(&msg);
+    f1ap_msg_free(pdu);
+  }
 }
 
 /**
  * @brief Test F1AP Setup Failure Encoding/Decoding
  */
-static void test_f1ap_setup_failure(void)
+static void _test_f1ap_setup_failure(const f1ap_setup_failure_t *orig)
 {
-  /* create message */
-  f1ap_setup_failure_t orig = {
-      .transaction_id = 2,
-      .cause = 4,
-  };
-  F1AP_F1AP_PDU_t *f1enc = encode_f1ap_setup_failure(&orig);
+  F1AP_F1AP_PDU_t *f1enc = encode_f1ap_setup_failure(orig);
   F1AP_F1AP_PDU_t *f1dec = f1ap_encode_decode(f1enc);
   f1ap_msg_free(f1enc);
 
@@ -358,12 +403,37 @@ static void test_f1ap_setup_failure(void)
   AssertFatal(ret, "decode_f1ap_setup_failure(): could not decode message\n");
   f1ap_msg_free(f1dec);
 
-  ret = eq_f1ap_setup_failure(&orig, &decoded);
+  ret = eq_f1ap_setup_failure(orig, &decoded);
   AssertFatal(ret, "eq_f1ap_setup_failure(): decoded message doesn't match\n");
+  free_f1ap_setup_failure(&decoded);
 
-  f1ap_setup_failure_t cp = cp_f1ap_setup_failure(&orig);
-  ret = eq_f1ap_setup_failure(&orig, &cp);
+  f1ap_setup_failure_t cp = cp_f1ap_setup_failure(orig);
+  ret = eq_f1ap_setup_failure(orig, &cp);
   AssertFatal(ret, "eq_f1ap_setup_failure(): copied message doesn't match\n");
+  free_f1ap_setup_failure(&cp);
+}
+
+static void test_f1ap_setup_failure(void)
+{
+  /* the Cause CHOICE and a Time To Wait other than v10s must survive the round trip */
+  int time_to_wait = F1AP_TimeToWait_v1s;
+  f1ap_setup_failure_t orig = {
+      .transaction_id = 2,
+      .cause = F1AP_CAUSE_MISC,
+      .cause_value = F1AP_CauseMisc_unspecified,
+      .time_to_wait = &time_to_wait,
+  };
+  _test_f1ap_setup_failure(&orig);
+
+  orig.cause = F1AP_CAUSE_PROTOCOL;
+  orig.cause_value = F1AP_CauseProtocol_semantic_error;
+  time_to_wait = F1AP_TimeToWait_v60s;
+  _test_f1ap_setup_failure(&orig);
+
+  orig.cause = F1AP_CAUSE_RADIO_NETWORK;
+  orig.cause_value = F1AP_CauseRadioNetwork_plmn_not_served_by_the_gNB_CU;
+  orig.time_to_wait = NULL;
+  _test_f1ap_setup_failure(&orig);
 }
 
 static void _test_f1ap_reset_msg(const f1ap_reset_t *orig)
@@ -589,6 +659,29 @@ static void test_f1ap_du_configuration_update(void)
   AssertFatal(ret, "eq_f1ap_setup_request(): copied message doesn't match\n");
   free_f1ap_du_configuration_update(&cp);
   free_f1ap_du_configuration_update(&orig);
+
+  // Served Cells To Add item with an unexpected IE ID
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex(
+        "0003003c000002003a002f0000000800290000a22427226377cc700013000af08a0100090f590002710040277dba0000760400002d0a023801f8004e"
+        "000200df");
+    f1ap_gnb_du_configuration_update_t msg = {0};
+    AssertFatal(!decode_f1ap_du_configuration_update(pdu, &msg), "decoded malformed Served Cells To Add item\n");
+    free_f1ap_du_configuration_update(&msg);
+    f1ap_msg_free(pdu);
+  }
+
+  // Served Cells To Modify item with an unexpected IE ID
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex(
+        "000300809c000002003e00808e00003d00808700a22427226377cc71003f130af08ad134a0036200b2307601000349f7000167080003110000df10"
+        "1aae4e0000816000039c00026a0003780000590000d80003bc0003b700022f00038d0000d9fff4830000a100037e00032100023a00027a00032100"
+        "01000003ae0003d2000110100001ee0001ac00029910233402f6d2000000fb000400dd43cc004e000200b5");
+    f1ap_gnb_du_configuration_update_t msg = {0};
+    AssertFatal(!decode_f1ap_du_configuration_update(pdu, &msg), "decoded malformed Served Cells To Modify item\n");
+    free_f1ap_du_configuration_update(&msg);
+    f1ap_msg_free(pdu);
+  }
 }
 
 /**
@@ -715,6 +808,16 @@ static void test_f1ap_cu_configuration_update_acknowledge(void)
   AssertFatal(ret, "eq_f1ap_cu_configuration_update_acknowledge(): copied message doesn't match\n");
   free_f1ap_cu_configuration_update_acknowledge(&cp);
   free_f1ap_cu_configuration_update_acknowledge(&orig);
+
+  // Cells Failed to be Activated item with an unexpected IE ID
+  {
+    F1AP_F1AP_PDU_t *pdu = f1ap_decode_hex("4004001d0000020001001000007ebf000a00a22427226377cc7030004e00020013");
+    f1ap_gnb_cu_configuration_update_acknowledge_t msg = {0};
+    AssertFatal(!decode_f1ap_cu_configuration_update_acknowledge(pdu, &msg),
+                "decoded malformed Cells Failed to be Activated item\n");
+    free_f1ap_cu_configuration_update_acknowledge(&msg);
+    f1ap_msg_free(pdu);
+  }
 }
 
 static byte_array_t get_test_ba(const char *s)
@@ -1183,6 +1286,16 @@ static void test_f1ap_ue_context_modification_response()
   free_ue_context_mod_resp(&orig);
   free_ue_context_mod_resp(&cp);
 
+  // DL UP TNL Information with a 1-byte transport layer address
+  {
+    F1AP_F1AP_PDU_t *pdu =
+        f1ap_decode_hex("4007002d000003001d001400001c000f2100039051ad3f1300000af000011000288005c03451de7100290005c0efa2b230");
+    f1ap_ue_context_mod_resp_t msg = {0};
+    AssertFatal(!decode_ue_context_mod_resp(pdu, &msg), "decoded non-IPv4 transport layer address\n");
+    free_ue_context_mod_resp(&msg);
+    f1ap_msg_free(pdu);
+  }
+
   printf("%s() successful\n", __func__);
 }
 
@@ -1212,6 +1325,105 @@ static void test_f1ap_ue_context_modification_response_simple()
   AssertFatal(ret, "eq_ue_context_mod_resp(): copied message doesn't match\n");
   free_ue_context_mod_resp(&orig);
   free_ue_context_mod_resp(&cp);
+
+  printf("%s() successful\n", __func__);
+}
+
+static void test_f1ap_ue_context_modification_required()
+{
+  f1ap_ue_context_modif_required_t orig = {
+    .gNB_CU_ue_id = 9876,
+    .gNB_DU_ue_id = 5432,
+    .cause = F1AP_CAUSE_RADIO_NETWORK,
+    .cause_value = F1AP_CauseRadioNetwork_action_desirable_for_radio_reasons,
+  };
+
+  f1ap_du_to_cu_rrc_info_t du2cu = {
+    .cell_group_config = get_test_ba("cellGroupConfig for the new beam"),
+    .meas_gap_config = get_malloced_test_ba("MeasGapConfig"),
+    .requested_p_max_fr1 = get_malloced_test_ba("requestedP-MaxFR1"),
+  };
+  _F1_MALLOC(orig.du_to_cu_rrc_information, du2cu);
+
+  F1AP_F1AP_PDU_t *f1enc = encode_ue_context_modif_required(&orig);
+  F1AP_F1AP_PDU_t *f1dec = f1ap_encode_decode(f1enc);
+  f1ap_msg_free(f1enc);
+
+  f1ap_ue_context_modif_required_t decoded = {0};
+  bool ret = decode_ue_context_modif_required(f1dec, &decoded);
+  AssertFatal(ret, "decode_ue_context_modif_required(): could not decode message\n");
+  f1ap_msg_free(f1dec);
+
+  ret = eq_ue_context_modif_required(&orig, &decoded);
+  AssertFatal(ret, "eq_ue_context_modif_required(): decoded message doesn't match\n");
+  free_ue_context_modif_required(&decoded);
+
+  f1ap_ue_context_modif_required_t cp = cp_ue_context_modif_required(&orig);
+  ret = eq_ue_context_modif_required(&orig, &cp);
+  AssertFatal(ret, "eq_ue_context_modif_required(): copied message doesn't match\n");
+  free_ue_context_modif_required(&orig);
+  free_ue_context_modif_required(&cp);
+
+  printf("%s() successful\n", __func__);
+}
+
+static void test_f1ap_ue_context_modification_confirm()
+{
+  f1ap_ue_context_modif_confirm_t orig = {
+    .gNB_CU_ue_id = 9876,
+    .gNB_DU_ue_id = 5432,
+    .rrc_container = get_malloced_test_ba("RRCReconfiguration"),
+  };
+
+  F1AP_F1AP_PDU_t *f1enc = encode_ue_context_modif_confirm(&orig);
+  F1AP_F1AP_PDU_t *f1dec = f1ap_encode_decode(f1enc);
+  f1ap_msg_free(f1enc);
+
+  f1ap_ue_context_modif_confirm_t decoded = {0};
+  bool ret = decode_ue_context_modif_confirm(f1dec, &decoded);
+  AssertFatal(ret, "decode_ue_context_modif_confirm(): could not decode message\n");
+  f1ap_msg_free(f1dec);
+
+  ret = eq_ue_context_modif_confirm(&orig, &decoded);
+  AssertFatal(ret, "eq_ue_context_modif_confirm(): decoded message doesn't match\n");
+  free_ue_context_modif_confirm(&decoded);
+
+  f1ap_ue_context_modif_confirm_t cp = cp_ue_context_modif_confirm(&orig);
+  ret = eq_ue_context_modif_confirm(&orig, &cp);
+  AssertFatal(ret, "eq_ue_context_modif_confirm(): copied message doesn't match\n");
+  free_ue_context_modif_confirm(&orig);
+  free_ue_context_modif_confirm(&cp);
+
+  printf("%s() successful\n", __func__);
+}
+
+static void test_f1ap_ue_context_modification_refuse()
+{
+  f1ap_ue_context_modif_refuse_t orig = {
+    .gNB_CU_ue_id = 9876,
+    .gNB_DU_ue_id = 5432,
+    .cause = F1AP_CAUSE_RADIO_NETWORK,
+    .cause_value = F1AP_CauseRadioNetwork_interaction_with_other_procedure,
+  };
+
+  F1AP_F1AP_PDU_t *f1enc = encode_ue_context_modif_refuse(&orig);
+  F1AP_F1AP_PDU_t *f1dec = f1ap_encode_decode(f1enc);
+  f1ap_msg_free(f1enc);
+
+  f1ap_ue_context_modif_refuse_t decoded = {0};
+  bool ret = decode_ue_context_modif_refuse(f1dec, &decoded);
+  AssertFatal(ret, "decode_ue_context_modif_refuse(): could not decode message\n");
+  f1ap_msg_free(f1dec);
+
+  ret = eq_ue_context_modif_refuse(&orig, &decoded);
+  AssertFatal(ret, "eq_ue_context_modif_refuse(): decoded message doesn't match\n");
+  free_ue_context_modif_refuse(&decoded);
+
+  f1ap_ue_context_modif_refuse_t cp = cp_ue_context_modif_refuse(&orig);
+  ret = eq_ue_context_modif_refuse(&orig, &cp);
+  AssertFatal(ret, "eq_ue_context_modif_refuse(): copied message doesn't match\n");
+  free_ue_context_modif_refuse(&orig);
+  free_ue_context_modif_refuse(&cp);
 
   printf("%s() successful\n", __func__);
 }
@@ -1919,7 +2131,7 @@ static void test_f1ap_trp_information_response()
   orig.trp_information_list.trp_information_item =
       calloc_or_fail(trp_info_item_len, sizeof(*orig.trp_information_list.trp_information_item));
 
-  uint8_t trp_info_type_resp_item_len = 3;
+  uint8_t trp_info_type_resp_item_len = 4;
   for (int i = 0; i < trp_info_item_len; i++) {
     f1ap_trp_information_t *tRPInformation = &orig.trp_information_list.trp_information_item[i];
     tRPInformation->trp_information_type_response_list.trp_information_type_response_item_length = trp_info_type_resp_item_len;
@@ -1964,6 +2176,36 @@ static void test_f1ap_trp_information_response()
     trp_pos_cart->location_uncertainty.horizontal_confidence = i + 2;
     trp_pos_cart->location_uncertainty.vertical_uncertainty = i + 3;
     trp_pos_cart->location_uncertainty.vertical_confidence = i + 4;
+    // PRS configuration
+    trp_info_type_resp_item[3].present = F1AP_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_PRSCONFIGURATION;
+    f1ap_prs_configuration_t *prs_config = &trp_info_type_resp_item[3].choice.prs_configuration;
+    prs_config->prs_resource_set_list_length = 1;
+    prs_config->prs_resource_set = calloc_or_fail(1, sizeof(*prs_config->prs_resource_set));
+    f1ap_prs_resource_set_t *prs_set = &prs_config->prs_resource_set[0];
+    prs_set->prs_resource_set_id = i;
+    prs_set->subcarrier_spacing = 1;
+    prs_set->num_rb = 104;
+    prs_set->start_prb = 0;
+    prs_set->point_a = 640008 + i;
+    prs_set->comb_size = 4;
+    prs_set->cp_type = 0;
+    const int periodicity[] = {20, 640, 10240};
+    prs_set->resource_set_periodicity = periodicity[i % sizeofArray(periodicity)];
+    prs_set->resource_set_slot_offset = 1 + i;
+    prs_set->resource_repetition_factor = 2;
+    prs_set->resource_time_gap = 1;
+    prs_set->resource_number_of_symbols = 12;
+    prs_set->prs_resource_transmit_power = -10 + i;
+    prs_set->prs_resource_list_length = 2;
+    prs_set->prs_resource = calloc_or_fail(prs_set->prs_resource_list_length, sizeof(*prs_set->prs_resource));
+    for (int k = 0; k < prs_set->prs_resource_list_length; k++) {
+      f1ap_prs_resource_t *prs_res = &prs_set->prs_resource[k];
+      prs_res->prs_resource_id = k;
+      prs_res->sequence_id = 100 * i + k;
+      prs_res->re_offset = k;
+      prs_res->resource_slot_offset = 2 * k;
+      prs_res->resource_symbol_offset = 1;
+    }
   }
 
   F1AP_F1AP_PDU_t *f1enc = encode_trp_information_resp(&orig);
@@ -2475,6 +2717,16 @@ static void test_f1ap_paging(void)
     free_f1ap_paging(&orig);
   }
 
+  // Paging Cell item with an unexpected IE ID
+  {
+    F1AP_F1AP_PDU_t *pdu =
+        f1ap_decode_hex("00120027000003007500020f60007f0007401234567890ab0071000f0000004e00090002f85900001e2400");
+    f1ap_paging_t msg = {0};
+    AssertFatal(!decode_f1ap_paging(&msg, pdu), "decoded malformed Paging Cell item\n");
+    free_f1ap_paging(&msg);
+    f1ap_msg_free(pdu);
+  }
+
   printf("%s() successful\n", __func__);
 }
 
@@ -2501,6 +2753,9 @@ int main()
   test_f1ap_ue_context_modification_request_simple();
   test_f1ap_ue_context_modification_response();
   test_f1ap_ue_context_modification_response_simple();
+  test_f1ap_ue_context_modification_required();
+  test_f1ap_ue_context_modification_confirm();
+  test_f1ap_ue_context_modification_refuse();
   test_f1ap_ue_context_release_request();
   test_f1ap_ue_context_release_command();
   test_f1ap_ue_context_release_complete();

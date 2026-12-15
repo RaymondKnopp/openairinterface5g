@@ -8,8 +8,6 @@
 
 // #define RM_DEBUG 1
 #define USE128BIT
- 
-static const uint8_t index_k0[2][4] = {{0, 17, 33, 56}, {0, 13, 25, 43}};
 
 void nr_interleaving_ldpc(uint32_t E, uint8_t Qm, uint8_t *e, uint8_t *f)
 {
@@ -1046,17 +1044,9 @@ int nr_rate_matching_ldpc(uint32_t Tbslbrm,
     return -1;
   }
 
-  //Bit selection
-  uint32_t N = (BG == 1) ? (66 * Z) : (50 * Z);
-  uint32_t Ncb;
-  if (Tbslbrm == 0)
-    Ncb = N;
-  else {
-    uint32_t Nref = 3 * Tbslbrm / (2 * C); //R_LBRM = 2/3
-    Ncb = min(N, Nref);
-  }
-
-  uint32_t ind = (index_k0[BG - 1][rvidx] * Ncb / N) * Z;
+  const nr_ldpc_geometry_t geo = nr_ldpc_soft_buffer_geometry(Tbslbrm, BG, Z, C, rvidx);
+  const uint32_t Ncb = geo.Ncb;
+  uint32_t ind = geo.k0;
 
 #ifdef RM_DEBUG
   printf("nr_rate_matching_ldpc: E %u, F %u, Foffset %u, k0 %u, Ncb %u, rvidx %d, Tbslbrm %u\n",
@@ -1069,63 +1059,34 @@ int nr_rate_matching_ldpc(uint32_t Tbslbrm,
          Tbslbrm);
 #endif
 
-  if (Foffset > E) {
-    LOG_E(PHY,
-          "nr_rate_matching: invalid parameters (Foffset %d > E %d) F %d, k0 %d, Ncb %d, rvidx %d, Tbslbrm %d\n",
-          Foffset,
-          E,
-          F,
-          ind,
-          Ncb,
-          rvidx,
-          Tbslbrm);
+  // TS 38.212, 5.4.2.1 selects E non-NULL bits; E need not reach the filler offset.
+  // F == Ncb would leave no non-filler bits and the loop below would never advance
+  if (Foffset > Ncb || F > Ncb - Foffset || F == Ncb) {
+    LOG_E(PHY, "nr_rate_matching: invalid filler interval (offset %u, length %u, Ncb %u)\n", Foffset, F, Ncb);
     return -1;
   }
-  if (Foffset > Ncb) {
-    LOG_E(PHY, "nr_rate_matching: invalid parameters (Foffset %d > Ncb %d)\n", Foffset, Ncb);
-    return -1;
-  }
-
-  if (ind >= Foffset && ind < (F + Foffset))
-    ind = F + Foffset;
 
   uint32_t k = 0;
-  if (ind < Foffset) { // case where we have some bits before the filler and the rest after
-    memcpy((void *)e, (void *)(d + ind), Foffset - ind);
+  while (k < E) {
+    if (ind < Foffset) {
+      const uint32_t count = min(Foffset - ind, E - k);
+      memcpy(e + k, d + ind, count);
+      ind += count;
+      k += count;
+    }
 
-    if (E + F <= Ncb - ind) { // E+F doesn't contain all coded bits
-      memcpy((void *)(e + Foffset - ind), (void *)(d + Foffset + F), E - Foffset + ind);
-      k = E;
-    } else {
-      memcpy((void *)(e + Foffset - ind), (void *)(d + Foffset + F), Ncb - Foffset - F);
-      k = Ncb - F - ind;
-    }
-  } else {
-    if (E <= Ncb - ind) { // E+F doesn't contain all coded bits
-      memcpy((void *)(e), (void *)(d + ind), E);
-      k = E;
-    } else {
-      memcpy((void *)(e), (void *)(d + ind), Ncb - ind);
-      k = Ncb - ind;
-    }
-  }
+    if (ind >= Foffset && ind < Foffset + F)
+      ind = Foffset + F;
 
-  while (k < E) { // case where we do repetitions (low mcs)
-    // chunk before filler: d[0 .. Foffset)
-    if (Foffset > 0) {
-      uint32_t n = min(Foffset, E - k);
-      memcpy(e + k, d, n);
-      k += n;
-      if (k >= E)
-        break;
+    if (ind < Ncb) {
+      const uint32_t count = min(Ncb - ind, E - k);
+      memcpy(e + k, d + ind, count);
+      ind += count;
+      k += count;
     }
-    // chunk after filler: d[Foffset+F .. Ncb)
-    uint32_t after = Ncb - Foffset - F;
-    if (after > 0) {
-      uint32_t n = min(after, E - k);
-      memcpy(e + k, d + Foffset + F, n);
-      k += n;
-    }
+
+    if (ind == Ncb)
+      ind = 0;
   }
 
   return 0;
@@ -1157,22 +1118,13 @@ int nr_rate_matching_ldpc_rx_simd(uint32_t Tbslbrm,
   }
 
   // Bit selection
-  uint32_t N = (BG == 1) ? (66 * Z) : (50 * Z);
-  uint32_t Ncb;
-  if (Tbslbrm == 0)
-    Ncb = N;
-  else {
-    uint32_t Nref = (3 * Tbslbrm / (2 * C)); // R_LBRM = 2/3
-    Ncb = min(N, Nref);
-  }
-
-  uint32_t ind = (index_k0[BG - 1][rvidx] * Ncb / N) * Z;
-  if (Foffset > E) {
-    LOG_E(PHY, "nr_rate_matching: invalid parameters (Foffset %d > E %d)\n", Foffset, E);
-    return -1;
-  }
-  if (Foffset > Ncb) {
-    LOG_E(PHY, "nr_rate_matching: invalid parameters (Foffset %d > Ncb %d)\n", Foffset, Ncb);
+  const nr_ldpc_geometry_t geo = nr_ldpc_soft_buffer_geometry(Tbslbrm, BG, Z, C, rvidx);
+  const uint32_t N = geo.N;
+  const uint32_t Ncb = geo.Ncb;
+  uint32_t ind = geo.k0;
+  // F == Ncb would leave no non-filler bits and the loop below would never advance
+  if (Foffset > Ncb || F > Ncb - Foffset || F == Ncb) {
+    LOG_E(PHY, "nr_rate_matching: invalid filler interval (offset %u, length %u, Ncb %u)\n", Foffset, F, Ncb);
     return -1;
   }
 
@@ -1187,8 +1139,12 @@ int nr_rate_matching_ldpc_rx_simd(uint32_t Tbslbrm,
          Tbslbrm);
 #endif
 
+  /* Clear the whole mother-code extent, not just Ncb: under LBRM the positions in [Ncb, N) are
+   * never transmitted, so they must reach the decoder as erasures. The decoder always reads out
+   * to N, so leaving them at whatever the previous transport block on this HARQ process wrote
+   * feeds it confident parity LLRs for bits that were never sent. */
   if (clear == 1)
-    memset(d, 0, Ncb * sizeof(int16_t));
+    memset(d, 0, N * sizeof(int16_t));
 
   uint32_t k = 0;
   if (ind < Foffset) {
@@ -1232,23 +1188,13 @@ int nr_rate_matching_ldpc_rx(uint32_t Tbslbrm,
     return -1;
   }
 
-  //Bit selection
-  uint32_t N = (BG == 1) ? (66 * Z) : (50 * Z);
-  uint32_t Ncb;
-  if (Tbslbrm == 0)
-    Ncb = N;
-  else {
-    uint32_t Nref = (3 * Tbslbrm / (2 * C)); //R_LBRM = 2/3
-    Ncb = min(N, Nref);
-  }
-
-  uint32_t ind = (index_k0[BG - 1][rvidx] * Ncb / N) * Z;
-  if (Foffset > E) {
-    LOG_E(PHY, "nr_rate_matching: invalid parameters (Foffset %d > E %d)\n", Foffset, E);
-    return -1;
-  }
-  if (Foffset > Ncb) {
-    LOG_E(PHY, "nr_rate_matching: invalid parameters (Foffset %d > Ncb %d)\n", Foffset, Ncb);
+  const nr_ldpc_geometry_t geo = nr_ldpc_soft_buffer_geometry(Tbslbrm, BG, Z, C, rvidx);
+  const uint32_t N = geo.N;
+  const uint32_t Ncb = geo.Ncb;
+  uint32_t ind = geo.k0;
+  // F == Ncb would leave no non-filler bits and the loop below would never advance
+  if (Foffset > Ncb || F > Ncb - Foffset || F == Ncb) {
+    LOG_E(PHY, "nr_rate_matching: invalid filler interval (offset %u, length %u, Ncb %u)\n", Foffset, F, Ncb);
     return -1;
   }
 
@@ -1263,8 +1209,12 @@ int nr_rate_matching_ldpc_rx(uint32_t Tbslbrm,
          Tbslbrm);
 #endif
 
+  /* Clear the whole mother-code extent, not just Ncb: under LBRM the positions in [Ncb, N) are
+   * never transmitted, so they must reach the decoder as erasures. The decoder always reads out
+   * to N, so leaving them at whatever the previous transport block on this HARQ process wrote
+   * feeds it confident parity LLRs for bits that were never sent. */
   if (clear == 1)
-    memset(d, 0, Ncb * sizeof(int16_t));
+    memset(d, 0, N * sizeof(int16_t));
 
   uint32_t k = 0;
   if (ind < Foffset)

@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include "taps_generated.h"
+#include "taps_client.h"
 #include "SIMULATION/TOOLS/sim.h"
 extern "C" {
 #include "assertions.h"
@@ -24,7 +25,6 @@ extern "C" {
 
 #define NUM_TAPS_BUFFERS 16
 #define MAX_NUM_IDS 4
-#define MAX_TAPS_LEN 100
 #define MAX_TX_RX_ANTENNAS 8
 #define MAX_TAPS_MSG_SIZE (sizeof(struct complexf) * MAX_TAPS_LEN * MAX_TX_RX_ANTENNAS * MAX_TX_RX_ANTENNAS + 256)
 
@@ -148,8 +148,9 @@ struct taps_client_t {
     }
   }
 
-  channel_desc_t *get_model(int id)
+  channel_desc_t *get_model(int id, bool *updated)
   {
+    *updated = false;
     if (id < 0 || id >= MAX_NUM_IDS)
       return nullptr;
 
@@ -210,6 +211,7 @@ struct taps_client_t {
       LOG_D(HW, "New taps for id %d: channel_length %u, %ux%u antennas\n", id, taps_len, num_rx, num_tx);
     }
 
+    *updated = true;
     return desc;
   }
 };
@@ -219,9 +221,9 @@ extern "C" void *taps_client_connect(const char *socket_path, int num_tx_ant, in
   return new taps_client_t(socket_path, num_tx_ant, num_rx_ant);
 }
 
-extern "C" channel_desc_t *taps_client_get_model(void *handle, int id)
+extern "C" channel_desc_t *taps_client_get_model(void *handle, int id, bool *updated)
 {
-  return static_cast<taps_client_t *>(handle)->get_model(id);
+  return static_cast<taps_client_t *>(handle)->get_model(id, updated);
 }
 
 extern "C" void taps_client_stop(void *handle)

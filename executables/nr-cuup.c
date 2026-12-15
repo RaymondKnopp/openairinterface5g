@@ -13,8 +13,9 @@
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/F1AP/f1ap_ids.h"
 #include "openair2/GNB_APP/gnb_config.h"
-#include "nr_pdcp/nr_pdcp_oai_api.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 #include "common/utils/time_manager/time_manager.h"
+#include "openair2/NRUP/nr_up.h"
 
 RAN_CONTEXT_t RC;
 THREAD_STRUCT thread_struct;
@@ -31,11 +32,12 @@ static void initialize_agent(ngran_node_t node_type, e2_agent_args_t oai_args)
   AssertFatal(oai_args.sm_dir != NULL , "Please, specify the directory where the SMs are located in the config file, i.e., add in config file the next line: e2_agent = {near_ric_ip_addr = \"127.0.0.1\"; sm_dir = \"/usr/local/lib/flexric/\");} ");
   AssertFatal(oai_args.ip != NULL , "Please, specify the IP address of the nearRT-RIC in the config file, i.e., e2_agent = {near_ric_ip_addr = \"127.0.0.1\"; sm_dir = \"/usr/local/lib/flexric/\"");
 
-  printf("After RCconfig_NR_E2agent %s %s \n",oai_args.sm_dir, oai_args.ip  );
+  printf("After RCconfig_NR_E2agent %s %s %u \n", oai_args.sm_dir, oai_args.ip, oai_args.port);
 
   fr_args_t args = {0};
   memcpy(args.ip, oai_args.ip, FR_IP_ADDRESS_LEN);
   memcpy(args.libs_dir, oai_args.sm_dir, FR_CONF_FILE_LEN);
+  args.e2ap_port = oai_args.port;
 
   sleep(1);
 
@@ -59,17 +61,6 @@ static void initialize_agent(ngran_node_t node_type, e2_agent_args_t oai_args)
 }
 #endif  // E2_AGENT
 
-
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  if (assert) {
-    abort();
-  } else {
-    sleep(1); // allow other threads to exit first
-    exit(EXIT_SUCCESS);
-  }
-}
-
 nfapi_mode_t nfapi_mod = -1;
 void nfapi_setmode(nfapi_mode_t nfapi_mode)
 {
@@ -85,21 +76,27 @@ ngran_node_t get_node_type()
   return ngran_gNB_CUUP;
 }
 
-rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
-                                const srb_flag_t srb_flagP,
-                                const rb_id_t rb_idP,
-                                const mui_t muiP,
-                                sdu_size_t sdu_sizeP,
-                                uint8_t *sdu_pP)
+int nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
+                    const srb_flag_t srb_flagP,
+                    const rb_id_t rb_idP,
+                    const mui_t muiP,
+                    sdu_size_t sdu_sizeP,
+                    uint8_t *sdu_pP)
 {
   abort();
-  return 0;
+  return -1;
 }
 
-int nr_rlc_get_available_tx_space(const rnti_t rntiP, const logical_chan_id_t channel_idP)
+void nr_rlc_enqueue_data_req(const protocol_ctxt_t *ctxt_pP,
+                             srb_flag_t srb_flagP,
+                             rb_id_t rb_idP,
+                             int sdu_id,
+                             sdu_size_t sdu_sizeP,
+                             uint8_t *sdu_pP,
+                             ue_id_t pdcp_ue_id,
+                             bool report_polling)
 {
   abort();
-  return 0;
 }
 
 f1ap_cudu_inst_t *getCxt(instance_t instanceP)
@@ -119,7 +116,8 @@ int main(int argc, char **argv)
 {
   /// static configuration for NR at the moment
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == NULL) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return 1;
   }
   logInit();
 
@@ -127,9 +125,10 @@ int main(int argc, char **argv)
   // (may be overwritten in configuration file or command line)
   void nr_pdcp_ms_tick(void);
   time_manager_tick_function_t tick_functions[] = {
+    nr_up_ms_tick,
     nr_pdcp_ms_tick
   };
-  int tick_functions_count = 1;
+  int tick_functions_count = sizeofArray(tick_functions);
   time_manager_start(tick_functions, tick_functions_count, TIME_SOURCE_REALTIME);
 
   // strdup to put the sring in the core file for post mortem identification

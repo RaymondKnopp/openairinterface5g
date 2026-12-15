@@ -419,9 +419,7 @@ int proccmd_show(char *buf, int debug, telnet_printfunc_t prnt)
             ((config_get_if()->rtflags & CONFIG_DEBUGPTR) ? "Y" : "N") ); 
        prnt("    Print config debug msg, command line processing (flag %u): %s\n",CONFIG_DEBUGCMDLINE,
             ((config_get_if()->rtflags & CONFIG_DEBUGCMDLINE) ? "Y" : "N") );        
-       prnt("    Don't exit if param check fails (flag %u): %s\n",CONFIG_NOABORTONCHKF,
-            ((config_get_if()->rtflags & CONFIG_NOABORTONCHKF) ? "Y" : "N") );      
-       prnt("Config source: %s,  parameters:\n",CONFIG_GETSOURCE );
+       prnt("Config source: %s,  parameters:\n", config_get_if()->cfgmode );
        for (int i=0; i < config_get_if()->num_cfgP; i++) {
             prnt("    %02i %s\n",i ,config_get_if()->cfgP[i]);
        }
@@ -491,7 +489,8 @@ int proccmd_exit(char *buf, int debug, telnet_printfunc_t prnt)
 {
    if (debug > 0)
        prnt("process module received %s\n",buf);
-   exit_fun("telnet server received exit command\n");
+   printf("telnet server received exit command\n");
+   exit(0);
    return 0;
 }
 
@@ -517,7 +516,6 @@ int s = sscanf(buf,"%ms %i-%i\n",&logsubcmd, &idx1,&idx2);
        prnt( "proccmd_log received %s\n   s=%i sub command %s\n",buf,s,((logsubcmd==NULL)?"":logsubcmd));
    const mapping *const log_level_names = log_level_names_ptr();
    const mapping *const log_options = log_option_names_ptr();
-   const mapping *log_maskmap = log_maskmap_ptr();
    if (s == 1 && logsubcmd != NULL) {
       if (strcasestr(logsubcmd,"online") != NULL) {
           if (strcasestr(buf,"noonline") != NULL) {
@@ -538,8 +536,8 @@ int s = sscanf(buf,"%ms %i-%i\n",&logsubcmd, &idx1,&idx2);
           prnt("%s ", log_options[i].name);
         prnt("\n\n");
         prnt("Available debug and dump options: \n   ");
-        for (int i = 0; log_maskmap[i].name != NULL; i++)
-          prnt("%s ", log_maskmap[i].name);
+        for (int i = 0; flag_name[i][0] != '\0'; i++)
+          prnt("%s ", flag_name[i]);
         prnt("\n\n");
         proccmd_show("loglvl", debug, prnt);
         proccmd_show("logopt", debug, prnt);

@@ -10,8 +10,8 @@
 #include <softmodem-common.h>
 #include "assertions.h"
 
-#include "NR_MAC_gNB/nr_mac_gNB.h"
-#include "NR_MAC_gNB/mac_proto.h"
+#include "nr_mac_gNB.h"
+#include "mac_proto.h"
 #include "common/utils/bits.h"
 #include "common/utils/LOG/log.h"
 #include "UTIL/OPT/opt.h"
@@ -36,6 +36,9 @@
 // 3GPP TS 38.331 Section 12 Table 12.1-1: UE performance requirements for RRC procedures for UEs
 #define NR_RRC_RECONFIGURATION_DELAY_MS 10
 #define NR_RRC_BWP_SWITCHING_DELAY_MS   6
+// arbitrary number of RLC max retx indications: 1 would be too little for many
+// scenarios, 100 is unnecessarily long, but the below can be changed at will.
+#define RLC_MAX_RETX_RELEASE_THRESHOLD  32
 
 // #define DEBUG_DCI
 //  CQI TABLES (10 times the value in 214 to adequately compare with R)
@@ -93,10 +96,18 @@ static const uint16_t cqi_table3[16][2] = {{0, 0},
                                            {6, 6660},
                                            {6, 7720}};
 
-int get_ssbidx_from_beam(const gNB_MAC_INST *mac, int beam_idx)
+fsn_t get_fb_frame_slot(int frame, int slot, int K, int n_slots_frame, int NTN_gNB_Koffset)
+{
+  // K is the feedback time in slot
+  fsn_t fb = {.f = (frame + ((slot + K + NTN_gNB_Koffset) / n_slots_frame)) % MAX_FRAME_NUMBER,
+              .s = (slot + K + NTN_gNB_Koffset) % n_slots_frame};
+  return fb;
+}
+
+int get_ssbidx_from_beam(const nr_cell_sched_t *cell, int beam_idx)
 {
   for (int i = 0; i < MAX_NUM_OF_SSB; i++)
-    if (beam_idx == mac->beam_index_list[i])
+    if (beam_idx == cell->beam_index_list[i])
       return i;
   AssertFatal(false, "beam_idx %d not found\n", beam_idx);
   return 0;
@@ -152,13 +163,13 @@ void get_k1_k2_indices(const int layers, const int N1, const int N2, const int i
   }
 }
 
-uint16_t get_pm_index(const gNB_MAC_INST *nrmac,
+uint16_t get_pm_index(const nr_cell_sched_t *cell,
                       const NR_UE_info_t *UE,
                       nr_dci_format_t dci_format,
                       int layers,
                       int xp_pdsch_antenna_ports)
 {
-  if (dci_format == NR_DL_DCI_FORMAT_1_0 || nrmac->identity_pm || xp_pdsch_antenna_ports == 1)
+  if (dci_format == NR_DL_DCI_FORMAT_1_0 || cell->identity_pm || xp_pdsch_antenna_ports == 1)
     return 0; //identity matrix (basic 5G configuration handled by PMI report is with XP antennas)
   const NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   const int report_id = sched_ctrl->CSI_report.cri_ri_li_pmi_cqi_report.csi_report_id;
@@ -175,7 +186,7 @@ uint16_t get_pm_index(const gNB_MAC_INST *nrmac,
 
   int prev_layers_size = 0;
   for (int i = 1; i < layers; i++)
-    prev_layers_size += nrmac->precoding_matrix_size[i - 1];
+    prev_layers_size += cell->precoding_matrix_size[i - 1];
 
   // need to return PM index to matrix initialized in init_DL_MIMO_codebook
   // index 0 is for identity matrix
@@ -358,13 +369,13 @@ NR_pdsch_dmrs_t get_dl_dmrs_params(const NR_ServingCellConfigCommon_t *scc,
   return dmrs;
 }
 
-NR_ControlResourceSet_t *get_coreset(gNB_MAC_INST *nrmac,
+NR_ControlResourceSet_t *get_coreset(nr_cell_sched_t *cell,
                                      NR_ServingCellConfigCommon_t *scc,
                                      NR_BWP_DownlinkDedicated_t *bwp_dedicated,
                                      NR_ControlResourceSetId_t coreset_id)
 {
   if (coreset_id == 0) {
-    return &nrmac->sched_ctrlSIB1->coreset; // this is coreset 0
+    return &cell->sched_ctrlSIB1->coreset; // this is coreset 0
   }
   if (bwp_dedicated) {
     const int n = bwp_dedicated->pdcch_Config->choice.setup->controlResourceSetToAddModList->list.count;
@@ -437,7 +448,7 @@ static void get_coreset_rb_params(const NR_ControlResourceSet_t *coreset, uint16
   }
 }
 
-NR_sched_pdcch_t set_pdcch_structure(gNB_MAC_INST *gNB_mac,
+NR_sched_pdcch_t set_pdcch_structure(nr_cell_sched_t *cell,
                                      NR_SearchSpace_t *ss,
                                      NR_ControlResourceSet_t *coreset,
                                      NR_ServingCellConfigCommon_t *scc,
@@ -452,8 +463,8 @@ NR_sched_pdcch_t set_pdcch_structure(gNB_MAC_INST *gNB_mac,
   NR_sched_pdcch_t pdcch;
   if (bwp) { // This is not for SIB1
     if(coreset->controlResourceSetId == 0) {
-      pdcch.BWPSize = gNB_mac->cset0_bwp_size;
-      pdcch.BWPStart = gNB_mac->cset0_bwp_start;
+      pdcch.BWPSize = cell->cset0_bwp_size;
+      pdcch.BWPStart = cell->cset0_bwp_start;
     } else {
       pdcch.BWPSize = NRRIV2BW(bwp->locationAndBandwidth, MAX_BWP_SIZE);
       pdcch.BWPStart = NRRIV2PRBOFFSET(bwp->locationAndBandwidth, MAX_BWP_SIZE);
@@ -509,8 +520,7 @@ NR_sched_pdcch_t set_pdcch_structure(gNB_MAC_INST *gNB_mac,
   return pdcch;
 }
 
-int find_pdcch_candidate(const gNB_MAC_INST *mac,
-                         int cc_id,
+int find_pdcch_candidate(const nr_cell_sched_t *cell,
                          int aggregation,
                          int nr_of_candidates,
                          int beam_idx,
@@ -518,7 +528,7 @@ int find_pdcch_candidate(const gNB_MAC_INST *mac,
                          const NR_ControlResourceSet_t *coreset,
                          uint32_t Y)
 {
-  const uint16_t *vrb_map = mac->common_channels[cc_id].vrb_map[beam_idx];
+  const uint16_t *vrb_map = cell->common_channels.vrb_map[beam_idx];
   const int N_ci = 0;
 
   const int N_rb = pdcch->n_rb;  // nb of rbs of coreset per symbol
@@ -569,8 +579,7 @@ static void determine_aggregation_level_search_order(int agg_level_search_order[
   }
 }
 
-int get_cce_index(const gNB_MAC_INST *nrmac,
-                  const int CC_id,
+int get_cce_index(const nr_cell_sched_t *cell,
                   const int slot,
                   const rnti_t rnti,
                   int *aggregation_level,
@@ -589,18 +598,17 @@ int get_cce_index(const gNB_MAC_INST *nrmac,
     if (nr_of_candidates > 0)
       break;
   }
-  int CCEIndex = find_pdcch_candidate(nrmac, CC_id, *aggregation_level, nr_of_candidates, beam_idx, sched_pdcch, coreset, Y);
+  int CCEIndex = find_pdcch_candidate(cell, *aggregation_level, nr_of_candidates, beam_idx, sched_pdcch, coreset, Y);
   return CCEIndex;
 }
 
-void fill_pdcch_vrb_map(gNB_MAC_INST *mac,
-                        int CC_id,
+void fill_pdcch_vrb_map(nr_cell_sched_t *cell,
                         NR_sched_pdcch_t *pdcch,
                         int first_cce,
                         int aggregation,
                         int beam)
 {
-  uint16_t *vrb_map = mac->common_channels[CC_id].vrb_map[beam];
+  uint16_t *vrb_map = cell->common_channels.vrb_map[beam];
 
   int N_rb = pdcch->n_rb; // nb of rbs of coreset per symbol
   int L = pdcch->RegBundleSize;
@@ -849,10 +857,9 @@ NR_pusch_dmrs_t get_ul_dmrs_params(const NR_ServingCellConfigCommon_t *scc,
   }
 
   dmrs.dmrs_config_type = NR_DMRS_UplinkConfig && NR_DMRS_UplinkConfig->dmrs_Type ? 1 : 0;
-  const pusch_dmrs_AdditionalPosition_t additional_pos = (NR_DMRS_UplinkConfig && NR_DMRS_UplinkConfig->dmrs_AdditionalPosition) ?
-                                                         (*NR_DMRS_UplinkConfig->dmrs_AdditionalPosition ==
-                                                         NR_DMRS_UplinkConfig__dmrs_AdditionalPosition_pos3 ?
-                                                         3 : *NR_DMRS_UplinkConfig->dmrs_AdditionalPosition) : 2;
+  pusch_dmrs_AdditionalPosition_t additional_pos = pusch_dmrs_pos2;
+  if (NR_DMRS_UplinkConfig)
+    additional_pos = get_pusch_dmrs_pos(NR_DMRS_UplinkConfig->dmrs_AdditionalPosition);
 
   const pusch_maxLength_t pusch_maxLength = NR_DMRS_UplinkConfig ? (NR_DMRS_UplinkConfig->maxLength == NULL ? 1 : 2) : 1;
   dmrs.ul_dmrs_symb_pos = get_l_prime(tda_info->nrOfSymbols,
@@ -874,7 +881,7 @@ int nr_adapt_mcs_from_bler(int current_mcs, int min_mcs, int max_mcs, float bler
   int mcs = current_mcs;
   if (bler < bler_lower && mcs < max_mcs && num_sched > 3)
     mcs++;
-  else if (bler > bler_upper || num_sched <= 3) // above threshold or no activity
+  else if (bler > bler_upper) // above threshold
     mcs--;
   return max(min_mcs, min(mcs, max_mcs));
 }
@@ -999,7 +1006,7 @@ static uint32_t bitmap_to_rbg_allocation(const uint8_t *rbBitmap, const NR_UE_DL
 }
 
 
-dci_pdu_rel15_t prepare_dci_dl_payload(const gNB_MAC_INST *gNB_mac,
+dci_pdu_rel15_t prepare_dci_dl_payload(const nr_cell_sched_t *cell,
                                        const NR_UE_info_t *UE,
                                        nr_rnti_type_t rnti_type,
                                        NR_SearchSpace__searchSpaceType_PR ss_type,
@@ -1020,10 +1027,10 @@ dci_pdu_rel15_t prepare_dci_dl_payload(const gNB_MAC_INST *gNB_mac,
   dci_payload.vrb_to_prb_mapping.val = 0;
   int riv_bwp = pdsch_pdu->BWPSize;
   if (!UE)
-    riv_bwp = gNB_mac->cset0_bwp_size;
+    riv_bwp = cell->cset0_bwp_size;
   else if (dl_BWP->dci_format == NR_DL_DCI_FORMAT_1_0 && ss_type == NR_SearchSpace__searchSpaceType_PR_common) {
-    if (gNB_mac->cset0_bwp_size > 0)
-      riv_bwp = gNB_mac->cset0_bwp_size;
+    if (cell->cset0_bwp_size > 0)
+      riv_bwp = cell->cset0_bwp_size;
     else
       riv_bwp = UE->sc_info.initial_dl_BWPSize;
   }
@@ -1102,7 +1109,7 @@ static uint32_t compute_srs_resource_indicator(long *maxMIMO_Layers,
         AssertFatal(false, "MIMO on PUSCH not supported, maxMIMO_Layers needs to be set to 1\n");
       int count = srs_non_codebook_nb_res(srs_config);
       int lsum = srs_binomial_sum(count, Lmax);
-      if (lsum > 0 && ceil(log2(lsum)) > 0) {
+      if (lsum > 0 && ceil_log2_u32(lsum) > 0) {
         switch(Lmax) {
           case 1:
             val = table_7_3_1_1_2_28[count-2][srs_feedback->sri];
@@ -1440,12 +1447,6 @@ void config_uldci(const NR_UE_ServingCell_Info_t *sc_info,
         dci_pdu_rel15->rv);
 }
 
-const int default_pucch_fmt[]       = {0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1};
-const int default_pucch_firstsymb[] = {12,12,12,10,10,10,10,4,4,4,4,0,0,0,0,0};
-const int default_pucch_numbsymb[]  = {2,2,2,2,4,4,4,4,10,10,10,10,14,14,14,14,14};
-const int default_pucch_prboffset[] = {0,0,3,0,0,2,4,0,0,2,4,0,0,2,4,-1};
-const int default_pucch_csset[]     = {2,3,3,2,4,4,4,2,4,4,4,2,4,4,4,4};
-
 void nr_configure_pdcch(nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu, NR_ControlResourceSet_t *coreset, NR_sched_pdcch_t *pdcch)
 {
   pdcch_pdu->BWPSize = pdcch->BWPSize;
@@ -1476,267 +1477,6 @@ void nr_configure_pdcch(nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu, NR_Control
 
   //precoderGranularity
   pdcch_pdu->precoderGranularity = coreset->precoderGranularity;
-}
-
-int nr_get_pucch_resource(NR_ControlResourceSet_t *coreset,
-                          NR_PUCCH_Config_t *pucch_Config,
-                          int CCEIndex) {
-  int r_pucch = -1;
-  if(pucch_Config == NULL) {
-    int n_rb,rb_offset;
-    get_coreset_rballoc(coreset->frequencyDomainResources.buf,&n_rb,&rb_offset);
-    const uint16_t N_cce = n_rb * coreset->duration / NR_NB_REG_PER_CCE;
-    const int delta_PRI=0;
-    r_pucch = ((CCEIndex<<1)/N_cce)+(delta_PRI<<1);
-  }
-  return r_pucch;
-}
-
-// This function configures pucch pdu fapi structure
-void nr_configure_pucch(nfapi_nr_pucch_pdu_t *pucch_pdu,
-                        NR_ServingCellConfigCommon_t *scc,
-                        NR_UE_info_t *UE,
-                        uint8_t pucch_resource,
-                        uint16_t O_csi,
-                        uint16_t O_ack,
-                        uint8_t O_sr,
-                        int r_pucch,
-                        nr_beam_mode_t beam_mode,
-                        uint16_t ant_port_start,
-                        uint16_t *ssi,
-                        uint16_t num_ant)
-{
-  NR_PUCCH_Resource_t *pucchres;
-  NR_PUCCH_FormatConfig_t *pucchfmt;
-  NR_UE_UL_BWP_t *current_BWP = &UE->current_UL_BWP;
-
-  int res_found = 0;
-
-  pucch_pdu->bit_len_harq = O_ack;
-  pucch_pdu->bit_len_csi_part1 = O_csi;
-
-  uint16_t O_uci = O_csi + O_ack;
-
-  NR_PUSCH_Config_t *pusch_Config = current_BWP->pusch_Config;
-
-  long *pusch_id = pusch_Config ? pusch_Config->dataScramblingIdentityPUSCH : NULL;
-
-  long *id0 = NULL;
-  if (pusch_Config &&
-      pusch_Config->dmrs_UplinkForPUSCH_MappingTypeA != NULL &&
-      pusch_Config->dmrs_UplinkForPUSCH_MappingTypeA->choice.setup->transformPrecodingDisabled != NULL)
-    id0 = pusch_Config->dmrs_UplinkForPUSCH_MappingTypeA->choice.setup->transformPrecodingDisabled->scramblingID0;
-  else if (pusch_Config && pusch_Config->dmrs_UplinkForPUSCH_MappingTypeB != NULL &&
-           pusch_Config->dmrs_UplinkForPUSCH_MappingTypeB->choice.setup->transformPrecodingDisabled != NULL)
-    id0 = pusch_Config->dmrs_UplinkForPUSCH_MappingTypeB->choice.setup->transformPrecodingDisabled->scramblingID0;
-  else id0 = scc->physCellId;
-
-  NR_PUCCH_ConfigCommon_t *pucch_ConfigCommon = current_BWP->pucch_ConfigCommon;
-
-  // hop flags and hopping id are valid for any BWP
-  switch (pucch_ConfigCommon->pucch_GroupHopping){
-  case 0 :
-    // if neither, both disabled
-    pucch_pdu->group_hop_flag = 0;
-    pucch_pdu->sequence_hop_flag = 0;
-    break;
-  case 1 :
-    // if enable, group enabled
-    pucch_pdu->group_hop_flag = 1;
-    pucch_pdu->sequence_hop_flag = 0;
-    break;
-  case 2 :
-    // if disable, sequence disabled
-    pucch_pdu->group_hop_flag = 0;
-    pucch_pdu->sequence_hop_flag = 1;
-    break;
-  default:
-    AssertFatal(1==0,"Group hopping flag %ld undefined (0,1,2) \n", pucch_ConfigCommon->pucch_GroupHopping);
-  }
-
-  if (pucch_ConfigCommon->hoppingId != NULL)
-    pucch_pdu->hopping_id = *pucch_ConfigCommon->hoppingId;
-  else
-    pucch_pdu->hopping_id = *scc->physCellId;
-
-  pucch_pdu->bwp_size  = current_BWP->BWPSize;
-  pucch_pdu->bwp_start = current_BWP->BWPStart;
-  pucch_pdu->subcarrier_spacing = current_BWP->scs;
-  pucch_pdu->cyclic_prefix = (current_BWP->cyclicprefix==NULL) ? 0 : *current_BWP->cyclicprefix;
-
-  NR_PUCCH_Config_t *pucch_Config = current_BWP->pucch_Config;
-  if (r_pucch < 0 || pucch_Config) {
-    LOG_D(NR_MAC, "pucch_acknak: Filling dedicated configuration for PUCCH\n");
-
-    int resource_id = get_pucch_resourceid(pucch_Config, O_uci, pucch_resource);
-
-    AssertFatal(pucch_Config->resourceToAddModList!=NULL,
-                "PUCCH resourceToAddModList is null\n");
-
-    int n_list = pucch_Config->resourceToAddModList->list.count;
-    AssertFatal(n_list > 0, "PUCCH resourceToAddModList is empty\n");
-
-    // going through the list of PUCCH resources to find the one indexed by resource_id
-    for (int i = 0; i < n_list; i++) {
-      pucchres = pucch_Config->resourceToAddModList->list.array[i];
-      if (pucchres->pucch_ResourceId == resource_id) {
-        res_found = 1;
-        pucch_pdu->prb_start = pucchres->startingPRB;
-        pucch_pdu->rnti = UE->rnti;
-        // FIXME why there is only one frequency hopping flag
-        // what about inter slot frequency hopping?
-        pucch_pdu->freq_hop_flag = pucchres->intraSlotFrequencyHopping ? 1 : 0;
-        pucch_pdu->second_hop_prb = pucchres->secondHopPRB!= NULL ?  *pucchres->secondHopPRB : 0;
-        switch(pucchres->format.present) {
-          case NR_PUCCH_Resource__format_PR_format0 :
-            pucch_pdu->format_type = 0;
-            pucch_pdu->initial_cyclic_shift = pucchres->format.choice.format0->initialCyclicShift;
-            pucch_pdu->nr_of_symbols = pucchres->format.choice.format0->nrofSymbols;
-            pucch_pdu->start_symbol_index = pucchres->format.choice.format0->startingSymbolIndex;
-            pucch_pdu->sr_flag = O_sr;
-            pucch_pdu->prb_size = 1;
-            break;
-          case NR_PUCCH_Resource__format_PR_format1 :
-            pucch_pdu->format_type = 1;
-            pucch_pdu->initial_cyclic_shift = pucchres->format.choice.format1->initialCyclicShift;
-            pucch_pdu->nr_of_symbols = pucchres->format.choice.format1->nrofSymbols;
-            pucch_pdu->start_symbol_index = pucchres->format.choice.format1->startingSymbolIndex;
-            pucch_pdu->time_domain_occ_idx = pucchres->format.choice.format1->timeDomainOCC;
-            pucch_pdu->sr_flag = O_sr;
-            pucch_pdu->prb_size = 1;
-            break;
-          case NR_PUCCH_Resource__format_PR_format2 :
-            pucch_pdu->format_type = 2;
-            pucch_pdu->sr_flag = O_sr;
-            pucch_pdu->nr_of_symbols = pucchres->format.choice.format2->nrofSymbols;
-            pucch_pdu->start_symbol_index = pucchres->format.choice.format2->startingSymbolIndex;
-            pucch_pdu->data_scrambling_id = pusch_id ? *pusch_id : *scc->physCellId;
-            pucch_pdu->dmrs_scrambling_id = id0 ? *id0 : *scc->physCellId;
-            pucch_pdu->prb_size = compute_pucch_prb_size(pucchres->format.choice.format2->nrofPRBs,
-                                                         O_csi,
-                                                         O_ack,
-                                                         O_sr,
-                                                         pucch_Config->format2->choice.setup->maxCodeRate,
-                                                         2,
-                                                         pucchres->format.choice.format2->nrofSymbols,
-                                                         8);
-            pucch_pdu->bit_len_csi_part1 = O_csi;
-            break;
-          case NR_PUCCH_Resource__format_PR_format3 :
-            pucch_pdu->format_type = 3;
-            pucch_pdu->nr_of_symbols = pucchres->format.choice.format3->nrofSymbols;
-            pucch_pdu->start_symbol_index = pucchres->format.choice.format3->startingSymbolIndex;
-            pucch_pdu->data_scrambling_id = pusch_id ? *pusch_id : *scc->physCellId;
-            if (pucch_Config->format3 == NULL) {
-              pucch_pdu->pi_2bpsk = 0;
-              pucch_pdu->add_dmrs_flag = 0;
-            }
-            else {
-              pucchfmt = pucch_Config->format3->choice.setup;
-              pucch_pdu->pi_2bpsk = pucchfmt->pi2BPSK ? 1 : 0;
-              pucch_pdu->add_dmrs_flag = pucchfmt->additionalDMRS ? 1 : 0;
-            }
-            int f3_dmrs_symbols = get_f3_dmrs_symbols(pucchres, pucch_Config);
-            pucch_pdu->prb_size = compute_pucch_prb_size(pucchres->format.choice.format3->nrofPRBs,
-                                                         O_csi,
-                                                         O_ack,
-                                                         O_sr,
-                                                         pucch_Config->format3->choice.setup->maxCodeRate,
-                                                         2 - pucch_pdu->pi_2bpsk,
-                                                         pucchres->format.choice.format3->nrofSymbols - f3_dmrs_symbols,
-                                                         12);
-            pucch_pdu->bit_len_csi_part1 = O_csi;
-            break;
-          case NR_PUCCH_Resource__format_PR_format4 :
-            pucch_pdu->format_type = 4;
-            pucch_pdu->nr_of_symbols = pucchres->format.choice.format4->nrofSymbols;
-            pucch_pdu->start_symbol_index = pucchres->format.choice.format4->startingSymbolIndex;
-            pucch_pdu->pre_dft_occ_len = pucchres->format.choice.format4->occ_Length;
-            pucch_pdu->pre_dft_occ_idx = pucchres->format.choice.format4->occ_Index;
-            pucch_pdu->data_scrambling_id = pusch_id!= NULL ? *pusch_id : *scc->physCellId;
-            if (pucch_Config->format3 == NULL) {
-              pucch_pdu->pi_2bpsk = 0;
-              pucch_pdu->add_dmrs_flag = 0;
-            }
-            else {
-              pucchfmt = pucch_Config->format3->choice.setup;
-              pucch_pdu->pi_2bpsk = pucchfmt->pi2BPSK != NULL;
-              pucch_pdu->add_dmrs_flag = pucchfmt->additionalDMRS != NULL;
-            }
-            pucch_pdu->bit_len_csi_part1 = O_csi;
-            break;
-          default :
-            AssertFatal(1==0,"Undefined PUCCH format \n");
-        }
-      }
-    }
-    AssertFatal(res_found == 1, "No PUCCH resource found corresponding to id %d\n", resource_id);
-    LOG_D(NR_MAC,
-          "Configure pucch: pucch_pdu->format_type %d pucch_pdu->bit_len_harq %d, pucch->pdu->bit_len_csi %d\n",
-          pucch_pdu->format_type,
-          pucch_pdu->bit_len_harq,
-          pucch_pdu->bit_len_csi_part1);
-  } else { // this is the default PUCCH configuration, PUCCH format 0 or 1
-    LOG_D(NR_MAC,
-          "pucch_acknak: Filling default PUCCH configuration from Tables (r_pucch %d, pucch_Config %p)\n",
-          r_pucch,
-          pucch_Config);
-    int rsetindex = *pucch_ConfigCommon->pucch_ResourceCommon;
-    int prb_start, second_hop_prb, nr_of_symb, start_symb;
-    set_r_pucch_parms(rsetindex,
-                      r_pucch,
-                      pucch_pdu->bwp_size,
-                      &prb_start,
-                      &second_hop_prb,
-                      &nr_of_symb,
-                      &start_symb);
-
-    pucch_pdu->prb_start = prb_start;
-    pucch_pdu->rnti = UE->rnti;
-    pucch_pdu->freq_hop_flag = 1;
-    pucch_pdu->second_hop_prb = second_hop_prb;
-    pucch_pdu->format_type = default_pucch_fmt[rsetindex];
-    int initial_cyclic_shift_idx = (r_pucch % 8) % default_pucch_csset[rsetindex];
-    if (rsetindex == 3 || rsetindex == 7 || rsetindex == 11)
-      pucch_pdu->initial_cyclic_shift = initial_cyclic_shift_idx * 6;
-    else if (rsetindex == 1 || rsetindex == 2)
-      pucch_pdu->initial_cyclic_shift = initial_cyclic_shift_idx * 4;
-    else
-      pucch_pdu->initial_cyclic_shift = initial_cyclic_shift_idx * 3;
-    pucch_pdu->nr_of_symbols = nr_of_symb;
-    pucch_pdu->start_symbol_index = start_symb;
-    if (pucch_pdu->format_type == 1)
-      pucch_pdu->time_domain_occ_idx = 0; // check this!!
-    pucch_pdu->sr_flag = O_sr;
-    pucch_pdu->prb_size=1;
-  }
-  // Beamforming
-  pucch_pdu->beamforming.num_prgs = 1;
-  pucch_pdu->beamforming.prg_size = pucch_pdu->prb_size;
-  pucch_pdu->beamforming.dig_bf_interface = 1;
-  const uint16_t fapi_beam = convert_to_fapi_beam(UE->UE_beam_index, beam_mode);
-  pucch_pdu->beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx = fapi_beam;
-  pucch_pdu->param_v4.numSpatialStreamIndices = num_ant;
-  for (int i = 0; i < num_ant; i++)
-    pucch_pdu->param_v4.spatialStreamIndices[i] = ssi[ant_port_start + i];
-}
-
-void set_r_pucch_parms(int rsetindex,
-                       int r_pucch,
-                       int bwp_size,
-                       int *prb_start,
-                       int *second_hop_prb,
-                       int *nr_of_symbols,
-                       int *start_symbol_index)
-{
-  // procedure described in 38.213 section 9.2.1
-  int prboffset = (r_pucch % 8) / default_pucch_csset[rsetindex];
-  int offset1 = default_pucch_prboffset[rsetindex] + prboffset;
-  int offset2 = bwp_size - 1 - default_pucch_prboffset[rsetindex] - prboffset;
-  *prb_start = (r_pucch >> 3) == 0 ? offset1 : offset2;
-  *second_hop_prb = (r_pucch >> 3) == 0 ? offset2 : offset1;
-  *nr_of_symbols = default_pucch_numbsymb[rsetindex];
-  *start_symbol_index = default_pucch_firstsymb[rsetindex];
 }
 
 static void prepare_dci_X1(const NR_UE_ServingCell_Info_t *servingCellInfo,
@@ -1897,7 +1637,7 @@ void fill_dci_pdu_rel15(const NR_UE_ServingCell_Info_t *servingCellInfo,
     switch (rnti_type) {
       case TYPE_RA_RNTI_:
         // Freq domain assignment
-        fsize = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+        fsize = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
         pos = fsize;
         *dci_pdu |= (((uint64_t)dci_pdu_rel15->frequency_domain_assignment.val & ((1 << fsize) - 1)) << (dci_size - pos));
         LOG_D(NR_MAC,
@@ -1947,7 +1687,7 @@ void fill_dci_pdu_rel15(const NR_UE_ServingCell_Info_t *servingCellInfo,
               dci_size - pos,
               *dci_pdu);
         // Freq domain assignment (275rb >> fsize = 16)
-        fsize = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+        fsize = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
         pos += fsize;
         *dci_pdu |= (((uint64_t)dci_pdu_rel15->frequency_domain_assignment.val & ((1 << fsize) - 1)) << (dci_size - pos));
         LOG_D(NR_MAC,
@@ -2048,7 +1788,7 @@ void fill_dci_pdu_rel15(const NR_UE_ServingCell_Info_t *servingCellInfo,
         pos += 2;
         *dci_pdu |= (dci_pdu_rel15->short_messages & 0xff) * (1ULL << (dci_size - pos - 8));
         pos += 8;
-        fsize = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+        fsize = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
         *dci_pdu |= (dci_pdu_rel15->frequency_domain_assignment.val & ((1U << fsize) - 1)) * (1ULL << (dci_size - pos - fsize));
         pos += fsize;
         *dci_pdu |= (dci_pdu_rel15->time_domain_assignment.val & 0xf) * (1ULL << (dci_size - pos - 4));
@@ -2074,7 +1814,7 @@ void fill_dci_pdu_rel15(const NR_UE_ServingCell_Info_t *servingCellInfo,
       case TYPE_SI_RNTI_:
         pos = 1;
         // Freq domain assignment 0-16 bit
-        fsize = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+        fsize = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
         LOG_D(NR_MAC, "fsize = %i\n", fsize);
         for (int i = 0; i < fsize; i++)
           *dci_pdu |= (((uint64_t)dci_pdu_rel15->frequency_domain_assignment.val >> (fsize - i - 1)) & 1) << (dci_size - pos++);
@@ -2104,7 +1844,7 @@ void fill_dci_pdu_rel15(const NR_UE_ServingCell_Info_t *servingCellInfo,
         // indicating a DL DCI format 1bit
         *dci_pdu |= ((uint64_t)dci_pdu_rel15->format_indicator & 1) << (dci_size - pos++);
         // Freq domain assignment 0-16 bit
-        fsize = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+        fsize = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
         for (int i = 0; i < fsize; i++)
           *dci_pdu |= (((uint64_t)dci_pdu_rel15->frequency_domain_assignment.val >> (fsize - i - 1)) & 1) << (dci_size - pos++);
         // Time domain assignment 4 bit
@@ -2512,182 +2252,80 @@ int extract_length(int startSymbolAndLength) {
   else                            return(15-tmp2);
 }
 
-/*
- * Dump the UL or DL UE_info into LOG_T(MAC)
- */
-void dump_nr_list(NR_UE_info_t **list)
+NR_UE_info_t *find_connected_nr_ue(NR_UEs_t *UEs, rnti_t rntiP)
 {
-  UE_iterator(list, UE) {
-    LOG_T(NR_MAC, "NR list UEs rntis %04x\n", (*list)->rnti);
-  }
+  void *data;
+  hashtable_rc_t rc = hashtable_get(&UEs->connected_ues, rntiP, &data);
+  if (rc != HASH_TABLE_OK)
+    return NULL;
+  return data;
 }
 
-/*
- * Create a new NR_list
- */
-void create_nr_list(NR_list_t *list, int len)
+size_t get_num_connected_ue(NR_UEs_t *UEs)
 {
-  list->head = -1;
-  list->next = malloc(len * sizeof(*list->next));
-  AssertFatal(list->next, "cannot malloc() memory for NR_list_t->next\n");
-  for (int i = 0; i < len; ++i)
-    list->next[i] = -1;
-  list->tail = -1;
-  list->len = len;
+  int num = hashtable_num_entries(&UEs->connected_ues);
+  DevAssert(num == seq_arr_size(&UEs->connected_ues_list));
+  return num;
 }
 
-/*
- * Resize an NR_list
- */
-void resize_nr_list(NR_list_t *list, int new_len)
+NR_UE_info_t **get_periodic_ue(periodic_ue_sched_t *p, int ul_idx, int index)
 {
-  if (new_len == list->len)
-    return;
-  if (new_len > list->len) {
-    /* list->head remains */
-    const int old_len = list->len;
-    int* n = realloc(list->next, new_len * sizeof(*list->next));
-    AssertFatal(n, "cannot realloc() memory for NR_list_t->next\n");
-    list->next = n;
-    for (int i = old_len; i < new_len; ++i)
-      list->next[i] = -1;
-    /* list->tail remains */
-    list->len = new_len;
-  } else { /* new_len < len */
-    AssertFatal(list->head < new_len, "shortened list head out of index %d (new len %d)\n", list->head, new_len);
-    AssertFatal(list->tail < new_len, "shortened list tail out of index %d (new len %d)\n", list->head, new_len);
-    for (int i = 0; i < list->len; ++i)
-      AssertFatal(list->next[i] < new_len, "shortened list entry out of index %d (new len %d)\n", list->next[i], new_len);
-    /* list->head remains */
-    int *n = realloc(list->next, new_len * sizeof(*list->next));
-    AssertFatal(n, "cannot realloc() memory for NR_list_t->next\n");
-    list->next = n;
-    /* list->tail remains */
-    list->len = new_len;
-  }
+  return &p->list[ul_idx * p->max_ue_per_slot + index];
 }
 
-/*
- * Destroy an NR_list
- */
-void destroy_nr_list(NR_list_t *list)
+static void reset_periodic_info(const NR_UE_info_t *UE, periodic_ue_sched_t *periodic_config, int ue_periodic_offset)
 {
-  free(list->next);
-}
-
-/*
- * Add an ID to an NR_list at the end, traversing the whole list. Note:
- * add_tail_nr_list() is a faster alternative, but this implementation ensures
- * we do not add an existing ID.
- */
-void add_nr_list(NR_list_t *listP, int id)
-{
-  int *cur = &listP->head;
-  while (*cur >= 0) {
-    AssertFatal(*cur != id, "id %d already in NR_UE_list!\n", id);
-    cur = &listP->next[*cur];
-  }
-  *cur = id;
-  if (listP->next[id] < 0)
-    listP->tail = id;
-}
-
-/*
- * Remove an ID from an NR_list
- */
-void remove_nr_list(NR_list_t *listP, int id)
-{
-  int *cur = &listP->head;
-  int *prev = &listP->head;
-  while (*cur != -1 && *cur != id) {
-    prev = cur;
-    cur = &listP->next[*cur];
-  }
-  AssertFatal(*cur != -1, "ID %d not found in UE_list\n", id);
-  int *next = &listP->next[*cur];
-  *cur = listP->next[*cur];
-  *next = -1;
-  listP->tail = *prev >= 0 && listP->next[*prev] >= 0 ? listP->tail : *prev;
-}
-
-/*
- * Add an ID to the tail of the NR_list in O(1). Note that there is
- * corresponding remove_tail_nr_list(), as we cannot set the tail backwards and
- * therefore need to go through the whole list (use remove_nr_list())
- */
-void add_tail_nr_list(NR_list_t *listP, int id)
-{
-  int *last = listP->tail < 0 ? &listP->head : &listP->next[listP->tail];
-  *last = id;
-  listP->next[id] = -1;
-  listP->tail = id;
-}
-
-/*
- * Add an ID to the front of the NR_list in O(1)
- */
-void add_front_nr_list(NR_list_t *listP, int id)
-{
-  const int ohead = listP->head;
-  listP->head = id;
-  listP->next[id] = ohead;
-  if (listP->tail < 0)
-    listP->tail = id;
-}
-
-/*
- * Remove an ID from the front of the NR_list in O(1)
- */
-void remove_front_nr_list(NR_list_t *listP)
-{
-  AssertFatal(listP->head >= 0, "Nothing to remove\n");
-  const int ohead = listP->head;
-  listP->head = listP->next[ohead];
-  listP->next[ohead] = -1;
-  if (listP->head < 0)
-    listP->tail = -1;
-}
-
-NR_UE_info_t *find_nr_UE(NR_UEs_t *UEs, rnti_t rntiP)
-{
-  UE_iterator(UEs->connected_ue_list, UE) {
-    if (UE->rnti == rntiP) {
-      LOG_D(NR_MAC,"Search and found rnti: %04x\n", rntiP);
-      return UE;
+  if (periodic_config->list && ue_periodic_offset >= 0) {
+    for (int i = 0; i < periodic_config->max_ue_per_slot; i++) {
+      if (*get_periodic_ue(periodic_config, ue_periodic_offset, i) != UE)
+        continue;
+      *get_periodic_ue(periodic_config, ue_periodic_offset, i) = NULL;
     }
   }
-  return NULL;
 }
 
-NR_UE_info_t *find_ra_UE(NR_UEs_t *UEs, rnti_t rntiP)
+static int set_periodic_info(NR_UE_info_t *UE, int ue_offset, periodic_ue_sched_t *periodic_config, int idx)
 {
-  UE_iterator(UEs->access_ue_list, UE) {
-    if (UE->rnti == rntiP) {
-      LOG_D(NR_MAC,"Search and found rnti: %04x\n", rntiP);
-      return UE;
-    }
+  bool reset = false;
+  if (ue_offset != -1) {
+    if (ue_offset == idx) {
+      for (int i = 0; i < periodic_config->max_ue_per_slot; i++) {
+        if (*get_periodic_ue(periodic_config, idx, i) == UE)
+          return ue_offset; // info already set for this UE
+      }
+      reset = true;
+    } else
+      reset = true;
   }
-  return NULL;
+  if (reset)
+    reset_periodic_info(UE, periodic_config, ue_offset); // need to re-configure
+  for (int i = 0; i < periodic_config->max_ue_per_slot; i++) {
+    if (*get_periodic_ue(periodic_config, idx, i) != NULL)
+      continue;
+    *get_periodic_ue(periodic_config, idx, i) = UE;
+    return idx;
+  }
+  return -1;
 }
 
-void delete_nr_ue_data(NR_UE_info_t *UE, uid_allocator_t *uia)
+void delete_nr_ue_data(void *p)
 {
+  NR_UE_info_t *UE = p;
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->CellGroup);
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->reconfigCellGroup);
   ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, UE->capability);
+  reset_periodic_info(UE, &UE->pcell->periodic_srs_config, UE->sched_srs.periodic_sched.periodic_offset);
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   seq_arr_free(&sched_ctrl->lc_config, NULL);
-  destroy_nr_list(&sched_ctrl->available_dl_harq);
-  destroy_nr_list(&sched_ctrl->feedback_dl_harq);
-  destroy_nr_list(&sched_ctrl->retrans_dl_harq);
-  destroy_nr_list(&sched_ctrl->available_ul_harq);
-  destroy_nr_list(&sched_ctrl->feedback_ul_harq);
-  destroy_nr_list(&sched_ctrl->retrans_ul_harq);
+  id_list_free(&sched_ctrl->available_dl_harq);
+  id_list_free(&sched_ctrl->feedback_dl_harq);
+  id_list_free(&sched_ctrl->retrans_dl_harq);
+  id_list_free(&sched_ctrl->available_ul_harq);
+  id_list_free(&sched_ctrl->feedback_ul_harq);
+  id_list_free(&sched_ctrl->retrans_ul_harq);
   for (int i = 0; i < NR_MAX_HARQ_PROCESSES; ++i)
     free_transportBlock_buffer(&sched_ctrl->harq_processes[i].transportBlock);
   free_sched_pucch_list(sched_ctrl);
-  uid_linear_allocator_free(uia, UE->uid);
-  LOG_I(NR_MAC, "Remove NR rnti 0x%04x\n", UE->rnti);
   free_and_zero(UE->ra);
   free(UE);
 }
@@ -2778,7 +2416,7 @@ static void set_sched_pucch_list(NR_UE_sched_ctrl_t *sched_ctrl,
 
   // PUCCH list size is given by the number of UL slots in the PUCCH period
   // the length PUCCH period is determined by max_fb_time since we may need to prepare PUCCH for ACK/NACK max_fb_time slots ahead
-  const int list_size = n_ul_slots_period << (int)ceil(log2((ul_bwp->max_fb_time + NTN_gNB_Koffset) / fs->numb_slots_period + 1));
+  const int list_size = n_ul_slots_period << ceil_log2_u32((ul_bwp->max_fb_time + NTN_gNB_Koffset) / fs->numb_slots_period + 1);
 
   if (!sched_ctrl->sched_pucch) {
     sched_ctrl->sched_pucch = calloc_or_fail(list_size, sizeof(*sched_ctrl->sched_pucch));
@@ -2807,11 +2445,11 @@ static void create_dl_harq_list(NR_UE_sched_ctrl_t *sched_ctrl, const NR_UE_Serv
               sched_ctrl->feedback_dl_harq.len,
               sched_ctrl->retrans_dl_harq.len);
   if (sched_ctrl->available_dl_harq.len == 0) {
-    create_nr_list(&sched_ctrl->available_dl_harq, nrofHARQ);
+    id_list_init(&sched_ctrl->available_dl_harq, nrofHARQ);
     for (int harq = 0; harq < nrofHARQ; harq++)
-      add_tail_nr_list(&sched_ctrl->available_dl_harq, harq);
-    create_nr_list(&sched_ctrl->feedback_dl_harq, nrofHARQ);
-    create_nr_list(&sched_ctrl->retrans_dl_harq, nrofHARQ);
+      id_list_push_back(&sched_ctrl->available_dl_harq, harq);
+    id_list_init(&sched_ctrl->feedback_dl_harq, nrofHARQ);
+    id_list_init(&sched_ctrl->retrans_dl_harq, nrofHARQ);
   } else if (sched_ctrl->available_dl_harq.len == nrofHARQ) {
     LOG_D(NR_MAC, "nrofHARQ %d already configured\n", nrofHARQ);
   } else {
@@ -2819,11 +2457,11 @@ static void create_dl_harq_list(NR_UE_sched_ctrl_t *sched_ctrl, const NR_UE_Serv
     AssertFatal(nrofHARQ > old_nrofHARQ,
                 "cannot resize HARQ list to be smaller (nrofHARQ %d, old_nrofHARQ %d)\n",
                 nrofHARQ, old_nrofHARQ);
-    resize_nr_list(&sched_ctrl->available_dl_harq, nrofHARQ);
+    id_list_resize(&sched_ctrl->available_dl_harq, nrofHARQ);
     for (int harq = old_nrofHARQ; harq < nrofHARQ; harq++)
-      add_tail_nr_list(&sched_ctrl->available_dl_harq, harq);
-    resize_nr_list(&sched_ctrl->feedback_dl_harq, nrofHARQ);
-    resize_nr_list(&sched_ctrl->retrans_dl_harq, nrofHARQ);
+      id_list_push_back(&sched_ctrl->available_dl_harq, harq);
+    id_list_resize(&sched_ctrl->feedback_dl_harq, nrofHARQ);
+    id_list_resize(&sched_ctrl->retrans_dl_harq, nrofHARQ);
   }
 }
 
@@ -2834,11 +2472,11 @@ static void create_ul_harq_list(NR_UE_sched_ctrl_t *sched_ctrl, const NR_UE_Serv
   if (dci_00_10 && nrofHARQ > 16)
     nrofHARQ = 16;
   if (sched_ctrl->available_ul_harq.len == 0) {
-    create_nr_list(&sched_ctrl->available_ul_harq, nrofHARQ);
+    id_list_init(&sched_ctrl->available_ul_harq, nrofHARQ);
     for (int harq = 0; harq < nrofHARQ; harq++)
-      add_tail_nr_list(&sched_ctrl->available_ul_harq, harq);
-    create_nr_list(&sched_ctrl->feedback_ul_harq, nrofHARQ);
-    create_nr_list(&sched_ctrl->retrans_ul_harq, nrofHARQ);
+      id_list_push_back(&sched_ctrl->available_ul_harq, harq);
+    id_list_init(&sched_ctrl->feedback_ul_harq, nrofHARQ);
+    id_list_init(&sched_ctrl->retrans_ul_harq, nrofHARQ);
   } else if (sched_ctrl->available_ul_harq.len == nrofHARQ) {
     LOG_D(NR_MAC, "nrofHARQ %d already configured\n", nrofHARQ);
   } else {
@@ -2846,11 +2484,11 @@ static void create_ul_harq_list(NR_UE_sched_ctrl_t *sched_ctrl, const NR_UE_Serv
     AssertFatal(nrofHARQ > old_nrofHARQ,
                 "cannot resize HARQ list to be smaller (nrofHARQ %d, old_nrofHARQ %d)\n",
                 nrofHARQ, old_nrofHARQ);
-    resize_nr_list(&sched_ctrl->available_ul_harq, nrofHARQ);
+    id_list_resize(&sched_ctrl->available_ul_harq, nrofHARQ);
     for (int harq = old_nrofHARQ; harq < nrofHARQ; harq++)
-      add_tail_nr_list(&sched_ctrl->available_ul_harq, harq);
-    resize_nr_list(&sched_ctrl->feedback_ul_harq, nrofHARQ);
-    resize_nr_list(&sched_ctrl->retrans_ul_harq, nrofHARQ);
+      id_list_push_back(&sched_ctrl->available_ul_harq, harq);
+    id_list_resize(&sched_ctrl->feedback_ul_harq, nrofHARQ);
+    id_list_resize(&sched_ctrl->retrans_ul_harq, nrofHARQ);
   }
 }
 
@@ -2871,8 +2509,68 @@ void reset_sc_info(NR_UE_ServingCell_Info_t *sc_info)
   sc_info->nrofHARQ_ProcessesForPUSCH_r17 = NULL;
 }
 
+static void configure_sched_srs(nr_cell_sched_t *cell, const NR_SRS_Config_t *srs_config, NR_UE_info_t *UE)
+{
+  NR_sched_srs_t *sched_srs = &UE->sched_srs;
+  nr_srs_type_t srs_type = cell->radio_config.do_SRS;
+  if (!srs_config || srs_type == NO_SRS) {
+    sched_srs->srs_resource = NULL;
+    reset_periodic_info(UE, &cell->periodic_srs_config, sched_srs->periodic_sched.periodic_offset);
+    sched_srs->periodic_sched.periodic_offset = -1;
+    return;
+  }
+
+  NR_SRS_ResourceSet__resourceType_PR set_type = srs_type == PERIODIC_SRS ?
+                                                 NR_SRS_ResourceSet__resourceType_PR_periodic :
+                                                 NR_SRS_ResourceSet__resourceType_PR_aperiodic;
+
+  NR_SRS_ResourceSet_t *srs_resource_set = NULL;
+  for(int rs = 0; rs < srs_config->srs_ResourceSetToAddModList->list.count; rs++) {
+    // Find resource set
+    if (srs_config->srs_ResourceSetToAddModList->list.array[rs]->resourceType.present == set_type) {
+      srs_resource_set = srs_config->srs_ResourceSetToAddModList->list.array[rs];
+      break;
+    }
+  }
+  AssertFatal(srs_resource_set, "Couldn't find %s SRS resource set\n", srs_type == PERIODIC_SRS ? "periodic" : "aperiodic");
+  sched_srs->usage = srs_resource_set->usage;
+  if (srs_type == APERIODIC_SRS) {
+    struct NR_SRS_ResourceSet__resourceType__aperiodic *aperiodic = srs_resource_set->resourceType.choice.aperiodic;
+    sched_srs->aperiodic_sched.aperiodic_slotOffset = aperiodic->slotOffset;
+    sched_srs->aperiodic_sched.aperiodic_ResourceTrigger = aperiodic->aperiodicSRS_ResourceTrigger;
+  }
+
+  NR_SRS_Resource__resourceType_PR res_type = srs_type == PERIODIC_SRS ?
+                                              NR_SRS_Resource__resourceType_PR_periodic :
+                                              NR_SRS_Resource__resourceType_PR_aperiodic;
+
+  NR_SRS_Resource_t *srs_resource = NULL;
+  for (int r1 = 0; r1 < srs_resource_set->srs_ResourceIdList->list.count; r1++) {
+    for (int r2 = 0; r2 < srs_config->srs_ResourceToAddModList->list.count; r2++) {
+      if ((*srs_resource_set->srs_ResourceIdList->list.array[r1] ==
+          srs_config->srs_ResourceToAddModList->list.array[r2]->srs_ResourceId) &&
+          (srs_config->srs_ResourceToAddModList->list.array[r2]->resourceType.present == res_type))
+        srs_resource = srs_config->srs_ResourceToAddModList->list.array[r2];
+    }
+  }
+  AssertFatal(srs_resource, "Couldn't find %s SRS resource\n", srs_type == PERIODIC_SRS ? "periodic" : "aperiodic");
+  sched_srs->srs_resource = srs_resource;
+  if (srs_type == PERIODIC_SRS) {
+    int slot_offset = get_nr_srs_offset(srs_resource->resourceType.choice.periodic->periodicityAndOffset_p);
+    AssertFatal(slot_offset >= 0 && slot_offset < cell->periodic_srs_config.max_period,
+                "Offset not compatible with periodicity for SRS\n");
+    int idx = get_ul_period_idx_from_abs_slot(&cell->frame_structure, slot_offset, false, cell->periodic_srs_config.max_period);
+    AssertFatal(idx >= 0, "SRS offset %d is not a valid UL slot\n", slot_offset);
+    sched_srs->periodic_sched.periodic_offset = set_periodic_info(UE,
+                                                                  sched_srs->periodic_sched.periodic_offset,
+                                                                  &cell->periodic_srs_config,
+                                                                  idx);
+    AssertFatal(sched_srs->periodic_sched.periodic_offset >= 0, "Couldn't configure periodic information for SRS\n");
+  }
+}
+
 // main function to configure parameters of current BWP
-void configure_UE_BWP(gNB_MAC_INST *nr_mac,
+void configure_UE_BWP(nr_cell_sched_t *cell,
                       NR_ServingCellConfigCommon_t *scc,
                       NR_UE_info_t *UE,
                       bool is_RA,
@@ -2951,6 +2649,9 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
     UL_BWP->configuredGrantConfig = NULL;
   }
 
+  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  configure_sched_srs(cell, UL_BWP->srs_Config, UE);
+
   // TDA lists
   if (DL_BWP->bwp_id > 0)
     DL_BWP->tdaList_Common = dl_bwp->bwp_Common->pdsch_ConfigCommon->choice.setup->pdsch_TimeDomainAllocationList;
@@ -3005,7 +2706,10 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
   // as described in 5.15 of 38.321
   if (is_RA && !UL_BWP->rach_ConfigCommon) {
     LOG_I(NR_MAC, "Cannot perform RA in current BWP, switching to initial BWP\n");
-    configure_UE_BWP(nr_mac, scc, UE, is_RA, target_ss, 0, 0);
+    UE->local_bwp_id = 0;
+    /* Move the UE back to its dedicated BWP once RA/reconfiguration completes */
+    UE->pending_bwp_restore = true;
+    configure_UE_BWP(cell, scc, UE, is_RA, target_ss, 0, 0);
     return;
   }
   if (old_dl_bwp_id != DL_BWP->bwp_id)
@@ -3013,7 +2717,6 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
   if (old_ul_bwp_id != UL_BWP->bwp_id)
     LOG_I(NR_MAC, "Switching to UL-BWP %li\n", UL_BWP->bwp_id);
 
-  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   // Reset required fields in sched_ctrl (e.g. ul_ri and tpmi)
   reset_sched_ctrl(sched_ctrl);
   if(!is_RA) {
@@ -3063,14 +2766,14 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
 
     // setting PDCCH related structures for sched_ctrl
     sched_ctrl->search_space = get_searchspace(scc, bwpd, target_ss);
-    sched_ctrl->coreset = get_coreset(nr_mac, scc, bwpd, *sched_ctrl->search_space->controlResourceSetId);
+    sched_ctrl->coreset = get_coreset(cell, scc, bwpd, *sched_ctrl->search_space->controlResourceSetId);
 
-    sched_ctrl->sched_pdcch = set_pdcch_structure(nr_mac,
+    sched_ctrl->sched_pdcch = set_pdcch_structure(cell,
                                                   sched_ctrl->search_space,
                                                   sched_ctrl->coreset,
                                                   scc,
                                                   &dl_genericParameters,
-                                                  nr_mac->type0_PDCCH_CSS_config);
+                                                  cell->type0_PDCCH_CSS_config);
 
     // set DL DCI format
     DL_BWP->dci_format = (sched_ctrl->search_space->searchSpaceType &&
@@ -3104,14 +2807,14 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
     }
     AssertFatal(sched_ctrl->search_space != NULL, "SearchSpace cannot be null for RA\n");
 
-    sched_ctrl->coreset = get_coreset(nr_mac, scc, bwpd, *sched_ctrl->search_space->controlResourceSetId);
-    int ssb_index = get_ssbidx_from_beam(nr_mac, UE->UE_beam_index);
-    sched_ctrl->sched_pdcch = set_pdcch_structure(nr_mac,
+    sched_ctrl->coreset = get_coreset(cell, scc, bwpd, *sched_ctrl->search_space->controlResourceSetId);
+    int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
+    sched_ctrl->sched_pdcch = set_pdcch_structure(cell,
                                                   sched_ctrl->search_space,
                                                   sched_ctrl->coreset,
                                                   scc,
                                                   &dl_genericParameters,
-                                                  &nr_mac->type0_PDCCH_CSS_config[ssb_index]);
+                                                  &cell->type0_PDCCH_CSS_config[ssb_index]);
 
     UL_BWP->dci_format = NR_UL_DCI_FORMAT_0_0;
     DL_BWP->dci_format = NR_DL_DCI_FORMAT_1_0;
@@ -3122,7 +2825,7 @@ void configure_UE_BWP(gNB_MAC_INST *nr_mac,
   create_ul_harq_list(sched_ctrl, sc_info, format_00_10);
 
   set_max_fb_time(UL_BWP);
-  set_sched_pucch_list(sched_ctrl, UL_BWP, scc, &nr_mac->frame_structure);
+  set_sched_pucch_list(sched_ctrl, UL_BWP, scc, &cell->frame_structure);
 
   // Set MCS tables
   long *dl_mcs_Table = DL_BWP->pdsch_Config ? DL_BWP->pdsch_Config->mcs_Table : NULL;
@@ -3147,16 +2850,46 @@ void reset_srs_stats(NR_UE_info_t *UE) {
 static void init_bler_stats(const NR_bler_options_t *bler_options, NR_bler_stats_t *bler_stats, frame_t frame)
 {
   bler_stats->last_frame = frame;
-  bler_stats->mcs = bler_options->min_mcs;
+  // start at MCS 6 or whatever min/max MCS allow
+  int init_mcs = 6;
+  bler_stats->mcs = min(bler_options->max_mcs, max(bler_options->min_mcs, init_mcs));
   bler_stats->bler = (float)(bler_options->lower + bler_options->upper) / 2.0f;
+}
+
+/* \brief RLF handler called from RLC when max retransmissions reached.
+ * Called from scheduler context (sched_lock held), do NOT take sched_lock. */
+static void gnb_rlf_handler(int rnti)
+{
+  gNB_MAC_INST *mac = RC.nrmac[0];
+  NR_UE_info_t *UE = find_connected_nr_ue(&mac->UE_info, rnti);
+  if (!UE)
+    UE = find_ra_ue(&mac->UE_info, rnti);
+  if (!UE) {
+    LOG_W(NR_MAC, "RLF indication for unknown UE %04x, dropping\n", rnti);
+    return;
+  }
+
+  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  /* Already triggered link failure, ignore further events */
+  if (sched_ctrl->rlc_max_retx_cnt >= RLC_MAX_RETX_RELEASE_THRESHOLD)
+    return;
+
+  sched_ctrl->rlc_max_retx_cnt++;
+  LOG_W(NR_MAC, "UE %04x: RLC max RETX reached (%d/%d)\n", rnti, sched_ctrl->rlc_max_retx_cnt, RLC_MAX_RETX_RELEASE_THRESHOLD);
+
+  if (sched_ctrl->rlc_max_retx_cnt >= RLC_MAX_RETX_RELEASE_THRESHOLD) {
+    LOG_W(NR_MAC, "UE %04x: RLF threshold reached, triggering link failure\n", rnti);
+    // if the UE does not come back, will eventually trigger UE context release request
+    nr_mac_trigger_link_failure(UE);
+  }
 }
 
 /* @brief returns a new UE allocated instance.
  *
  * It will be typically added to the access_ue_list, but not always (e.g.,
  * phytest mode), so this is not done in this function (and also, to allow
- * error handling). Remove with delete_nr_ue_data().  */
-NR_UE_info_t *get_new_nr_ue_inst(uid_allocator_t *uia, rnti_t rnti, NR_CellGroupConfig_t *CellGroup, const nr_mac_config_t *config)
+ * error handling). Remove with release_nr_ue_inst().  */
+NR_UE_info_t *get_new_nr_ue_inst(uid_allocator_t *uia, rnti_t rnti, NR_CellGroupConfig_t *CellGroup, nr_cell_sched_t *cell)
 {
   NR_UE_info_t *UE = calloc_or_fail(1, sizeof(NR_UE_info_t));
   for (int i = 0; i < MAX_NUM_OF_SSB; i++)
@@ -3164,10 +2897,13 @@ NR_UE_info_t *get_new_nr_ue_inst(uid_allocator_t *uia, rnti_t rnti, NR_CellGroup
   UE->uid = uid_linear_allocator_new(uia);
   UE->rnti = rnti;
   UE->CellGroup = CellGroup;
+  UE->pcell = cell;
   UE->ra = calloc(1, sizeof(*UE->ra));
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   sched_ctrl->ta_update = 31;
+  UE->sched_srs.periodic_sched.periodic_offset = -1;
 
+  const nr_mac_config_t *config = &cell->radio_config;
   nr_mac_set_target_snrx10(&sched_ctrl->pucch_pc, config->pucch.target_snrx10);
   sched_ctrl->pucch_pc.avg_snr = config->pucch.target_snrx10 / 10.0f; // set initial SNR to what we would expect on average
   nr_mac_set_rssi_threshold(&sched_ctrl->pucch_pc, config->pucch.rssi_threshold);
@@ -3180,35 +2916,39 @@ NR_UE_info_t *get_new_nr_ue_inst(uid_allocator_t *uia, rnti_t rnti, NR_CellGroup
 
   // initialize LCID structure
   seq_arr_init(&sched_ctrl->lc_config, sizeof(nr_lc_config_t));
+
+  // Register gNB-side RLF handler for UE context release on persistent link failure
+  nr_rlc_set_rlf_handler(UE->rnti, gnb_rlf_handler);
   return UE;
 }
 
-bool add_UE_to_list(int list_size, NR_UE_info_t *list[list_size], NR_UE_info_t *UE)
+void release_nr_ue_inst(uid_allocator_t *uia, NR_UE_info_t *UE)
 {
-  for (int i = 0; i < list_size; i++) {
-    if (!list[i]) {
-      list[i] = UE;
-      return true;
-    }
-  }
-  return false;
+  LOG_I(NR_MAC, "Remove NR rnti 0x%04x\n", UE->rnti);
+  uid_linear_allocator_free(uia, UE->uid);
+  delete_nr_ue_data(UE);
 }
 
-NR_UE_info_t *remove_UE_from_list(int list_size, NR_UE_info_t *list[list_size], rnti_t rnti)
+static bool find_rnti(const void *search, const void *current)
 {
-  for (int i = 0; i < list_size; i++) {
-    NR_UE_info_t *curr_UE = list[i];
-    if (!curr_UE)
-      break; /* reached the end of the list */
-    if (curr_UE->rnti != rnti)
-      continue;
+  rnti_t s = *(const rnti_t *) search;
+  const NR_UE_info_t *c = *(const NR_UE_info_t **) current;
+  return s == c->rnti;
+}
 
-    /* remove this UE from the list, return the pointer */
-    memmove(&list[i], &list[i+1], sizeof(list[0]) * (list_size - i - 1));
-    list[list_size - 1] = NULL;
-    return curr_UE;
-  }
-  return NULL;
+NR_UE_info_t *remove_connected_nr_ue(NR_UEs_t *UEs, rnti_t rnti)
+{
+  void *data;
+  hashtable_rc_t get = hashtable_get(&UEs->connected_ues, rnti, &data);
+  if (get != HASH_TABLE_OK)
+    return NULL;
+  hashtable_rc_t rc = hashtable_remove(&UEs->connected_ues, rnti, NULL); // caller has to free
+  elm_arr_t el = find_if(&UEs->connected_ues_list, &rnti, find_rnti);
+  DevAssert(el.found); // if in hashtable, must be here
+  seq_arr_erase(&UEs->connected_ues_list, el.it);
+  DevAssert(rc == HASH_TABLE_OK);
+  DevAssert(data != NULL);
+  return data;
 }
 
 /** @brief Transitions a UE from access list to connected list (i.e., the RA
@@ -3218,8 +2958,11 @@ bool transition_ra_connected_nr_ue(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE)
   NR_UEs_t *UE_info = &nr_mac->UE_info;
 
   // remove UE from initial access list (moved to connected mode)
-  NR_UE_info_t *r = remove_UE_from_list(NR_NB_RA_PROC_MAX, UE_info->access_ue_list, UE->rnti);
+  NR_UE_info_t *r = remove_ra_ue(UE_info, UE->rnti);
   DevAssert(r == UE); /* sanity check: we should have removed the current UE ptr from list */
+
+  // The RA completed, so the UE's UL works. Clear any UL-failure state
+  nr_mac_reset_link_failure(&UE->UE_sched_ctrl);
 
   free_and_zero(UE->ra);
 
@@ -3231,34 +2974,34 @@ bool transition_ra_connected_nr_ue(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE)
  * To remove the UE, use mac_remove_nr_ue(). */
 bool add_connected_nr_ue(gNB_MAC_INST *nr_mac, NR_UE_info_t *UE)
 {
-  NR_SCHED_ENSURE_LOCKED(&nr_mac->sched_lock);
-
   LOG_I(NR_MAC, "Adding new UE context with RNTI 0x%04x\n", UE->rnti);
   NR_UEs_t *UE_info = &nr_mac->UE_info;
-  dump_nr_list(UE_info->connected_ue_list);
   AssertFatal(!UE->ra, "UE in connected cannot have RA process\n");
 
-  bool success = add_UE_to_list(MAX_MOBILES_PER_GNB, UE_info->connected_ue_list, UE);
-  if (!success) {
-    LOG_E(NR_MAC,"Try to add UE %04x but the list is full\n", UE->rnti);
-    delete_nr_ue_data(UE, &UE_info->uid_allocator);
+  bool exists = hashtable_is_key_exists(&UE_info->connected_ues, UE->rnti) != HASH_TABLE_KEY_NOT_EXISTS;
+  int num_ues = get_num_connected_ue(UE_info);
+  if (exists || num_ues >= MAX_MOBILES_PER_GNB) {
+    LOG_E(NR_MAC, "Try to add UE %04x but UE existing or the list is full\n", UE->rnti);
     return false;
   }
+  bool success = hashtable_insert(&UE_info->connected_ues, UE->rnti, UE, NULL) == HASH_TABLE_OK;
+  DevAssert(success); // logic bug: must be free after hashtable_is_key_exists() succeeded
+  seq_arr_push_back(&UE_info->connected_ues_list, &UE, sizeof(UE));
 
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   sched_ctrl->dl_max_mcs = 28; /* do not limit MCS for individual UEs */
   sched_ctrl->pdcch_cl_adjust = 0;
-  if (nr_mac->radio_config.do_SRS == APERIODIC_SRS) {
-    nr_timer_setup(&sched_ctrl->aperiodic_srs_trigger, 160, 1); // for now aperiodic hardcoded every 160 slots
-    nr_timer_start(&sched_ctrl->aperiodic_srs_trigger);
+  if (UE->pcell->radio_config.do_SRS == APERIODIC_SRS) {
+    // for now aperiodic hardcoded every 160 slots
+    nr_timer_setup(&UE->sched_srs.aperiodic_sched.aperiodic_srs_timer, 160, 1);
+    nr_timer_start(&UE->sched_srs.aperiodic_sched.aperiodic_srs_timer);
   }
   reset_srs_stats(UE);
 
   // Initialize bler_stats
-  init_bler_stats(&nr_mac->dl_bler, &sched_ctrl->dl_bler_stats, nr_mac->frame);
-  init_bler_stats(&nr_mac->ul_bler, &sched_ctrl->ul_bler_stats, nr_mac->frame);
+  init_bler_stats(&UE->pcell->dl_bler, &sched_ctrl->dl_bler_stats, nr_mac->frame);
+  init_bler_stats(&UE->pcell->ul_bler, &sched_ctrl->ul_bler_stats, nr_mac->frame);
 
-  dump_nr_list(UE_info->connected_ue_list);
   return true;
 }
 
@@ -3270,13 +3013,13 @@ void free_sched_pucch_list(NR_UE_sched_ctrl_t *sched_ctrl)
 void reset_dl_harq_list(NR_UE_sched_ctrl_t *sched_ctrl) {
   int harq;
   while ((harq = sched_ctrl->feedback_dl_harq.head) >= 0) {
-    remove_front_nr_list(&sched_ctrl->feedback_dl_harq);
-    add_tail_nr_list(&sched_ctrl->available_dl_harq, harq);
+    id_list_pop_front(&sched_ctrl->feedback_dl_harq);
+    finish_nr_dl_harq(sched_ctrl, harq);
   }
 
   while ((harq = sched_ctrl->retrans_dl_harq.head) >= 0) {
-    remove_front_nr_list(&sched_ctrl->retrans_dl_harq);
-    add_tail_nr_list(&sched_ctrl->available_dl_harq, harq);
+    id_list_pop_front(&sched_ctrl->retrans_dl_harq);
+    finish_nr_dl_harq(sched_ctrl, harq);
   }
 
   for (int i = 0; i < NR_MAX_HARQ_PROCESSES; i++) {
@@ -3286,35 +3029,14 @@ void reset_dl_harq_list(NR_UE_sched_ctrl_t *sched_ctrl) {
   }
 }
 
-void reset_ul_harq_list(NR_UE_sched_ctrl_t *sched_ctrl) {
-  int harq;
-  while ((harq = sched_ctrl->feedback_ul_harq.head) >= 0) {
-    remove_front_nr_list(&sched_ctrl->feedback_ul_harq);
-    add_tail_nr_list(&sched_ctrl->available_ul_harq, harq);
-  }
-
-  while ((harq = sched_ctrl->retrans_ul_harq.head) >= 0) {
-    remove_front_nr_list(&sched_ctrl->retrans_ul_harq);
-    add_tail_nr_list(&sched_ctrl->available_ul_harq, harq);
-  }
-
-  for (int i = 0; i < NR_MAX_HARQ_PROCESSES; i++) {
-    sched_ctrl->ul_harq_processes[i].feedback_slot = -1;
-    sched_ctrl->ul_harq_processes[i].round = 0;
-    sched_ctrl->ul_harq_processes[i].is_waiting = false;
-  }
-}
-
 void mac_remove_nr_ue(gNB_MAC_INST *nr_mac, rnti_t rnti)
 {
-  /* already mutex protected */
-  NR_SCHED_ENSURE_LOCKED(&nr_mac->sched_lock);
   NR_UEs_t *UE_info = &nr_mac->UE_info;
-  NR_UE_info_t *UE = remove_UE_from_list(MAX_MOBILES_PER_GNB + 1, UE_info->connected_ue_list, rnti);
+  NR_UE_info_t *UE = remove_connected_nr_ue(UE_info, rnti);
+  if (!UE)
+    UE = remove_ra_ue(UE_info, rnti);
   if (UE)
-    delete_nr_ue_data(UE, &UE_info->uid_allocator);
-  else
-    nr_release_ra_UE(nr_mac, rnti);
+    release_nr_ue_inst(&nr_mac->UE_info.uid_allocator, UE);
 }
 
 /**
@@ -3368,36 +3090,197 @@ static uint8_t nr_limit_tpc(int tpc, int rssi, int rssi_threshold)
   return tpc;
 }
 
-int get_pdsch_to_harq_feedback(NR_PUCCH_Config_t *pucch_Config,
-                                nr_dci_format_t dci_format,
-                                uint8_t *pdsch_to_harq_feedback) {
-  /* already mutex protected: held in nr_acknack_scheduling() */
+uint16_t configure_csi_pdu(nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csi_pdu,
+                           uint8_t csi_type,
+                           uint16_t csi_index,
+                           long scramblingID,
+                           long powerControlOffset,
+                           long *powerControlOffsetSS,
+                           const NR_CSI_RS_ResourceMapping_t *resourceMapping,
+                           const NR_UE_DL_BWP_t *dl_bwp,
+                           const int stream_index,
+                           const uint16_t fapi_beam)
+{
+  csi_pdu->maintenance_parms_v3.csiRS_pdu_index_v3 = csi_index;
+  csi_pdu->precodingAndBeamforming.num_prgs = 1;
+  csi_pdu->precodingAndBeamforming.prg_size = resourceMapping->freqBand.nrofRBs; //1 PRG of max size
+  csi_pdu->precodingAndBeamforming.dig_bf_interfaces = 1;
+  csi_pdu->precodingAndBeamforming.prgs_list[0].pm_idx = 0;
+  // TODO: set correctly dig_bf_interface_list when ports of same CDM group is used and PMI if used.
+  csi_pdu->precodingAndBeamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx = fapi_beam;
+  /* The L1 does not take number of spatial streams parameter into
+     consideration because the CSI-RS generation function uses information
+     in mapping params to determine number of ports and maps to contiguous
+     logical ports. Hence we set only the first port for CSI-RS here. */
+  csi_pdu->param_v4.numSpatialStreamIndices = 1;
+  csi_pdu->param_v4.spatialStreamIndices[0] = stream_index;
+  csi_pdu->bwp_size = dl_bwp->BWPSize;
+  csi_pdu->bwp_start = dl_bwp->BWPStart;
+  csi_pdu->subcarrier_spacing = dl_bwp->scs;
+  if (dl_bwp->cyclicprefix)
+    csi_pdu->cyclic_prefix = *dl_bwp->cyclicprefix;
+  else
+    csi_pdu->cyclic_prefix = 0;
 
-  if (dci_format == NR_DL_DCI_FORMAT_1_0) {
-    for (int i = 0; i < 8; i++)
-      pdsch_to_harq_feedback[i] = i + 1;
-    return 8;
+  // According to last paragraph of TS 38.214 5.2.2.3.1
+  if (resourceMapping->freqBand.startingRB < dl_bwp->BWPStart) {
+    csi_pdu->start_rb = dl_bwp->BWPStart;
+  } else {
+    csi_pdu->start_rb = resourceMapping->freqBand.startingRB;
   }
-  else {
-    AssertFatal(pucch_Config != NULL && pucch_Config->dl_DataToUL_ACK != NULL,"dl_DataToUL_ACK shouldn't be null here\n");
-    for (int i = 0; i < pucch_Config->dl_DataToUL_ACK->list.count; i++) {
-      pdsch_to_harq_feedback[i] = *pucch_Config->dl_DataToUL_ACK->list.array[i];
-    }
-    return pucch_Config->dl_DataToUL_ACK->list.count;
+  if (resourceMapping->freqBand.nrofRBs > (dl_bwp->BWPStart + dl_bwp->BWPSize - csi_pdu->start_rb)) {
+    csi_pdu->nr_of_rbs = dl_bwp->BWPStart + dl_bwp->BWPSize - csi_pdu->start_rb;
+  } else {
+    csi_pdu->nr_of_rbs = resourceMapping->freqBand.nrofRBs;
   }
+  AssertFatal(csi_pdu->nr_of_rbs >= 24, "CSI-RS has %d RBs, but the minimum is 24\n", csi_pdu->nr_of_rbs);
+
+  csi_pdu->csi_type = csi_type;
+  csi_pdu->symb_l0 = resourceMapping->firstOFDMSymbolInTimeDomain;
+  if (resourceMapping->firstOFDMSymbolInTimeDomain2)
+    csi_pdu->symb_l1 = *resourceMapping->firstOFDMSymbolInTimeDomain2;
+  csi_pdu->cdm_type = resourceMapping->cdm_Type;
+  csi_pdu->freq_density = resourceMapping->density.present;
+  if ((resourceMapping->density.present == NR_CSI_RS_ResourceMapping__density_PR_dot5)
+      && (resourceMapping->density.choice.dot5 == NR_CSI_RS_ResourceMapping__density__dot5_evenPRBs))
+    csi_pdu->freq_density--;
+  csi_pdu->scramb_id = scramblingID;
+  csi_pdu->power_control_offset = powerControlOffset + 8;
+  if (powerControlOffsetSS)
+    csi_pdu->power_control_offset_ss = *powerControlOffsetSS;
+  else
+    csi_pdu->power_control_offset_ss = 1; // 0 dB
+
+  uint16_t bitmap = 0;
+  switch(resourceMapping->frequencyDomainAllocation.present) {
+    case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_row1:
+      csi_pdu->row = 1;
+      csi_pdu->freq_domain = ((resourceMapping->frequencyDomainAllocation.choice.row1.buf[0]) >> 4) & 0x0f;
+      bitmap = SL_to_bitmap(csi_pdu->symb_l0, 1);
+      break;
+    case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_row2:
+      csi_pdu->row = 2;
+      csi_pdu->freq_domain = (((resourceMapping->frequencyDomainAllocation.choice.row2.buf[1] >> 4) & 0x0f)
+                             | ((resourceMapping->frequencyDomainAllocation.choice.row2.buf[0] << 4) & 0xff0));
+      bitmap = SL_to_bitmap(csi_pdu->symb_l0, 1);
+      break;
+    case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_row4:
+      csi_pdu->row = 4;
+      csi_pdu->freq_domain = ((resourceMapping->frequencyDomainAllocation.choice.row4.buf[0]) >> 5) & 0x07;
+      bitmap = SL_to_bitmap(csi_pdu->symb_l0, 1);
+      break;
+    case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_other:
+      csi_pdu->freq_domain = ((resourceMapping->frequencyDomainAllocation.choice.other.buf[0]) >> 2) & 0x3f;
+      // determining the row of table 7.4.1.5.3-1 in 38.211
+      switch(resourceMapping->nrofPorts) {
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p1:
+          AssertFatal(false, "Resource with 1 CSI port shouldn't be within other rows\n");
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p2:
+          csi_pdu->row = 3;
+          bitmap = SL_to_bitmap(csi_pdu->symb_l0, 1);
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p4:
+          csi_pdu->row = 5;
+          bitmap = SL_to_bitmap(csi_pdu->symb_l0, 2);
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p8:
+          if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
+            csi_pdu->row = 8;
+            bitmap = SL_to_bitmap(csi_pdu->symb_l0, 2);
+          } else {
+            int num_k = 0;
+            for (int k = 0; k < 6; k++)
+              num_k += (((csi_pdu->freq_domain) >> k) & 0x01);
+            if(num_k == 4) {
+              csi_pdu->row = 6;
+              bitmap = SL_to_bitmap(csi_pdu->symb_l0, 1);
+            } else {
+              csi_pdu->row = 7;
+              bitmap = SL_to_bitmap(csi_pdu->symb_l0, 2);
+            }
+          }
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p12:
+          if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
+            csi_pdu->row = 10;
+            bitmap = SL_to_bitmap(csi_pdu->symb_l0, 2);
+          } else {
+            csi_pdu->row = 9;
+            bitmap = SL_to_bitmap(csi_pdu->symb_l0, 1);
+          }
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p16:
+          if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2)
+            csi_pdu->row = 12;
+          else
+            csi_pdu->row = 11;
+          bitmap = SL_to_bitmap(csi_pdu->symb_l0, 2);
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p24:
+          if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
+            csi_pdu->row = 14;
+            bitmap = (SL_to_bitmap(csi_pdu->symb_l0, 2) | SL_to_bitmap(csi_pdu->symb_l1, 2));
+          } else {
+            if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm8_FD2_TD4) {
+              csi_pdu->row = 15;
+              bitmap = SL_to_bitmap(csi_pdu->symb_l0, 3);
+            } else {
+              csi_pdu->row = 13;
+              bitmap = (SL_to_bitmap(csi_pdu->symb_l0, 2) | SL_to_bitmap(csi_pdu->symb_l1, 2));
+            }
+          }
+          break;
+        case NR_CSI_RS_ResourceMapping__nrofPorts_p32:
+          if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
+            csi_pdu->row = 17;
+            bitmap = (SL_to_bitmap(csi_pdu->symb_l0, 2) | SL_to_bitmap(csi_pdu->symb_l1, 2));
+          } else {
+            if (resourceMapping->cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm8_FD2_TD4) {
+              csi_pdu->row = 18;
+              bitmap = SL_to_bitmap(csi_pdu->symb_l0, 3);
+            } else {
+              csi_pdu->row = 16;
+              bitmap = (SL_to_bitmap(csi_pdu->symb_l0, 2) | SL_to_bitmap(csi_pdu->symb_l1, 2));
+            }
+          }
+          break;
+        default:
+          AssertFatal(false, "Invalid number of ports in CSI-RS resource\n");
+      }
+      break;
+    default:
+      AssertFatal(false, "Invalid freqency domain allocation in CSI-RS resource\n");
+  }
+  return bitmap;
 }
 
-void nr_csirs_scheduling(int Mod_idP, frame_t frame, slot_t slot, nfapi_nr_dl_tti_request_t *DL_req)
+uint16_t get_fapi_csi_index(nfapi_nr_dl_tti_request_body_t *dl_req, nfapi_nr_dl_tti_pdsch_pdu_rel15_t *pdsch_pdu)
 {
-  int CC_id = 0;
-  NR_UEs_t *UE_info = &RC.nrmac[Mod_idP]->UE_info;
-  gNB_MAC_INST *gNB_mac = RC.nrmac[Mod_idP];
-  int n_slots_frame = gNB_mac->frame_structure.numb_slots_frame;
-  NR_SCHED_ENSURE_LOCKED(&gNB_mac->sched_lock);
+  uint16_t csi_index = 0;
+  for (int c = 0; c < dl_req->nPDUs; c++) {
+    nfapi_nr_dl_tti_request_pdu_t *c_pdu = &dl_req->dl_tti_pdu_list[c];
+    if (c_pdu->PDUType == NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE) {
+      if (pdsch_pdu) {
+        pdsch_pdu->maintenance_parms_v3.csiRSForRM[pdsch_pdu->maintenance_parms_v3.numCSIRSForRM] = csi_index;
+        pdsch_pdu->maintenance_parms_v3.numCSIRSForRM++;
+      }
+      csi_index++;
+    }
+  }
+  return csi_index;
+}
+
+void nr_csirs_scheduling(gNB_MAC_INST *gNB_mac, nr_cell_sched_t *cell, frame_t frame, slot_t slot, nfapi_nr_dl_tti_request_t *DL_req)
+{
+  NR_UEs_t *UE_info = &gNB_mac->UE_info;
+  int n_slots_frame = cell->frame_structure.numb_slots_frame;
 
   UE_info->sched_csirs = 0;
 
-  UE_iterator(UE_info->connected_ue_list, UE) {
+  FOR_EACH_CONNECTED_UE(UE_info, UE) {
+    if (UE->pcell != cell)
+      continue;
     NR_UE_DL_BWP_t *dl_bwp = &UE->current_DL_BWP;
 
     // CSI-RS is common to all UEs in a given BWP
@@ -3469,196 +3352,36 @@ void nr_csirs_scheduling(int Mod_idP, frame_t frame, slot_t slot, nfapi_nr_dl_tt
           int period, offset;
           csi_period_offset(NULL, nzpcsi->periodicityAndOffset, &period, &offset);
 
-          if ((frame * n_slots_frame + slot - offset) % period != 0)
+          if (!is_periodic_occasion(frame, slot, n_slots_frame, period, offset))
             continue;
 
           LOG_D(NR_MAC,"Scheduling CSI-RS in frame %d slot %d Resource ID %ld\n", frame, slot, nzpcsi->nzp_CSI_RS_ResourceId);
-          NR_beam_alloc_t beam_csi = beam_allocation_procedure(&gNB_mac->beam_info, frame, slot, UE->UE_beam_index, n_slots_frame);
+          NR_beam_alloc_t beam_csi = beam_allocation_procedure(&cell->beam_info, frame, slot, UE->UE_beam_index, n_slots_frame);
           AssertFatal(beam_csi.idx >= 0, "Cannot allocate CSI-RS in any available beam\n");
-          uint16_t *vrb_map = gNB_mac->common_channels[CC_id].vrb_map[beam_csi.idx];
+          uint16_t *vrb_map = cell->common_channels.vrb_map[beam_csi.idx];
           UE_info->sched_csirs |= (1 << dl_bwp->bwp_id);
 
+          const uint16_t fapi_beam = convert_to_fapi_beam(UE->UE_beam_index, &cell->beam_info);
+          const nr_pdsch_AntennaPorts_t *p = &cell->radio_config.pdsch_AntennaPorts;
+          int num_max_csi_ports = p->N1 * p->N2 * p->XP;
           nfapi_nr_dl_tti_request_pdu_t *dl_tti_csirs_pdu = &dl_req->dl_tti_pdu_list[dl_req->nPDUs];
-          memset((void*)dl_tti_csirs_pdu,0,sizeof(nfapi_nr_dl_tti_request_pdu_t));
+          uint16_t csi_index = get_fapi_csi_index(dl_req, NULL);
+          memset((void*)dl_tti_csirs_pdu, 0, sizeof(nfapi_nr_dl_tti_request_pdu_t));
           dl_tti_csirs_pdu->PDUType = NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE;
-          dl_tti_csirs_pdu->PDUSize = (uint8_t)(2+sizeof(nfapi_nr_dl_tti_csi_rs_pdu));
-
+          dl_tti_csirs_pdu->PDUSize = (uint8_t)(2 + sizeof(nfapi_nr_dl_tti_csi_rs_pdu));
           nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csirs_pdu_rel15 = &dl_tti_csirs_pdu->csi_rs_pdu.csi_rs_pdu_rel15;
-          csirs_pdu_rel15->precodingAndBeamforming.num_prgs = 1;
-          csirs_pdu_rel15->precodingAndBeamforming.prg_size = resourceMapping.freqBand.nrofRBs; //1 PRG of max size
-          csirs_pdu_rel15->precodingAndBeamforming.dig_bf_interfaces = 1;
-          csirs_pdu_rel15->precodingAndBeamforming.prgs_list[0].pm_idx = 0;
-          const uint16_t fapi_beam = convert_to_fapi_beam(UE->UE_beam_index, gNB_mac->beam_info.beam_mode);
-          // TODO: set correctly dig_bf_interface_list when ports of same CDM group is used and PMI if used.
-          csirs_pdu_rel15->precodingAndBeamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx = fapi_beam;
-          const nr_pdsch_AntennaPorts_t *p = &gNB_mac->radio_config.pdsch_AntennaPorts;
-          const uint16_t num_max_csi_ports = p->N1 * p->N2 * p->XP;
-          /* The L1 does not take number of spatial streams parameter into
-          consideration because the CSI-RS generation function uses information
-          in mapping params to determine number of ports and maps to contiguous
-          logical ports. Hence we set only the first port for CSI-RS here. */
-          csirs_pdu_rel15->param_v4.numSpatialStreamIndices = 1;
-          csirs_pdu_rel15->param_v4.spatialStreamIndices[0] = beam_csi.idx * num_max_csi_ports;
-          csirs_pdu_rel15->bwp_size = dl_bwp->BWPSize;
-          csirs_pdu_rel15->bwp_start = dl_bwp->BWPStart;
-          csirs_pdu_rel15->subcarrier_spacing = dl_bwp->scs;
-          if (dl_bwp->cyclicprefix)
-            csirs_pdu_rel15->cyclic_prefix = *dl_bwp->cyclicprefix;
-          else
-            csirs_pdu_rel15->cyclic_prefix = 0;
-
-          // According to last paragraph of TS 38.214 5.2.2.3.1
-          if (resourceMapping.freqBand.startingRB < dl_bwp->BWPStart) {
-            csirs_pdu_rel15->start_rb = dl_bwp->BWPStart;
-          } else {
-            csirs_pdu_rel15->start_rb = resourceMapping.freqBand.startingRB;
-          }
-          if (resourceMapping.freqBand.nrofRBs > (dl_bwp->BWPStart + dl_bwp->BWPSize - csirs_pdu_rel15->start_rb)) {
-            csirs_pdu_rel15->nr_of_rbs = dl_bwp->BWPStart + dl_bwp->BWPSize - csirs_pdu_rel15->start_rb;
-          } else {
-            csirs_pdu_rel15->nr_of_rbs = resourceMapping.freqBand.nrofRBs;
-          }
-          AssertFatal(csirs_pdu_rel15->nr_of_rbs >= 24, "CSI-RS has %d RBs, but the minimum is 24\n", csirs_pdu_rel15->nr_of_rbs);
-
-          csirs_pdu_rel15->csi_type = 1; // NZP-CSI-RS
-          csirs_pdu_rel15->symb_l0 = resourceMapping.firstOFDMSymbolInTimeDomain;
-          if (resourceMapping.firstOFDMSymbolInTimeDomain2)
-            csirs_pdu_rel15->symb_l1 = *resourceMapping.firstOFDMSymbolInTimeDomain2;
-          csirs_pdu_rel15->cdm_type = resourceMapping.cdm_Type;
-          csirs_pdu_rel15->freq_density = resourceMapping.density.present;
-          if ((resourceMapping.density.present == NR_CSI_RS_ResourceMapping__density_PR_dot5)
-              && (resourceMapping.density.choice.dot5 == NR_CSI_RS_ResourceMapping__density__dot5_evenPRBs))
-            csirs_pdu_rel15->freq_density--;
-          csirs_pdu_rel15->scramb_id = nzpcsi->scramblingID;
-          csirs_pdu_rel15->power_control_offset = nzpcsi->powerControlOffset + 8;
-          if (nzpcsi->powerControlOffsetSS)
-            csirs_pdu_rel15->power_control_offset_ss = *nzpcsi->powerControlOffsetSS;
-          else
-            csirs_pdu_rel15->power_control_offset_ss = 1; // 0 dB
-          switch(resourceMapping.frequencyDomainAllocation.present){
-            case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_row1:
-              csirs_pdu_rel15->row = 1;
-              csirs_pdu_rel15->freq_domain = ((resourceMapping.frequencyDomainAllocation.choice.row1.buf[0])>>4)&0x0f;
-              for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 1);
-              break;
-            case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_row2:
-              csirs_pdu_rel15->row = 2;
-              csirs_pdu_rel15->freq_domain = (((resourceMapping.frequencyDomainAllocation.choice.row2.buf[1]>>4)&0x0f) |
-                                             ((resourceMapping.frequencyDomainAllocation.choice.row2.buf[0]<<4)&0xff0));
-              for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 1);
-              break;
-            case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_row4:
-              csirs_pdu_rel15->row = 4;
-              csirs_pdu_rel15->freq_domain = ((resourceMapping.frequencyDomainAllocation.choice.row4.buf[0])>>5)&0x07;
-              for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 1);
-              break;
-            case NR_CSI_RS_ResourceMapping__frequencyDomainAllocation_PR_other:
-              csirs_pdu_rel15->freq_domain = ((resourceMapping.frequencyDomainAllocation.choice.other.buf[0])>>2)&0x3f;
-              // determining the row of table 7.4.1.5.3-1 in 38.211
-              switch(resourceMapping.nrofPorts){
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p1:
-                  AssertFatal(1==0,"Resource with 1 CSI port shouldn't be within other rows\n");
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p2:
-                  csirs_pdu_rel15->row = 3;
-                  for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                    vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 1);
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p4:
-                  csirs_pdu_rel15->row = 5;
-                  for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                    vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2);
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p8:
-                  if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
-                    csirs_pdu_rel15->row = 8;
-                    for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                      vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2);
-                  }
-                  else{
-                    int num_k = 0;
-                    for (int k=0; k<6; k++)
-                      num_k+=(((csirs_pdu_rel15->freq_domain)>>k)&0x01);
-                    if(num_k==4) {
-                      csirs_pdu_rel15->row = 6;
-                      for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                        vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 1);
-                    }
-                    else {
-                      csirs_pdu_rel15->row = 7;
-                      for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                        vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2);
-                    }
-                  }
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p12:
-                  if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
-                    csirs_pdu_rel15->row = 10;
-                    for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                      vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2);
-                  }
-                  else {
-                    csirs_pdu_rel15->row = 9;
-                    for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                      vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 1);
-                  }
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p16:
-                  if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2)
-                    csirs_pdu_rel15->row = 12;
-                  else
-                    csirs_pdu_rel15->row = 11;
-                  for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                    vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2);
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p24:
-                  if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
-                    csirs_pdu_rel15->row = 14;
-                    for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                      vrb_map[rb] |= (SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2) | SL_to_bitmap(csirs_pdu_rel15->symb_l1, 2));
-                  }
-                  else{
-                    if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm8_FD2_TD4) {
-                      csirs_pdu_rel15->row = 15;
-                      for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                        vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 3);
-                    }
-                    else {
-                      csirs_pdu_rel15->row = 13;
-                      for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                        vrb_map[rb] |= (SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2) | SL_to_bitmap(csirs_pdu_rel15->symb_l1, 2));
-                    }
-                  }
-                  break;
-                case NR_CSI_RS_ResourceMapping__nrofPorts_p32:
-                  if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm4_FD2_TD2) {
-                    csirs_pdu_rel15->row = 17;
-                    for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                      vrb_map[rb] |= (SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2) | SL_to_bitmap(csirs_pdu_rel15->symb_l1, 2));
-                  }
-                  else{
-                    if (resourceMapping.cdm_Type == NR_CSI_RS_ResourceMapping__cdm_Type_cdm8_FD2_TD4) {
-                      csirs_pdu_rel15->row = 18;
-                      for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                        vrb_map[rb] |= SL_to_bitmap(csirs_pdu_rel15->symb_l0, 3);
-                    }
-                    else {
-                      csirs_pdu_rel15->row = 16;
-                      for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
-                        vrb_map[rb] |= (SL_to_bitmap(csirs_pdu_rel15->symb_l0, 2) | SL_to_bitmap(csirs_pdu_rel15->symb_l1, 2));
-                    }
-                  }
-                  break;
-              default:
-                AssertFatal(1==0,"Invalid number of ports in CSI-RS resource\n");
-              }
-              break;
-          default:
-            AssertFatal(1==0,"Invalid freqency domain allocation in CSI-RS resource\n");
-          }
+          uint16_t sym_bitmap = configure_csi_pdu(csirs_pdu_rel15,
+                                                  1,
+                                                  csi_index,
+                                                  nzpcsi->scramblingID,
+                                                  nzpcsi->powerControlOffset,
+                                                  nzpcsi->powerControlOffsetSS,
+                                                  &resourceMapping,
+                                                  dl_bwp,
+                                                  beam_csi.idx * num_max_csi_ports,
+                                                  fapi_beam);
+          for (int rb = csirs_pdu_rel15->start_rb; rb < (csirs_pdu_rel15->start_rb + csirs_pdu_rel15->nr_of_rbs); rb++)
+            vrb_map[rb] |= sym_bitmap;
           dl_req->nPDUs++;
         }
       }
@@ -3670,7 +3393,6 @@ static void nr_mac_interrupt_ue_transmission(gNB_MAC_INST *mac, NR_UE_info_t *UE
 {
   DevAssert(mac != NULL);
   DevAssert(UE != NULL);
-  NR_SCHED_ENSURE_LOCKED(&mac->sched_lock);
 
   nr_timer_setup(&UE->UE_sched_ctrl.transm_interrupt, slots, 1);
   nr_timer_start(&UE->UE_sched_ctrl.transm_interrupt);
@@ -3685,17 +3407,17 @@ static void nr_mac_interrupt_ue_transmission(gNB_MAC_INST *mac, NR_UE_info_t *UE
 }
 
 
-void nr_measgap_scheduling(gNB_MAC_INST *nr_mac, frame_t frame, sub_frame_t slot)
+void nr_measgap_scheduling(gNB_MAC_INST *nr_mac, const nr_cell_sched_t *cell, frame_t frame, sub_frame_t slot)
 {
-  NR_SCHED_ENSURE_LOCKED(&nr_mac->sched_lock);
-
   NR_UEs_t *UE_info = &nr_mac->UE_info;
-  UE_iterator(UE_info->connected_ue_list, UE) {
+  FOR_EACH_CONNECTED_UE(UE_info, UE) {
+    if (UE->pcell != cell)
+      continue;
     measgap_config_t *mgc = &UE->measgap_config;
     if (!mgc->enable)
       continue;
 
-    const int slots_frame = nr_mac->frame_structure.numb_slots_frame;
+    const int slots_frame = cell->frame_structure.numb_slots_frame;
     const frame_t f = (frame + (slot + mgc->n_slots_advance) / slots_frame) % MAX_FRAME_NUMBER;
     const slot_t s = (slot + mgc->n_slots_advance) % slots_frame;
 
@@ -3741,6 +3463,22 @@ void nr_mac_clean_cellgroup(NR_CellGroupConfig_t *cell_group)
   /* remove reestablishRLC, we don't need it anymore */
   for (int i = 0; i < cell_group->rlc_BearerToAddModList->list.count; ++i)
     free_and_zero(cell_group->rlc_BearerToAddModList->list.array[i]->reestablishRLC);
+  /* remove the BWP release lists */
+  NR_ServingCellConfig_t *scd = spCellConfig ? spCellConfig->spCellConfigDedicated : NULL;
+  if (scd && scd->downlinkBWP_ToReleaseList) {
+    struct NR_ServingCellConfig__downlinkBWP_ToReleaseList *l = scd->downlinkBWP_ToReleaseList;
+    while (l->list.count > 0)
+      ASN_STRUCT_FREE(asn_DEF_NR_BWP_Id, l->list.array[--l->list.count]);
+    free(l->list.array);
+    free_and_zero(scd->downlinkBWP_ToReleaseList);
+  }
+  if (scd && scd->uplinkConfig && scd->uplinkConfig->uplinkBWP_ToReleaseList) {
+    struct NR_UplinkConfig__uplinkBWP_ToReleaseList *l = scd->uplinkConfig->uplinkBWP_ToReleaseList;
+    while (l->list.count > 0)
+      ASN_STRUCT_FREE(asn_DEF_NR_BWP_Id, l->list.array[--l->list.count]);
+    free(l->list.array);
+    free_and_zero(scd->uplinkConfig->uplinkBWP_ToReleaseList);
+  }
 }
 
 int nr_mac_get_reconfig_delay_slots(NR_SubcarrierSpacing_t scs)
@@ -3758,7 +3496,6 @@ static void nr_mac_ue_transmission_timeout(gNB_MAC_INST *mac, NR_UE_info_t *UE, 
 {
   DevAssert(mac != NULL);
   DevAssert(UE != NULL);
-  NR_SCHED_ENSURE_LOCKED(&mac->sched_lock);
 
   nr_timer_setup(&UE->UE_sched_ctrl.transm_timeout, slots, 1);
   nr_timer_start(&UE->UE_sched_ctrl.transm_timeout);
@@ -3801,50 +3538,45 @@ void nr_mac_trigger_release_complete(gNB_MAC_INST *mac, int rnti)
 
 void nr_mac_release_ue(gNB_MAC_INST *mac, int rnti)
 {
-  NR_SCHED_ENSURE_LOCKED(&mac->sched_lock);
-
   nr_rlc_remove_ue(rnti);
   mac_remove_nr_ue(mac, rnti);
 }
 
-void beam_switching_procedure(gNB_MAC_INST *mac, NR_UE_info_t *UE, int new_beam_index)
+void beam_switching_procedure(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR_UE_info_t *UE, int new_beam_index)
 {
   // currently we only need to reconfigure if CSI-RS is enabled
   // if we reconfigure we need to wait to switch the confirmation of context modification
-  if (mac->radio_config.do_CSIRS)
-    nr_mac_trigger_reconfiguration(mac, UE, -1, new_beam_index);
+  if (cell->radio_config.do_CSIRS)
+    nr_mac_trigger_reconfiguration(mac, cell, UE, -1, new_beam_index);
   else {
     LOG_I(NR_MAC, "[UE %x] Switching to beam with ID %d (from %d)\n", UE->rnti, new_beam_index, UE->UE_beam_index);
     UE->UE_beam_index = new_beam_index;
   }
 }
 
-void nr_mac_update_timers(module_id_t module_id)
+void nr_mac_update_timers(gNB_MAC_INST *mac, nr_cell_sched_t *cell)
 {
-  gNB_MAC_INST *mac = RC.nrmac[module_id];
-
-  /* already mutex protected: held in gNB_dlsch_ulsch_scheduler() */
-  NR_SCHED_ENSURE_LOCKED(&mac->sched_lock);
-
-  NR_UEs_t *UE_info = &mac->UE_info;
-  UE_iterator(UE_info->connected_ue_list, UE) {
+  // Releasing a UE compacts either UE list, and nr_mac_trigger_release_complete() drops sched_lock:
+  // collect the UEs to release and release them by RNTI after both loops
+  typedef struct {
+    rnti_t rnti;
+    bool send_complete;
+  } ue_release_t;
+  ue_release_t to_release[MAX_MOBILES_PER_GNB + NR_NB_RA_PROC_MAX];
+  int num_release = 0;
+  FOR_EACH_CONNECTED_UE(&mac->UE_info, UE) {
+    if (UE->pcell != cell)
+      continue;
     NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
 
     if (nr_mac_check_release(sched_ctrl)) {
-      // trigger release first as nr_mac_release_ue() invalidates UE ptr
-      nr_mac_trigger_release_complete(mac, UE->rnti);
-      nr_mac_release_ue(mac, UE->rnti);
-      // go back to examine the next UE, which is at the position the
-      // current UE was
-      UE--;
+      to_release[num_release++] = (ue_release_t){.rnti = UE->rnti, .send_complete = true};
       continue;
     }
 
-    /* check if UL failure and trigger release request if necessary */
-    bool released = nr_mac_check_ul_failure(mac, UE->rnti, sched_ctrl);
-    if (released) {
-      // go back to examine the next UE, which is at the position the current UE was
-      UE--;
+    /* check if link failure and trigger release request if necessary */
+    if (nr_mac_check_link_failure(mac, UE)) {
+      to_release[num_release++] = (ue_release_t){.rnti = UE->rnti, .send_complete = false};
       continue;
     }
 
@@ -3854,14 +3586,33 @@ void nr_mac_update_timers(module_id_t module_id)
     }
     if (nr_timer_tick(&sched_ctrl->transm_timeout)) {
       nr_timer_stop(&sched_ctrl->transm_timeout);
-      LOG_W(NR_MAC, "UE %04x UL failure after transmission timeout\n", UE->rnti);
-      nr_mac_trigger_ul_failure(sched_ctrl, UE->current_DL_BWP.scs);
+      LOG_W(NR_MAC, "UE %04x link failure after transmission timeout\n", UE->rnti);
+      nr_mac_trigger_link_failure(UE);
     }
     if (nr_timer_tick(&sched_ctrl->tci_beam_switch)) {
       nr_timer_stop(&sched_ctrl->tci_beam_switch);
-      beam_switching_procedure(mac, UE, sched_ctrl->UE_mac_ce_ctrl.tci_state_ind.tciStateId);
+      beam_switching_procedure(mac, cell, UE, sched_ctrl->UE_mac_ce_ctrl.tci_state_ind.tciStateId);
     }
-    nr_timer_tick(&sched_ctrl->aperiodic_srs_trigger);
+    nr_timer_tick(&UE->sched_srs.aperiodic_sched.aperiodic_srs_timer);
+  }
+
+  // Pending access contexts can also receive a release command or exhaust Msg4 retries.
+  FOR_EACH_RA_UE(&mac->UE_info, UE) {
+    if (UE->pcell != cell)
+      continue;
+    NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+    if (nr_mac_check_release(sched_ctrl)) {
+      to_release[num_release++] = (ue_release_t){.rnti = UE->rnti, .send_complete = true};
+    } else if (nr_mac_check_link_failure(mac, UE)) {
+      to_release[num_release++] = (ue_release_t){.rnti = UE->rnti, .send_complete = false};
+    }
+  }
+
+  for (int i = 0; i < num_release; i++) {
+    // confirm the release to the CU, then remove the RLC and MAC contexts
+    if (to_release[i].send_complete)
+      nr_mac_trigger_release_complete(mac, to_release[i].rnti);
+    nr_mac_release_ue(mac, to_release[i].rnti);
   }
 }
 
@@ -3871,26 +3622,31 @@ int ul_buffer_index(int frame, int slot, int slots_per_frame, int size)
   return abs_slot % size;
 }
 
-void UL_tti_req_ahead_initialization(gNB_MAC_INST *gNB, int n, int CCid, frame_t frameP, int slotP)
+void UL_tti_req_ahead_initialization(nr_cell_sched_t *cell, int n, frame_t frameP, int slotP)
 {
+  if (cell->ul_next.f == UINT16_MAX) {
+    const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+    const fsn_t current = {frameP, slotP, *scc->ssbSubcarrierSpacing};
+    cell->ul_next = fsn_add_delta(current, cell->radio_config.min_k2 + get_NTN_Koffset(scc));
+  }
 
-  if(gNB->UL_tti_req_ahead[CCid][1].Slot == 1)
+  if(cell->UL_tti_req_ahead[1].Slot == 1)
     return;
 
   /* fill in slot/frame numbers: slot is fixed, frame will be updated by scheduler
    * consider that scheduler runs sl_ahead: the first sl_ahead slots are
    * already "in the past" and thus we put frame 1 instead of 0! */
-  for (int i = 0; i < gNB->UL_tti_req_ahead_size; ++i) {
+  for (int i = 0; i < cell->UL_tti_req_ahead_size; ++i) {
     int abs_slot = frameP * n + slotP + i;
-    nfapi_nr_ul_tti_request_t *req = &gNB->UL_tti_req_ahead[CCid][abs_slot % gNB->UL_tti_req_ahead_size];
+    nfapi_nr_ul_tti_request_t *req = &cell->UL_tti_req_ahead[abs_slot % cell->UL_tti_req_ahead_size];
     req->SFN = (abs_slot / n) % MAX_FRAME_NUMBER;
     req->Slot = abs_slot % n;
   }
 }
 
-int get_beam_from_ssbidx(gNB_MAC_INST *mac, int ssb_idx)
+int get_beam_from_ssbidx(nr_cell_sched_t *cell, int ssb_idx)
 {
-  int beam_idx = mac->beam_index_list[ssb_idx];
+  int beam_idx = cell->beam_index_list[ssb_idx];
   AssertFatal(beam_idx >= 0, "Invalid beamforming index %d\n", beam_idx);
   return beam_idx;
 }
@@ -3952,9 +3708,9 @@ uint64_t get_ssb_bitmap_and_len(const NR_ServingCellConfigCommon_t *scc, uint8_t
 
 // TODO this is a placeholder for a possibly more complex function
 // for now the fapi beam index is the number of SSBs transmitted before ssb_index i
-void fill_beam_index_list(NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config, gNB_MAC_INST *mac)
+void fill_beam_index_list(NR_ServingCellConfigCommon_t *scc, const nr_mac_config_t *config, nr_cell_sched_t *cell)
 {
-  if (mac->beam_info.beam_mode == NO_BEAM_MODE)
+  if (cell->beam_info.config.bf_method == BF_METHOD_STRAIGHT_WIRE)
     return;
 
   uint8_t len = 0;
@@ -3962,27 +3718,39 @@ void fill_beam_index_list(NR_ServingCellConfigCommon_t *scc, const nr_mac_config
   int index = 0;
   for (int i = 0; i < len; ++i) {
     if (IS_BIT_SET(ssbBitmap, (63 - i))) {
-      int fapi_index = mac->beam_info.beam_mode == LOPHY_BEAM_IDX ? config->bw_list[index] : index;
-      mac->beam_index_list[i] = fapi_index;
+      int fapi_index = index; // no explicit list (DAS): the beam index is the SSB ordinal
+      if (config->num_ssb_beams > 0) {
+        AssertFatal(index < config->num_ssb_beams,
+                    "not enough beam indices for the transmitted SSBs: only %d configured, need at least %d\n",
+                    config->num_ssb_beams,
+                    index + 1);
+        fapi_index = config->ssb_beams[index];
+      }
+      cell->beam_index_list[i] = fapi_index;
+      LOG_I(NR_MAC, "SSB %d transmitted on beam %d\n", i, fapi_index);
       index++;
     } else
-      mac->beam_index_list[i] = -1;
+      cell->beam_index_list[i] = -1;
   }
+  AssertFatal(config->num_ssb_beams == 0 || index == config->num_ssb_beams,
+              "%d beam indices configured but %d SSB(s) transmitted\n",
+              config->num_ssb_beams,
+              index);
 }
 
 static inline int get_beam_index(const NR_beam_info_t *beam_info, int frame, int slot, int slots_per_frame)
 {
-  return ((frame * slots_per_frame + slot) / beam_info->beam_duration) % beam_info->beam_allocation_size;
+  return ((frame * slots_per_frame + slot) / beam_info->config.beam_duration) % beam_info->beam_allocation_size;
 }
 
 NR_beam_alloc_t beam_allocation_procedure(NR_beam_info_t *beam_info, int frame, int slot, int16_t beam_index, int slots_per_frame)
 {
   // if no beam allocation for analog beamforming we always return beam index 0 (no multiple beams)
-  if (beam_info->beam_mode == NO_BEAM_MODE)
+  if (beam_info->config.bf_method == BF_METHOD_STRAIGHT_WIRE)
     return (NR_beam_alloc_t) {.new_beam = false, .idx = 0};
 
   const int index = get_beam_index(beam_info, frame, slot, slots_per_frame);
-  for (int i = 0; i < beam_info->beams_per_period; i++) {
+  for (int i = 0; i < beam_info->config.beams_per_period; i++) {
     NR_beam_alloc_t beam_struct = {.new_beam = false, .idx = i};
     int16_t *beam = &beam_info->beam_allocation[i][index];
     if (*beam == -1) {
@@ -3998,16 +3766,17 @@ NR_beam_alloc_t beam_allocation_procedure(NR_beam_info_t *beam_info, int frame, 
   return (NR_beam_alloc_t) {.new_beam = false, .idx = -1};
 }
 
-uint16_t convert_to_fapi_beam(const uint16_t beam_idx, const nr_beam_mode_t mode)
+uint16_t convert_to_fapi_beam(const uint16_t beam_idx, const NR_beam_info_t *beam_info)
 {
-  AssertFatal(beam_idx >= 0 && beam_idx < 32768, "Beam index out of range. Valid range is [0, 32767]\n");
-  return (mode == LOPHY_BEAM_IDX) ? SET_BIT(beam_idx, 15) : beam_idx;
+  AssertFatal(beam_idx < 32768, "Beam index out of range. Valid range is [0, 32767]\n");
+  // MSB set: use the ID as is; MSB clear: it points into a pre-stored set of weights
+  return beam_info->config.beam_id_to_ru ? SET_BIT(beam_idx, 15) : beam_idx;
 }
 
 int16_t get_allocated_beam(const NR_beam_info_t *beam_info, int frame, int slot, int slots_per_frame, int beam_number_in_period)
 {
   int16_t beam_idx = 0;
-  if (beam_info->beam_mode != NO_BEAM_MODE) {
+  if (beam_info->config.bf_method != BF_METHOD_STRAIGHT_WIRE) {
     const int index = get_beam_index(beam_info, frame, slot, slots_per_frame);
     beam_idx = beam_info->beam_allocation[beam_number_in_period][index];
   }
@@ -4019,52 +3788,94 @@ void reset_beam_status(NR_beam_info_t *beam_info, int frame, int slot, int16_t b
   if(!new_beam) // need to reset only if the beam was allocated specifically for this instance
     return;
   const int index = get_beam_index(beam_info, frame, slot, slots_per_frame);
-  for (int i = 0; i < beam_info->beams_per_period; i++) {
+  for (int i = 0; i < beam_info->config.beams_per_period; i++) {
     if (beam_info->beam_allocation[i][index] == beam_index)
       beam_info->beam_allocation[i][index] = -1;
   }
 }
 
-int beam_selection_procedures(gNB_MAC_INST *mac, NR_UE_info_t *UE)
+// TODO Values based on Table 10.1.6.1-2 of 38.133 to be refined
+static int required_hysteresis_count(int rsrp_gap_db)
 {
-  // do not perform beam procedures if there is no beam information
-  if (mac->beam_info.beam_mode == NO_BEAM_MODE)
+  if (rsrp_gap_db >= 10)
+    return 1;  // clearly better -> switch immediately
+  if (rsrp_gap_db >= 6)
+    return 2;
+  if (rsrp_gap_db >= 2)
+    return 4;
+  return 8;  // marginal -> need sustained evidence
+}
+
+int beam_selection_procedures(nr_cell_sched_t *cell, NR_UE_info_t *UE)
+{
+  if (cell->beam_info.config.bf_method == BF_METHOD_STRAIGHT_WIRE)
     return -1;
 
-  // simple beam switching algorithm -> we select beam with highest RSRP from CSI report
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   RSRP_report_list_t *rsrp_report = &sched_ctrl->CSI_report.ssb_rsrp_report;
-  int new_bf_index = get_beam_from_ssbidx(mac, rsrp_report->r[0].resource_id);
-  if (!mac->radio_config.do_TCI) { // if not TCI is configure we switch beam directly
-    if (UE->UE_beam_index == new_bf_index)
-      return -1; // no beam change needed
-    return new_bf_index;
-  }
+  beam_hysteresis_t *hyst = &sched_ctrl->beam_hysteresis;
 
-  tciStateInd_t *tci = &sched_ctrl->UE_mac_ce_ctrl.tci_state_ind;
-  if (UE->UE_beam_index == new_bf_index) {
-    if (tci->is_scheduled) {
+  int best_beam = get_beam_from_ssbidx(cell, rsrp_report->r[0].resource_id);
+  int best_rsrp = rsrp_report->r[0].RSRP;
+  tciStateInd_t *tci = cell->radio_config.do_TCI ? &sched_ctrl->UE_mac_ce_ctrl.tci_state_ind : NULL;
+
+  if (best_beam == UE->UE_beam_index) {
+    // current beam confirmed best again -> reset any accumulating challenger
+    hyst->candidate_beam_index = -1;
+    hyst->consecutive_count = 0;
+    if (tci && tci->is_scheduled) {
       LOG_I(NR_MAC, "[UE %x] Stopping procedure to switch beam, old beam reported as best again\n", UE->rnti);
       tci->is_scheduled = false;
     }
-    return -1; // no beam change needed
+    return -1;
   }
 
-  LOG_I(NR_MAC, "[UE %x] Starting procedure to switch beam\n", UE->rnti);
-  // Start procedure to switch beam via
-  // TCI State Indication for UE-specific PDCCH
+  // a TCI switch is already outstanding -> don't evaluate a new candidate until it completes
+  if (tci && tci->is_scheduled)
+    return -1;
 
+  // looking for current beam in the list of differential reports
+  int current_rsrp = INT_MAX;
+  for (int k = 1; k < rsrp_report->nb; k++) {
+    if (get_beam_from_ssbidx(cell, rsrp_report->r[k].resource_id) == UE->UE_beam_index)
+      current_rsrp = rsrp_report->r[k].RSRP;
+  }
+  int gap = (current_rsrp == INT_MAX) ? INT_MAX : best_rsrp - current_rsrp; // not in report -> force fastest switch
+
+  if (best_beam == hyst->candidate_beam_index)
+    hyst->consecutive_count++;
+  else {
+    hyst->candidate_beam_index = best_beam;
+    hyst->consecutive_count = 1;
+  }
+
+  LOG_D(NR_MAC,
+        "[UE %x] Beam switching: gap %d hyst count %d required to switch %d\n",
+        UE->rnti,
+        gap,
+        hyst->consecutive_count,
+        required_hysteresis_count(gap));
+  if (hyst->consecutive_count < required_hysteresis_count(gap))
+    return -1; // too soon to switch, best beam too close to best beam
+
+  // threshold met -> commit the switch
+  hyst->candidate_beam_index = -1;
+  hyst->consecutive_count = 0;
+
+  if (!tci)
+    return best_beam;
+
+  LOG_I(NR_MAC, "[UE %x] Starting procedure to switch beam\n", UE->rnti);
   tci->is_scheduled = true;
   tci->coresetId = sched_ctrl->coreset->controlResourceSetId;
-  tci->tciStateId = new_bf_index; // assumption: this correspond to the TCI index
-  return -1;  // no beam change now in case of TCI
+  tci->tciStateId = best_beam;
+  return -1;
 }
 
 void send_initial_ul_rrc_message(int rnti, const uint8_t *sdu, sdu_size_t sdu_len, void *data)
 {
   gNB_MAC_INST *mac = RC.nrmac[0];
   NR_UE_info_t *UE = (NR_UE_info_t *)data;
-  NR_SCHED_ENSURE_LOCKED(&mac->sched_lock);
 
   uint8_t du2cu[1024];
   int encoded_len = 0;
@@ -4072,24 +3883,22 @@ void send_initial_ul_rrc_message(int rnti, const uint8_t *sdu, sdu_size_t sdu_le
     encoded_len = encode_cellGroupConfig(UE->CellGroup, du2cu, sizeof(du2cu));
 
   DevAssert(mac->f1_config.setup_req != NULL);
-  AssertFatal(mac->f1_config.setup_req->num_cells_available == 1, "can handle only one cell\n");
-  const f1ap_initial_ul_rrc_message_t ul_rrc_msg = {
-    .plmn = mac->f1_config.setup_req->cell[0].info.plmn,
-    .nr_cellid = mac->f1_config.setup_req->cell[0].info.nr_cellid,
-    .gNB_DU_ue_id = rnti,
-    .crnti = rnti,
-    .rrc_container = (uint8_t *) sdu,
-    .rrc_container_length = sdu_len,
-    .du2cu_rrc_container = encoded_len ? (uint8_t *) du2cu : NULL,
-    .du2cu_rrc_container_length = encoded_len
-  };
+  const f1ap_served_cell_info_t *cell_info =
+      get_f1ap_cell_info_by_cgi(mac->f1_config.setup_req, UE->pcell->plmn, UE->pcell->nr_cellid);
+  AssertFatal(cell_info != NULL, "UE serving cell (cellid %lu) not found in F1 setup request\n", UE->pcell->nr_cellid);
+  const f1ap_initial_ul_rrc_message_t ul_rrc_msg = {.plmn = cell_info->plmn,
+                                                    .nr_cellid = cell_info->nr_cellid,
+                                                    .gNB_DU_ue_id = rnti,
+                                                    .crnti = rnti,
+                                                    .rrc_container = (uint8_t *)sdu,
+                                                    .rrc_container_length = sdu_len,
+                                                    .du2cu_rrc_container = encoded_len ? (uint8_t *)du2cu : NULL,
+                                                    .du2cu_rrc_container_length = encoded_len};
   mac->mac_rrc.initial_ul_rrc_message_transfer(0, &ul_rrc_msg);
 }
 
-bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, NR_UE_info_t *UE)
+bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, nr_cell_sched_t *cell, NR_UE_info_t *UE)
 {
-  NR_SCHED_ENSURE_LOCKED(&mac->sched_lock);
-
   /* activate SRB0 */
   if (!nr_rlc_activate_srb0(UE->rnti, UE, send_initial_ul_rrc_message))
     return false;
@@ -4108,19 +3917,18 @@ bool prepare_initial_ul_rrc_message(gNB_MAC_INST *mac, NR_UE_info_t *UE)
   }
 
   /* create this UE's initial CellGroup */
-  int CC_id = 0;
   int srb_id = 1;
-  const NR_ServingCellConfigCommon_t *scc = mac->common_channels[CC_id].ServingCellConfigCommon;
-  int ssb_index = get_ssbidx_from_beam(mac, UE->UE_beam_index);
+  const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+  int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
   NR_CellGroupConfig_t *cellGroupConfig = get_initial_cellGroupConfig(UE->uid,
                                                                       UE->is_redcap,
                                                                       scc,
-                                                                      &mac->radio_config,
+                                                                      cell,
                                                                       &mac->rlc_config,
                                                                       ssb_index);
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->CellGroup);
   UE->CellGroup = cellGroupConfig;
-  UE->local_bwp_id = UE->is_redcap ? 0 : mac->radio_config.first_active_bwp;
+  UE->local_bwp_id = UE->is_redcap ? 0 : cell->radio_config.first_active_bwp;
 
   if (!cellGroupConfig)
     return true;
@@ -4154,72 +3962,83 @@ bool nr_mac_ue_is_active(const NR_UE_info_t *ue)
 {
   /* pass NR_UE_info_t, so that later we could adapt, e.g., for DRX */
   const NR_UE_sched_ctrl_t *sched_ctrl = &ue->UE_sched_ctrl;
-  if (sched_ctrl->ul_failure)
+  if (sched_ctrl->link_failure)
     return false;
   if (nr_timer_is_active(&sched_ctrl->transm_interrupt))
     return false;
   return true;
 }
 
-#define UL_FAILURE_REQ_GRACE 10000
-#define UL_FAILURE_TIMEOUT 30000
-void nr_mac_trigger_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl, NR_SubcarrierSpacing_t subcarrier_spacing)
+#define LINK_FAILURE_REQ_GRACE 3000
+#define LINK_FAILURE_TIMEOUT 30000
+void nr_mac_trigger_link_failure(NR_UE_info_t *UE)
 {
-  if (sched_ctrl->ul_failure) {
+  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  if (sched_ctrl->link_failure) {
     /* already running */
     return;
   }
-  sched_ctrl->ul_failure = true;
-  // UL_FAILURE_TIMEOUT ms till triggering release request
-  // UL_FAILURE_REQ_GRACE ms till automatically released after request
-  sched_ctrl->ul_failure_timer = (UL_FAILURE_REQ_GRACE + UL_FAILURE_TIMEOUT) << subcarrier_spacing;
+  sched_ctrl->link_failure = true;
+  // LINK_FAILURE_TIMEOUT ms till triggering release request
+  // LINK_FAILURE_REQ_GRACE ms till automatically released after request
+  sched_ctrl->link_failure_timer = (LINK_FAILURE_REQ_GRACE + LINK_FAILURE_TIMEOUT) << UE->current_UL_BWP.scs;
 }
 
-void nr_mac_reset_ul_failure(NR_UE_sched_ctrl_t *sched_ctrl)
+void nr_mac_reset_link_failure(NR_UE_sched_ctrl_t *sched_ctrl)
 {
-  sched_ctrl->ul_failure = false;
-  sched_ctrl->ul_failure_timer = 0;
+  sched_ctrl->link_failure = false;
+  sched_ctrl->link_failure_timer = 0;
   sched_ctrl->pusch_consecutive_dtx_cnt = 0;
+  sched_ctrl->rlc_max_retx_cnt = 0;
 }
 
 /* \brief trigger a release request towards the CU.
  * \returns true if release was requested, else false (in which case the CU
  * does not know the UE, and we can safely remove it). */
-bool nr_mac_request_release_ue(const gNB_MAC_INST *nrmac, int rnti)
+bool nr_mac_request_release_ue(const gNB_MAC_INST *nrmac, NR_UE_info_t *UE)
 {
-  if (!du_exists_f1_ue_data(rnti)) {
-    LOG_W(NR_MAC, "UE %04x: no CU-UE ID stored, cannot request release\n", rnti);
+  if (!du_exists_f1_ue_data(UE->rnti)) {
+    LOG_W(NR_MAC, "UE %04x: no CU-UE ID stored, cannot request release\n", UE->rnti);
     return false;
   }
-  f1_ue_data_t ue_data = du_get_f1_ue_data(rnti);
+  f1_ue_data_t ue_data = du_get_f1_ue_data(UE->rnti);
   f1ap_ue_context_rel_req_t request = {
     .gNB_CU_ue_id = ue_data.secondary_ue,
-    .gNB_DU_ue_id = rnti,
+    .gNB_DU_ue_id = UE->rnti,
     .cause = F1AP_CAUSE_RADIO_NETWORK,
     .cause_value = F1AP_CauseRadioNetwork_rl_failure_rlc,
   };
   nrmac->mac_rrc.ue_context_release_request(&request);
+
+  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  if (!sched_ctrl->link_failure) {
+    // link_failure encodes also the time for automatic release when CU doesn't answer
+    sched_ctrl->link_failure = true;
+    // avoid double release send by reducing the timer by 1
+    sched_ctrl->link_failure_timer = (LINK_FAILURE_REQ_GRACE << UE->current_UL_BWP.scs) - 1;
+  }
   return true;
 }
 
-bool nr_mac_check_ul_failure(gNB_MAC_INST *nrmac, int rnti, NR_UE_sched_ctrl_t *sched_ctrl)
+// returns true if the UE must be dropped (nr_mac_release_ue()) by the caller
+bool nr_mac_check_link_failure(gNB_MAC_INST *nrmac, NR_UE_info_t *UE)
 {
-  if (!sched_ctrl->ul_failure)
+  NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  if (!sched_ctrl->link_failure)
     return false;
-  if (sched_ctrl->ul_failure_timer > 0)
-    sched_ctrl->ul_failure_timer--;
-  /* trigger once: trigger when ul_failure_timer == UL_FAILURE_REQ_GRACE( we
+  if (sched_ctrl->link_failure_timer > 0)
+    sched_ctrl->link_failure_timer--;
+  /* trigger once: trigger when link_failure_timer == LINK_FAILURE_REQ_GRACE( we
    * wait for a UE release command from upper layers), and UE is automatically
-   * released when no answer after UL_FAILURE_REQ_GRACE */
-  if (sched_ctrl->ul_failure_timer == UL_FAILURE_REQ_GRACE) {
-    LOG_W(MAC, "UE %04x: request release after UL failure timer expiry\n", rnti);
-    bool requested = nr_mac_request_release_ue(nrmac, rnti);
+   * released when no answer after LINK_FAILURE_REQ_GRACE */
+  if (sched_ctrl->link_failure_timer == (LINK_FAILURE_REQ_GRACE << UE->current_UL_BWP.scs)) {
+    LOG_W(MAC, "UE %04x: request release after link failure timer expiry\n", UE->rnti);
+    bool requested = nr_mac_request_release_ue(nrmac, UE);
     if (!requested)
-      sched_ctrl->ul_failure_timer = 0; /* force expiry */
+      sched_ctrl->link_failure_timer = 0; /* force expiry */
   }
-  if (sched_ctrl->ul_failure_timer == 0) {
-    LOG_W(NR_MAC, "UE %04x: no answer for release request, dropping UE\n", rnti);
-    nr_mac_release_ue(nrmac, rnti);
+  if (sched_ctrl->link_failure_timer == 0) {
+    LOG_W(NR_MAC, "UE %04x: no answer for release request, dropping UE\n", UE->rnti);
     return true;
   }
   return false;
@@ -4243,33 +4062,58 @@ static bool verify_bwp_switch(const NR_UE_info_t *UE, const nr_mac_config_t *con
   return false;
 }
 
-void nr_mac_trigger_reconfiguration(const gNB_MAC_INST *nrmac, NR_UE_info_t *UE, int new_bwp_id, int new_beam)
+// The CSI release lists go to the UE only in the encoded CellGroupConfig.
+// The stored CellGroup is the UE configuration after the reconfiguration.
+// A later full CellGroupConfig would send them again.
+static void remove_csi_release_lists(NR_CellGroupConfig_t *cell_group)
+{
+  NR_CSI_MeasConfig_t *csi = cell_group->spCellConfig->spCellConfigDedicated->csi_MeasConfig->choice.setup;
+#define FREE_ID_LIST(L, DEF)                                      \
+  do {                                                            \
+    if (L) {                                                      \
+      while ((L)->list.count > 0)                                 \
+        ASN_STRUCT_FREE(DEF, (L)->list.array[--(L)->list.count]); \
+      free((L)->list.array);                                      \
+      free_and_zero(L);                                           \
+    }                                                             \
+  } while (0)
+  FREE_ID_LIST(csi->nzp_CSI_RS_ResourceToReleaseList, asn_DEF_NR_NZP_CSI_RS_ResourceId);
+  FREE_ID_LIST(csi->nzp_CSI_RS_ResourceSetToReleaseList, asn_DEF_NR_NZP_CSI_RS_ResourceSetId);
+  FREE_ID_LIST(csi->csi_IM_ResourceToReleaseList, asn_DEF_NR_CSI_IM_ResourceId);
+  FREE_ID_LIST(csi->csi_IM_ResourceSetToReleaseList, asn_DEF_NR_CSI_IM_ResourceSetId);
+#undef FREE_ID_LIST
+}
+
+void nr_mac_trigger_reconfiguration(const gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, NR_UE_info_t *UE, int new_bwp_id, int new_beam)
 {
   DevAssert(UE->CellGroup != NULL);
   NR_CellGroupConfig_t *cellGroup_for_UE = NULL;
-  int ssb_index = get_ssbidx_from_beam(nrmac, UE->UE_beam_index);
+  // on a beam switch, build the CSI config for the target beam: UE_beam_index only changes on confirm
+  int ssb_index = get_ssbidx_from_beam(cell, new_beam >= 0 ? new_beam : UE->UE_beam_index);
   if (new_beam >= 0) {
     UE->cm_info.trigger_info = BEAM_SWITCH;
     UE->cm_info.new_state = new_beam;
     cellGroup_for_UE = update_cellGroupConfig_for_reconfig(UE->CellGroup,
-                                                           &nrmac->radio_config,
+                                                           cell,
                                                            UE->capability,
-                                                           nrmac->common_channels[0].ServingCellConfigCommon,
+                                                           &UE->uecap_fs_ids,
+                                                           cell->common_channels.ServingCellConfigCommon,
                                                            UE->uid,
                                                            UE->current_DL_BWP.bwp_id,
                                                            -1,
                                                            ssb_index);
   } else if (new_bwp_id >= 0) {
     AssertFatal(UE->current_DL_BWP.bwp_id == UE->current_UL_BWP.bwp_id, "We only support same BWP for UL and DL\n");
-    if (!verify_bwp_switch(UE, &nrmac->radio_config, new_bwp_id))
+    if (!verify_bwp_switch(UE, &cell->radio_config, new_bwp_id))
       return;
     else {
       UE->cm_info.trigger_info = BWP_SWITCH;
       UE->cm_info.new_state = new_bwp_id;
       cellGroup_for_UE = update_cellGroupConfig_for_reconfig(UE->CellGroup,
-                                                             &nrmac->radio_config,
+                                                             cell,
                                                              UE->capability,
-                                                             nrmac->common_channels[0].ServingCellConfigCommon,
+                                                             &UE->uecap_fs_ids,
+                                                             cell->common_channels.ServingCellConfigCommon,
                                                              UE->uid,
                                                              UE->current_DL_BWP.bwp_id,
                                                              new_bwp_id,
@@ -4285,11 +4129,12 @@ void nr_mac_trigger_reconfiguration(const gNB_MAC_INST *nrmac, NR_UE_info_t *UE,
                                                   buf,
                                                   sizeof(buf));
   AssertFatal(enc_rval.encoded > 0, "ASN1 encoding of CellGroupConfig failed, failed type %s\n", enc_rval.failed_type->name);
+  if (cellGroup_for_UE)
+    remove_csi_release_lists(cellGroup_for_UE);
   ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, UE->reconfigCellGroup);
   UE->reconfigCellGroup = cellGroup_for_UE;
-  du_to_cu_rrc_information_t du2cu = {
-    .cellGroupConfig = buf,
-    .cellGroupConfig_length = (enc_rval.encoded + 7) >> 3,
+  f1ap_du_to_cu_rrc_info_t du2cu = {
+    .cell_group_config = {.buf = buf, .len = (enc_rval.encoded + 7) >> 3},
   };
   f1_ue_data_t ue_data = du_get_f1_ue_data(UE->rnti);
   f1ap_ue_context_modif_required_t required = {
@@ -4372,16 +4217,32 @@ bool nr_mac_remove_lcid(NR_UE_sched_ctrl_t *sched_ctrl, long lcid)
   return true;
 }
 
-bool nr_mac_get_new_rnti(NR_UEs_t *UEs, rnti_t *rnti)
+/// @brief Whether the cell can use this value as RA-RNTI or MSGB-RNTI (38.321 5.1.3 and 5.1.3a)
+static bool is_ra_rnti_of_cell(const NR_ServingCellConfigCommon_t *scc, rnti_t rnti)
+{
+  const NR_BWP_UplinkCommon_t *ul_bwp = scc->uplinkConfigCommon->initialUplinkBWP;
+  const int mu = scc->uplinkConfigCommon->frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing;
+  // last values of the cell: symbol, slot of the frame, PRACH occasion in frequency; no SUL
+  const int s_id = 13;
+  const int t_id = (10 << mu) - 1;
+  const int f_id = (1 << ul_bwp->rach_ConfigCommon->choice.setup->rach_ConfigGeneric.msg1_FDM) - 1;
+  if (rnti <= nr_get_ra_rnti(s_id, t_id, f_id, 0))
+    return true;
+  const bool two_step_ra = ul_bwp->ext1 && ul_bwp->ext1->msgA_ConfigCommon_r16;
+  return two_step_ra && rnti >= nr_get_MsgB_rnti(0, 0, 0, 0) && rnti <= nr_get_MsgB_rnti(s_id, t_id, f_id, 0);
+}
+
+bool nr_mac_get_new_rnti(NR_UEs_t *UEs, const NR_ServingCellConfigCommon_t *scc, rnti_t *rnti)
 {
   int loop = 0;
-  bool exist_connected_ue, exist_in_pending_ra_ue;
+  bool in_use;
   do {
     *rnti = (taus() % 0xffef) + 1;
-    exist_connected_ue = find_nr_UE(UEs, *rnti) != NULL;
-    exist_in_pending_ra_ue = find_ra_UE(UEs, *rnti) != NULL;
+    // a C-RNTI equal to a RA-RNTI makes the UE take every RAR of this PRACH
+    // occasion for its own DCI
+    in_use = is_ra_rnti_of_cell(scc, *rnti) || find_connected_nr_ue(UEs, *rnti) != NULL || find_ra_ue(UEs, *rnti) != NULL;
     loop++;
-  } while (loop < 100 && (exist_connected_ue || exist_in_pending_ra_ue));
+  } while (loop < 100 && in_use);
   return loop < 100; // nothing found: loop count 100
 }
 

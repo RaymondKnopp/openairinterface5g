@@ -5,7 +5,6 @@
 #include "e1ap.h"
 #include "e1ap_common.h"
 #include "gnb_config.h"
-#include "openair2/SDAP/nr_sdap/nr_sdap_entity.h"
 #include "openair3/UTILS/conversions.h"
 #include "openair2/RRC/NR/MESSAGES/asn1_msg.h"
 #include "common/openairinterface5g_limits.h"
@@ -17,6 +16,10 @@
 #include "openair2/LAYER2/nr_pdcp/cucp_cuup_handler.h"
 #include "lib/e1ap_bearer_context_management.h"
 #include "lib/e1ap_interface_management.h"
+
+#ifdef E2_AGENT
+#include "openair2/E2AP/RAN_FUNCTION/setup_msg_store.h"
+#endif
 
 #define E1AP_NUM_MSG_HANDLERS 14
 typedef int (*e1ap_message_processing_t)(sctp_assoc_t assoc_id, e1ap_upcp_inst_t *inst, const E1AP_E1AP_PDU_t *message_p);
@@ -40,7 +43,9 @@ const e1ap_message_processing_t e1ap_message_processing[E1AP_NUM_MSG_HANDLERS][3
     {e1apCUUP_handle_BEARER_CONTEXT_MODIFICATION_REQUEST,
      e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_RESPONSE,
      e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_FAILURE}, /* bearerContextModification */
-    {0, 0, 0}, /* bearerContextModificationRequired */
+    {e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_REQUIRED,
+     e1apCUUP_handle_BEARER_CONTEXT_MODIFICATION_CONFIRM,
+     0}, /* bearerContextModificationRequired */
     {e1apCUUP_handle_BEARER_CONTEXT_RELEASE_COMMAND, e1apCUCP_handle_BEARER_CONTEXT_RELEASE_COMPLETE, 0}, /* bearerContextRelease */
     {0, 0, 0}, /* bearerContextReleaseRequired */
     {0, 0, 0} /* bearerContextInactivityNotification */
@@ -75,6 +80,17 @@ static int e1ap_handle_message(instance_t instance, sctp_assoc_t assoc_id, const
     ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_E1AP_E1AP_PDU, &pdu);
     return -1;
   }
+
+#ifdef E2_AGENT
+  if (procedureCode == E1AP_ProcedureCode_id_gNB_CU_UP_E1Setup) {
+    // If CU-CP, capture Setup Request
+    if (pdu.present == E1AP_E1AP_PDU_PR_initiatingMessage)
+      e2ap_store_setup_req(E2AP_SETUP_MSG_E1AP, data, data_length);
+    // If CU-UP, capture Setup Response
+    else if (pdu.present == E1AP_E1AP_PDU_PR_successfulOutcome)
+      e2ap_store_setup_resp(E2AP_SETUP_MSG_E1AP, data, data_length);
+  }
+#endif
 
   if (e1ap_message_processing[procedureCode][pdu.present - 1] == NULL) {
     // No handler present. This can mean not implemented or no procedure for eNB
@@ -124,26 +140,26 @@ int e1apCUCP_handle_SETUP_REQUEST(sctp_assoc_t assoc_id, e1ap_upcp_inst_t *inst,
 {
   DevAssert(pdu != NULL);
   UNUSED(inst);
+  // Decode E1 CU-UP Setup Request
+  e1ap_setup_req_t req = {0};
+  if (!decode_e1ap_cuup_setup_request(pdu, &req)) {
+    free_e1ap_cuup_setup_request(&req);
+    return -1;
+  }
+
+  if (req.supported_plmns == 0) {
+    e1ap_cause_t cause = { .type = E1AP_CAUSE_PROTOCOL, .value = E1AP_PROTOCOL_CAUSE_SEMANTIC_ERROR};
+    e1ap_setup_fail_t setup_fail = {.transac_id = req.transac_id, .cause = cause};
+    e1apCUCP_send_SETUP_FAILURE(assoc_id, &setup_fail);
+    free_e1ap_cuup_setup_request(&req);
+    return -1;
+  }
+
   /* Create ITTI message and send to queue */
   MessageDef *msg_p = itti_alloc_new_message(TASK_CUCP_E1, 0 /*unused by callee*/, E1AP_SETUP_REQ);
-  // Decode E1 CU-UP Setup Request
-  if (!decode_e1ap_cuup_setup_request(pdu, &E1AP_SETUP_REQ(msg_p))) {
-    free_e1ap_cuup_setup_request(&E1AP_SETUP_REQ(msg_p));
-    return -1;
-  }
-
+  E1AP_SETUP_REQ(msg_p) = req;
   msg_p->ittiMsgHeader.originInstance = assoc_id;
-
-  if (E1AP_SETUP_REQ(msg_p).supported_plmns > 0) {
-    itti_send_msg_to_task(TASK_RRC_GNB, 0 /*unused by callee*/, msg_p);
-  } else {
-    e1ap_cause_t cause = { .type = E1AP_CAUSE_PROTOCOL, .value = E1AP_PROTOCOL_CAUSE_SEMANTIC_ERROR};
-    e1ap_setup_fail_t setup_fail = {.transac_id = E1AP_SETUP_REQ(msg_p).transac_id, .cause = cause};
-    e1apCUCP_send_SETUP_FAILURE(assoc_id, &setup_fail);
-    itti_free(TASK_CUCP_E1, msg_p);
-    return -1;
-  }
-
+  itti_send_msg_to_task(TASK_RRC_GNB, 0 /*unused by callee*/, msg_p);
   return 0;
 }
 
@@ -175,24 +191,25 @@ int e1apCUUP_handle_SETUP_FAILURE(sctp_assoc_t assoc_id, e1ap_upcp_inst_t *inst,
 {
   UNUSED(assoc_id);
   LOG_D(E1AP, "CU-UP: Decoding E1AP Setup Failure...\n");
-  E1AP_GNB_CU_UP_E1SetupFailureIEs_t *ie;
-  DevAssert(pdu != NULL);
-  E1AP_GNB_CU_UP_E1SetupFailure_t *in = &pdu->choice.unsuccessfulOutcome->value.choice.GNB_CU_UP_E1SetupFailure;
-  /* Transaction ID */
-  F1AP_FIND_PROTOCOLIE_BY_ID(E1AP_GNB_CU_UP_E1SetupFailureIEs_t, ie, in, E1AP_ProtocolIE_ID_id_TransactionID, true);
-  long transaction_id;
+  e1ap_setup_fail_t out = {0};
+  if (!decode_e1ap_cuup_setup_failure(pdu, &out)) {
+    free_e1ap_cuup_setup_failure(&out);
+    return -1;
+  }
   long old_transaction_id = inst->cuup.setupReq.transac_id;
-  transaction_id = ie->value.choice.TransactionID;
-  if (old_transaction_id != transaction_id)
-    LOG_E(E1AP, "Transaction IDs do not match %ld != %ld\n", old_transaction_id, transaction_id);
-  E1AP_free_transaction_identifier(transaction_id);
-
-  /* Cause */
-  F1AP_FIND_PROTOCOLIE_BY_ID(E1AP_GNB_CU_UP_E1SetupFailureIEs_t, ie, in, E1AP_ProtocolIE_ID_id_Cause, true);
+  if (old_transaction_id != out.transac_id) {
+    LOG_E(E1AP, "Transaction IDs do not match %ld != %ld\n", old_transaction_id, out.transac_id);
+    free_e1ap_cuup_setup_failure(&out);
+    return -1;
+  }
+  E1AP_free_transaction_identifier(old_transaction_id);
 
   LOG_E(E1AP, "received E1 Setup Failure, please check the CU-CP output and the CU-UP parameters\n");
+  free_e1ap_cuup_setup_failure(&out);
+  /* TS 38.463 §8.2.3.3/§8.2.3.4: E1 is non-operational; with Time To Wait the
+   * CU-UP shall reinitiate setup. Wait/retry is not implemented, so exit and
+   * rely on process restart with a corrected configuration. */
   exit(1);
-  return 0;
 }
 
 static void fill_CONFIGURATION_UPDATE(E1AP_E1AP_PDU_t *pdu)
@@ -212,22 +229,6 @@ static void fill_CONFIGURATION_UPDATE(E1AP_E1AP_PDU_t *pdu)
   ieC1->criticality                = E1AP_Criticality_reject;
   ieC1->value.present              = E1AP_GNB_CU_UP_ConfigurationUpdateIEs__value_PR_TransactionID;
   ieC1->value.choice.TransactionID = 0;//get this from stored transaction IDs in CU
-  /* mandatory */
-  /* c2. Supported PLMNs */
-  asn1cSequenceAdd(out->protocolIEs.list, E1AP_GNB_CU_UP_ConfigurationUpdateIEs_t, ieC2);
-  ieC2->id = E1AP_ProtocolIE_ID_id_SupportedPLMNs;
-  ieC2->criticality = E1AP_Criticality_reject;
-  ieC2->value.present = E1AP_GNB_CU_UP_ConfigurationUpdateIEs__value_PR_SupportedPLMNs_List;
-
-  int numSupportedPLMNs = 1;
-
-  for (int i = 0; i < numSupportedPLMNs; i++) {
-    asn1cSequenceAdd(ieC2->value.choice.SupportedPLMNs_List.list, E1AP_SupportedPLMNs_Item_t, supportedPLMN);
-    /* 5.1 PLMN Identity */
-    OCTET_STRING_fromBuf(&supportedPLMN->pLMN_Identity, "OAI", strlen("OAI"));
-  }
-
-  /* mandatory */
   /* c3. TNLA to remove list */
   asn1cSequenceAdd(out->protocolIEs.list, E1AP_GNB_CU_UP_ConfigurationUpdateIEs_t, ieC3);
   ieC3->id = E1AP_ProtocolIE_ID_id_GNB_CU_UP_TNLA_To_Remove_List;
@@ -237,7 +238,7 @@ static void fill_CONFIGURATION_UPDATE(E1AP_E1AP_PDU_t *pdu)
   int numTNLAtoRemoveList = 1;
 
   for (int i = 0; i < numTNLAtoRemoveList; i++) {
-    asn1cSequenceAdd(ieC2->value.choice.GNB_CU_UP_TNLA_To_Remove_List.list, E1AP_GNB_CU_UP_TNLA_To_Remove_Item_t, TNLAtoRemove);
+    asn1cSequenceAdd(ieC3->value.choice.GNB_CU_UP_TNLA_To_Remove_List.list, E1AP_GNB_CU_UP_TNLA_To_Remove_Item_t, TNLAtoRemove);
     TNLAtoRemove->tNLAssociationTransportLayerAddress.present = E1AP_CP_TNL_Information_PR_endpoint_IP_Address;
     TRANSPORT_LAYER_ADDRESS_IPv4_TO_BIT_STRING(1234, &TNLAtoRemove->tNLAssociationTransportLayerAddress.choice.endpoint_IP_Address); // TODO: correct me
   }
@@ -293,6 +294,7 @@ int e1apCUUP_handle_BEARER_CONTEXT_SETUP_REQUEST(sctp_assoc_t assoc_id, e1ap_upc
   e1ap_bearer_setup_req_t bearerCxt = {0};
   if (!decode_E1_bearer_context_setup_request(pdu, &bearerCxt)) {
     LOG_E(E1AP, "Failed to decode E1 Bearer Context Setup Request\n");
+    free_e1ap_context_setup_request(&bearerCxt);
     return -1;
   }
   e1_bearer_context_setup(&bearerCxt);
@@ -303,13 +305,14 @@ int e1apCUUP_handle_BEARER_CONTEXT_SETUP_REQUEST(sctp_assoc_t assoc_id, e1ap_upc
 int e1apCUCP_handle_BEARER_CONTEXT_SETUP_RESPONSE(sctp_assoc_t assoc_id, e1ap_upcp_inst_t *inst, const E1AP_E1AP_PDU_t *pdu)
 {
   UNUSED(inst);
-  MessageDef *msg = itti_alloc_new_message(TASK_CUCP_E1, 0, E1AP_BEARER_CONTEXT_SETUP_RESP);
-  // Decode
-  e1ap_bearer_setup_resp_t *bearerCxt = &E1AP_BEARER_CONTEXT_SETUP_RESP(msg);
-  if (!decode_E1_bearer_context_setup_response(pdu, bearerCxt)) {
+  e1ap_bearer_setup_resp_t resp = {0};
+  if (!decode_E1_bearer_context_setup_response(pdu, &resp)) {
     LOG_E(E1AP, "Failed to decode Bearer Context Setup Response\n");
+    free_e1ap_context_setup_response(&resp);
     return -1;
   }
+  MessageDef *msg = itti_alloc_new_message(TASK_CUCP_E1, 0, E1AP_BEARER_CONTEXT_SETUP_RESP);
+  E1AP_BEARER_CONTEXT_SETUP_RESP(msg) = resp;
   msg->ittiMsgHeader.originInstance = assoc_id;
   // Fixme: instance is the NGAP instance, no good way to set it here
   instance_t instance = 0;
@@ -322,7 +325,7 @@ int e1apCUCP_handle_BEARER_CONTEXT_SETUP_FAILURE(sctp_assoc_t assoc_id, e1ap_upc
 {
   UNUSED(inst);
   e1ap_bearer_context_setup_failure_t fail = {0};
-  if (!decode_E1_bearer_context_setup_failure(&fail, pdu)) {
+  if (!decode_E1_bearer_context_setup_failure(pdu, &fail)) {
     LOG_E(E1AP, "Failed to decode Bearer Context Setup Failure\n");
     free_e1_bearer_context_setup_failure(&fail);
     return -1;
@@ -383,12 +386,13 @@ int e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_RESPONSE(sctp_assoc_t assoc_id,
 {
   UNUSED(assoc_id);
   UNUSED(e1_inst);
-  MessageDef *msg = itti_alloc_new_message(TASK_CUUP_E1, 0, E1AP_BEARER_CONTEXT_MODIFICATION_RESP);
-  e1ap_bearer_modif_resp_t *modif = &E1AP_BEARER_CONTEXT_MODIFICATION_RESP(msg);
-  if(!decode_E1_bearer_context_mod_response(modif, pdu)) {
-    free_e1ap_context_mod_response(modif);
+  e1ap_bearer_modif_resp_t modif = {0};
+  if (!decode_E1_bearer_context_mod_response(pdu, &modif)) {
+    free_e1ap_context_mod_response(&modif);
     return -1;
   }
+  MessageDef *msg = itti_alloc_new_message(TASK_CUUP_E1, 0, E1AP_BEARER_CONTEXT_MODIFICATION_RESP);
+  E1AP_BEARER_CONTEXT_MODIFICATION_RESP(msg) = modif;
   itti_send_msg_to_task(TASK_RRC_GNB, 0, msg);
   return 0;
 }
@@ -398,7 +402,7 @@ int e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_FAILURE(sctp_assoc_t assoc_id, e
   UNUSED(assoc_id);
   UNUSED(inst);
   e1ap_bearer_context_mod_failure_t failure = {0};
-  if (!decode_E1_bearer_context_mod_failure(&failure, pdu)) {
+  if (!decode_E1_bearer_context_mod_failure(pdu, &failure)) {
     free_E1_bearer_context_mod_failure(&failure);
     return -1;
   }
@@ -409,6 +413,48 @@ int e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_FAILURE(sctp_assoc_t assoc_id, e
   MessageDef *msg = itti_alloc_new_message(TASK_CUUP_E1, 0, E1AP_BEARER_CONTEXT_MODIFICATION_FAIL);
   E1AP_BEARER_CONTEXT_MODIFICATION_FAIL(msg) = cp_E1_bearer_context_mod_failure(&failure);
   itti_send_msg_to_task(TASK_RRC_GNB, 0, msg);
+  return 0;
+}
+
+static int e1apCUUP_send_BEARER_CONTEXT_MODIFICATION_REQUIRED(sctp_assoc_t assoc_id, const e1ap_bearer_mod_required_t *req)
+{
+  E1AP_E1AP_PDU_t *pdu = encode_E1_bearer_context_mod_required(req);
+  return e1ap_encode_send(UPtype, assoc_id, pdu, 0, __func__);
+}
+
+int e1apCUCP_handle_BEARER_CONTEXT_MODIFICATION_REQUIRED(sctp_assoc_t assoc_id, e1ap_upcp_inst_t *inst, const E1AP_E1AP_PDU_t *pdu)
+{
+  UNUSED(inst);
+  e1ap_bearer_mod_required_t required = {0};
+  if (!decode_E1_bearer_context_mod_required(pdu, &required)) {
+    free_e1ap_context_mod_required(&required);
+    return -1;
+  }
+  MessageDef *msg = itti_alloc_new_message(TASK_CUUP_E1, 0, E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED);
+  msg->ittiMsgHeader.originInstance = assoc_id;
+  E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED(msg) = cp_bearer_context_mod_required(&required);
+  free_e1ap_context_mod_required(&required);
+  itti_send_msg_to_task(TASK_RRC_GNB, 0, msg);
+  return 0;
+}
+
+static int e1apCUCP_send_BEARER_CONTEXT_MODIFICATION_CONFIRM(sctp_assoc_t assoc_id, const e1ap_bearer_mod_confirm_t *conf)
+{
+  E1AP_E1AP_PDU_t *pdu = encode_E1_bearer_context_mod_confirm(conf);
+  return e1ap_encode_send(CPtype, assoc_id, pdu, 0, __func__);
+}
+
+int e1apCUUP_handle_BEARER_CONTEXT_MODIFICATION_CONFIRM(sctp_assoc_t assoc_id, e1ap_upcp_inst_t *inst, const E1AP_E1AP_PDU_t *pdu)
+{
+  UNUSED(assoc_id);
+  UNUSED(inst);
+  e1ap_bearer_mod_confirm_t conf = {0};
+  if (!decode_E1_bearer_context_mod_confirm(pdu, &conf)) {
+    free_e1ap_context_mod_confirm(&conf);
+    return -1;
+  }
+  e1_bearer_context_mod_confirm(&conf);
+  free_e1ap_context_mod_confirm(&conf);
   return 0;
 }
 
@@ -433,7 +479,7 @@ int e1apCUUP_handle_BEARER_CONTEXT_RELEASE_COMMAND(sctp_assoc_t assoc_id, e1ap_u
   UNUSED(assoc_id);
   UNUSED(inst);
   e1ap_bearer_release_cmd_t release = {0};
-  if(!decode_e1_bearer_context_release_command(&release, pdu)) {
+  if(!decode_e1_bearer_context_release_command(pdu, &release)) {
     free_e1_bearer_context_release_command(&release);
     return -1;
   }
@@ -446,7 +492,7 @@ int e1apCUCP_handle_BEARER_CONTEXT_RELEASE_COMPLETE(sctp_assoc_t assoc_id, e1ap_
   UNUSED(assoc_id);
   UNUSED(e1_inst);
   e1ap_bearer_release_cplt_t bearerCxt = {0};
-  if(!decode_e1_bearer_context_release_complete(&bearerCxt, pdu)) {
+  if(!decode_e1_bearer_context_release_complete(pdu, &bearerCxt)) {
     free_e1_bearer_context_release_complete(&bearerCxt);
     return -1;
   }
@@ -664,6 +710,11 @@ void *E1AP_CUCP_task(void *arg)
         free_e1ap_context_mod_request(&E1AP_BEARER_CONTEXT_MODIFICATION_REQ(msg));
         break;
 
+      case E1AP_BEARER_CONTEXT_MODIFICATION_CONFIRM:
+        e1apCUCP_send_BEARER_CONTEXT_MODIFICATION_CONFIRM(assoc_id, &E1AP_BEARER_CONTEXT_MODIFICATION_CONFIRM(msg));
+        free_e1ap_context_mod_confirm(&E1AP_BEARER_CONTEXT_MODIFICATION_CONFIRM(msg));
+        break;
+
       case E1AP_BEARER_CONTEXT_RELEASE_CMD:
         e1apCUCP_send_BEARER_CONTEXT_RELEASE_COMMAND(assoc_id, &E1AP_BEARER_CONTEXT_RELEASE_CMD(msg));
         free_e1_bearer_context_release_command(&E1AP_BEARER_CONTEXT_RELEASE_CMD(msg));
@@ -756,6 +807,14 @@ void *E1AP_CUUP_task(void *arg)
         AssertFatal(inst, "no E1 instance found for instance %ld\n", myInstance);
         e1apCUUP_send_BEARER_CONTEXT_MODIFICATION_FAILURE(inst->cuup.assoc_id, fail);
         free_E1_bearer_context_mod_failure(fail);
+      } break;
+
+      case E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED: {
+        const e1ap_bearer_mod_required_t *req = &E1AP_BEARER_CONTEXT_MODIFICATION_REQUIRED(msg);
+        const e1ap_upcp_inst_t *inst = getCxtE1(myInstance);
+        AssertFatal(inst, "no E1 instance found for instance %ld\n", myInstance);
+        e1apCUUP_send_BEARER_CONTEXT_MODIFICATION_REQUIRED(inst->cuup.assoc_id, req);
+        free_e1ap_context_mod_required(req);
       } break;
 
       case E1AP_BEARER_CONTEXT_RELEASE_CPLT: {

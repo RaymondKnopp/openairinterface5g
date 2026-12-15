@@ -2,23 +2,20 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "common/utils/nr/nr_common.h"
-#include "common/utils/var_array.h"
-#define inMicroS(a) (((double)(a)) / (get_cpu_freq_GHz() * 1000.0))
+#define inMicroS(a) (((double)(a)) / (1000.0))
 #include "SIMULATION/LTE_PHY/common_sim.h"
 #include "common/utils/assertions.h"
 #include "PHY/INIT/nr_phy_init.h"
 #include "PHY/MODULATION/nr_modulation.h"
-#include "PHY/MODULATION/modulation_common.h"
-#include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "PHY/NR_ESTIMATION/nr_ul_estimation.h"
-#include "PHY/phy_vars_nr_ue.h"
 #include "e1ap_messages_types.h"
 #include "executables/nr-uesoftmodem.h"
 #include "SIMULATION/NR_PHY/nr_unitary_defs.h"
@@ -26,16 +23,12 @@
 #include "common/ran_context.h"
 #include "time_meas.h"
 #include "SCHED_NR/phy_frame_config_nr.h"
+#include "nfapi/open-nFAPI/fapi/inc/nr_fapi_p5_utils.h"
 
-PHY_VARS_gNB *gNB;
-PHY_VARS_NR_UE *UE;
 RAN_CONTEXT_t RC;
-char *uecap_file = NULL;
 int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
 
-double cpuf;
 uint64_t downlink_frequency[MAX_NUM_CCs][4];
-uint64_t uplink_frequency[MAX_NUM_CCs][4];
 THREAD_STRUCT thread_struct;
 
 // needed for some functions
@@ -48,23 +41,9 @@ nrUE_params_t *get_nrUE_params(void)
   return &nrUE_params;
 }
 
-channel_desc_t *UE2gNB[MAX_MOBILES_PER_GNB][NUMBER_OF_gNB_MAX];
 configmodule_interface_t *uniqCfg = NULL;
 
 NR_IF_Module_t *NR_IF_Module_init(int Mod_id) { return (NULL); }
-
-void e1_bearer_context_setup(const e1ap_bearer_setup_req_t *req)
-{
-  abort();
-}
-void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req)
-{
-  abort();
-}
-void e1_bearer_release_cmd(const e1ap_bearer_release_cmd_t *cmd)
-{
-  abort();
-}
 
 int main(int argc, char *argv[])
 {
@@ -78,7 +57,7 @@ int main(int argc, char *argv[])
   double **s_re, **s_im, **r_re, **r_im;
   int trial, n_trials = 1, delay = 0;
   double maxDoppler = 0.0;
-  uint8_t n_tx = 1, n_rx = 1;
+  uint8_t n_tx = 1, n_rx = 1, n_ports = 0;
   channel_desc_t *UE2gNB;
   uint8_t extended_prefix_flag = 0;
   SCM_t channel_model = AWGN;
@@ -94,14 +73,14 @@ int main(int argc, char *argv[])
   int print_perf = 0;
   int slot = 8;
   int frame = 1;
-  cpuf = get_cpu_freq_GHz();
   double DS_TDL = .03;
   int threequarter_fs = 0;
   uint64_t SSB_positions = 0x01;
   uint16_t Nid_cell = 0;
 
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_SRSSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
 
   randominit();
@@ -110,13 +89,12 @@ int main(int argc, char *argv[])
   InitSinLUT();
 
   int c;
-  while ((c = getopt(argc, argv, "--:O:a:b:c:d:e:f:g:h:i:kl:m:n:p:s:u:y:z:A:B:C:H:PR:S:L:")) != -1) {
+  while ((c = getopt(argc, argv, "--:O:a:b:c:d:e:f:g:h:i:kl:m:n:p:q:s:u:y:z:A:B:C:H:PR:S:L:")) != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
     if (c == 1 || c == '-' || c == 'O')
       continue;
 
-    printf("handling optarg %c\n", c);
     switch (c) {
       case 'a':
         srs_start_symbol = atoi(optarg);
@@ -142,7 +120,7 @@ int main(int argc, char *argv[])
 
       case 'e':
         srs_comb_size = atoi(optarg);
-        AssertFatal(srs_comb_size >= 0 && srs_comb_size < 2, "comb_size %d is not in 0 or 1\n", srs_comb_size);
+        AssertFatal(srs_comb_size >= 0 && srs_comb_size < 2, "comb_size %d is not 0 or 1\n", srs_comb_size);
         break;
 
       case 'f':
@@ -151,6 +129,8 @@ int main(int argc, char *argv[])
           AssertFatal(srs_comb_offset >= 0 && srs_comb_offset <= 1, "comb_offset %d is not in 0...1\n", srs_comb_offset);
         } else if (srs_comb_size == 1) {
           AssertFatal(srs_comb_offset >= 0 && srs_comb_offset <= 3, "comb_offset %d is not in 0...3\n", srs_comb_offset);
+        } else if (srs_comb_size == 2) {
+          AssertFatal(srs_comb_offset >= 0 && srs_comb_offset <= 7, "comb_offset %d is not in 0...7\n", srs_comb_offset);
         }
         break;
 
@@ -177,7 +157,7 @@ int main(int argc, char *argv[])
             exit(-1);
         }
 
-        if (optarg[1] == ',') {
+        if (strlen(optarg) > 2 && optarg[1] == ',') {
           switch (optarg[2]) {
             case 'l':
               corr_level = CORR_LEVEL_LOW;
@@ -190,10 +170,11 @@ int main(int argc, char *argv[])
               break;
             default:
               printf("Invalid correlation level!\n");
+              exit(-1);
           }
         }
 
-        if (optarg[3] == ',') {
+        if (strlen(optarg) > 3 && optarg[3] == ',') {
           maxDoppler = atoi(&optarg[4]);
           printf("Maximum Doppler Frequency: %.0f Hz\n", maxDoppler);
         }
@@ -202,9 +183,11 @@ int main(int argc, char *argv[])
       case 'i':
         srs_cyclic_shift = atoi(optarg);
         if (srs_comb_size == 0) {
-          AssertFatal(srs_cyclic_shift >= 0 && srs_cyclic_shift <= 7, "comb_shift %d is not in 0...7\n", srs_cyclic_shift);
+          AssertFatal(srs_cyclic_shift >= 0 && srs_cyclic_shift <= 7, "cyclic_shift %d is not in 0...7\n", srs_cyclic_shift);
         } else if (srs_comb_size == 1) {
-          AssertFatal(srs_cyclic_shift >= 0 && srs_cyclic_shift <= 11, "comb_shift %d is not in 0...11\n", srs_cyclic_shift);
+          AssertFatal(srs_cyclic_shift >= 0 && srs_cyclic_shift <= 11, "cyclic_shift %d is not in 0...11\n", srs_cyclic_shift);
+        } else if (srs_comb_size == 2) {
+          AssertFatal(srs_cyclic_shift >= 0 && srs_cyclic_shift <= 5, "cyclic_shift %d is not in 0...5\n", srs_cyclic_shift);
         }
         break;
 
@@ -221,6 +204,14 @@ int main(int argc, char *argv[])
         extended_prefix_flag = 1;
         break;
 
+      case 'q':
+        n_ports = atoi(optarg);
+        if (n_ports > 3) {
+          printf("Unsupported number of antenna ports %d\n", n_ports);
+          exit(-1);
+        }
+        break;
+
       case 's':
         snr0 = atof(optarg);
         printf("Setting SNR0 to %f\n", snr0);
@@ -232,7 +223,7 @@ int main(int argc, char *argv[])
 
       case 'y':
         n_tx = atoi(optarg);
-        if ((n_tx == 0) || (n_tx > 4)) {
+        if ((n_tx == 0) || (n_tx > 8)) {
           printf("Unsupported number of tx antennas %d\n", n_tx);
           exit(-1);
         }
@@ -270,8 +261,10 @@ int main(int argc, char *argv[])
         loglvl = atoi(optarg);
         break;
 
-      default:
+      case '?':
+        printf("Unknown option or missing argument: -%c\n", optopt);
       case 'h':
+      default:
         printf("%s -h(elp)\n", argv[0]);
         printf("-a SRS starting symbol (8 .. 13)\n");
         printf("-b SRS number of symbols (1, 2, 4)\n");
@@ -283,19 +276,20 @@ int main(int argc, char *argv[])
             "-g Channel model configuration. Arguments list: Number of arguments = 3, {Channel model: [A] TDLA30, [B] TDLB100, [C] "
             "TDLC300}, {Correlation: [l] Low, [m] Medium, [h] High}, {Maximum Doppler shift} e.g. -g A,l,10\n");
         printf("-h This message\n");
+        printf("-H Slot number\n");
         printf("-i SRS cyclic shift, 0 .. 7 (comb size 2), 0 .. 11 (comb size 4) \n");
         printf("-k 3/4 sampling\n");
+        printf("-L <log level, 0(errors), 1(warning), 2(info) 3(debug) 4 (trace)>\n");
         printf("-n Number of trials to simulate\n");
         printf("-p Use extended prefix mode\n");
+        printf("-P Print SRS performances\n");
+        printf("-q number of antenna ports, 0 (1 port), 1 (2 ports), 2 (4 ports), 3 (8 ports)\n");
+        printf("-R Maximum number of available resorce blocks (N_RB_DL)\n");
         printf("-s Starting SNR, runs from SNR0 to SNR0 + 10 dB if ending SNR isn't given\n");
         printf("-S Ending SNR, runs from SNR0 to SNR1\n");
         printf("-u Set the numerology\n");
         printf("-y Number of TX antennas used at UE\n");
         printf("-z Number of RX antennas used at gNB\n");
-        printf("-H Slot number\n");
-        printf("-L <log level, 0(errors), 1(warning), 2(info) 3(debug) 4 (trace)>\n");
-        printf("-P Print SRS performances\n");
-        printf("-R Maximum number of available resorce blocks (N_RB_DL)\n");
         exit(-1);
         break;
     }
@@ -303,6 +297,11 @@ int main(int argc, char *argv[])
 
   logInit();
   set_glog(loglvl);
+
+  if ((1 << n_ports) > min(n_tx, n_rx)) {
+    printf("Unsupported port configuration\n");
+    exit(-1);
+  }
 
   int ret = 1;
 
@@ -313,7 +312,7 @@ int main(int argc, char *argv[])
   get_samplerate_and_bw(mu, N_RB_DL, threequarter_fs, &sampling_rate, &tx_bandwidth, &rx_bandwidth);
 
   // Initialize gNB
-  gNB = calloc_or_fail(1, sizeof(PHY_VARS_gNB));
+  PHY_VARS_gNB *gNB = calloc_or_fail(1, sizeof(PHY_VARS_gNB));
   gNB->ofdm_offset_divisor = UINT_MAX;
   gNB->RU_list[0] = calloc_or_fail(1, sizeof(**gNB->RU_list));
   gNB->RU_list[0]->rfdevice.openair0_cfg = openair0_cfg_g;
@@ -331,7 +330,7 @@ int main(int argc, char *argv[])
   phy_init_nr_gNB(gNB);
 
   // Initialize UE
-  UE = calloc_or_fail(1, sizeof(PHY_VARS_NR_UE));
+  PHY_VARS_NR_UE *UE = calloc_or_fail(1, sizeof(PHY_VARS_NR_UE));
   memcpy(&UE->frame_parms, fp, sizeof(NR_DL_FRAME_PARMS)); // setting same frame parameters as gNB
 
   /* RU handles rxdataF, and gNB just has a pointer. Here, we don't have an RU,
@@ -407,9 +406,7 @@ int main(int argc, char *argv[])
                                 .bwp_start = NRRIV2PRBOFFSET(locationAndBandwidth, 275),
                                 .subcarrier_spacing = fp->numerology_index,
                                 .cyclic_prefix = extended_prefix_flag,
-                                .num_ant_ports = n_tx == 4   ? 2
-                                                 : n_tx == 2 ? 1
-                                                             : 0,
+                                .num_ant_ports = n_ports,
                                 .num_symbols = nb_symb_srs,
                                 .num_repetitions = 0, // Value: 0 = 1, 1 = 2, 2 = 4
                                 .time_start_position = srs_start_symbol,
@@ -427,7 +424,7 @@ int main(int argc, char *argv[])
                                 .t_srs = 1,
                                 .t_offset = 0,
                                 .srs_parameters_v4.srs_bandwidth_size = m_SRS[srs_pdu.config_index],
-                                .srs_parameters_v4.usage = 1 << NR_SRS_ResourceSet__usage_codebook,
+                                .srs_parameters_v4.usage = 1 << NFAPI_NR_SRS_BEAMMANAGEMENT,
                                 .srs_parameters_v4.report_type[0] = 1,
                                 .srs_parameters_v4.iq_representation = 1,
                                 .srs_parameters_v4.prg_size = 1,
@@ -508,13 +505,13 @@ int main(int argc, char *argv[])
     symbol_offset += (idx_sym % (0x7 << fp->numerology_index)) ? fp->nb_prefix_samples : fp->nb_prefix_samples0;
 
   symbol_offset += ofdm_symbol_size * srs_start_symbol;
-  int symbol_length = ofdm_symbol_size + (idx_sym % (0x7 << fp->numerology_index)) ? fp->nb_prefix_samples : fp->nb_prefix_samples0;
+  int symbol_length =
+      ofdm_symbol_size + ((idx_sym % (0x7 << fp->numerology_index)) ? fp->nb_prefix_samples : fp->nb_prefix_samples0);
 
   // Compute transmitter energy level
   double txlev_sum = compute_tx_energy_level(txdata, n_tx, symbol_offset, symbol_length, n_trials);
 
   for (SNR = snr0; SNR <= snr1 && !stop; SNR += snr_step) {
-    varArray_t *table_rx = initVarArray(1000, sizeof(double));
     reset_meas(&gNB->rx_srs_stats);
     reset_meas(&gNB->generate_srs_stats);
     reset_meas(&gNB->get_srs_signal_stats);
@@ -522,10 +519,12 @@ int main(int argc, char *argv[])
     reset_meas(&gNB->srs_timing_advance_stats);
 
     double sum_srs_snr = 0;
+    int valid_srs_estimates = 0;
     int tao_ns_count = 0;
     for (trial = 0; trial < n_trials && !stop; trial++) {
       // Estimate noise power from the transmitter level and SNR
-      double sigma = compute_noise_variance(txlev_sum, ofdm_symbol_size, srs_pdu.bwp_size, 1, SNR, n_trials);
+      int srs_K_TC = 2 << srs_comb_size;
+      double sigma = compute_noise_variance(txlev_sum, ofdm_symbol_size, srs_pdu.bwp_size / srs_K_TC, 1 << n_ports, SNR, n_trials);
 
       //----------- Apply propagation channel ----------------------------
       multipath_channel(UE2gNB, s_re, s_im, r_re, r_im, slot_length, 0, (n_trials == 1) ? 1 : 0);
@@ -546,12 +545,19 @@ int main(int argc, char *argv[])
       //----------- OFDM Demodulation and RX rotation--------------------------
       nr_ofdm_demod_and_rx_rotation(rxdata, gNB->common_vars.rxdataF, fp, n_rx, slot, slot_offsetF, link_type_ul, was_symbol_used);
 
+      //----------- Per-slot noise measurement on the unallocated PRBs --------
+      uint32_t rb_mask_ul[14][MAX_BWP_SIZE] = {0};
+      for (int s = 0; s < (1 << srs_pdu.num_symbols); s++)
+        for (int rb = srs_pdu.bwp_start; rb < srs_pdu.bwp_start + srs_pdu.srs_parameters_v4.srs_bandwidth_size; rb++)
+          rb_mask_ul[srs_start_symbol + s][rb] = 1;
+      gNB_I0_measurements(gNB, slot, srs_start_symbol, 1 << srs_pdu.num_symbols, rb_mask_ul);
+
       //----------- UE RX SRS procedures ---------------------
 
       start_meas(&gNB->rx_srs_stats);
       uint8_t N_symb_SRS = 1 << srs_pdu.num_symbols;
       uint8_t N_ap = 1 << srs_pdu.num_ant_ports;
-      int16_t snr_per_rb[srs_pdu.bwp_size];
+      int16_t snr_per_prg[max((int)srs_pdu.beamforming.num_prgs, 1)];
       uint16_t timing_advance_offset;
       int16_t timing_advance_offset_nsec[n_rx];
       int srs_est;
@@ -569,10 +575,16 @@ int main(int argc, char *argv[])
                            &srs_est,
                            &snr,
                            srs_estimated_channel_freq,
-                           snr_per_rb,
+                           snr_per_prg,
                            &timing_advance_offset,
                            timing_advance_offset_nsec);
 
+      if (srs_est < 0) {
+        stop_meas(&gNB->rx_srs_stats);
+        continue;
+      }
+
+      valid_srs_estimates++;
       sum_srs_snr += pow(10, (double)snr / 10.0);
 
       int16_t delay_ns = delay * 1e9 / (fp->samples_per_frame * 100);
@@ -588,12 +600,20 @@ int main(int argc, char *argv[])
       stop_meas(&gNB->rx_srs_stats);
     } // trail loop
     float tao_ns_rate = (float)tao_ns_count / (n_trials * n_rx);
-    float SRS_SNR_dB = 10 * log10(sum_srs_snr / n_trials);
-    printf("Actual SNR : %f, Estimated SNR from SRS %f (dB), TA offset success rate %f %%\n", SNR, SRS_SNR_dB, tao_ns_rate * 100);
+    float SRS_SNR_dB = NAN;
+    if (valid_srs_estimates > 0) {
+      SRS_SNR_dB = 10 * log10(sum_srs_snr / valid_srs_estimates);
+      printf("Actual SNR : %f, Estimated SNR from SRS %f (dB), TA offset success rate %f %%\n", SNR, SRS_SNR_dB, tao_ns_rate * 100);
+    } else {
+      printf("Actual SNR : %f, Estimated SNR from SRS unavailable (no valid estimates), TA offset success rate %f %%\n",
+             SNR,
+             tao_ns_rate * 100);
+    }
+    printf("Valid SRS estimates: %d/%d\n", valid_srs_estimates, trial);
 
     if (print_perf == 1) {
       printf("\ngNB RX\n");
-      printDistribution(&gNB->rx_srs_stats, table_rx, "RX SRS time");
+      printDistribution(&gNB->rx_srs_stats, "RX SRS time");
       printStatIndent(&gNB->generate_srs_stats, "Generate SRS sequence time");
       printStatIndent(&gNB->get_srs_signal_stats, "Get SRS signal time");
       printStatIndent(&gNB->srs_channel_estimation_stats, "SRS channel estimation time");
@@ -601,15 +621,15 @@ int main(int argc, char *argv[])
       printf("\n");
     }
 
-    free(table_rx);
-
     int srs_ret = 1;
-    if (SNR > 30 && SRS_SNR_dB > 30) {
-      srs_ret = 0;
-    } else if (SNR >= SRS_SNR_dB) {
-      srs_ret = SRS_SNR_dB >= 0.7 * SNR ? 0 : 1;
-    } else if (SRS_SNR_dB > SNR) {
-      srs_ret = SNR >= 0.7 * SRS_SNR_dB ? 0 : 1;
+    if (valid_srs_estimates > 0) {
+      if (SNR > 30 && SRS_SNR_dB > 30) {
+        srs_ret = 0;
+      } else if (SNR >= SRS_SNR_dB) {
+        srs_ret = SRS_SNR_dB >= 0.7 * SNR ? 0 : 1;
+      } else if (SRS_SNR_dB > SNR) {
+        srs_ret = SNR >= 0.7 * SRS_SNR_dB ? 0 : 1;
+      }
     }
 
     if (tao_ns_rate > 0.9 && srs_ret == 0) {
@@ -647,9 +667,11 @@ int main(int argc, char *argv[])
   free(r_im);
   free(rxdata);
 
+  free_config_request(&gNB->gNB_config);
   phy_free_nr_gNB(gNB);
   free_channel_desc_scm(UE2gNB);
   free(gNB->RU_list[0]);
+  free(gNB);
   free(UE);
 
   return ret;

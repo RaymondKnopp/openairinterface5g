@@ -5,6 +5,7 @@
 #include "nr_refsig.h"
 #include "openair1/PHY/gold.h"
 #include "ds/hashtable.h"
+#include "log.h"
 
 #define GOLD_HT_SIZE 1024
 static const int grain = 64 / sizeof(uint32_t); // align to 64 bytes for AVX-512
@@ -24,6 +25,7 @@ static void gold_entry_free(void *ptr)
 static uint32_t *gold_generate(uint32_t key, int length)
 {
   uint32_t *seq;
+  AssertFatal(length > 0, "gold_cache: invalid length=%d\n", length);
   int ret = posix_memalign((void **)&seq, 64, length * sizeof(uint32_t));
   AssertFatal(ret == 0, "gold_generate: out of memory\n");
   unsigned int x1 = 0, x2 = key;
@@ -39,7 +41,8 @@ static pthread_once_t gold_key_once = PTHREAD_ONCE_INIT;
 static void delete_table(void *ptr)
 {
   hash_table_t *ht = (hash_table_t *)ptr;
-  hashtable_destroy(&ht);
+  hashtable_destroy(ht, gold_entry_free);
+  free(ptr);
 }
 
 static void make_table_key(void)
@@ -52,8 +55,8 @@ uint32_t *gold_cache(uint32_t key, int length)
   (void)pthread_once(&gold_key_once, make_table_key);
   hash_table_t *ht;
   if ((ht = pthread_getspecific(gold_table_key)) == NULL) {
-    ht = hashtable_create(GOLD_HT_SIZE, NULL, gold_entry_free);
-    AssertFatal(ht, "gold_cache: hashtable_create failed\n");
+    ht = malloc_or_fail(sizeof(*ht));
+    *ht = hashtable_create(GOLD_HT_SIZE, NULL);
     (void)pthread_setspecific(gold_table_key, ht);
   }
 
@@ -64,14 +67,14 @@ uint32_t *gold_cache(uint32_t key, int length)
     if (entry->length >= length)
       return entry->seq;
     // same key but need longer sequence: replace
-    hashtable_remove(ht, key);
+    hashtable_remove(ht, key, gold_entry_free);
   }
 
   entry = malloc(sizeof(*entry));
   AssertFatal(entry, "gold_cache: out of memory\n");
   entry->length = length;
   entry->seq = gold_generate(key, length);
-  hashtable_insert(ht, key, entry);
+  hashtable_insert(ht, key, entry, gold_entry_free);
   LOG_D(PHY, "gold_cache: new entry key=%u len=%d\n", key, length);
   return entry->seq;
 }
@@ -117,15 +120,15 @@ uint32_t *nr_gold_csi_rs(int N_RB_DL, int symbols_per_slot, int slot, int symb, 
   return gold_cache(x2, csi_dmrs_init_length);
 }
 
-uint32_t *nr_gold_prs(int Nid, int slotNum, int symNum)
+uint32_t *nr_gold_prs(int Nid, int symbols_per_slot, int slotNum, int symNum)
 {
   LOG_D(PHY, "Initialised NR-PRS sequence for PCI %d\n", Nid);
   // initial x2 for prs as ts138.211
   uint32_t pow22 = 1 << 22;
   uint32_t pow10 = 1 << 10;
-  uint32_t c_init1 = pow22 * ceil(Nid / 1024);
-  uint32_t c_init2 = pow10 * (slotNum + symNum + 1) * (2 * (Nid % 1024) + 1);
+  uint32_t c_init1 = pow22 * floor(Nid / 1024);
+  uint32_t c_init2 = pow10 * ((symbols_per_slot * slotNum) + symNum + 1) * (2 * (Nid % 1024) + 1);
   uint32_t c_init3 = Nid % 1024;
-  uint32_t x2 = c_init1 + c_init2 + c_init3;
+  uint32_t x2 = (c_init1 + c_init2 + c_init3) % (1U << 31);
   return gold_cache(x2, NR_MAX_PRS_INIT_LENGTH_DWORD);
 }

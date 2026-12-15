@@ -9,8 +9,8 @@
 #define _GNU_SOURCE
 
 #include "mac_defs.h"
-#include "NR_MAC_UE/mac_proto.h"
 #include "NR_MAC-CellGroupConfig.h"
+#include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include "LAYER2/NR_MAC_COMMON/nr_mac_common.h"
 #include "common/utils/nr/nr_common.h"
 #include "executables/softmodem-common.h"
@@ -18,6 +18,13 @@
 #include "RRC/NR_UE/verify_RRC.h"
 #include "RRC/NR_UE/L2_interface_ue.h"
 #include "oai_asn1.h"
+#include "nr_csi_pmi.h"
+
+#define EARTH_MU          3.986004418e14   // m^3/s^2
+#define SMA_OFFSET_M      6500000.0
+#define SMA_STEP_M        4.249e-3
+#define ECC_STEP           1.431e-8
+#define ANGLE_STEP_RAD     2.341e-8
 
 #define ASIGN_P_VAL(dst, src) \
   do {                        \
@@ -68,36 +75,23 @@ static int get_ta_offset(long *n_TimingAdvanceOffset)
 static void set_tdd_config_nr_ue(fapi_nr_tdd_table_t *tdd_table, const frame_structure_t *fs)
 {
   tdd_table->tdd_period_in_slots = fs->numb_slots_period;
-  tdd_table->max_tdd_periodicity_list = malloc(fs->numb_slots_period * sizeof(*tdd_table->max_tdd_periodicity_list));
+  // calloc: a slot only sets the fields of its own type (num_dl of an UL slot must read 0).
+  tdd_table->max_tdd_periodicity_list = calloc_or_fail(fs->numb_slots_period, sizeof(*tdd_table->max_tdd_periodicity_list));
 
   const tdd_period_config_t *pc = &fs->period_cfg;
   for (int i = 0; i < fs->numb_slots_period; i++) {
     fapi_nr_max_tdd_periodicity_t *period_list = &tdd_table->max_tdd_periodicity_list[i];
-    period_list->max_num_of_symbol_per_slot_list =
-      malloc(NR_SYMBOLS_PER_SLOT * sizeof(*period_list->max_num_of_symbol_per_slot_list));
     if (pc->tdd_slot_bitmap[i].slot_type == TDD_NR_DOWNLINK_SLOT) {
-      for (int s = 0; s < NR_SYMBOLS_PER_SLOT; s++) {
-        period_list->max_num_of_symbol_per_slot_list[s].slot_config = 0;
-      }
+      period_list->num_dl_ul_symbols_list.num_dl = NR_SYMBOLS_PER_SLOT;
     }
     if (pc->tdd_slot_bitmap[i].slot_type == TDD_NR_UPLINK_SLOT) {
-      for (int s = 0; s < NR_SYMBOLS_PER_SLOT; s++) {
-        period_list->max_num_of_symbol_per_slot_list[s].slot_config = 1;
-      }
+      period_list->num_dl_ul_symbols_list.num_ul = NR_SYMBOLS_PER_SLOT;
     }
     if (pc->tdd_slot_bitmap[i].slot_type == TDD_NR_MIXED_SLOT) {
       int dl_symb = pc->tdd_slot_bitmap[i].num_dl_symbols;
       int ul_symb = pc->tdd_slot_bitmap[i].num_ul_symbols;
-      int g_symb = NR_SYMBOLS_PER_SLOT - dl_symb - ul_symb;
-      for (int s = 0; s < dl_symb; s++) {
-        period_list->max_num_of_symbol_per_slot_list[s].slot_config = 0;
-      }
-      for (int s = dl_symb; s < dl_symb + g_symb; s++) {
-        period_list->max_num_of_symbol_per_slot_list[s].slot_config = 2;
-      }
-      for (int s = dl_symb + g_symb; s < NR_SYMBOLS_PER_SLOT; s++) {
-        period_list->max_num_of_symbol_per_slot_list[s].slot_config = 1;
-      }
+      period_list->num_dl_ul_symbols_list.num_dl = dl_symb;
+      period_list->num_dl_ul_symbols_list.num_ul = ul_symb;
     }
   }
 }
@@ -339,6 +333,132 @@ static void prepare_ue_sat_ta(const NR_PositionVelocity_r17_t *sat_pos, fapi_nr_
   ntn_ta->vel_sat_90 = vel_sat_90;
 }
 
+static position_t rotate_orbital_to_eci(position_t p, double raan, double inclination, double arg_periapsis)
+{
+  /* Classical PQW -> ECI transformation: ECI = R3(-RAAN) * R1(-inclination) * R3(-arg_periapsis) * PQW */
+  const double cosO = cos(raan);
+  const double sinO = sin(raan);
+
+  const double cosi = cos(inclination);
+  const double sini = sin(inclination);
+
+  const double cosw = cos(arg_periapsis);
+  const double sinw = sin(arg_periapsis);
+
+  position_t out = {0};
+
+  out.X = (cosO * cosw - sinO * sinw * cosi) * p.X + (-cosO * sinw - sinO * cosw * cosi) * p.Y;
+
+  out.Y = (sinO * cosw + cosO * sinw * cosi) * p.X + (-sinO * sinw + cosO * cosw * cosi) * p.Y;
+
+  out.Z = (sinw * sini) * p.X + (cosw * sini) * p.Y;
+
+  return out;
+}
+
+// prepare data for orbit propagation based on SIB19 EphemerisInfo orbital-r17
+static void prepare_ue_sat_ta_from_orbital(const NR_Orbital_r17_t *sat_pos, fapi_nr_ntn_config_t *ntn_ta)
+{
+  long semi_major_axis_raw = 0;
+
+  /* semiMajorAxis-r17 is INTEGER_t */
+  if (asn_INTEGER2long(&sat_pos->semiMajorAxis_r17, &semi_major_axis_raw) != 0) {
+    LOG_E(NR_MAC, "Cannot decode semiMajorAxis-r17\n");
+    return;
+  }
+
+  /* Decode TS 38.331 orbital parameters */
+  const double semi_major_axis = SMA_OFFSET_M + ((double)semi_major_axis_raw * SMA_STEP_M);
+  const double eccentricity = (double)sat_pos->eccentricity_r17 * ECC_STEP;
+  const double arg_periapsis = (double)sat_pos->periapsis_r17 * ANGLE_STEP_RAD;
+  const double raan = (double)sat_pos->longitude_r17 * ANGLE_STEP_RAD;
+  double inclination = sat_pos->inclination_r17 * ANGLE_STEP_RAD;
+  const double mean_anomaly = (double)sat_pos->meanAnomaly_r17 * ANGLE_STEP_RAD;
+
+  LOG_I(NR_MAC,
+        "Converted decoded NTN Orbital information:\n"
+        "sma=%f m ecc=%e omega=%f rad RAAN=%f rad inc=%f rad mean_a=%f rad\n",
+        semi_major_axis,
+        eccentricity,
+        arg_periapsis,
+        raan,
+        inclination,
+        mean_anomaly);
+
+  /* Solve Kepler equation: M = E - e*sin(E) */
+  double eccentric_anomaly = mean_anomaly;
+
+  for (int i = 0; i < 10; i++) {
+    double delta =
+        (eccentric_anomaly - eccentricity * sin(eccentric_anomaly) - mean_anomaly) / (1.0 - eccentricity * cos(eccentric_anomaly));
+
+    eccentric_anomaly -= delta;
+    if (fabs(delta) < 1e-12)
+      break;
+  }
+
+  /* True anomaly */
+  const double true_anomaly =
+      atan2(sqrt(1.0 - eccentricity * eccentricity) * sin(eccentric_anomaly), cos(eccentric_anomaly) - eccentricity);
+
+  /* Orbital radius */
+  const double radius = semi_major_axis * (1.0 - eccentricity * cos(eccentric_anomaly));
+
+  /* Position in perifocal frame (PQW) */
+  position_t pos_pf = {radius * cos(true_anomaly), radius * sin(true_anomaly), 0};
+
+  /* Velocity in perifocal frame */
+  const double velocity_factor = sqrt(EARTH_MU / (semi_major_axis * (1.0 - eccentricity * eccentricity)));
+
+  position_t vel_pf = {-velocity_factor * sin(true_anomaly), velocity_factor * (eccentricity + cos(true_anomaly)), 0};
+
+  /* PQW -> ECI */
+  position_t pos_sat = rotate_orbital_to_eci(pos_pf, raan, inclination, arg_periapsis);
+
+  position_t vel_sat = rotate_orbital_to_eci(vel_pf, raan, inclination, arg_periapsis);
+
+  /* Calculate TA helper values */
+  const double radius_m = sqrt(pos_sat.X * pos_sat.X + pos_sat.Y * pos_sat.Y + pos_sat.Z * pos_sat.Z);
+  const double velocity_mps = sqrt(vel_sat.X * vel_sat.X + vel_sat.Y * vel_sat.Y + vel_sat.Z * vel_sat.Z);
+
+  double omega = 0;
+  position_t pos_sat_90 = {0};
+  position_t vel_sat_90 = {0};
+
+  if (velocity_mps > 1000) {
+    omega = velocity_mps / (radius_m * 1000.0);
+
+    double scaling = radius_m / velocity_mps;
+
+    pos_sat_90 = (position_t){vel_sat.X * scaling, vel_sat.Y * scaling, vel_sat.Z * scaling};
+
+    scaling = -velocity_mps / radius_m;
+
+    vel_sat_90 = (position_t){pos_sat.X * scaling, pos_sat.Y * scaling, pos_sat.Z * scaling};
+  } else {
+    pos_sat_90 = pos_sat;
+    vel_sat_90 = vel_sat;
+  }
+
+  LOG_I(NR_MAC,
+        "Satellite orbital radius %f m\n"
+        "Position ECI {%f,%f,%f} m\n"
+        "Velocity ECI {%f,%f,%f} m/s\n",
+        radius_m,
+        pos_sat.X,
+        pos_sat.Y,
+        pos_sat.Z,
+        vel_sat.X,
+        vel_sat.Y,
+        vel_sat.Z);
+
+  ntn_ta->omega = omega;
+  ntn_ta->pos_sat_0 = pos_sat;
+  ntn_ta->pos_sat_90 = pos_sat_90;
+  ntn_ta->vel_sat_0 = vel_sat;
+  ntn_ta->vel_sat_90 = vel_sat_90;
+}
+
 // populate ntn_ta structure from mac
 static void configure_ntn_ta(fapi_nr_ntn_config_t *ntn_ta,
                              const NR_NTN_Config_r17_t *ntn_Config_r17,
@@ -403,8 +523,13 @@ static void configure_ntn_ta(fapi_nr_ntn_config_t *ntn_ta,
       const NR_PositionVelocity_r17_t *position_velocity = ephemeris_info->choice.positionVelocity_r17;
       AssertFatal(position_velocity, "position_velocity should not be NULL here\n");
       prepare_ue_sat_ta(position_velocity, ntn_ta);
+    } else if (ephemeris_info->present == NR_EphemerisInfo_r17_PR_orbital_r17) {
+      LOG_I(NR_MAC, "NTN Config orbital_r17\n");
+      const NR_Orbital_r17_t *orbital = ephemeris_info->choice.orbital_r17;
+      AssertFatal(orbital, "orbital should not be NULL here\n");
+      prepare_ue_sat_ta_from_orbital(orbital, ntn_ta);
     } else {
-      LOG_W(NR_MAC, "NR UE currently supports only ephemerisInfo_r17 of type positionVelocity_r17\n");
+      LOG_W(NR_MAC, "NR UE currently supports only ephemerisInfo_r17 of type positionVelocity_r17 or orbital_r17\n");
       ntn_ta->omega = 0;
       ntn_ta->pos_sat_0 = (position_t){0, 0, 0};
       ntn_ta->pos_sat_90 = (position_t){0, 0, 0};
@@ -624,12 +749,22 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
   }
 }
 
+static void free_coreset(NR_ControlResourceSet_t *coreset)
+{
+  ASN_STRUCT_FREE(asn_DEF_NR_ControlResourceSet, coreset);
+}
+
+static void free_search_space(NR_SearchSpace_t *search_space)
+{
+  ASN_STRUCT_FREE(asn_DEF_NR_SearchSpace, search_space);
+}
+
 static void release_common_ss_cset(NR_BWP_PDCCH_t *pdcch)
 {
   pdcch->otherSI_SS_id = -1;
   pdcch->ra_SS_id = -1;
   pdcch->paging_SS_id = -1;
-  asn1cFreeSeq(asn_DEF_NR_SearchSpace, pdcch->list_common_SS);
+  asn_sequence_empty(&pdcch->list_common_SS);
   asn1cFreeStruc(asn_DEF_NR_ControlResourceSet, pdcch->commonControlResourceSet);
 }
 
@@ -699,6 +834,7 @@ static void configure_common_ss_coreset(NR_BWP_PDCCH_t *pdcch, NR_PDCCH_ConfigCo
   if (!pdcch_ConfigCommon)
     return;
 
+  pdcch->list_common_SS.free = free_search_space;
   if (pdcch_ConfigCommon->commonSearchSpaceList)
     update_ss((void *)&pdcch->list_common_SS, (void *)&pdcch_ConfigCommon->commonSearchSpaceList->list);
 
@@ -713,18 +849,18 @@ static void modlist_coreset(NR_ControlResourceSet_t *source, NR_ControlResourceS
 {
   target->controlResourceSetId = source->controlResourceSetId;
   target->frequencyDomainResources.size = source->frequencyDomainResources.size;
+  target->frequencyDomainResources.bits_unused = source->frequencyDomainResources.bits_unused;
   if (!target->frequencyDomainResources.buf)
     target->frequencyDomainResources.buf =
-        calloc(target->frequencyDomainResources.size, sizeof(*target->frequencyDomainResources.buf));
+        calloc_or_fail(target->frequencyDomainResources.size, sizeof(*target->frequencyDomainResources.buf));
   for (int i = 0; i < source->frequencyDomainResources.size; i++)
     target->frequencyDomainResources.buf[i] = source->frequencyDomainResources.buf[i];
   target->duration = source->duration;
   target->precoderGranularity = source->precoderGranularity;
-  long *shiftIndex = NULL;
-  if (target->cce_REG_MappingType.present == NR_ControlResourceSet__cce_REG_MappingType_PR_interleaved)
-    shiftIndex = target->cce_REG_MappingType.choice.interleaved->shiftIndex;
   if (source->cce_REG_MappingType.present == NR_ControlResourceSet__cce_REG_MappingType_PR_interleaved) {
     target->cce_REG_MappingType.present = NR_ControlResourceSet__cce_REG_MappingType_PR_interleaved;
+    if (!target->cce_REG_MappingType.choice.interleaved)
+      target->cce_REG_MappingType.choice.interleaved = calloc_or_fail(1, sizeof(*target->cce_REG_MappingType.choice.interleaved));
     target->cce_REG_MappingType.choice.interleaved->reg_BundleSize = source->cce_REG_MappingType.choice.interleaved->reg_BundleSize;
     target->cce_REG_MappingType.choice.interleaved->interleaverSize =
         source->cce_REG_MappingType.choice.interleaved->interleaverSize;
@@ -732,13 +868,19 @@ static void modlist_coreset(NR_ControlResourceSet_t *source, NR_ControlResourceS
               source->cce_REG_MappingType.choice.interleaved->shiftIndex,
               long);
   } else {
-    free(shiftIndex);
+    if (target->cce_REG_MappingType.present == NR_ControlResourceSet__cce_REG_MappingType_PR_interleaved) {
+      if (target->cce_REG_MappingType.choice.interleaved) {
+        free(target->cce_REG_MappingType.choice.interleaved->shiftIndex);
+        free(target->cce_REG_MappingType.choice.interleaved);
+      }
+    }
     target->cce_REG_MappingType = source->cce_REG_MappingType;
+    target->cce_REG_MappingType.choice.interleaved = NULL;
   }
   UPDATE_IE(target->tci_PresentInDCI, source->tci_PresentInDCI, long);
   UPDATE_IE(target->pdcch_DMRS_ScramblingID, source->pdcch_DMRS_ScramblingID, long);
   // TCI States
-  if (source->tci_StatesPDCCH_ToReleaseList) {
+  if (source->tci_StatesPDCCH_ToReleaseList && target->tci_StatesPDCCH_ToAddList) {
     for (int i = 0; i < source->tci_StatesPDCCH_ToReleaseList->list.count; i++) {
       long id = *source->tci_StatesPDCCH_ToReleaseList->list.array[i];
       int j;
@@ -762,7 +904,7 @@ static void modlist_coreset(NR_ControlResourceSet_t *source, NR_ControlResourceS
             break;
         }
         if (j == target->tci_StatesPDCCH_ToAddList->list.count) {
-          long *tci_id = calloc(1, sizeof(*tci_id));
+          long *tci_id = calloc_or_fail(1, sizeof(*tci_id));
           *tci_id = id;
           ASN_SEQUENCE_ADD(&target->tci_StatesPDCCH_ToAddList->list, tci_id);
         }
@@ -779,6 +921,8 @@ static void configure_ss_coreset(NR_BWP_PDCCH_t *pdcch, NR_PDCCH_Config_t *pdcch
 {
   if (!pdcch_Config)
     return;
+  pdcch->list_Coreset.free = free_coreset;
+  pdcch->list_SS.free = free_search_space;
   if (pdcch_Config->controlResourceSetToAddModList) {
     for (int i = 0; i < pdcch_Config->controlResourceSetToAddModList->list.count; i++) {
       NR_ControlResourceSet_t *source_coreset = pdcch_Config->controlResourceSetToAddModList->list.array[i];
@@ -790,7 +934,7 @@ static void configure_ss_coreset(NR_BWP_PDCCH_t *pdcch, NR_PDCCH_Config_t *pdcch
         }
       }
       if (!target_coreset) {
-        target_coreset = calloc(1, sizeof(*target_coreset));
+        target_coreset = calloc_or_fail(1, sizeof(*target_coreset));
         ASN_SEQUENCE_ADD(&pdcch->list_Coreset, target_coreset);
       }
       modlist_coreset(source_coreset, target_coreset);
@@ -1125,7 +1269,8 @@ void nr_rrc_mac_config_req_mib(module_id_t module_id, int cc_idP, NR_MIB_t *mib,
   if (get_softmodem_params()->phy_test)
     mac->state = UE_CONNECTED;
   else if (mac->state == UE_NOT_SYNC_RECONF)
-    mac->state = UE_PERFORMING_RA;
+    // cell other than the serving cell: wait for its SIB1 before RA
+    mac->state = mac->physCellId == mac->phy_config.config_req.cell_config.phy_cell_id ? UE_PERFORMING_RA : UE_NOT_SYNC;
 
   ret = pthread_mutex_unlock(&mac->if_mutex);
   AssertFatal(!ret, "mutex failed %d\n", ret);
@@ -1680,10 +1825,8 @@ static void configure_dedicated_BWP_dl(NR_UE_MAC_INST_t *mac, int bwp_id, NR_BWP
     }
     if (dl_dedicated->pdcch_Config) {
       if (dl_dedicated->pdcch_Config->present == NR_SetupRelease_PDCCH_Config_PR_release) {
-        for (int i = pdcch->list_Coreset.count; i > 0 ; i--)
-          asn_sequence_del(&pdcch->list_Coreset, i - 1, 1);
-        for (int i = pdcch->list_SS.count; i > 0 ; i--)
-          asn_sequence_del(&pdcch->list_SS, i - 1, 1);
+        asn_sequence_empty(&pdcch->list_Coreset);
+        asn_sequence_empty(&pdcch->list_SS);
       }
       if (dl_dedicated->pdcch_Config->present == NR_SetupRelease_PDCCH_Config_PR_setup)
         configure_ss_coreset(pdcch, dl_dedicated->pdcch_Config->choice.setup);
@@ -1790,6 +1933,11 @@ static void configure_common_BWP_ul(NR_UE_MAC_INST_t *mac, int bwp_id, NR_BWP_Up
       HANDLE_SETUPRELEASE_DIRECT(bwp->rach_ConfigCommon, rachcommon, NR_RACH_ConfigCommon_t, asn_DEF_NR_RACH_ConfigCommon);
     }
     if (ul_common->ext1 && ul_common->ext1->msgA_ConfigCommon_r16) {
+      NR_MsgA_ConfigCommon_r16_t *msgacc = ul_common->ext1->msgA_ConfigCommon_r16->choice.setup;
+      if (msgacc->rach_ConfigCommonTwoStepRA_r16.msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16) {
+        mac->ssb_ro_preambles =
+            get_ssb_ro_preambles_2step(msgacc->rach_ConfigCommonTwoStepRA_r16.msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16);
+      }
       HANDLE_SETUPRELEASE_DIRECT(bwp->msgA_ConfigCommon_r16,
                                  ul_common->ext1->msgA_ConfigCommon_r16,
                                  NR_MsgA_ConfigCommon_r16_t,
@@ -1914,6 +2062,14 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       // TS 38.331 Section 5.2.2.6, TS 38.321 Section 5.2a
       // Flush all HARQ buffers and Stop UL transmissions
       handle_ulsync_loss(mac);
+      break;
+    case T304_EXPIRED:
+      // TS 38.331 5.3.5.8.3: release rach-ConfigDedicated, revert back to the source PCell
+      if (mac->ra.rach_ConfigDedicated)
+        asn1cFreeStruc(asn_DEF_NR_RACH_ConfigDedicated, mac->ra.rach_ConfigDedicated);
+      mac->physCellId = mac->ho_source.physCellId;
+      mac->phy_config.config_req.carrier_config.dl_frequency = mac->ho_source.dl_frequency;
+      mac->phy_config.config_req.carrier_config.uplink_frequency = mac->ho_source.uplink_frequency;
       break;
     default:
       AssertFatal(false, "Invalid MAC reset cause %d\n", cause);
@@ -2051,7 +2207,9 @@ static void nr_mac_start_ra(NR_UE_MAC_INST_t *mac, module_id_t module_id, nr_mac
       mac->state = UE_PERFORMING_RA;
       break;
     case NR_MAC_RA_START_REESTABLISHMENT: {
-      fapi_nr_synch_request_t sync_req = {.target_Nid_cell = mac->physCellId, .ssb_bw_scan = false};
+      // cell selection on any PCI, intra-frequency only for now
+      LOG_A(NR_MAC, "RA re-establishment: starting cell selection\n");
+      fapi_nr_synch_request_t sync_req = {.target_Nid_cell = -1, .ssb_bw_scan = true};
       reset_mac_inst(mac);
       nr_ue_mac_default_configs(mac);
       nr_ue_reset_sync_state(mac, true);
@@ -2084,7 +2242,7 @@ void nr_rrc_mac_start_ra(module_id_t module_id, nr_mac_ra_start_cause_t cause)
   AssertFatal(!ret, "mutex failed %d\n", ret);
 }
 
-void nr_rrc_mac_config_req_sib1(module_id_t module_id, int cc_idP, NR_SIB1_t *sib1, bool can_start_ra)
+void nr_rrc_mac_config_req_sib1(module_id_t module_id, int cc_idP, NR_SIB1_t *sib1, bool can_start_ra, bool dedicated_sib1)
 {
   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
   int ret = pthread_mutex_lock(&mac->if_mutex);
@@ -2095,32 +2253,39 @@ void nr_rrc_mac_config_req_sib1(module_id_t module_id, int cc_idP, NR_SIB1_t *si
       && sib1->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension) {
     si_SchedulingInfo_v1700 = sib1->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension->si_SchedulingInfo_v1700;
   }
+
+  configure_si_schedulingInfo(mac, si_SchedulingInfo, si_SchedulingInfo_v1700);
   NR_ServingCellConfigCommonSIB_t *scc = sib1->servingCellConfigCommon;
   AssertFatal(scc, "SIB1 SCC should not be NULL\n");
-  UPDATE_IE(mac->tdd_UL_DL_ConfigurationCommon, scc->tdd_UL_DL_ConfigurationCommon, NR_TDD_UL_DL_ConfigCommon_t);
-  configure_si_schedulingInfo(mac, si_SchedulingInfo, si_SchedulingInfo_v1700);
   configure_pcch_config(mac, scc);
 
-  config_common_ue_sa(mac, scc, cc_idP);
-
-  // Build the list of all the valid/transmitted SSBs according to the config
-  LOG_D(NR_MAC, "Build SSB list\n");
-  build_ssb_list(mac);
-
-  int bwp_id = 0;
-  configure_common_BWP_dl(mac, bwp_id, &scc->downlinkConfigCommon.initialDownlinkBWP);
-  if (scc->uplinkConfigCommon) {
+  if (scc->uplinkConfigCommon)
     mac->timeAlignmentTimerCommon = scc->uplinkConfigCommon->timeAlignmentTimerCommon;
-    configure_common_BWP_ul(mac, bwp_id, &scc->uplinkConfigCommon->initialUplinkBWP);
-  }
-  // set current BWP only if coming from non-connected state
-  // otherwise it is just a periodically update of the SIB1 content
-  if (mac->state < UE_CONNECTED) {
-    mac->current_DL_BWP = get_dl_bwp_structure(mac, 0, false);
-    AssertFatal(mac->current_DL_BWP, "Couldn't find DL-BWP0\n");
-    mac->current_UL_BWP = get_ul_bwp_structure(mac, 0, false);
-    AssertFatal(mac->current_UL_BWP, "Couldn't find DL-BWP0\n");
-    configure_timeAlignmentTimer(&mac->time_alignment_timer, mac->timeAlignmentTimerCommon, mac->current_UL_BWP->scs);
+
+  // If dedicatedSIB1-Delivery together with reconfigurationWithSync
+  // The field has the same values as the corresponding configuration in servingCellConfigCommon
+  if (!dedicated_sib1) {
+    UPDATE_IE(mac->tdd_UL_DL_ConfigurationCommon, scc->tdd_UL_DL_ConfigurationCommon, NR_TDD_UL_DL_ConfigCommon_t);
+
+    config_common_ue_sa(mac, scc, cc_idP);
+
+    // Build the list of all the valid/transmitted SSBs according to the config
+    LOG_D(NR_MAC, "Build SSB list\n");
+    build_ssb_list(mac);
+
+    int bwp_id = 0;
+    configure_common_BWP_dl(mac, bwp_id, &scc->downlinkConfigCommon.initialDownlinkBWP);
+    if (scc->uplinkConfigCommon)
+      configure_common_BWP_ul(mac, bwp_id, &scc->uplinkConfigCommon->initialUplinkBWP);
+    // set current BWP only if coming from non-connected state
+    // otherwise it is just a periodically update of the SIB1 content
+    if (mac->state < UE_CONNECTED) {
+      mac->current_DL_BWP = get_dl_bwp_structure(mac, 0, false);
+      AssertFatal(mac->current_DL_BWP, "Couldn't find DL-BWP0\n");
+      mac->current_UL_BWP = get_ul_bwp_structure(mac, 0, false);
+      AssertFatal(mac->current_UL_BWP, "Couldn't find DL-BWP0\n");
+      configure_timeAlignmentTimer(&mac->time_alignment_timer, mac->timeAlignmentTimerCommon, mac->current_UL_BWP->scs);
+    }
   }
   if (mac->state == UE_RECEIVING_SIB && can_start_ra)
     mac->state = UE_PERFORMING_RA;
@@ -2156,6 +2321,10 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
                                              int frame,
                                              const NR_ReconfigurationWithSync_t *reconfWithSync)
 {
+  mac->ho_source.physCellId = mac->physCellId;
+  mac->ho_source.dl_frequency = mac->phy_config.config_req.carrier_config.dl_frequency;
+  mac->ho_source.uplink_frequency = mac->phy_config.config_req.carrier_config.uplink_frequency;
+
   reset_mac_inst(mac);
   mac->crnti = reconfWithSync->newUE_Identity;
   LOG_I(NR_MAC, "Configuring CRNTI %x\n", mac->crnti);
@@ -2533,6 +2702,7 @@ static void configure_maccellgroup(NR_UE_MAC_INST_t *mac, const NR_MAC_CellGroup
 
 static void configure_csirs_resource(NR_NZP_CSI_RS_Resource_t *target, NR_NZP_CSI_RS_Resource_t *source)
 {
+  target->nzp_CSI_RS_ResourceId = source->nzp_CSI_RS_ResourceId;
   configure_csi_resourcemapping(&target->resourceMapping, &source->resourceMapping);
   target->powerControlOffset = source->powerControlOffset;
   UPDATE_IE(target->powerControlOffsetSS, source->powerControlOffsetSS, long);
@@ -2545,6 +2715,7 @@ static void configure_csirs_resource(NR_NZP_CSI_RS_Resource_t *target, NR_NZP_CS
 
 static void configure_csiim_resource(NR_CSI_IM_Resource_t *target, NR_CSI_IM_Resource_t *source)
 {
+  target->csi_IM_ResourceId = source->csi_IM_ResourceId;
   if (source->csi_IM_ResourceElementPattern)
     UPDATE_IE(target->csi_IM_ResourceElementPattern,
               source->csi_IM_ResourceElementPattern,
@@ -2705,6 +2876,34 @@ static void configure_servingcell_info(NR_UE_MAC_INST_t *mac, NR_ServingCellConf
   if (scd->csi_MeasConfig) {
     configure_csiconfig(sc_info, scd->csi_MeasConfig, mac->ue_id);
     compute_csi_bitlen(sc_info->csi_MeasConfig, mac->csi_report_template);
+    const struct NR_CSI_MeasConfig__csi_ReportConfigToAddModList *reports = sc_info->csi_MeasConfig->csi_ReportConfigToAddModList;
+    for (int i = 0; reports && i < reports->list.count; i++) {
+      const nr_csi_report_t *csi_report = &mac->csi_report_template[i];
+      if (csi_report->N1 > 0 && csi_report->codebook_mode != 1)
+        LOG_W(NR_MAC,
+              "CSI report %ld: codebookMode %d not supported, PMI not measured\n",
+              csi_report->reportConfigId,
+              csi_report->codebook_mode);
+      const NR_CSI_ReportConfig__reportQuantity_PR q = csi_report->reportQuantity_type;
+      const bool with_ri = q == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_PMI_CQI
+                           || q == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_i1
+                           || q == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_i1_CQI
+                           || q == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_CQI
+                           || q == NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_LI_PMI_CQI;
+      if (with_ri && csi_report->csi_meas_bitlen.ri_restriction == 0)
+        LOG_W(NR_MAC, "CSI report %ld: RI restriction allows no rank, CQI 0\n", csi_report->reportConfigId);
+      else if (csi_report->codebook_mode == 1
+          && nr_csi_ri_pmi_all_restricted(csi_report->N1,
+                                          csi_report->N2,
+                                          NR_CSI_PMI_MAX_RANK,
+                                          csi_report->csi_meas_bitlen.ri_restriction,
+                                          csi_report->codebook_subset))
+        LOG_W(NR_MAC,
+              "CSI report %ld: no rank allowed by RI restriction 0x%02x has a precoder allowed by the codebook subset "
+              "restriction, CQI 0\n",
+              csi_report->reportConfigId,
+              csi_report->csi_meas_bitlen.ri_restriction);
+    }
   }
 
   if (scd->supplementaryUplink)
@@ -2857,10 +3056,8 @@ void release_dl_BWP(NR_UE_MAC_INST_t *mac, int index)
 
   NR_BWP_PDCCH_t *pdcch = &mac->config_BWP_PDCCH[bwp_id];
   release_common_ss_cset(pdcch);
-  for (int i = pdcch->list_Coreset.count; i > 0 ; i--)
-    asn_sequence_del(&pdcch->list_Coreset, i - 1, 1);
-  for (int i = pdcch->list_SS.count; i > 0 ; i--)
-    asn_sequence_del(&pdcch->list_SS, i - 1, 1);
+  asn_sequence_empty(&pdcch->list_Coreset);
+  asn_sequence_empty(&pdcch->list_SS);
 }
 
 void release_ul_BWP(NR_UE_MAC_INST_t *mac, int index)
@@ -2932,33 +3129,26 @@ static void handle_mac_uecap_info(NR_UE_MAC_INST_t *mac, NR_UE_NR_Capability_t *
 {
   if (!ue_Capability->featureSets)
     return;
-  if (ue_Capability->featureSets->featureSetsDownlinkPerCC) {
-    struct NR_FeatureSets__featureSetsDownlinkPerCC *fs_dlcc_list = ue_Capability->featureSets->featureSetsDownlinkPerCC;
-    for (int i = 0; i < fs_dlcc_list->list.count; i++) {
-      NR_FeatureSetDownlinkPerCC_t *fs_dl_cc = fs_dlcc_list->list.array[i];
-      if (mac->current_DL_BWP->scs != fs_dl_cc->supportedSubcarrierSpacingDL)
-        continue;
-      int dl_bw_mhz = mac->phy_config.config_req.carrier_config.dl_bandwidth;
-      if (!supported_bw_comparison(dl_bw_mhz, &fs_dl_cc->supportedBandwidthDL, fs_dl_cc->channelBW_90mhz))
-        continue;
-      if (fs_dl_cc->maxNumberMIMO_LayersPDSCH)
-        mac->uecap_maxMIMO_PDSCH_layers = 2 << *fs_dl_cc->maxNumberMIMO_LayersPDSCH;
-    }
+  struct NR_FeatureSets__featureSetsDownlinkPerCC *fs_dlcc_list = ue_Capability->featureSets->featureSetsDownlinkPerCC;
+  int dl_id = mac->uecap_fs_ids.dl_feature_set_percc_id;
+  if (fs_dlcc_list && dl_id > 0 && dl_id <= fs_dlcc_list->list.count) {
+    NR_FeatureSetDownlinkPerCC_t *fs_dl_cc = fs_dlcc_list->list.array[dl_id - 1];
+    AssertFatal(mac->current_DL_BWP->scs == fs_dl_cc->supportedSubcarrierSpacingDL,
+                "BWP subcarrier spacing doesn't match with featureSetsDownlinkPerCC\n");
+    // No "oneLayer" value exists: single-layer PDSCH is baseline and never reported,
+    // so absence here means 1 layer, not "unknown" (PDSCH always needs >= 1).
+    mac->uecap_maxMIMO_PDSCH_layers = fs_dl_cc->maxNumberMIMO_LayersPDSCH ? 2 << *fs_dl_cc->maxNumberMIMO_LayersPDSCH : 1;
   }
-  if (ue_Capability->featureSets->featureSetsUplinkPerCC) {
-    struct NR_FeatureSets__featureSetsUplinkPerCC *fs_ulcc_list = ue_Capability->featureSets->featureSetsUplinkPerCC;
-    for (int i = 0; i < fs_ulcc_list->list.count; i++) {
-      NR_FeatureSetUplinkPerCC_t *fs_ul_cc = fs_ulcc_list->list.array[i];
-      if (mac->current_UL_BWP->scs != fs_ul_cc->supportedSubcarrierSpacingUL)
-        continue;
-      int ul_bw_mhz = mac->phy_config.config_req.carrier_config.uplink_bandwidth;
-      if (!supported_bw_comparison(ul_bw_mhz, &fs_ul_cc->supportedBandwidthUL, fs_ul_cc->channelBW_90mhz))
-        continue;
-      if (fs_ul_cc->maxNumberMIMO_LayersNonCB_PUSCH)
-        mac->uecap_maxMIMO_PUSCH_layers_nocb = 1 << *fs_ul_cc->maxNumberMIMO_LayersNonCB_PUSCH;
-      if (fs_ul_cc->mimo_CB_PUSCH && fs_ul_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH)
-        mac->uecap_maxMIMO_PUSCH_layers_cb = 1 << *fs_ul_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH;
-    }
+  struct NR_FeatureSets__featureSetsUplinkPerCC *fs_ulcc_list = ue_Capability->featureSets->featureSetsUplinkPerCC;
+  int ul_id = mac->uecap_fs_ids.ul_feature_set_percc_id;
+  if (fs_ulcc_list && ul_id > 0 && ul_id <= fs_ulcc_list->list.count) {
+    NR_FeatureSetUplinkPerCC_t *fs_ul_cc = fs_ulcc_list->list.array[ul_id - 1];
+    AssertFatal(mac->current_UL_BWP->scs == fs_ul_cc->supportedSubcarrierSpacingUL,
+                "BWP subcarrier spacing doesn't match with featureSetsUplinkPerCC\n");
+    if (fs_ul_cc->maxNumberMIMO_LayersNonCB_PUSCH)
+      mac->uecap_maxMIMO_PUSCH_layers_nocb = 1 << *fs_ul_cc->maxNumberMIMO_LayersNonCB_PUSCH;
+    if (fs_ul_cc->mimo_CB_PUSCH && fs_ul_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH)
+      mac->uecap_maxMIMO_PUSCH_layers_cb = 1 << *fs_ul_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH;
   }
 }
 
@@ -3004,8 +3194,14 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
 
   configure_logicalChannelBearer(mac, cell_group_config->rlc_BearerToAddModList, cell_group_config->rlc_BearerToReleaseList);
 
-  if (ue_Capability)
+  if (ue_Capability) {
+    mac->uecap_fs_ids = get_feature_set_ids(ue_Capability,
+                                            mac->nr_band,
+                                            mac->current_DL_BWP->scs,
+                                            mac->phy_config.config_req.carrier_config.dl_bandwidth,
+                                            IS_SA_MODE(get_softmodem_params()) ? NR_SA : EN_DC);
     handle_mac_uecap_info(mac, ue_Capability);
+  }
 
   if (!mac->dl_config_request || !mac->ul_config_request)
     ue_init_config_request(mac, mac->frame_structure.numb_slots_frame);

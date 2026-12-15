@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+/* XnAP message structs: ITTI payload between RRC and XNAP, and XnAP library input/output */
+
 #ifndef XNAP_MESSAGES_TYPES_H_
 #define XNAP_MESSAGES_TYPES_H_
 
@@ -9,6 +11,19 @@
 #include "common/utils/ds/byte_array.h"
 #include "common/platform_types.h"
 #include "common/platform_constants.h"
+#include "openair2/COMMON/sctp_messages_types.h"
+
+#define XNAP_MAX_NB_CANDIDATES 8
+
+#define XNAP_REGISTER_GNB_REQ(mSGpTR)     (mSGpTR)->ittiMsg.xnap_register_gnb_req
+#define XNAP_SETUP_IND(mSGpTR)            (mSGpTR)->ittiMsg.xnap_setup_ind
+#define XNAP_PEER_SHUTDOWN_IND(mSGpTR)    (mSGpTR)->ittiMsg.xnap_peer_shutdown_ind
+#define XNAP_HANDOVER_REQ(mSGpTR)         (mSGpTR)->ittiMsg.xnap_handover_req
+#define XNAP_HANDOVER_REQ_ACK(mSGpTR)     (mSGpTR)->ittiMsg.xnap_handover_req_ack
+#define XNAP_HANDOVER_PREP_FAILURE(mSGpTR) (mSGpTR)->ittiMsg.xnap_handover_prep_failure
+#define XNAP_SN_STATUS_TRANSFER(mSGpTR)   (mSGpTR)->ittiMsg.xnap_sn_status_transfer
+#define XNAP_UE_CONTEXT_RELEASE(mSGpTR)   (mSGpTR)->ittiMsg.xnap_ue_context_release
+#define XNAP_HANDOVER_CANCEL(mSGpTR)      (mSGpTR)->ittiMsg.xnap_handover_cancel
 
 typedef struct {
   // PLMN Identity (M)
@@ -59,6 +74,32 @@ typedef struct {
   uint16_t num_tai;
   xnap_tai_support_t *tai_support;
 } xnap_setup_resp_t;
+
+typedef struct xnap_sctp_s {
+  uint16_t sctp_in_streams;
+  uint16_t sctp_out_streams;
+} xnap_sctp_t;
+
+typedef struct xnap_net_config_t {
+  char *gnb_xn_interface_ip_address;
+  uint8_t nb_of_candidate_gNBs;
+  char *candidate_gnb_address_for_xnc[XNAP_MAX_NB_CANDIDATES];
+  xnap_sctp_t sctp_streams;
+} xnap_net_config_t;
+
+typedef struct xnap_register_gnb_req_s {
+  xnap_setup_req_t ng_setup_info;
+  xnap_net_config_t net_config;
+} xnap_register_gnb_req_t;
+
+typedef struct xnap_setup_ind_s {
+  uint32_t gnb_id;
+  sctp_assoc_t assoc_id;
+} xnap_setup_ind_t;
+
+typedef struct xnap_peer_shutdown_ind_s {
+  uint32_t gnb_id;
+} xnap_peer_shutdown_ind_t;
 
 typedef enum xnap_cause_radio_network_e {
     XNAP_CAUSE_RADIO_NETWORK_LAYER_CELL_NOT_AVAILABLE,
@@ -264,14 +305,20 @@ typedef struct {
   // RRC Context (M)(3GPP TS 38.331 11.2.2 HandoverPreparationInformation message)
   byte_array_t rrc_context;
   // PDU Session Resources To Be Setup List (M)
-  uint8_t num_pdu;
+  uint16_t num_pdu;
   xnap_pdusession_resources_tobe_setup_item_t *pdusession_resources_tobe_setup_list;
 } xnap_ue_context_info_t;
+
+/* Type of a Last Visited Cell Item: only NG-RAN cells are supported. Not 0, so that
+ * the zeroed entry of a skipped unsupported item is not taken for an NG-RAN cell. */
+typedef enum {
+  XNAP_LAST_VISITED_CELL_NR = 1,
+} xnap_last_visited_cell_type_t;
 
 /* Last Visited Cell Information */
 typedef struct {
   // Last Visited Cell Type
-  uint8_t xnap_cell_type;
+  xnap_last_visited_cell_type_t xnap_cell_type;
   // 3GPP TS 38.413 9.3.1.97 Last Visited NG-RAN Cell Information
   byte_array_t last_visited_cell_info;
 } ue_history_info_t;
@@ -291,6 +338,13 @@ typedef struct {
   // UE History Information (M)
   uint8_t num_last_visited_cells;
   ue_history_info_t *ue_history_info;
+  /* Routing fields — not part of the XnAP PDU */
+  // source RRC->XNAP: RRC UE identity at source
+  uint32_t rrc_ue_id;
+  // source RRC->XNAP: SCTP association to the target gNB
+  sctp_assoc_t target_assoc_id;
+  // target XNAP->RRC: XnAP UE ID allocated by XNAP, bound by RRC to the new UE
+  uint32_t t_ng_node_ue_xnap_id;
 } xnap_handover_req_t;
 
 /* QoS Flows Admitted Item */
@@ -315,11 +369,14 @@ typedef struct {
   // Target NG-RAN node UE XnAP ID (M)
   uint32_t t_ng_node_ue_xnap_id;
   // PDU Session Resources Admitted List (M)
-  uint8_t num_pdu_admitted;
+  uint16_t num_pdu_admitted;
   xnap_pdusession_admitted_item_t *pdusession_admitted_list;
   // Target NG-RAN node To Source NG-RAN node Transparent Container (M)
   // (3GPP TS 38.331 11.2.2 HandoverCommand message )
   byte_array_t target2source;
+  /* Routing fields — not part of the XnAP PDU */
+  // RRC UE identity (target: target UE ID; source: looked up from s_xn_ue_id)
+  uint32_t rrc_ue_id;
 } xnap_handover_req_ack_t;
 
 /* 3GPP TS 38.423 9.1.1.3 – Handover Preparation Failure */
@@ -328,6 +385,11 @@ typedef struct {
   uint32_t s_ng_node_ue_xnap_id;
   // Cause (M)
   xnap_cause_t cause;
+  /* Routing fields — not part of the XnAP PDU */
+  // RRC UE identity (target: 0 if no UE was created; source: looked up from s_xn_ue_id)
+  uint32_t rrc_ue_id;
+  // target: SCTP association to the source gNB
+  sctp_assoc_t assoc_id;
 } xnap_handover_preparation_failure_t;
 
 /** 3GPP TS 38.423 – 9.1.1.4 SN Status Transfer 
@@ -372,6 +434,9 @@ typedef struct {
   uint32_t t_ng_node_ue_xnap_id;
   // DRBs Subject To Status Transfer List (M)
   xnap_ran_status_container_t ran_status;
+  /* Routing fields — not part of the XnAP PDU */
+  // RRC UE identity (source: UE to send for; target: looked up from t_xn_ue_id)
+  uint32_t rrc_ue_id;
 } xnap_sn_status_transfer_t;
 
 /* 3GPP TS 38.423 9.1.1.5 – UE CONTEXT RELEASE */
@@ -380,6 +445,9 @@ typedef struct {
   uint32_t s_ng_node_ue_xnap_id;
   /* Target NG-RAN node UE XnAP ID (M) */
   uint32_t t_ng_node_ue_xnap_id;
+  /* Routing fields — not part of the XnAP PDU */
+  // RRC UE identity (target: UE to release for; source: looked up from s_xn_ue_id)
+  uint32_t rrc_ue_id;
 } xnap_ue_context_release_t;
 
 /* 3GPP TS 38.423 9.1.1.6 – Handover Cancel */
@@ -388,6 +456,11 @@ typedef struct {
   uint32_t s_ng_node_ue_xnap_id;
   /* Cause (M) */
   xnap_cause_t cause;
+  /* Routing fields — not part of the XnAP PDU */
+  // target XNAP->RRC: RRC UE identity, looked up from s_xn_ue_id
+  uint32_t rrc_ue_id;
+  // source RRC->XNAP: SCTP association to the target gNB
+  sctp_assoc_t assoc_id;
 } xnap_handover_cancel_t;
 
 /* 3GPP TS 38.423 9.1.1.12 – Handover Success */
@@ -438,6 +511,28 @@ typedef struct {
   };
 } xnap_ran_paging_area_t;
 
+/* 3GPP TS 38.423 9.2.3.44 – Paging Priority; lower value codepoint indicates higher priority */
+typedef enum {
+  XNAP_PAGING_PRIO_LEVEL1 = 0,
+  XNAP_PAGING_PRIO_LEVEL2,
+  XNAP_PAGING_PRIO_LEVEL3,
+  XNAP_PAGING_PRIO_LEVEL4,
+  XNAP_PAGING_PRIO_LEVEL5,
+  XNAP_PAGING_PRIO_LEVEL6,
+  XNAP_PAGING_PRIO_LEVEL7,
+  XNAP_PAGING_PRIO_LEVEL8,
+} xnap_paging_priority_t;
+
+/* 3GPP TS 38.423 9.2.3.42 – RAN Paging Attempt Information */
+typedef struct {
+  /* Paging Attempt Count, 1..16 (M) */
+  uint8_t paging_attempt_count;
+  /* Intended Number of Paging Attempts, 1..16 (M) */
+  uint8_t intended_num_paging_attempts;
+  /* Next Paging Area Scope (O) */
+  bool next_paging_area_scope_changed;
+} xnap_ran_paging_attempt_info_t;
+
 /* 3GPP TS 38.423 9.1.1.7 – RAN Paging */
 typedef struct {
   /* UE Identity Index Value – 10-bit index (M) */
@@ -448,6 +543,90 @@ typedef struct {
   xnap_paging_drx_t paging_drx;
   /* RAN Paging Area (M) */
   xnap_ran_paging_area_t ran_paging_area;
+  /* Paging Priority (O) */
+  xnap_paging_priority_t *paging_priority;
+  /* Assistance Data for RAN Paging (O) 9.2.3.41 – RAN Paging Attempt Information (O) */
+  xnap_ran_paging_attempt_info_t *ran_paging_attempt_info;
+  /* UE Radio Capability for Paging (O) 9.2.3.91 – of NR (O): RRC UERadioPagingInformation, TS 38.331 */
+  byte_array_t ue_radio_cap_for_paging;
 } xnap_ran_paging_t;
+
+/* 3GPP TS 38.423 9.2.3.40 – UE Context ID */
+typedef enum {
+  XNAP_UE_CONTEXT_ID_NOTHING = 0,
+  XNAP_UE_CONTEXT_ID_RRC_RESUME,
+  XNAP_UE_CONTEXT_ID_RRC_REESTABLISHMENT,
+} xnap_ue_context_id_choice_t;
+
+/* I-RNTI variant (3GPP TS 38.423 9.2.3.46): full (40-bit) or short (24-bit) */
+typedef enum {
+  XNAP_I_RNTI_FULL = 0,
+  XNAP_I_RNTI_SHORT,
+} xnap_i_rnti_type_t;
+
+/* UE Context ID for RRC Resume */
+typedef struct {
+  /* I-RNTI type – full or short (M) */
+  xnap_i_rnti_type_t i_rnti_type;
+  /* I-RNTI value – 40-bit if full, 24-bit if short (M) */
+  uint64_t i_rnti;
+  /* Allocated C-RNTI – 16-bit (M) */
+  uint16_t allocated_c_rnti;
+  /* Access PCI – NR PCI, 0..1007 (M) */
+  uint16_t access_pci;
+} xnap_ue_context_id_rrc_resume_t;
+
+/* UE Context ID for RRC Reestablishment */
+typedef struct {
+  /* C-RNTI – 16-bit (M) */
+  uint16_t c_rnti;
+  /* Failure Cell PCI – NR PCI, 0..1007 (M) */
+  uint16_t failure_cell_pci;
+} xnap_ue_context_id_rrc_reest_t;
+
+typedef struct {
+  xnap_ue_context_id_choice_t choice;
+  union {
+    xnap_ue_context_id_rrc_resume_t rrc_resume;
+    xnap_ue_context_id_rrc_reest_t rrc_reest;
+  };
+} xnap_ue_context_id_t;
+
+/* 3GPP TS 38.423 9.1.1.8 – Retrieve UE Context Request */
+typedef struct {
+  /* New NG-RAN node UE XnAP ID (M) */
+  uint32_t new_ng_node_ue_xnap_id;
+  /* UE Context ID (M) */
+  xnap_ue_context_id_t ue_context_id;
+  /* MAC-I (M) – 16-bit integrity code */
+  uint16_t integrity_protection;
+  /* New NG-RAN Cell Identity (M) – 36-bit NR cell */
+  uint64_t new_cell_id;
+} xnap_retrieve_ue_context_request_t;
+
+/* 3GPP TS 38.423 9.1.1.9 – Retrieve UE Context Response */
+typedef struct {
+  /* New NG-RAN node UE XnAP ID (M) */
+  uint32_t new_ng_node_ue_xnap_id;
+  /* Old NG-RAN node UE XnAP ID (M) */
+  uint32_t old_ng_node_ue_xnap_id;
+  /* GUAMI (M) */
+  nr_guami_t guami;
+  /* UE Context Information – Retrieve UE Context Response (M)
+   * Reuses the Handover Request UE Context Information container (the
+   * mandatory sub-IEs are identical). */
+  xnap_ue_context_info_t ue_context;
+} xnap_retrieve_ue_context_response_t;
+
+/* 3GPP TS 38.423 9.1.1.10 – Retrieve UE Context Failure */
+typedef struct {
+  /* New NG-RAN node UE XnAP ID (M) */
+  uint32_t new_ng_node_ue_xnap_id;
+  /* Old NG-RAN node To New NG-RAN node Resume Container (O): RRCRelease (TS 38.331) or
+   * RRCConnectionRelease (TS 36.331) encapsulated in a PDCP-C PDU */
+  byte_array_t old_to_new_resume_container;
+  /* Cause (M) */
+  xnap_cause_t cause;
+} xnap_retrieve_ue_context_failure_t;
 
 #endif /* XNAP_MESSAGES_TYPES_H_ */

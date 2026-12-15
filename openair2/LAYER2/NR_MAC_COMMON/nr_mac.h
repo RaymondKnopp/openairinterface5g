@@ -9,8 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <arpa/inet.h> // ntohs()
 #include "common/utils/nr/nr_common.h"
 #include "common/utils/LOG/log.h"
+#include "common/utils/collection/linear_alloc.h"
+
 #include "NR_CellGroupConfig.h"
 
 #define MAX_FRAME_NUMBER 0x400
@@ -84,7 +87,7 @@ static inline int get_mac_len(uint8_t *pdu, uint32_t pdu_len, uint16_t *mac_ce_l
     *mac_subheader_len = sizeof(*s);
     *mac_ce_len = s->L;
   }
-  if (*mac_ce_len > pdu_len) {
+  if (*mac_ce_len > pdu_len - *mac_subheader_len) {
     LOG_E(NR_MAC, "MAC sdu len impossible (%d)\n", *mac_ce_len);
     return false;
   }
@@ -475,6 +478,8 @@ typedef struct nr_csi_report {
   NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR reportQuantity_type_r16;
   long periodicity;
   uint16_t offset;
+  /// number of entries in SSB_Index_list or CSI_Index_list
+  int nb_resources;
   long **SSB_Index_list;
   long **CSI_Index_list;
 //  uint8_t nb_of_nzp_csi_report;
@@ -484,6 +489,9 @@ typedef struct nr_csi_report {
   int codebook_mode;
   int N1;
   int N2;
+  // codebook subset restriction a_k (TS 38.214 Section 5.2.2.2.1), bit k = a_k: 2 ports k = 4 * (rank - 1) + PMI,
+  // more ports k = N2 * O2 * l + m of beam v_lm; a_k = bit k % 64 of word k / 64, all set beyond 128 bits (16 ports and more)
+  uint64_t codebook_subset[2];
 } nr_csi_report_t;
 
 typedef enum {

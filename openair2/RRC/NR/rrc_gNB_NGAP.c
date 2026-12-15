@@ -36,7 +36,6 @@
 #include "NGAP_CellSize.h"
 #include "NR_UE-NR-Capability.h"
 #include "NR_UERadioAccessCapabilityInformation.h"
-#include "MAC/mac.h"
 #include "OCTET_STRING.h"
 #include "RRC/NR/MESSAGES/asn1_msg.h"
 #include "RRC/NR/nr_rrc_common.h"
@@ -60,8 +59,7 @@
 #include "f1ap_messages_types.h"
 #include "gtpv1_u_messages_types.h"
 #include "intertask_interface.h"
-#include "nr_pdcp/nr_pdcp_entity.h"
-#include "nr_pdcp/nr_pdcp_oai_api.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 #include "oai_asn1.h"
 #include "openair2/F1AP/f1ap_ids.h"
 #include "openair2/F1AP/lib/f1ap_paging.h"
@@ -72,6 +70,8 @@
 #include "rrc_gNB_mobility.h"
 #include "rrc_gNB_du.h"
 #include "rrc_cell_management.h"
+#include "rrc_gNB_security.h"
+#include "rrc_gNB_XNAP.h"
 #include "common/utils/alg/find.h"
 #include "common/utils/nr/nr_common.h"
 #include "openair2/E1AP/lib/e1ap_bearer_context_management.h"
@@ -79,16 +79,6 @@
 #ifdef E2_AGENT
 #include "openair2/E2AP/RAN_FUNCTION/O-RAN/ran_func_rc_extern.h"
 #endif
-
-/* Masks for NGAP Encryption algorithms, NEA0 is always supported (not coded) */
-static const uint16_t NGAP_ENCRYPTION_NEA1_MASK = 0x8000;
-static const uint16_t NGAP_ENCRYPTION_NEA2_MASK = 0x4000;
-static const uint16_t NGAP_ENCRYPTION_NEA3_MASK = 0x2000;
-
-/* Masks for NGAP Integrity algorithms, NIA0 is always supported (not coded) */
-static const uint16_t NGAP_INTEGRITY_NIA1_MASK = 0x8000;
-static const uint16_t NGAP_INTEGRITY_NIA2_MASK = 0x4000;
-static const uint16_t NGAP_INTEGRITY_NIA3_MASK = 0x2000;
 
 #define INTEGRITY_ALGORITHM_NONE NR_IntegrityProtAlgorithm_nia0
 
@@ -180,7 +170,7 @@ static void cp_pdusession_transfer_to_pdusession(pdusession_t *dst, const pduses
   dst->n3_incoming = src->n3_incoming;
   /* QoS handling */
   DevAssert(!dst->qos.data);
-  DevAssert(src->nb_qos < MAX_QOS_FLOWS);
+  DevAssert(src->nb_qos <= MAX_QOS_FLOWS);
   // Initialise mapped QoS list per PDU Session
   seq_arr_init(&dst->qos, sizeof(nr_rrc_qos_t));
   // Add QoS flow to list
@@ -502,12 +492,31 @@ int rrc_gNB_process_NGAP_INITIAL_CONTEXT_SETUP_REQ(MessageDef *msg_p, instance_t
 
   UE->amf_ue_ngap_id = req->amf_ue_ngap_id;
 
+  struct in_addr ipv4_bin;
+  if (req->amf_ng_ip.ipv4 && inet_pton(AF_INET, req->amf_ng_ip.ipv4_address, &ipv4_bin) == 1) {
+    memcpy(UE->amf_ng_ip.buffer, &ipv4_bin, 4);
+    UE->amf_ng_ip.length = 4;
+  } else {
+    /* the CP TNL address in the Xn Handover Request is encoded as IPv4 only */
+    LOG_W(NR_RRC, "UE %d: AMF NG-C address is not IPv4, not supported for Xn handover\n", UE->rrc_ue_id);
+  }
+
   // Directly copy the entire guami structure
   UE->ue_guami = req->guami;
+
+  UE->ue_identity_index = req->has_ue_identity_index ? (req->ue_identity_index & 0x3FF) : UINT16_MAX;
+  UE->ue_specific_drx_rf = req->has_ue_specific_drx ? req->ue_specific_drx_rf : 0;
 
   /* NAS PDU */
   // this is malloced pointers, we pass it for later free()
   UE->nas_pdu = req->nas_pdu;
+
+  /* TS 38.413 8.3.1.2: store the UE Aggregate Maximum Bit Rate when received, even without PDU session to set up:
+   * the AMF does not repeat it in a later PDU Session Resource Setup Request */
+  if (req->has_ue_ambr) {
+    UE->ambr.dl_br = req->ue_ambr.br_dl;
+    UE->ambr.ul_br = req->ue_ambr.br_ul;
+  }
 
   if (req->nb_of_pdusessions > 0) {
     AssertFatal(req->has_ue_ambr, "UE aggregate maximum bitrate is required when there are PDU sessions to setup");
@@ -538,10 +547,6 @@ int rrc_gNB_process_NGAP_INITIAL_CONTEXT_SETUP_REQ(MessageDef *msg_p, instance_t
       UE->initial_pdus = calloc_or_fail(ps_count, sizeof(*UE->initial_pdus));
       memcpy(UE->initial_pdus, psessions, ps_count * sizeof(*UE->initial_pdus));
       UE->n_initial_pdu = ps_count;
-
-      /* If we have at least one session to set up, store AMBR */
-      UE->ambr.dl_br = req->ue_ambr.br_dl;
-      UE->ambr.ul_br = req->ue_ambr.br_ul;
     }
   }
 
@@ -658,72 +663,6 @@ void rrc_gNB_send_NGAP_INITIAL_CONTEXT_SETUP_FAIL(uint32_t gnb, const ngap_cause
   itti_send_msg_to_task(TASK_NGAP, 0, msg_p);
 }
 
-static NR_CipheringAlgorithm_t rrc_gNB_select_ciphering(const gNB_RRC_INST *rrc, uint16_t algorithms)
-{
-  int i;
-  /* preset nea0 as fallback */
-  int ret = 0;
-
-  /* Select ciphering algorithm based on gNB configuration file and
-   * UE's supported algorithms.
-   * We take the first from the list that is supported by the UE.
-   * The ordering of the list comes from the configuration file.
-   */
-  for (i = 0; i < rrc->security.ciphering_algorithms_count; i++) {
-    int nea_mask[4] = {
-      0,
-      NGAP_ENCRYPTION_NEA1_MASK,
-      NGAP_ENCRYPTION_NEA2_MASK,
-      NGAP_ENCRYPTION_NEA3_MASK
-    };
-    if (rrc->security.ciphering_algorithms[i] == 0) {
-      /* nea0 */
-      break;
-    }
-    if (algorithms & nea_mask[rrc->security.ciphering_algorithms[i]]) {
-      ret = rrc->security.ciphering_algorithms[i];
-      break;
-    }
-  }
-
-  LOG_D(RRC, "selecting ciphering algorithm %d\n", ret);
-
-  return ret;
-}
-
-static e_NR_IntegrityProtAlgorithm rrc_gNB_select_integrity(const gNB_RRC_INST *rrc, uint16_t algorithms)
-{
-  int i;
-  /* preset nia0 as fallback */
-  int ret = 0;
-
-  /* Select integrity algorithm based on gNB configuration file and
-   * UE's supported algorithms.
-   * We take the first from the list that is supported by the UE.
-   * The ordering of the list comes from the configuration file.
-   */
-  for (i = 0; i < rrc->security.integrity_algorithms_count; i++) {
-    int nia_mask[4] = {
-      0,
-      NGAP_INTEGRITY_NIA1_MASK,
-      NGAP_INTEGRITY_NIA2_MASK,
-      NGAP_INTEGRITY_NIA3_MASK
-    };
-    if (rrc->security.integrity_algorithms[i] == 0) {
-      /* nia0 */
-      break;
-    }
-    if (algorithms & nia_mask[rrc->security.integrity_algorithms[i]]) {
-      ret = rrc->security.integrity_algorithms[i];
-      break;
-    }
-  }
-
-  LOG_D(RRC, "selecting integrity algorithm %d\n", ret);
-
-  return ret;
-}
-
 /*
  * \brief set security algorithms
  * \param rrc     pointer to RRC context
@@ -771,6 +710,10 @@ int rrc_gNB_process_NGAP_DOWNLINK_NAS(MessageDef *msg_p, instance_t instance)
 
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
   UE->amf_ue_ngap_id = req->amf_ue_ngap_id;
+  if (req->has_ue_ambr) {
+    UE->ambr.dl_br = req->ue_ambr.br_dl;
+    UE->ambr.ul_br = req->ue_ambr.br_ul;
+  }
   UE->nas_pdu = req->nas_pdu;
   rrc_forward_ue_nas_message(rrc, UE);
   return 0;
@@ -1062,7 +1005,7 @@ static void nr_rrc_apply_qos_add_modify(gNB_RRC_INST *rrc,
                                         e1ap_bearer_mod_req_t *e1_req,
                                         bool drb_needs_e1_refresh[MAX_DRBS_PER_UE + 1])
 {
-  DevAssert(transfer->nb_qos_to_add_modify < MAX_QOS_FLOWS);
+  DevAssert(transfer->nb_qos_to_add_modify <= MAX_QOS_FLOWS);
   DevAssert(e1_req->numPDUSessionsMod < NR_MAX_NB_PDU_SESSIONS);
   pdu_session_to_mod_t *pdu_mod = &e1_req->pduSessionMod[e1_req->numPDUSessionsMod++];
   pdu_mod->sessionId = dst->pdusession_id;
@@ -1190,7 +1133,7 @@ static void nr_rrc_update_pdusession(gNB_RRC_INST *rrc,
   DevAssert(UE);
   DevAssert(e1_req);
   const pdusession_mod_req_transfer_t *transfer = &sessMod->pdusessionTransfer;
-  DevAssert(transfer->nb_qos_to_add_modify < MAX_QOS_FLOWS);
+  DevAssert(transfer->nb_qos_to_add_modify <= MAX_QOS_FLOWS);
   bool drb_needs_e1_refresh[MAX_DRBS_PER_UE + 1] = {false};
   pdusession_t *dst = &session->param;
   dst->pdusession_id = sessMod->pdusession_id;
@@ -1559,7 +1502,7 @@ int rrc_gNB_process_Handover_Request(gNB_RRC_INST *rrc, ngap_handover_request_t 
 
   // Process all PDU Session Resource Setup items from handover request
   DevAssert(msg->nb_of_pdusessions <= NR_MAX_NB_PDU_SESSIONS);
-  pdusession_t to_setup[NR_MAX_NB_PDU_SESSIONS];
+  pdusession_t to_setup[NR_MAX_NB_PDU_SESSIONS] = {0};
   for (int i = 0; i < msg->nb_of_pdusessions; i++) {
     ho_request_pdusession_t *ho_pdu = &msg->pduSessionResourceSetupList[i];
     pdusession_t *pdu = &to_setup[i];
@@ -1674,7 +1617,7 @@ void rrc_gNB_process_HandoverCommand(gNB_RRC_INST *rrc, const ngap_handover_comm
     DevAssert(UE->ho_context);
     DevAssert(UE->ho_context->source);
     DevAssert(UE->ho_context->source->ho_cancel);
-    UE->ho_context->source->ho_cancel(rrc, UE);
+    UE->ho_context->source->ho_cancel(rrc, UE, HO_CAUSE_UNSPECIFIED);
     return;
   }
 
@@ -1708,6 +1651,11 @@ int rrc_gNB_process_NGAP_UE_CONTEXT_RELEASE_COMMAND(MessageDef *msg_p, instance_
   }
 
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+
+  // Counts the number of F1 and N2 handovers to target_nci cell.
+  if (UE->ho_context && UE->ho_context->source)
+    nr_rrc_mark_ho_completed(rrc, UE->ho_context->source->cell->info.cell_id, UE->ho_context->source->target_nci);
+
   UE->an_release = true;
 #ifdef E2_AGENT
   signal_rrc_state_changed_to(UE, RRC_IDLE_RRC_STATE_E2SM_RC);
@@ -1753,6 +1701,13 @@ void rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_COMPLETE(instance_t instance, uint32_t
     }
   }
   itti_send_msg_to_task(TASK_NGAP, instance, msg);
+}
+
+void rrc_gNB_send_NGAP_UE_CONTEXT_LOCAL_RELEASE(uint32_t gNB_ue_ngap_id)
+{
+  MessageDef *msg = itti_alloc_new_message(TASK_RRC_GNB, 0, NGAP_UE_CONTEXT_LOCAL_RELEASE);
+  NGAP_UE_CONTEXT_LOCAL_RELEASE(msg).gNB_ue_ngap_id = gNB_ue_ngap_id;
+  itti_send_msg_to_task(TASK_NGAP, 0, msg);
 }
 
 void rrc_gNB_send_NGAP_UE_CAPABILITIES_IND(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, const NR_UECapabilityInformation_t *const ue_cap_info)
@@ -2003,6 +1958,44 @@ int rrc_gNB_process_NGAP_PDUSESSION_RELEASE_COMMAND(ngap_pdusession_release_comm
   return 0;
 }
 
+/** @brief Send NGAP PDU Session Resource Notify (TS 38.413 section 8.2.4) after local release
+ * (triggered by TS 23.527 clause 5.3.3.1) */
+void rrc_gNB_send_NGAP_PDUSESSION_RESOURCE_NOTIFY(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, uint8_t xid)
+{
+  MessageDef *msg_p = itti_alloc_new_message(TASK_RRC_GNB, rrc->module_id, NGAP_PDUSESSION_RESOURCE_NOTIFY);
+  ngap_pdusession_resource_notify_t *notify = &NGAP_PDUSESSION_RESOURCE_NOTIFY(msg_p);
+  notify->gNB_ue_ngap_id = UE->rrc_ue_id;
+
+  FOR_EACH_SEQ_ARR (rrc_pdu_session_param_t *, session, &UE->pduSessions) {
+    if (xid != session->xid || session->status != PDU_SESSION_STATUS_NOTIFYONRELEASE)
+      continue;
+    DevAssert(notify->nb_pdu_sessions_released < NR_MAX_NB_PDU_SESSIONS);
+    ngap_pdusession_notify_item_t *item = &notify->pdu_sessions[notify->nb_pdu_sessions_released++];
+    item->pdu_session_id = session->param.pdusession_id;
+    item->cause.type = NGAP_CAUSE_TRANSPORT;
+    item->cause.value = NGAP_CAUSE_TRANSPORT_RESOURCE_UNAVAILABLE;
+  }
+
+  if (notify->nb_pdu_sessions_released == 0) {
+    LOG_E(NR_RRC, "UE %u: PDU Session Resource Notify xid %u with no sessions\n", UE->rrc_ue_id, xid);
+    itti_free(ITTI_MSG_ORIGIN_ID(msg_p), msg_p);
+    return;
+  }
+
+  const int n = notify->nb_pdu_sessions_released;
+  int released_ids[NR_MAX_NB_PDU_SESSIONS];
+  for (int i = 0; i < n; ++i)
+    released_ids[i] = notify->pdu_sessions[i].pdu_session_id;
+
+  LOG_I(NR_RRC, "NGAP PDU Session Resource Notify: rrc_ue_id %u nb_released %d\n", notify->gNB_ue_ngap_id, n);
+  itti_send_msg_to_task(TASK_NGAP, rrc->module_id, msg_p);
+  for (int i = 0; i < n; ++i)
+    rm_pduSession(&UE->pduSessions, &UE->drbs, released_ids[i]);
+
+  if (seq_arr_size(&UE->drbs) == 0 && UE->Srb[SRB2].Active)
+    rrc_gNB_cleanup_srb2_only_connected(rrc, UE);
+}
+
 /** @brief Handle NGAP Paging Indication from the AMF.
  *  For each TAI in the message, matches (PLMN + TAC) against the gNB configuration; on match,
  *  builds an F1AP Paging message and distributes it to all DUs that serve cells in that PLMN. */
@@ -2172,8 +2165,108 @@ int rrc_gNB_process_NGAP_DL_RAN_STATUS_TRANSFER(MessageDef *msg_p, instance_t in
           s->dl_count.sn_len == NGAP_SN_LENGTH_18 ? "18-bit" : "12-bit");
 
     // Send to PDCP layer
-    e1_notify_pdcp_status(rrc, UE, s);
+    rrc_drb_pdcp_status_t status = {
+      .drb_id   = s->drb_id,
+      .ul_count = {.sn = s->ul_count.pdcp_sn, .hfn = s->ul_count.hfn},
+      .dl_count = {.sn = s->dl_count.pdcp_sn, .hfn = s->dl_count.hfn},
+    };
+    e1_notify_pdcp_status(rrc, UE, &status);
   }
+
+  return 0;
+}
+
+void rrc_gNB_send_NGAP_PATH_SWITCH_REQUEST(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
+{
+  LOG_I(NR_RRC, "Xn HO target: UE %u: sending NGAP Path Switch Request\n", UE->rrc_ue_id);
+
+  nr_rrc_cell_container_t *cell = rrc_get_pcell_for_ue(rrc, UE);
+  AssertFatal(cell != NULL, "UE %u: no primary cell found for Path Switch Request\n", UE->rrc_ue_id);
+
+  MessageDef *msg_p = itti_alloc_new_message(TASK_RRC_GNB, 0, NGAP_PATH_SWITCH_REQ);
+  ngap_path_switch_req_t *req = &NGAP_PATH_SWITCH_REQ(msg_p);
+  memset(req, 0, sizeof(*req));
+
+  req->gNB_ue_ngap_id = UE->rrc_ue_id;
+  req->amf_ue_ngap_id = UE->amf_ue_ngap_id;
+  req->user_info = (user_location_information_t){
+    .nrCellIdentity = cell->info.cell_id,
+    .target_ng_ran.tac = cell->info.tac,
+    .target_ng_ran.targetgNBId = rrc->node_id,
+    .target_ng_ran.plmn_identity = cell->info.plmn,
+  };
+  req->security_capabilities = UE->security_capabilities;
+
+  req->nb_of_pdusessions = 0;
+  FOR_EACH_SEQ_ARR(rrc_pdu_session_param_t *, session, &UE->pduSessions) {
+    if (session->status != PDU_SESSION_STATUS_ESTABLISHED)
+      continue;
+    DevAssert(req->nb_of_pdusessions < NR_MAX_NB_PDU_SESSIONS);
+    int idx = req->nb_of_pdusessions++;
+    pdusession_t *p = &session->param;
+    req->pdusessions_tobeswitched[idx].pdusession_id = p->pdusession_id;
+    req->pdusessions_tobeswitched[idx].n3_outgoing = p->n3_outgoing;
+    req->pdusessions_tobeswitched[idx].nb_of_qos_flow = 0;
+    FOR_EACH_SEQ_ARR(nr_rrc_qos_t *, qp, &p->qos) {
+      DevAssert(req->pdusessions_tobeswitched[idx].nb_of_qos_flow < MAX_QOS_FLOWS);
+      int qidx = req->pdusessions_tobeswitched[idx].nb_of_qos_flow++;
+      req->pdusessions_tobeswitched[idx].associated_qos_flows[qidx].qfi = qp->qos.qfi;
+    }
+  }
+
+  itti_send_msg_to_task(TASK_NGAP, rrc->module_id, msg_p);
+}
+
+int rrc_gNB_process_NGAP_PATH_SWITCH_REQUEST_ACKNOWLEDGE(gNB_RRC_INST *rrc,
+                                                             instance_t instance,
+                                                             const ngap_path_switch_req_ack_t *msg)
+{
+  LOG_I(NR_RRC, "Xn HO target: UE %u: NGAP Path Switch Request Acknowledge received\n", msg->gNB_ue_ngap_id);
+
+  rrc_gNB_ue_context_t *ue_ctx = rrc_gNB_get_ue_context(rrc, msg->gNB_ue_ngap_id);
+  if (ue_ctx == NULL) {
+    LOG_E(NR_RRC, "[gNB %ld] Path Switch Req Ack: no UE context for gNB_ue_ngap_id %u\n",
+          instance, msg->gNB_ue_ngap_id);
+    return -1;
+  }
+  gNB_RRC_UE_t *UE = &ue_ctx->ue_context;
+
+  /* Update security context */
+  UE->nh_ncc = msg->nh_ncc;
+  memcpy(UE->nh, msg->next_security_key, SECURITY_KEY_LENGTH);
+  LOG_I(NR_RRC, "UE %u: security context updated — nh_ncc=%d\n", UE->rrc_ue_id, UE->nh_ncc);
+
+  /* Update N3 incoming tunnel per PDU session */
+  for (int i = 0; i < msg->nb_of_pdusessions; ++i) {
+    const path_switch_request_ack_pdusession_t *sw = &msg->pdusessions_switched[i];
+    bool found = false;
+    FOR_EACH_SEQ_ARR(rrc_pdu_session_param_t *, session, &UE->pduSessions) {
+      if (session->param.pdusession_id != sw->pdusession_id)
+        continue;
+      found = true;
+      /* the UL NG-U UP TNL Information is present if the core changed it (TS 38.413 9.3.4.9);
+       * kept for a later handover, but the E1 path to update the CU-UP does not exist yet */
+      const gtpu_tunnel_t *n3 = sw->pathSwitchReqAckTransfer.n3_incoming;
+      gtpu_tunnel_t *cur = &session->param.n3_incoming;
+      if (n3 != NULL
+          && (n3->teid != cur->teid || n3->addr.length != cur->addr.length
+              || memcmp(n3->addr.buffer, cur->addr.buffer, n3->addr.length) != 0)) {
+        LOG_W(NR_RRC,
+              "UE %u: PDU session %d: UL NG-U tunnel changed by the core (TEID 0x%08x -> 0x%08x), CU-UP not updated\n",
+              UE->rrc_ue_id,
+              sw->pdusession_id,
+              cur->teid,
+              n3->teid);
+        *cur = *n3;
+      }
+      break;
+    }
+    if (!found)
+      LOG_W(NR_RRC, "UE %u: PDU session %d from Path Switch Ack not found\n",
+            UE->rrc_ue_id, sw->pdusession_id);
+  }
+
+  rrc_gNB_send_XNAP_UE_CONTEXT_RELEASE(rrc, UE);
 
   return 0;
 }

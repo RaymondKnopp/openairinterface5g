@@ -8,10 +8,12 @@
 
 #include "PHY/defs_gNB.h"
 #include "common/platform_types.h"
+#include "nr/nr_common.h"
 #include "sched_nr.h"
-#include "PHY/MODULATION/modulation_common.h"
+#include "PHY/MODULATION/phy_ofdm_mod.h"
 #include "PHY/MODULATION/nr_modulation.h"
 #include "openair1/PHY/defs_nr_common.h"
+#include "openair1/PHY/INIT/nr_phy_init.h"
 #include "common/utils/LOG/log.h"
 #include "common/utils/system.h"
 
@@ -23,7 +25,8 @@
 
 // RU OFDM Modulator gNodeB
 // OFDM modulation core routine, generates a first_symbol to first_symbol+num_symbols on a particular slot and TX antenna port
-void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa)
+// from txdataF (one slot): natural order if nbins == 0, else the fftshifted layout of nbins subcarriers
+void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa, const c16_t *txdataF, int nbins)
 {
   NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
 
@@ -54,58 +57,64 @@ void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa)
         slot_offsetF);
   
   if (fp->Ncp == 1) {
-    PHY_ofdm_mod(&ru->common.txdataF_BF[aa][slot_offsetF],
-                 (int*)&ru->common.txdata[aa][slot_offset],
-                 fp->ofdm_symbol_size,
-                 num_symbols,
-                 fp->nb_prefix_samples,
-                 CYCLIC_PREFIX);
+    PHY_ofdm_mod_shifted((const int *)&txdataF[slot_offsetF],
+                         (int *)&ru->common.txdata[aa][slot_offset],
+                         fp->ofdm_symbol_size,
+                         num_symbols,
+                         fp->nb_prefix_samples,
+                         CYCLIC_PREFIX,
+                         nbins);
   } else {
     if (fp->numerology_index != 0) {
       
       if (!(slot%(fp->slots_per_subframe/2))&&(first_symbol==0)) { // case where first symbol in slot has longer prefix
-        PHY_ofdm_mod(&ru->common.txdataF_BF[aa][slot_offsetF],
-                     (int*)&ru->common.txdata[aa][slot_offset],
-                     fp->ofdm_symbol_size,
-                     1,
-                     fp->nb_prefix_samples0,
-                     CYCLIC_PREFIX);
+        PHY_ofdm_mod_shifted((const int *)&txdataF[slot_offsetF],
+                             (int *)&ru->common.txdata[aa][slot_offset],
+                             fp->ofdm_symbol_size,
+                             1,
+                             fp->nb_prefix_samples0,
+                             CYCLIC_PREFIX,
+                             nbins);
 
-        PHY_ofdm_mod(&ru->common.txdataF_BF[aa][slot_offsetF+fp->ofdm_symbol_size],
-                     (int*)&ru->common.txdata[aa][slot_offset+fp->nb_prefix_samples0+fp->ofdm_symbol_size],
-                     fp->ofdm_symbol_size,
-                     num_symbols-1,
-                     fp->nb_prefix_samples,
-                     CYCLIC_PREFIX);
+        PHY_ofdm_mod_shifted((const int *)&txdataF[slot_offsetF + fp->ofdm_symbol_size],
+                             (int *)&ru->common.txdata[aa][slot_offset + fp->nb_prefix_samples0 + fp->ofdm_symbol_size],
+                             fp->ofdm_symbol_size,
+                             num_symbols - 1,
+                             fp->nb_prefix_samples,
+                             CYCLIC_PREFIX,
+                             nbins);
       }
       else { // all symbols in slot have shorter prefix
-        PHY_ofdm_mod(&ru->common.txdataF_BF[aa][slot_offsetF],
-                     (int*)&ru->common.txdata[aa][slot_offset],
-                     fp->ofdm_symbol_size,
-                     num_symbols,
-                     fp->nb_prefix_samples,
-                     CYCLIC_PREFIX);
+        PHY_ofdm_mod_shifted((const int *)&txdataF[slot_offsetF],
+                             (int *)&ru->common.txdata[aa][slot_offset],
+                             fp->ofdm_symbol_size,
+                             num_symbols,
+                             fp->nb_prefix_samples,
+                             CYCLIC_PREFIX,
+                             nbins);
       }
     } // numerology_index!=0
     else { //numerology_index == 0
       for (int idx_sym = abs_first_symbol; idx_sym < abs_first_symbol+num_symbols; idx_sym++) {
         if (idx_sym % 0x7) {
-          PHY_ofdm_mod(&ru->common.txdataF_BF[aa][slot_offsetF],
-                       (int*)&ru->common.txdata[aa][slot_offset],
-                       fp->ofdm_symbol_size,
-                       1,
-                       fp->nb_prefix_samples,
-                       CYCLIC_PREFIX);
+          PHY_ofdm_mod_shifted((const int *)&txdataF[slot_offsetF],
+                               (int *)&ru->common.txdata[aa][slot_offset],
+                               fp->ofdm_symbol_size,
+                               1,
+                               fp->nb_prefix_samples,
+                               CYCLIC_PREFIX,
+                               nbins);
           slot_offset += fp->nb_prefix_samples+fp->ofdm_symbol_size;
           slot_offsetF += fp->ofdm_symbol_size;
         }
         else {
-          PHY_ofdm_mod(&ru->common.txdataF_BF[aa][slot_offsetF],
-                       (int*)&ru->common.txdata[aa][slot_offset],
-                       fp->ofdm_symbol_size,
-                       1,
-                       fp->nb_prefix_samples0,
-                       CYCLIC_PREFIX);
+          PHY_ofdm_mod_shifted((const int *)&txdataF[slot_offsetF],
+                               (int *)&ru->common.txdata[aa][slot_offset],
+                               fp->ofdm_symbol_size,
+                               1,
+                               fp->nb_prefix_samples0,
+                               CYCLIC_PREFIX,
+                               nbins);
           slot_offset += fp->nb_prefix_samples0+fp->ofdm_symbol_size;
           slot_offsetF += fp->ofdm_symbol_size;
         }
@@ -115,63 +124,6 @@ void nr_feptx0(RU_t *ru, int tti_tx, int first_symbol, int num_symbols, int aa)
 
   if (aa == 0 && first_symbol == 0)
     stop_meas(&ru->ofdm_mod_stats);
-}
-
-// RU FEP TX OFDM modulation, single-thread
-void nr_feptx_ofdm(RU_t *ru,int frame_tx,int tti_tx)
-{
-  nfapi_nr_config_request_scf_t *cfg = &ru->gNB_list[0]->gNB_config;
-  NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-
-  unsigned int aa=0;
-  int slot_sizeF = fp->ofdm_symbol_size * fp->symbols_per_slot;
-  int slot = tti_tx;
-  int *txdata = &ru->common.txdata[aa][get_samples_slot_timestamp(fp, slot)];
-
-  if (nr_slot_select(cfg,frame_tx,slot) == NR_UPLINK_SLOT)
-    return;
-
-  nr_feptx0(ru, slot, 0, fp->symbols_per_slot, aa);
-
-  LOG_D(PHY,
-        "feptx_ofdm (TXPATH): frame %d, slot %d: txp (time %p) %d dB, txp (freq) %d dB\n",
-        frame_tx,
-        slot,
-        txdata,
-        dB_fixed(signal_energy((int32_t *)txdata, get_samples_per_slot(slot, fp))),
-        dB_fixed(signal_energy_nodc((c16_t *)ru->common.txdataF_BF[aa], 2 * slot_sizeF)));
-}
-
-void nr_feptx_prec(RU_t *ru, int frame_tx, int slot_tx)
-{
-  PHY_VARS_gNB **gNB_list = ru->gNB_list;
-  AssertFatal(ru->num_gNB == 1, "Cannot handle more than 1 gNB\n");
-  PHY_VARS_gNB *gNB = gNB_list[0];
-  nfapi_nr_config_request_scf_t *cfg = &ru->gNB_list[0]->gNB_config;
-  NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-  start_meas(&ru->precoding_stats);
-
-  // Copy beam ID assigned to all ports in this slot
-  if (gNB->common_vars.analog_bf) {
-    for (int i = 0; i < fp->symbols_per_slot; i++) {
-      memcpy(ru->common.beam_id[slot_tx * fp->symbols_per_slot + i],
-             gNB->common_vars.beam_id[slot_tx * fp->symbols_per_slot + i],
-             (ru->nb_tx) * sizeof(**ru->common.beam_id));
-    }
-  }
-
-  if (nr_slot_select(cfg,frame_tx,slot_tx) == NR_UPLINK_SLOT)
-    return;
-
-  // If there is no digital beamforming we just need to copy the data to RU
-  if (ru->config.dbt_config.num_dig_beams == 0 || ru->gNB_list[0]->common_vars.analog_bf) {
-    for (int i = 0; i < fp->nb_antennas_tx; ++i) {
-      memcpy(ru->common.txdataF_BF[i], gNB->common_vars.txdataF[i], fp->samples_per_slot_wCP * sizeof(int32_t));
-    }
-  }  else {
-    AssertFatal(false, "This needs to be fixed by using appropriate beams from config\n");
-  }
-  stop_meas(&ru->precoding_stats);
 }
 
 // core routine for FEP TX, called from threads in RU TX thread-pool 
@@ -185,29 +137,9 @@ void nr_feptx(void *arg)
   int startSymbol = feptx->startSymbol;
   int numSymbols = feptx->numSymbols;
 
-  if (aa == 0)
-    start_meas(&ru->precoding_stats);
-
-  // If there is no digital beamforming we just need to copy the data to RU
-  if (ru->config.dbt_config.num_dig_beams == 0 || ru->gNB_list[0]->common_vars.analog_bf) {
-    // FFT shift
-    const NR_DL_FRAME_PARMS *fp = &ru->gNB_list[0]->frame_parms;
-    fft_shift(ru->gNB_list[0]->common_vars.txdataF[aa],
-              fp->ofdm_symbol_size,
-              fp->N_RB_DL,
-              (c16_t *)ru->common.txdataF_BF[aa],
-              fp->ofdm_symbol_size,
-              startSymbol,
-              numSymbols);
-  } else {
-    AssertFatal(false, "This needs to be fixed by using appropriate beams from config\n");
-  }
-
-  if (aa == 0)
-    stop_meas(&ru->precoding_stats);
-
   ////////////FEPTX////////////
-  nr_feptx0(ru, slot, startSymbol, numSymbols, aa);
+  const NR_DL_FRAME_PARMS *fp = &ru->gNB_list[0]->frame_parms;
+  nr_feptx0(ru, slot, startSymbol, numSymbols, aa, ru->gNB_list[0]->common_vars.txdataF[aa], fp->N_RB_DL * NR_NB_SC_PER_RB);
 
   // Task completed in //
   completed_task_ans(feptx->ans);
@@ -217,21 +149,12 @@ void nr_feptx(void *arg)
 void nr_feptx_tp(RU_t *ru, int frame_tx, int slot)
 {
   nfapi_nr_config_request_scf_t *cfg = &ru->gNB_list[0]->gNB_config;
-  const NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-
-  // Copy beam IDs for both TX and RX; ctrl_rf() is called for all types of slots when analog_bf is set.
-  if (ru->gNB_list[0]->common_vars.analog_bf) {
-    for (uint_fast16_t i = 0; i < fp->symbols_per_slot; i++)
-      memcpy(ru->common.beam_id[slot * fp->symbols_per_slot + i],
-             ru->gNB_list[0]->common_vars.beam_id[slot * fp->symbols_per_slot + i],
-             (ru->nb_tx) * sizeof(**ru->common.beam_id));
-  }
 
   if (nr_slot_select(cfg, frame_tx, slot) == NR_UPLINK_SLOT)
     return;
   start_meas(&ru->ofdm_total_stats);
 
-  int nt = fp->nb_antennas_tx;
+  int nt = ru->gNB_list[0]->common_vars.num_tx_bb;
   size_t const sz = nt + (ru->half_slot_parallelization > 0) * nt;
   feptx_cmd_t arr[sz];
   task_ans_t ans;
@@ -278,13 +201,16 @@ void nr_fep(void *arg)
   int startSymbol = feprx_cmd->startSymbol;
   int endSymbol = feprx_cmd->endSymbol;
 
-  for (int l = startSymbol; l <= endSymbol; l++)
-    nr_symbol_fep_ul(feprx_cmd->fp,
-                     feprx_cmd->rxdata,
-                     &feprx_cmd->rxdataF[l * feprx_cmd->fp->ofdm_symbol_size],
-                     l,
-                     slot,
-                     feprx_cmd->sample_offet);
+  const NR_DL_FRAME_PARMS *fp = feprx_cmd->fp;
+  for (int l = startSymbol; l <= endSymbol; l++) {
+    // OFDM Demod + FFT-shift
+    nr_symbol_fep_ul_shifted(fp,
+                             feprx_cmd->rxdata,
+                             &feprx_cmd->rxdataF[l * fp->ofdm_symbol_size],
+                             l,
+                             slot,
+                             feprx_cmd->sample_offet);
+  }
 
   completed_task_ans(feprx_cmd->ans);
 }
@@ -296,7 +222,7 @@ void nr_fep_tp(RU_t *ru, int slot)
   start_meas(&ru->ofdm_demod_stats);
 
   NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-  int nt = fp->nb_antennas_rx;
+  int nt = nr_get_num_rx_bb(&ru->config);
   int tasks_per_slot = (ru->half_slot_parallelization > 0) ? 2 : 1;
   size_t const sz = nt * tasks_per_slot;
   feprx_cmd_t arr[sz];

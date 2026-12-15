@@ -31,12 +31,13 @@
 #include "utils.h"
 #include "xer_encoder.h"
 
-#define NR_MAX_SUPPORTED_DL_LAYERS 4
-
 /* Default values for measurement gap configuration */
 #define DEFAULT_MGRP NR_GapConfig__mgrp_ms160
 #define DEFAULT_MGTA NR_GapConfig__mgta_ms0dot5
 #define DEFAULT_MGL NR_GapConfig__mgl_ms6
+
+#define MAX_NUM_REPORTS_UE 2 // max 2 reports per UE TODO check if we can dynamically evaluate this based on do_CSI
+#define MAX_NUM_PUCCH_RES_PER_SET 8 // PUCCH resource indicator field in DCI format 1_0/1_1 is fixed at 3 bits
 
 const uint8_t slotsperframe[5] = {10, 20, 40, 80, 160};
 
@@ -197,32 +198,91 @@ static NR_SetupRelease_PDSCH_ConfigCommon_t *clone_pdsch_configcommon(const NR_S
   return clone;
 }
 
-static int get_pucch2_size(const int num_ant_ports)
+static int get_nb_pucch2_prb(int max_bits)
 {
-  // TODO the logic to set the number of PRBs needs to be improved
-  //      it should involve the code rate parameter and the max number of bits to be transmitted
-  return (num_ant_ports <= 4 ? 8 : 12);
+  // assuming a coderate of 0.25
+  AssertFatal(max_bits < 54, "max_bits %d requires more than 16 PRBs for PUCCH F2, not supported", max_bits);
+  if (max_bits < 12)
+    return 4;
+  if (max_bits < 20)
+    return 8;
+  else
+    return 16;
 }
 
-static int get_nb_pucch2_per_slot(const NR_ServingCellConfigCommon_t *scc, int bwp_size, const nr_pdsch_AntennaPorts_t *ap)
+// slot-based PUCCH periodicities per SCS (symbol-based entries 2sym/7sym/6sym excluded —
+// not representable by nb_periodic_res/periodicity, which operate in slot units)
+// combination of CSI report and SR allowed periodicities
+static const int periodicities_15khz[] = {4, 5, 8, 10, 16, 20, 40, 80};
+static const int periodicities_30khz[] = {4, 8, 10, 16, 20, 40, 80, 160};
+static const int periodicities_60khz[] = {4, 8, 16, 20, 40, 80, 160, 320};
+static const int periodicities_120khz[] = {4, 8, 16, 40, 80, 160, 320};
+
+static void get_valid_periodicities(int scs, const int **table, int *nb_entries)
 {
-  const NR_TDD_UL_DL_Pattern_t *tdd = scc->tdd_UL_DL_ConfigurationCommon ? &scc->tdd_UL_DL_ConfigurationCommon->pattern1 : NULL;
-  const int n_slots_frame = slotsperframe[*scc->ssbSubcarrierSpacing];
-  int ul_slots_period = tdd ? tdd->nrofUplinkSlots + (tdd->nrofUplinkSymbols > 0) : n_slots_frame;
-  int n_slots_period = tdd ? n_slots_frame/get_nb_periods_per_frame(tdd->dl_UL_TransmissionPeriodicity) : n_slots_frame;
-  int max_meas_report_period = 320; // slots
-  int max_csi_reports = MAX_MOBILES_PER_GNB << 1; // 2 reports per UE (RSRP and RI-PMI-CQI)
-  int available_report_occasions = max_meas_report_period * ul_slots_period / n_slots_period;
-  int nb_pucch2 = (max_csi_reports / (available_report_occasions + 1)) + 1;
-  int pucch2_size = get_pucch2_size(ap->N1 * ap->N2 * ap->XP);
-  // in current implementation we need (nb_pucch2 * pucch2_size) prbs for PUCCH2
-  // and MAX_MOBILES_PER_GNB prbs for PUCCH1
-  // checked for validity in verify_radio_configuration
-  AssertFatal((nb_pucch2 * pucch2_size) + MAX_MOBILES_PER_GNB <= bwp_size,
-              "Cannot allocate all required PUCCH resources for max number of %d UEs in BWP with %d PRBs\n",
-              MAX_MOBILES_PER_GNB,
-              bwp_size);
-  return nb_pucch2;
+  switch (scs) {
+    case 0:
+      *table = periodicities_15khz;
+      *nb_entries = sizeof(periodicities_15khz) / sizeof(int);
+      break;
+    case 1:
+      *table = periodicities_30khz;
+      *nb_entries = sizeof(periodicities_30khz) / sizeof(int);
+      break;
+    case 2:
+      *table = periodicities_60khz;
+      *nb_entries = sizeof(periodicities_60khz) / sizeof(int);
+      break;
+    case 3:
+      *table = periodicities_120khz;
+      *nb_entries = sizeof(periodicities_120khz) / sizeof(int);
+      break;
+    default:
+      AssertFatal(false, "Invalid SCS index %d", scs);
+  }
+}
+
+static nr_pucch_radio_res_t get_nb_periodic_pucch_per_slot(const frame_structure_t *fs, int min_period, int max_period, int scs)
+{
+  AssertFatal(min_period <= max_period, "min_periodicity %d must be <= max_periodicity %d", min_period, max_period);
+  int ul_slots_period = get_ul_slots_per_period(fs);
+  int max_csi_reports = MAX_MOBILES_PER_GNB * MAX_NUM_REPORTS_UE;
+
+  // find the minimum valid periodicity that is a multiple of numb_slots_period
+  // and offers enough UL occasions to serve all reports with a single PUCCH resource
+  nr_pucch_radio_res_t res = {0};
+  const int *valid_periodicities;
+  int nb_valid_periodicities;
+  get_valid_periodicities(scs, &valid_periodicities, &nb_valid_periodicities);
+  res.max_served_ues = MAX_MOBILES_PER_GNB; // this function always sizes nb_periodic_res to serve MAX_MOBILES_PER_GNB
+  int period = 0;
+  for (int i = 0; i < nb_valid_periodicities; i++) {
+    if (valid_periodicities[i] < min_period || valid_periodicities[i] > max_period)
+      continue;
+    if (valid_periodicities[i] % fs->numb_slots_period != 0)
+      continue;
+    period = valid_periodicities[i];
+    int nb_cycles = period / fs->numb_slots_period;
+    int available_report_occasions = nb_cycles * ul_slots_period;
+    if (available_report_occasions >= max_csi_reports) {
+      res.periodicity = period;
+      res.nb_periodic_res = 1; // one PUCCH resource suffices
+      return res;
+    }
+  }
+
+  // no single periodicity value in range covers all reports -> fall back to
+  // max_periodicity and compute how many parallel PUCCH resources are needed
+  int periodicity = period;
+  AssertFatal(periodicity != 0 && periodicity % fs->numb_slots_period == 0,
+              "periodicity %d is not a multiple of numb_slots_period %d",
+              periodicity,
+              fs->numb_slots_period);
+  int nb_cycles = periodicity / fs->numb_slots_period;
+  int available_report_occasions = nb_cycles * ul_slots_period;
+  res.nb_periodic_res = (max_csi_reports + available_report_occasions - 1) / available_report_occasions;
+  res.periodicity = periodicity;
+  return res;
 }
 
 NR_SearchSpace_t *rrc_searchspace_config(bool is_common,
@@ -353,13 +413,36 @@ static bool check_periodicity(int val, int ideal_period, const frame_structure_t
   return (ideal_period < val + 1) && valid_periodicity_for_tdd_period;
 }
 
-static int set_ideal_period(bool is_csi)
+int get_ideal_period(const nr_cell_sched_t *cell, nr_periodic_channel_t channel_type, int num_pucch_slot)
 {
-  const frame_structure_t *fs = &RC.nrmac[0]->frame_structure;
+  const frame_structure_t *fs = &cell->frame_structure;
   const int nb_slots_per_period = fs->numb_slots_period;
   const int n_ul_slots_per_period = get_ul_slots_per_period(fs); // full UL + mixed with UL symbols
   // 2 reports per UE (RSRP and RI-PMI-CQI)
-  return is_csi ? MAX_MOBILES_PER_GNB * 2 * nb_slots_per_period / n_ul_slots_per_period : nb_slots_per_period * MAX_MOBILES_PER_GNB;
+  switch (channel_type) {
+    case SRS: {
+      int srs_periodicities[17] = {1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 64, 80, 160, 320, 640, 1280, 2560};
+      int srs_ideal_period = nb_slots_per_period * MAX_MOBILES_PER_GNB;
+      for (int i = 0; i < 17; i++) {
+        if (check_periodicity(srs_periodicities[i], srs_ideal_period, fs))
+          return srs_periodicities[i];
+      }
+      break;
+    }
+    case CSI_RS:
+    case CSI_MEASUREMENTS: {
+      int csi_periodicities[10] = {4, 5, 8, 10, 16, 20, 40, 80, 160, 320};
+      int csi_ideal_period = MAX_MOBILES_PER_GNB * 2 * nb_slots_per_period / (n_ul_slots_per_period * num_pucch_slot);
+      for (int i = 0; i < 10; i++) {
+        if (check_periodicity(csi_periodicities[i], csi_ideal_period, fs))
+          return csi_periodicities[i];
+      }
+      break;
+    }
+    default:
+      AssertFatal(false, "Invalid periodic channel type");
+  }
+  return 0;
 }
 
 static void set_csirs_periodicity(NR_NZP_CSI_RS_Resource_t *nzpcsi0,
@@ -370,60 +453,45 @@ static void set_csirs_periodicity(NR_NZP_CSI_RS_Resource_t *nzpcsi0,
   nzpcsi0->periodicityAndOffset = calloc(1,sizeof(*nzpcsi0->periodicityAndOffset));
   // TODO ideal period to be set according to estimation by the gNB on how fast the channel changes
   AssertFatal(offset < ideal_period, "CSI-RS offset %d goes beyond the assumed period %d\n", offset, ideal_period);
-  if (check_periodicity(4, ideal_period, fs)) {
+  if (ideal_period == 4) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots4;
     nzpcsi0->periodicityAndOffset->choice.slots4 = offset;
-  }
-  else if (check_periodicity(5, ideal_period, fs)) {
+  } else if (ideal_period == 5) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots5;
     nzpcsi0->periodicityAndOffset->choice.slots5 = offset;
-  }
-  else if (check_periodicity(8, ideal_period, fs)) {
+  } else if (ideal_period == 8) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots8;
     nzpcsi0->periodicityAndOffset->choice.slots8 = offset;
-  }
-  else if (check_periodicity(10, ideal_period, fs)) {
+  } else if (ideal_period == 10) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots10;
     nzpcsi0->periodicityAndOffset->choice.slots10 = offset;
-  }
-  else if (check_periodicity(16, ideal_period, fs)) {
+  } else if (ideal_period == 16) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots16;
     nzpcsi0->periodicityAndOffset->choice.slots16 = offset;
-  }
-  else if (check_periodicity(20, ideal_period, fs)) {
+  } else if (ideal_period == 20) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots20;
     nzpcsi0->periodicityAndOffset->choice.slots20 = offset;
-  }
-  else if (check_periodicity(40, ideal_period, fs)) {
+  } else if (ideal_period == 40) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots40;
     nzpcsi0->periodicityAndOffset->choice.slots40 = offset;
-  }
-  else if (check_periodicity(80, ideal_period, fs)) {
+  } else if (ideal_period == 80) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots80;
     nzpcsi0->periodicityAndOffset->choice.slots80 = offset;
-  }
-  else if (check_periodicity(160, ideal_period, fs)) {
+  } else if (ideal_period == 160) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots160;
     nzpcsi0->periodicityAndOffset->choice.slots160 = offset;
-  }
-  else {
+  } else if (ideal_period == 320) {
     nzpcsi0->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots320;
     const int nb_dl_slots_period = get_full_dl_slots_per_period(fs); // full DL slots
     // checked for validity in verify_radio_configuration
     AssertFatal(offset / 320 < nb_dl_slots_period, "Cannot allocate CSI-RS for BWP %d. Not enough resources for CSI-RS\n", offset);
     nzpcsi0->periodicityAndOffset->choice.slots320 = (offset % 320) + (offset / 320);
-  }
+  } else
+    AssertFatal(false, "Invalid CSIRS period %d\n", ideal_period);
 }
 
-static NR_NZP_CSI_RS_Resource_t *get_nzp_csi_rs_resource(int id,
-                                                         int num_dl_antenna_ports,
-                                                         int curr_bwp,
-                                                         int symbol_index,
-                                                         long scramblingID)
+NR_CSI_RS_ResourceMapping_t configure_csi_resourcemapping(int num_dl_antenna_ports, int curr_bwp, int symbol)
 {
-  NR_NZP_CSI_RS_Resource_t *nzpcsi = calloc(1, sizeof(*nzpcsi));
-  nzpcsi->nzp_CSI_RS_ResourceId = id;
-
   NR_CSI_RS_ResourceMapping_t resourceMapping = {0};
   switch (num_dl_antenna_ports) {
     case 1:
@@ -475,21 +543,32 @@ static NR_NZP_CSI_RS_Resource_t *get_nzp_csi_rs_resource(int id,
     default:
       AssertFatal(false, "Number of ports not yet supported\n");
   }
-  resourceMapping.firstOFDMSymbolInTimeDomain = 13 - symbol_index;
+  resourceMapping.firstOFDMSymbolInTimeDomain = symbol;
   resourceMapping.firstOFDMSymbolInTimeDomain2 = NULL;
   resourceMapping.density.present = NR_CSI_RS_ResourceMapping__density_PR_one;
   resourceMapping.density.choice.one = (NULL_t)0;
   resourceMapping.freqBand.startingRB = 0;
   resourceMapping.freqBand.nrofRBs = ((curr_bwp >> 2) + (curr_bwp % 4 > 0)) << 2;
+  return resourceMapping;
+}
 
-  nzpcsi->resourceMapping = resourceMapping;
+static NR_NZP_CSI_RS_Resource_t *get_nzp_csi_rs_resource(int id,
+                                                         int dl_antenna_ports,
+                                                         int curr_bwp,
+                                                         int symbol_index,
+                                                         int periodicity,
+                                                         const NR_ServingCellConfigCommon_t *scc,
+                                                         const nr_cell_sched_t *cell)
+{
+  NR_NZP_CSI_RS_Resource_t *nzpcsi = calloc(1, sizeof(*nzpcsi));
+  nzpcsi->nzp_CSI_RS_ResourceId = id;
+  nzpcsi->resourceMapping = configure_csi_resourcemapping(dl_antenna_ports, curr_bwp, 13 - symbol_index); // last symbol of slot
   nzpcsi->powerControlOffset = 0;
   nzpcsi->powerControlOffsetSS = calloc(1, sizeof(*nzpcsi->powerControlOffsetSS));
   *nzpcsi->powerControlOffsetSS = NR_NZP_CSI_RS_Resource__powerControlOffsetSS_db0;
-  nzpcsi->scramblingID = scramblingID;
-  const int ideal_period = set_ideal_period(true); // same periodicity as CSI measurement report
-  const frame_structure_t *fs = &(RC.nrmac[0]->frame_structure);
-  set_csirs_periodicity(nzpcsi, id, ideal_period, fs);
+  nzpcsi->scramblingID = *scc->physCellId;
+  const frame_structure_t *fs = &cell->frame_structure;
+  set_csirs_periodicity(nzpcsi, id, periodicity, fs);
   nzpcsi->qcl_InfoPeriodicCSI_RS = calloc(1, sizeof(*nzpcsi->qcl_InfoPeriodicCSI_RS));
   *nzpcsi->qcl_InfoPeriodicCSI_RS = 0;
 
@@ -498,10 +577,12 @@ static NR_NZP_CSI_RS_Resource_t *get_nzp_csi_rs_resource(int id,
 
 static void config_csirs(const NR_ServingCellConfigCommon_t *servingcellconfigcommon,
                          NR_CSI_MeasConfig_t *csi_MeasConfig,
+                         const nr_cell_sched_t *cell,
                          int num_dl_antenna_ports,
                          int curr_bwp,
                          int do_csirs,
                          int symbol_index,
+                         int period,
                          int id)
 {
   if (do_csirs) {
@@ -520,7 +601,7 @@ static void config_csirs(const NR_ServingCellConfigCommon_t *servingcellconfigco
     if (!csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList)
       csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList = calloc(1, sizeof(*csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList));
     NR_NZP_CSI_RS_Resource_t *nzpcsi0 =
-        get_nzp_csi_rs_resource(id, num_dl_antenna_ports, curr_bwp, symbol_index, *servingcellconfigcommon->physCellId);
+        get_nzp_csi_rs_resource(id, num_dl_antenna_ports, curr_bwp, symbol_index, period, servingcellconfigcommon, cell);
     asn1cSeqAdd(&csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList->list, nzpcsi0);
 
     // Add NZP CSI-RS Resource ID: identifier used to reference one NZP-CSI-RS-Resource
@@ -638,25 +719,15 @@ static void config_csiim(int do_csirs,
 }
 
 
-long ue_supported_dl_layers(const NR_ServingCellConfigCommon_t *scc, const NR_UE_NR_Capability_t *uecap)
+long ue_supported_dl_layers(const NR_ServingCellConfigCommon_t *scc, const NR_UE_NR_Capability_t *uecap, int dl_id)
 {
   NR_SCS_SpecificCarrier_t *scs_carrier = scc->downlinkConfigCommon->frequencyInfoDL->scs_SpecificCarrierList.list.array[0];
-  int band = *scc->downlinkConfigCommon->frequencyInfoDL->frequencyBandList.list.array[0];
-  const frequency_range_t freq_range = get_freq_range_from_band(band);
   const int scs = scs_carrier->subcarrierSpacing;
-  const int bw_size = scs_carrier->carrierBandwidth;
   NR_FeatureSets_t *fs = uecap ? uecap->featureSets : NULL;
-  if (fs) {
-    const int bw_mhz = get_supported_bw_mhz(freq_range, get_supported_band_index(scs, freq_range, bw_size));
-    // go through UL feature sets and look for one with current SCS
-    for (int i = 0; i < fs->featureSetsDownlinkPerCC->list.count; i++) {
-      NR_FeatureSetDownlinkPerCC_t *dl_fs = fs->featureSetsDownlinkPerCC->list.array[i];
-      if (scs == dl_fs->supportedSubcarrierSpacingDL &&
-          supported_bw_comparison(bw_mhz, &dl_fs->supportedBandwidthDL, dl_fs->channelBW_90mhz) &&
-          dl_fs->maxNumberMIMO_LayersPDSCH) {
-        return (2 << *dl_fs->maxNumberMIMO_LayersPDSCH);
-      }
-    }
+  if (fs && fs->featureSetsDownlinkPerCC && dl_id > 0 && dl_id <= fs->featureSetsDownlinkPerCC->list.count) {
+    NR_FeatureSetDownlinkPerCC_t *dl_fs = fs->featureSetsDownlinkPerCC->list.array[dl_id - 1];
+    if (scs == dl_fs->supportedSubcarrierSpacingDL && dl_fs->maxNumberMIMO_LayersPDSCH)
+      return (2 << *dl_fs->maxNumberMIMO_LayersPDSCH);
   }
   return -1;
 }
@@ -664,6 +735,7 @@ long ue_supported_dl_layers(const NR_ServingCellConfigCommon_t *scc, const NR_UE
 static void set_dl_maxmimolayers(NR_PDSCH_ServingCellConfig_t *pdsch_servingcellconfig,
                                  const NR_ServingCellConfigCommon_t *scc,
                                  const NR_UE_NR_Capability_t *uecap,
+                                 int dl_id,
                                  int maxMIMO_layers)
 {
   if(!pdsch_servingcellconfig->ext1)
@@ -671,7 +743,7 @@ static void set_dl_maxmimolayers(NR_PDSCH_ServingCellConfig_t *pdsch_servingcell
   if(!pdsch_servingcellconfig->ext1->maxMIMO_Layers)
     pdsch_servingcellconfig->ext1->maxMIMO_Layers = calloc(1, sizeof(*pdsch_servingcellconfig->ext1->maxMIMO_Layers));
 
-  long l = ue_supported_dl_layers(scc, uecap);
+  long l = ue_supported_dl_layers(scc, uecap, dl_id);
   long ue_supported_layers = l > 1 ? l : 2; // min UE supported layers = 2
   if (maxMIMO_layers == -1) 
     *pdsch_servingcellconfig->ext1->maxMIMO_Layers = min(NR_MAX_SUPPORTED_DL_LAYERS, ue_supported_layers);
@@ -679,75 +751,62 @@ static void set_dl_maxmimolayers(NR_PDSCH_ServingCellConfig_t *pdsch_servingcell
     *pdsch_servingcellconfig->ext1->maxMIMO_Layers = min(maxMIMO_layers, ue_supported_layers);
 }
 
-static struct NR_SRS_Resource__resourceType__periodic *configure_periodic_srs(const int uid)
+static struct NR_SRS_Resource__resourceType__periodic *configure_periodic_srs(const int uid, const nr_cell_sched_t *cell)
 {
-  frame_structure_t *fs = &RC.nrmac[0]->frame_structure;
+  const frame_structure_t *fs = &cell->frame_structure;
   int offset = get_ul_slot_offset(fs, uid, false); // only full UL slots for SRS
   // checked for validity in verify_radio_configuration
   AssertFatal(offset < 2560, "Cannot allocate SRS configuration for uid %d, not enough resources\n", uid);
-  const int ideal_period = set_ideal_period(false);
+  const int ideal_period = get_ideal_period(cell, SRS, 0);
 
   struct NR_SRS_Resource__resourceType__periodic *periodic_srs = calloc(1,sizeof(*periodic_srs));
-  if (check_periodicity(4, ideal_period, fs)) {
+  if (ideal_period == 4) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl4;
     periodic_srs->periodicityAndOffset_p.choice.sl4 = offset;
-  }
-  else if (check_periodicity(5, ideal_period, fs)) {
+  } else if (ideal_period == 5) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl5;
     periodic_srs->periodicityAndOffset_p.choice.sl5 = offset;
-  }
-  else if (check_periodicity(8, ideal_period, fs)) {
+  } else if (ideal_period == 8) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl8;
     periodic_srs->periodicityAndOffset_p.choice.sl8 = offset;
-  }
-  else if (check_periodicity(10, ideal_period, fs)) {
+  } else if (ideal_period == 10) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl10;
     periodic_srs->periodicityAndOffset_p.choice.sl10 = offset;
-  }
-  else if (check_periodicity(16, ideal_period, fs)) {
+  } else if (ideal_period == 16) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl16;
     periodic_srs->periodicityAndOffset_p.choice.sl16 = offset;
-  }
-  else if (check_periodicity(20, ideal_period, fs)) {
+  } else if (ideal_period == 20) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl20;
     periodic_srs->periodicityAndOffset_p.choice.sl20 = offset;
-  }
-  else if (check_periodicity(32, ideal_period, fs)) {
+  } else if (ideal_period == 32) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl32;
     periodic_srs->periodicityAndOffset_p.choice.sl32 = offset;
-  }
-  else if (check_periodicity(40, ideal_period, fs)) {
+  } else if (ideal_period == 40) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl40;
     periodic_srs->periodicityAndOffset_p.choice.sl40 = offset;
-  }
-  else if (check_periodicity(64, ideal_period, fs)) {
+  } else if (ideal_period == 64) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl64;
     periodic_srs->periodicityAndOffset_p.choice.sl64 = offset;
-  }
-  else if (check_periodicity(80, ideal_period, fs)) {
+  } else if (ideal_period == 80) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl80;
     periodic_srs->periodicityAndOffset_p.choice.sl80 = offset;
-  }
-  else if (check_periodicity(160, ideal_period, fs)) {
+  } else if (ideal_period == 160) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl160;
     periodic_srs->periodicityAndOffset_p.choice.sl160 = offset;
-  }
-  else if (check_periodicity(320, ideal_period, fs)) {
+  } else if (ideal_period == 320) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl320;
     periodic_srs->periodicityAndOffset_p.choice.sl320 = offset;
-  }
-  else if (check_periodicity(640, ideal_period, fs)) {
+  } else if (ideal_period == 640) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl640;
     periodic_srs->periodicityAndOffset_p.choice.sl640 = offset;
-  }
-  else if (check_periodicity(1280, ideal_period, fs)) {
+  } else if (ideal_period == 1280) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl1280;
     periodic_srs->periodicityAndOffset_p.choice.sl1280 = offset;
-  }
-  else {
+  } else if (ideal_period == 2560) {
     periodic_srs->periodicityAndOffset_p.present = NR_SRS_PeriodicityAndOffset_PR_sl2560;
     periodic_srs->periodicityAndOffset_p.choice.sl2560 = offset;
-  }
+  } else
+    AssertFatal(false, "Invalid SRS periodicity %d\n", ideal_period);
   return periodic_srs;
 }
 
@@ -789,9 +848,11 @@ static NR_SRS_ResourceSet_t *get_srs_resourceset(const int resset_id,
 }
 
 static NR_SRS_Resource_t *get_srs_resource(const NR_UE_NR_Capability_t *uecap,
+                                           const nr_cell_sched_t *cell,
                                            const int curr_bwp,
                                            const int uid,
                                            const int res_id,
+                                           const int ul_id,
                                            const long maxMIMO_Layers,
                                            const NR_SRS_Resource__transmissionComb_PR tx_comb,
                                            nr_srs_type_t do_srs)
@@ -800,39 +861,45 @@ static NR_SRS_Resource_t *get_srs_resource(const NR_UE_NR_Capability_t *uecap,
   srs_res->srs_ResourceId = res_id;
   srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_port1;
   long nrofSRS_Ports = 1;
-  if (uecap && uecap->featureSets && uecap->featureSets->featureSetsUplink
-      && uecap->featureSets->featureSetsUplink->list.count > 0) {
-    NR_FeatureSetUplink_t *ul_feature_setup = uecap->featureSets->featureSetsUplink->list.array[0];
-    switch (ul_feature_setup->supportedSRS_Resources->maxNumberSRS_Ports_PerResource) {
-      case NR_SRS_Resources__maxNumberSRS_Ports_PerResource_n1:
-        nrofSRS_Ports = 1;
-        break;
-      case NR_SRS_Resources__maxNumberSRS_Ports_PerResource_n2:
-        nrofSRS_Ports = 2;
-        break;
-      case NR_SRS_Resources__maxNumberSRS_Ports_PerResource_n4:
-        nrofSRS_Ports = 4;
-        break;
-      default:
-        LOG_E(NR_RRC,
-              "Max Number of SRS Ports Per Resource %ld is invalid!\n",
-              ul_feature_setup->supportedSRS_Resources->maxNumberSRS_Ports_PerResource);
-    }
-    nrofSRS_Ports = min(nrofSRS_Ports, maxMIMO_Layers);
-    switch (nrofSRS_Ports) {
-      case 1:
-        srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_port1;
-        break;
-      case 2:
-        srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_ports2;
-        break;
-      case 4:
-        srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_ports4;
-        break;
-      default:
-        LOG_E(NR_RRC,
-              "Number of SRS Ports Per Resource %ld is invalid!\n",
-              ul_feature_setup->supportedSRS_Resources->maxNumberSRS_Ports_PerResource);
+  if (uecap
+      && uecap->featureSets
+      && uecap->featureSets->featureSetsUplink
+      && uecap->featureSets->featureSetsUplink->list.count > 0
+      && ul_id > 0
+      && ul_id <= uecap->featureSets->featureSetsUplink->list.count) {
+    NR_FeatureSetUplink_t *ul_feature_setup = uecap->featureSets->featureSetsUplink->list.array[ul_id - 1];
+    if (ul_feature_setup->supportedSRS_Resources) {
+      switch (ul_feature_setup->supportedSRS_Resources->maxNumberSRS_Ports_PerResource) {
+        case NR_SRS_Resources__maxNumberSRS_Ports_PerResource_n1:
+          nrofSRS_Ports = 1;
+          break;
+        case NR_SRS_Resources__maxNumberSRS_Ports_PerResource_n2:
+          nrofSRS_Ports = 2;
+          break;
+        case NR_SRS_Resources__maxNumberSRS_Ports_PerResource_n4:
+          nrofSRS_Ports = 4;
+          break;
+        default:
+          LOG_E(NR_RRC,
+                "Max Number of SRS Ports Per Resource %ld is invalid!\n",
+                ul_feature_setup->supportedSRS_Resources->maxNumberSRS_Ports_PerResource);
+      }
+      nrofSRS_Ports = min(nrofSRS_Ports, maxMIMO_Layers);
+      switch (nrofSRS_Ports) {
+        case 1:
+          srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_port1;
+          break;
+        case 2:
+          srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_ports2;
+          break;
+        case 4:
+          srs_res->nrofSRS_Ports = NR_SRS_Resource__nrofSRS_Ports_ports4;
+          break;
+        default:
+          LOG_E(NR_RRC,
+                "Number of SRS Ports Per Resource %ld is invalid!\n",
+                ul_feature_setup->supportedSRS_Resources->maxNumberSRS_Ports_PerResource);
+      }
     }
   }
   LOG_I(NR_RRC, "SRS configured with %d ports\n", 1 << srs_res->nrofSRS_Ports);
@@ -864,7 +931,7 @@ static NR_SRS_Resource_t *get_srs_resource(const NR_UE_NR_Capability_t *uecap,
   srs_res->groupOrSequenceHopping = NR_SRS_Resource__groupOrSequenceHopping_neither;
   if (do_srs == PERIODIC_SRS) {
     srs_res->resourceType.present = NR_SRS_Resource__resourceType_PR_periodic;
-    srs_res->resourceType.choice.periodic = configure_periodic_srs(uid);
+    srs_res->resourceType.choice.periodic = configure_periodic_srs(uid, cell);
   } else {
     srs_res->resourceType.present = NR_SRS_Resource__resourceType_PR_aperiodic;
     srs_res->resourceType.choice.aperiodic = calloc_or_fail(1, sizeof(*srs_res->resourceType.choice.aperiodic));
@@ -880,11 +947,13 @@ static NR_SRS_Resource_t *get_srs_resource(const NR_UE_NR_Capability_t *uecap,
 
 static NR_SetupRelease_SRS_Config_t *get_config_srs(const NR_ServingCellConfigCommon_t *scc,
                                                     const NR_UE_NR_Capability_t *uecap,
+                                                    const nr_cell_sched_t *cell,
                                                     const int curr_bwp,
                                                     const int uid,
                                                     const int res_id,
+                                                    const int ul_id,
                                                     const long maxMIMO_Layers,
-                                                    const int minRXTXTIME,
+                                                    const int k2,
                                                     nr_srs_type_t do_srs)
 {
   NR_SetupRelease_SRS_Config_t *setup_release_srs_Config = calloc_or_fail(1, sizeof(*setup_release_srs_Config));
@@ -894,11 +963,10 @@ static NR_SetupRelease_SRS_Config_t *get_config_srs(const NR_ServingCellConfigCo
 
   srs_Config->srs_ResourceToAddModList = calloc_or_fail(1, sizeof(*srs_Config->srs_ResourceToAddModList));
   NR_SRS_Resource_t *srs_res0 =
-      get_srs_resource(uecap, curr_bwp, uid, res_id, maxMIMO_Layers, NR_SRS_Resource__transmissionComb_PR_n2, do_srs);
+      get_srs_resource(uecap, cell, curr_bwp, uid, res_id, ul_id, maxMIMO_Layers, NR_SRS_Resource__transmissionComb_PR_n2, do_srs);
   asn1cSeqAdd(&srs_Config->srs_ResourceToAddModList->list, srs_res0);
 
   srs_Config->srs_ResourceSetToAddModList = calloc_or_fail(1, sizeof(*srs_Config->srs_ResourceSetToAddModList));
-  int k2 = minRXTXTIME;
   int num_res_set = 1;
   const long usage = NR_SRS_ResourceSet__usage_codebook;
   NR_SRS_ResourceSet_t *srs_resset = get_srs_resourceset(num_res_set, res_id, usage, k2, num_res_set, do_srs);
@@ -1115,13 +1183,12 @@ static int tda_cmp(const void *tda_a, const void *tda_b)
 /* \brief Set up a list of time domain allocations as suitable for the TDD
  * pattern. This will be used by get_num_ul_tda(), which requires a specific
  * ordering, hence we qsort() the list at the end according to tda_cmp(). */
-void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int min_fb_delay, nr_srs_type_t do_SRS)
+void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int k2, nr_srs_type_t do_SRS)
 {
   NR_PUSCH_TimeDomainResourceAllocationList_t *tda_list =
       scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList;
   AssertFatal(tda_list->list.count == 0, "already have pusch_TimeDomainAllocationList members\n");
 
-  const int k2 = min_fb_delay;
   const int mu = scc->uplinkConfigCommon->initialUplinkBWP->genericParameters.subcarrierSpacing;
 
   // UL TDA index 0 is basic slot configuration starting in symbol 0 til the last but one symbol
@@ -1230,98 +1297,6 @@ static void set_dl_DataToUL_ACK(NR_PUCCH_Config_t *pucch_Config, int min_feedbac
               min_feedback_time);
 }
 
-// PUCCH resource set 0 for configuration with O_uci <= 2 bits and/or a positive or negative SR (section 9.2.1 of 38.213)
-static void config_pucch_resset0(const NR_ServingCellConfigCommon_t *scc,
-                                 NR_PUCCH_Config_t *pucch_Config,
-                                 int uid,
-                                 int curr_bwp,
-                                 const NR_UE_NR_Capability_t *uecap,
-                                 const nr_pdsch_AntennaPorts_t *ap)
-{
-  NR_PUCCH_ResourceSet_t *pucchresset = calloc(1,sizeof(*pucchresset));
-  pucchresset->pucch_ResourceSetId = 0;
-  NR_PUCCH_ResourceId_t *pucchid = calloc(1,sizeof(*pucchid));
-  *pucchid = 0;
-  asn1cSeqAdd(&pucchresset->resourceList.list,pucchid);
-  pucchresset->maxPayloadSize = NULL;
-
-  if(uecap) {
-    long *pucch_F0_2WithoutFH = uecap->phy_Parameters.phy_ParametersFRX_Diff->pucch_F0_2WithoutFH;
-    AssertFatal(pucch_F0_2WithoutFH == NULL,"UE does not support PUCCH F0 without frequency hopping. Current configuration is without FH\n");
-  }
-
-  int pucch2_size = get_pucch2_size(ap->N1 * ap->N2 * ap->XP);
-  NR_PUCCH_Resource_t *pucchres0 = calloc(1,sizeof(*pucchres0));
-  pucchres0->pucch_ResourceId = *pucchid;
-  int num_pucch2 = get_nb_pucch2_per_slot(scc, curr_bwp, ap);
-  pucchres0->startingPRB = (pucch2_size * num_pucch2) + uid;
-  // checked for validity in verify_radio_configuration
-  AssertFatal(pucchres0->startingPRB < curr_bwp, "Not enough resources in current BWP (size %d) to allocate uid %d\n", curr_bwp, uid);
-  pucchres0->intraSlotFrequencyHopping = NULL;
-  pucchres0->secondHopPRB = NULL;
-  pucchres0->format.present = NR_PUCCH_Resource__format_PR_format0;
-  pucchres0->format.choice.format0 = calloc(1,sizeof(*pucchres0->format.choice.format0));
-  pucchres0->format.choice.format0->initialCyclicShift = 0;
-  pucchres0->format.choice.format0->nrofSymbols = 1;
-  pucchres0->format.choice.format0->startingSymbolIndex = 13;
-  asn1cSeqAdd(&pucch_Config->resourceToAddModList->list,pucchres0);
-
-  asn1cSeqAdd(&pucch_Config->resourceSetToAddModList->list,pucchresset);
-}
-
-
-// PUCCH resource set 1 for configuration with O_uci > 2 bits (currently format2)
-static void config_pucch_resset1(const NR_ServingCellConfigCommon_t *scc,
-                                 NR_PUCCH_Config_t *pucch_Config,
-                                 int uid,
-                                 int curr_bwp,
-                                 const NR_UE_NR_Capability_t *uecap,
-                                 const nr_pdsch_AntennaPorts_t *ap)
-{
-  NR_PUCCH_ResourceSet_t *pucchresset=calloc(1,sizeof(*pucchresset));
-  pucchresset->pucch_ResourceSetId = 1;
-  NR_PUCCH_ResourceId_t *pucchressetid=calloc(1,sizeof(*pucchressetid));
-  *pucchressetid = 2;
-  asn1cSeqAdd(&pucchresset->resourceList.list,pucchressetid);
-  pucchresset->maxPayloadSize = NULL;
-
-  if(uecap) {
-    long *pucch_F0_2WithoutFH = uecap->phy_Parameters.phy_ParametersFRX_Diff->pucch_F0_2WithoutFH;
-    AssertFatal(pucch_F0_2WithoutFH == NULL,"UE does not support PUCCH F2 without frequency hopping. Current configuration is without FH\n");
-  }
-
-  int pucch2_size = get_pucch2_size(ap->N1 * ap->N2 * ap->XP);
-  NR_PUCCH_Resource_t *pucchres2 = calloc(1,sizeof(*pucchres2));
-  pucchres2->pucch_ResourceId = *pucchressetid;
-  int num_pucch2 = get_nb_pucch2_per_slot(scc, curr_bwp, ap);
-  pucchres2->startingPRB = pucch2_size * (uid % num_pucch2);
-  pucchres2->intraSlotFrequencyHopping = NULL;
-  pucchres2->secondHopPRB = NULL;
-  pucchres2->format.present = NR_PUCCH_Resource__format_PR_format2;
-  pucchres2->format.choice.format2 = calloc(1,sizeof(*pucchres2->format.choice.format2));
-  pucchres2->format.choice.format2->nrofPRBs = pucch2_size;
-  pucchres2->format.choice.format2->nrofSymbols = 1;
-  pucchres2->format.choice.format2->startingSymbolIndex = 13;
-  asn1cSeqAdd(&pucch_Config->resourceToAddModList->list,pucchres2);
-
-  asn1cSeqAdd(&pucch_Config->resourceSetToAddModList->list,pucchresset);
-
-  pucch_Config->format2 = calloc(1,sizeof(*pucch_Config->format2));
-  pucch_Config->format2->present = NR_SetupRelease_PUCCH_FormatConfig_PR_setup;
-  NR_PUCCH_FormatConfig_t *pucchfmt2 = calloc(1,sizeof(*pucchfmt2));
-  pucch_Config->format2->choice.setup = pucchfmt2;
-  pucchfmt2->interslotFrequencyHopping = NULL;
-  pucchfmt2->additionalDMRS = NULL;
-  pucchfmt2->maxCodeRate = calloc(1,sizeof(*pucchfmt2->maxCodeRate));
-  *pucchfmt2->maxCodeRate = NR_PUCCH_MaxCodeRate_zeroDot15;
-  pucchfmt2->nrofSlots = NULL;
-  pucchfmt2->pi2BPSK = NULL;
-
-  // to check UE capabilities for that in principle
-  pucchfmt2->simultaneousHARQ_ACK_CSI = calloc(1,sizeof(*pucchfmt2->simultaneousHARQ_ACK_CSI));
-  *pucchfmt2->simultaneousHARQ_ACK_CSI = NR_PUCCH_FormatConfig__simultaneousHARQ_ACK_CSI_true;
-}
-
 static void set_pucch_power_config(NR_PUCCH_Config_t *pucch_Config)
 {
   pucch_Config->pucch_PowerControl = calloc(1,sizeof(*pucch_Config->pucch_PowerControl));
@@ -1359,68 +1334,66 @@ static void set_pucch_power_config(NR_PUCCH_Config_t *pucch_Config)
   asn1cSeqAdd(&pucch_Config->spatialRelationInfoToAddModList->list,pucchspatial);
 }
 
-static void set_SR_periodandoffset(NR_SchedulingRequestResourceConfig_t *schedulingRequestResourceConfig, int scs)
+static void set_SR_periodandoffset(const frame_structure_t *fs,
+                                   NR_SchedulingRequestResourceConfig_t *schedulingRequestResourceConfig,
+                                   const nr_pucch_radio_res_t *pucch_res_config,
+                                   int uid)
 {
-  const frame_structure_t *fs = &RC.nrmac[0]->frame_structure;
-  int sr_slot = 1; // in FDD SR in slot 1
-  if (fs->frame_type == TDD)
-    sr_slot = get_first_ul_slot(fs, true);
-
+  int idx = uid / pucch_res_config->nb_periodic_res;
+  int offset = get_ul_slot_offset(fs, idx, true);
   schedulingRequestResourceConfig->periodicityAndOffset = calloc(1,sizeof(*schedulingRequestResourceConfig->periodicityAndOffset));
-
-  if(sr_slot < 10 && scs < NR_SubcarrierSpacing_kHz60){
+  if (pucch_res_config->periodicity == 10) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl10;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl10 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl10 = offset;
     return;
   }
-  else if(sr_slot < 20 && scs < NR_SubcarrierSpacing_kHz120){
+  else if (pucch_res_config->periodicity == 20) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl20;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl20 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl20 = offset;
     return;
   }
-  else if(sr_slot < 40){
+  else if (pucch_res_config->periodicity == 40) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl40;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl40 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl40 = offset;
     return;
   }
-  else if(sr_slot < 80 || scs == NR_SubcarrierSpacing_kHz15){
+  else if (pucch_res_config->periodicity == 80) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl80;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl80 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl80 = offset;
     return;
   }
-  else if(sr_slot < 160 || scs == NR_SubcarrierSpacing_kHz30){
+  else if (pucch_res_config->periodicity == 160) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl160;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl160 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl160 = offset;
     return;
   }
-  else if(sr_slot < 320 || scs == NR_SubcarrierSpacing_kHz60){
+  else if (pucch_res_config->periodicity == 320) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl320;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl320 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl320 = offset;
     return;
   }
-  else {
+  else if (pucch_res_config->periodicity == 640) {
     schedulingRequestResourceConfig->periodicityAndOffset->present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl640;
-    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl640 = sr_slot;
+    schedulingRequestResourceConfig->periodicityAndOffset->choice.sl640 = offset;
+    return;
   }
+  AssertFatal(false, "Invalid periodicity %d for SR\n", pucch_res_config->periodicity);
 }
 
-static void scheduling_request_config(NR_PUCCH_Config_t *pucch_Config, int scs)
+static void scheduling_request_config(const nr_cell_sched_t *cell,
+                                      NR_PUCCH_Config_t *pucch_Config,
+                                      int uid,
+                                      int pucchressetid,
+                                      const nr_pucch_radio_res_t *pucch_res_config)
 {
-  // format with <=2 bits in pucch resource set 0
-  NR_PUCCH_ResourceSet_t *pucchresset = pucch_Config->resourceSetToAddModList->list.array[0];
-  // assigning the 1st pucch resource in the set to scheduling request
-  NR_PUCCH_ResourceId_t *pucchressetid = pucchresset->resourceList.list.array[0];
-
-  pucch_Config->schedulingRequestResourceToAddModList = calloc(1,sizeof(*pucch_Config->schedulingRequestResourceToAddModList));
-  NR_SchedulingRequestResourceConfig_t *schedulingRequestResourceConfig = calloc(1,sizeof(*schedulingRequestResourceConfig));
+  pucch_Config->schedulingRequestResourceToAddModList = calloc(1, sizeof(*pucch_Config->schedulingRequestResourceToAddModList));
+  NR_SchedulingRequestResourceConfig_t *schedulingRequestResourceConfig = calloc(1, sizeof(*schedulingRequestResourceConfig));
   schedulingRequestResourceConfig->schedulingRequestResourceId = 1;
   schedulingRequestResourceConfig->schedulingRequestID = 0;
-
-  set_SR_periodandoffset(schedulingRequestResourceConfig, scs);
-
-  schedulingRequestResourceConfig->resource = calloc(1,sizeof(*schedulingRequestResourceConfig->resource));
-  *schedulingRequestResourceConfig->resource = *pucchressetid;
-  asn1cSeqAdd(&pucch_Config->schedulingRequestResourceToAddModList->list,schedulingRequestResourceConfig);
+  set_SR_periodandoffset(&cell->frame_structure, schedulingRequestResourceConfig, pucch_res_config, uid);
+  schedulingRequestResourceConfig->resource = calloc(1, sizeof(*schedulingRequestResourceConfig->resource));
+  *schedulingRequestResourceConfig->resource = pucchressetid;
+  asn1cSeqAdd(&pucch_Config->schedulingRequestResourceToAddModList->list, schedulingRequestResourceConfig);
 }
 
 static void set_ul_mcs_table(const NR_UE_NR_Capability_t *cap,
@@ -1557,15 +1530,17 @@ static NR_PTRS_UplinkConfig_t *config_ulptrs(const nr_ptrs_config_t *ptrs)
   return ulptrs;
 }
 
-long ue_supported_ul_layers(const NR_UE_NR_Capability_t *uecap)
+long ue_supported_ul_layers(const NR_UE_NR_Capability_t *uecap, int ul_id)
 {
   long ul_max_layers = 1;
   if (uecap
       && uecap->featureSets
       && uecap->featureSets->featureSetsUplinkPerCC
-      && uecap->featureSets->featureSetsUplinkPerCC->list.count > 0) {
-    NR_FeatureSetUplinkPerCC_t *ul_feature_setup_per_cc = uecap->featureSets->featureSetsUplinkPerCC->list.array[0];
-    if (ul_feature_setup_per_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH) {
+      && uecap->featureSets->featureSetsUplinkPerCC->list.count > 0
+      && ul_id > 0
+      && ul_id <= uecap->featureSets->featureSetsUplinkPerCC->list.count) {
+    NR_FeatureSetUplinkPerCC_t *ul_feature_setup_per_cc = uecap->featureSets->featureSetsUplinkPerCC->list.array[ul_id - 1];
+    if (ul_feature_setup_per_cc->mimo_CB_PUSCH && ul_feature_setup_per_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH) {
       switch (*ul_feature_setup_per_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH) {
         case NR_MIMO_LayersUL_twoLayers:
           ul_max_layers = 2;
@@ -1581,14 +1556,15 @@ long ue_supported_ul_layers(const NR_UE_NR_Capability_t *uecap)
   return ul_max_layers;
 }
 
-static long set_ul_max_layers(const nr_mac_config_t *configuration, const NR_UE_NR_Capability_t *uecap)
+static long set_ul_max_layers(const nr_mac_config_t *configuration, const NR_UE_NR_Capability_t *uecap, int ul_id)
 {
-  return min(ue_supported_ul_layers(uecap), configuration->pusch_AntennaPorts);
+  return min(ue_supported_ul_layers(uecap, ul_id), configuration->pusch_AntennaPorts);
 }
 
 static NR_SetupRelease_PUSCH_Config_t *config_pusch(const nr_mac_config_t *configuration,
                                                     const NR_ServingCellConfigCommon_t *scc,
-                                                    const NR_UE_NR_Capability_t *uecap)
+                                                    const NR_UE_NR_Capability_t *uecap,
+                                                    int ul_id)
 {
   NR_SetupRelease_PUSCH_Config_t *setup_puschconfig = calloc(1, sizeof(*setup_puschconfig));
   setup_puschconfig->present = NR_SetupRelease_PUSCH_Config_PR_setup;
@@ -1669,7 +1645,7 @@ static NR_SetupRelease_PUSCH_Config_t *config_pusch(const nr_mac_config_t *confi
   *pusch_Config->codebookSubset = NR_PUSCH_Config__codebookSubset_nonCoherent;
   if (!pusch_Config->maxRank)
     pusch_Config->maxRank = calloc(1, sizeof(*pusch_Config->maxRank));
-  *pusch_Config->maxRank = set_ul_max_layers(configuration, uecap);
+  *pusch_Config->maxRank = set_ul_max_layers(configuration, uecap, ul_id);
   pusch_Config->rbg_Size = NULL;
   pusch_Config->uci_OnPUSCH = NULL;
   pusch_Config->tp_pi2BPSK = NULL;
@@ -1881,12 +1857,211 @@ static NR_BWP_Downlink_t *config_downlinkBWP(const NR_ServingCellConfigCommon_t 
   return bwp;
 }
 
+static int get_required_prbs(nr_pucch_radio_res_t *res)
+{
+  return res->nb_harq_res * res->nb_prb_harq_res + res->nb_prb_periodic_res * res->nb_periodic_res;
+}
+
+// compute PUCCH resources for each BWP
+nr_pucch_radio_res_t configure_pucch_radio_resources(const frame_structure_t *fs, int bwp_size, int scs, int max_bits)
+{
+  // set min period at slots per frame and max at 320
+  int min_period = fs->numb_slots_frame;
+  int max_period = 320;
+  nr_pucch_radio_res_t res = get_nb_periodic_pucch_per_slot(fs, min_period, max_period, scs);
+  res.nb_prb_periodic_res = get_nb_pucch2_prb(max_bits);
+  // by default 8 HARQ resources
+  res.nb_harq_res = MAX_NUM_PUCCH_RES_PER_SET; // TODO compute automatically depending TDD and how many UE we can serve per period
+  // by default HARQ has twice as many PRBs as periodic (capped at 16)
+  res.nb_prb_harq_res = res.nb_prb_periodic_res > 8 ? 16 : res.nb_prb_periodic_res * 2;
+
+  int required_prbs = get_required_prbs(&res);
+  int diff_prb = bwp_size - required_prbs;
+  if (diff_prb < 0) { // more PRBs set than what available in the BWP, we need to reduce resources
+    // TODO if the diff is small enough that an increase of coderate would allow for periodic
+    // to work with less resources -> we reduce
+
+    // if we had more redundancy in HARQ PRBs we reduce to the same as periodic
+    if (res.nb_prb_harq_res > res.nb_prb_periodic_res) {
+      res.nb_prb_harq_res = res.nb_prb_periodic_res;
+      required_prbs = get_required_prbs(&res);
+      diff_prb = bwp_size - required_prbs;
+      if (diff_prb >= 0)
+        return res;
+    }
+    // reduce number of HARQ resources
+    // we can serve less UEs per period but they can still attach
+    while (res.nb_harq_res > 1) {
+      res.nb_harq_res--;
+      required_prbs = get_required_prbs(&res);
+      diff_prb = bwp_size - required_prbs;
+      if (diff_prb >= 0)
+        return res;
+    }
+    // if there are multiple periodic resources per symbol
+    // we reduce at the cost of being able to serve less UEs
+    while (res.nb_periodic_res > 1) {
+      res.nb_periodic_res--;
+      required_prbs = get_required_prbs(&res);
+      diff_prb = bwp_size - required_prbs;
+      int nb_cycles = res.periodicity / fs->numb_slots_period;
+      int available_report_occasions = nb_cycles * get_ul_slots_per_period(fs);
+      res.max_served_ues = (res.nb_periodic_res * available_report_occasions) / MAX_NUM_REPORTS_UE;
+      if (diff_prb >= 0)
+        return res;
+    }
+    AssertFatal(false, "Couldn't configure PUCCH radio resources for BWP with size %d\n", bwp_size);
+    return res; // never reached, to avoid compiler complaining
+  } else if (diff_prb >= res.nb_prb_periodic_res) { // we have available resources to distribute
+    // we reduce periodicity to verify if we can fit the possible increase of PRBs
+    nr_pucch_radio_res_t new_res = res;
+    int new_max_period = res.periodicity / 2;
+    while (diff_prb >= new_res.nb_prb_periodic_res && new_max_period >= min_period) {
+      new_res = get_nb_periodic_pucch_per_slot(fs, min_period, new_max_period, scs);
+      // cap the number of periodic resources to the same as HARQ MAX_NUM_PUCCH_RES_PER_SET
+      if (new_res.nb_periodic_res > MAX_NUM_PUCCH_RES_PER_SET)
+        break;
+      new_res.nb_prb_periodic_res = res.nb_prb_periodic_res;
+      new_res.nb_harq_res = res.nb_harq_res;
+      new_res.nb_prb_harq_res = res.nb_prb_harq_res;
+      required_prbs = get_required_prbs(&new_res);
+      diff_prb = bwp_size - required_prbs;
+      if (diff_prb >= 0)
+        res = new_res; // only keep it if it actually still fits
+      new_max_period /= 2;
+    }
+    diff_prb = bwp_size - get_required_prbs(&res); // re-sync diff_prb with the actual resources we are using
+    if (diff_prb < res.nb_prb_harq_res)
+      return res;
+    // we increase the number of HARQ resource number to a max of MAX_NUM_PUCCH_RES_PER_SET
+    int num_add_harq_res = diff_prb / res.nb_prb_harq_res;
+    res.nb_harq_res = res.nb_harq_res + num_add_harq_res < MAX_NUM_PUCCH_RES_PER_SET ?
+                      res.nb_harq_res + num_add_harq_res :
+                      MAX_NUM_PUCCH_RES_PER_SET;
+    return res;
+  } else  // we have an optimal value
+    return res;
+}
+
+static NR_PUCCH_Resource_t *config_pucch_resource(int format, int id, int startPrb, int nbPrb)
+{
+  NR_PUCCH_Resource_t *pucch = calloc(1, sizeof(*pucch));
+  pucch->pucch_ResourceId = id;
+  pucch->startingPRB = startPrb;
+  pucch->intraSlotFrequencyHopping = NULL;
+  pucch->secondHopPRB = NULL;
+  if (format == 0) {
+    pucch->format.present = NR_PUCCH_Resource__format_PR_format0;
+    pucch->format.choice.format0 = calloc(1, sizeof(*pucch->format.choice.format0));
+    pucch->format.choice.format0->initialCyclicShift = 0;
+    pucch->format.choice.format0->nrofSymbols = 1;
+    pucch->format.choice.format0->startingSymbolIndex = 13;
+  } else if (format == 2) {
+    pucch->format.present = NR_PUCCH_Resource__format_PR_format2;
+    pucch->format.choice.format2 = calloc(1, sizeof(*pucch->format.choice.format2));
+    pucch->format.choice.format2->nrofPRBs = nbPrb;
+    pucch->format.choice.format2->nrofSymbols = 1;
+    pucch->format.choice.format2->startingSymbolIndex = 13;
+  } else
+    AssertFatal(false, "PUCCH format %d not supported yet\n", format);
+
+  return pucch;
+}
+
+static void config_pucch_resset(NR_PUCCH_Config_t *pucch_Config,
+                                int id_start,
+                                int set_id,
+                                int format,
+                                const nr_pucch_radio_res_t *pucch_res_config)
+{
+  NR_PUCCH_ResourceSet_t *pucchresset = calloc(1, sizeof(*pucchresset));
+  pucchresset->pucch_ResourceSetId = set_id;
+  pucchresset->maxPayloadSize = NULL;
+
+  for (int i = 0; i < pucch_res_config->nb_harq_res; i++) {
+    NR_PUCCH_ResourceId_t *pucchid = calloc(1, sizeof(*pucchid));
+    *pucchid = id_start + i;
+    asn1cSeqAdd(&pucchresset->resourceList.list,pucchid);
+    int start_prb = i * pucch_res_config->nb_prb_harq_res;
+    int prb_size = format == 0 ? 1 : pucch_res_config->nb_prb_harq_res;
+    NR_PUCCH_Resource_t *pucchres = config_pucch_resource(format, *pucchid, start_prb, prb_size);
+    asn1cSeqAdd(&pucch_Config->resourceToAddModList->list, pucchres);
+  }
+  asn1cSeqAdd(&pucch_Config->resourceSetToAddModList->list, pucchresset);
+}
+
+static void config_pucch_format2(NR_PUCCH_Config_t *pucch_Config)
+{
+  pucch_Config->format2 = calloc(1, sizeof(*pucch_Config->format2));
+  pucch_Config->format2->present = NR_SetupRelease_PUCCH_FormatConfig_PR_setup;
+  NR_PUCCH_FormatConfig_t *pucchfmt2 = calloc(1, sizeof(*pucchfmt2));
+  pucch_Config->format2->choice.setup = pucchfmt2;
+  pucchfmt2->interslotFrequencyHopping = NULL;
+  pucchfmt2->additionalDMRS = NULL;
+  pucchfmt2->maxCodeRate = calloc(1, sizeof(*pucchfmt2->maxCodeRate));
+  *pucchfmt2->maxCodeRate = NR_PUCCH_MaxCodeRate_zeroDot15;
+  pucchfmt2->nrofSlots = NULL;
+  pucchfmt2->pi2BPSK = NULL;
+  // to check UE capabilities for that in principle
+  pucchfmt2->simultaneousHARQ_ACK_CSI = calloc(1,sizeof(*pucchfmt2->simultaneousHARQ_ACK_CSI));
+  *pucchfmt2->simultaneousHARQ_ACK_CSI = NR_PUCCH_FormatConfig__simultaneousHARQ_ACK_CSI_true;
+}
+
+// need a function to set the same in CSI MeasConfig configuration which is called in a different function
+static int get_csi_pucch_id(const nr_pucch_radio_res_t *pucch_res_config)
+{
+  return pucch_res_config->nb_harq_res * 2 + 1;
+}
+
+static NR_PUCCH_Config_t *config_pucch(const nr_mac_config_t *configuration,
+                                       const nr_cell_sched_t *cell,
+                                       const NR_UE_NR_Capability_t *uecap,
+                                       const nr_pucch_radio_res_t *pucch_res_config,
+                                       int scs,
+                                       int uid)
+{
+  if(uecap) {
+    long *pucch_F0_2WithoutFH = uecap->phy_Parameters.phy_ParametersFRX_Diff->pucch_F0_2WithoutFH;
+    AssertFatal(pucch_F0_2WithoutFH == NULL,
+                "UE does not support PUCCH F0 without frequency hopping. Current configuration is without FH\n");
+  }
+  NR_PUCCH_Config_t *pucch_Config = calloc(1, sizeof(*pucch_Config));
+  pucch_Config->resourceSetToAddModList = calloc(1, sizeof(*pucch_Config->resourceSetToAddModList));
+  pucch_Config->resourceSetToReleaseList = NULL;
+  pucch_Config->resourceToAddModList = calloc(1, sizeof(*pucch_Config->resourceToAddModList));
+  pucch_Config->resourceToReleaseList = NULL;
+  // Info to compute pucch_ResourceId (0 to maxNrofPUCCH-Resources - 1) with maxNrofPUCCH-Resources = 128
+  // maxNrofPUCCH-ResourcesPerSet = 32 sets the max number of PUCCH resources per HARQ
+  // we give ID starting from 0 (to nb_harq_res - 1) to set 0
+  // we give ID starting from nb_harq_res to set 1
+  config_pucch_resset(pucch_Config, 0, 0, 0, pucch_res_config);
+  config_pucch_resset(pucch_Config, pucch_res_config->nb_harq_res, 1, 2, pucch_res_config);
+  // we give ID nb_harq_res * 2 to resource for SR and nb_harq_res * 2 + 1 to the one for CSI meas
+  int multi_periodic_offset = (uid % pucch_res_config->nb_periodic_res) * pucch_res_config->nb_prb_periodic_res;
+  int start_prb = pucch_res_config->nb_harq_res * pucch_res_config->nb_prb_harq_res + multi_periodic_offset;
+  NR_PUCCH_Resource_t *pucchres_sr = config_pucch_resource(0, pucch_res_config->nb_harq_res * 2, start_prb, 1);
+  asn1cSeqAdd(&pucch_Config->resourceToAddModList->list, pucchres_sr);
+  NR_PUCCH_Resource_t *pucchres_csi = config_pucch_resource(2,
+                                                            get_csi_pucch_id(pucch_res_config),
+                                                            start_prb,
+                                                            pucch_res_config->nb_prb_periodic_res);
+  asn1cSeqAdd(&pucch_Config->resourceToAddModList->list, pucchres_csi);
+  set_pucch_power_config(pucch_Config);
+  scheduling_request_config(cell, pucch_Config, uid, pucch_res_config->nb_harq_res * 2, pucch_res_config);
+  set_dl_DataToUL_ACK(pucch_Config, configuration->min_k1);
+  config_pucch_format2(pucch_Config);
+  return pucch_Config;
+}
+
 static NR_BWP_Uplink_t *config_uplinkBWP(bool is_SA,
                                          int uid,
                                          int maxMIMO_Layers,
                                          const nr_mac_config_t *configuration,
+                                         const nr_cell_sched_t *cell,
                                          const NR_ServingCellConfigCommon_t *scc,
-                                         const NR_UE_NR_Capability_t *uecap)
+                                         const NR_UE_NR_Capability_t *uecap,
+                                         const NR_feature_set_ids_t *fs_ids,
+                                         const nr_pucch_radio_res_t *pucch_config)
 {
   NR_BWP_Uplink_t *ubwp = calloc_or_fail(1, sizeof(*ubwp));
   ubwp->bwp_Id = 1;
@@ -1920,26 +2095,19 @@ static NR_BWP_Uplink_t *config_uplinkBWP(bool is_SA,
 
   ubwp->bwp_Dedicated->pucch_Config = calloc(1,sizeof(*ubwp->bwp_Dedicated->pucch_Config));
   ubwp->bwp_Dedicated->pucch_Config->present = NR_SetupRelease_PUCCH_Config_PR_setup;
-  NR_PUCCH_Config_t *pucch_Config = calloc(1,sizeof(*pucch_Config));
-  ubwp->bwp_Dedicated->pucch_Config->choice.setup = pucch_Config;
-  pucch_Config->resourceSetToAddModList = calloc(1,sizeof(*pucch_Config->resourceSetToAddModList));
-  pucch_Config->resourceSetToReleaseList = NULL;
-  pucch_Config->resourceToAddModList = calloc(1,sizeof(*pucch_Config->resourceToAddModList));
-  pucch_Config->resourceToReleaseList = NULL;
-  config_pucch_resset0(scc, pucch_Config, uid, curr_bwp, uecap, &configuration->pdsch_AntennaPorts);
-  config_pucch_resset1(scc, pucch_Config, uid, curr_bwp, uecap, &configuration->pdsch_AntennaPorts);
-  set_pucch_power_config(pucch_Config);
-  scheduling_request_config(pucch_Config, ubwp->bwp_Common->genericParameters.subcarrierSpacing);
-  set_dl_DataToUL_ACK(pucch_Config, configuration->minRXTXTIME);
-  ubwp->bwp_Dedicated->pusch_Config = config_pusch(configuration, scc, uecap);
-
+  int scs = ubwp->bwp_Common->genericParameters.subcarrierSpacing;
+  ubwp->bwp_Dedicated->pucch_Config->choice.setup = config_pucch(configuration, cell, uecap, pucch_config, scs, uid);
+  int id = fs_ids ? fs_ids->ul_feature_set_percc_id : 0;
+  ubwp->bwp_Dedicated->pusch_Config = config_pusch(configuration, scc, uecap, id);
   ubwp->bwp_Dedicated->srs_Config = get_config_srs(scc,
                                                    NULL,
+                                                   cell,
                                                    curr_bwp,
                                                    uid,
                                                    ubwp->bwp_Id,
+                                                   fs_ids ? fs_ids->ulset_id : 0,
                                                    maxMIMO_Layers,
-                                                   configuration->minRXTXTIME,
+                                                   configuration->min_k2,
                                                    configuration->do_SRS);
 
   ubwp->bwp_Dedicated->configuredGrantConfig = NULL;
@@ -1957,52 +2125,52 @@ static void set_phr_config(NR_MAC_CellGroupConfig_t *mac_CellGroupConfig)
   mac_CellGroupConfig->phr_Config->choice.setup->phr_Tx_PowerFactorChange = NR_PHR_Config__phr_Tx_PowerFactorChange_dB1;
 }
 
-static void set_csi_meas_periodicity(const NR_ServingCellConfigCommon_t *scc,
+static void set_csi_meas_periodicity(const frame_structure_t *fs,
+                                     const nr_pucch_radio_res_t *pucch_res,
                                      NR_CSI_ReportConfig_t *csirep,
                                      int uid,
-                                     int curr_bwp,
-                                     const nr_pdsch_AntennaPorts_t *antennaports,
                                      bool is_rsrp)
 {
-  const int ideal_period = set_ideal_period(true);
-  const int num_pucch2 = get_nb_pucch2_per_slot(scc, curr_bwp, antennaports);
-  const int idx = (uid * 2 / num_pucch2) + is_rsrp;
-  frame_structure_t *fs = &RC.nrmac[0]->frame_structure;
+  int nb_res = pucch_res->nb_periodic_res;
+  int max_ue_aligned = ((MAX_MOBILES_PER_GNB + nb_res - 1) / nb_res) * nb_res;
+  int rep_idx = is_rsrp ? uid : max_ue_aligned + uid;
+  int idx = rep_idx / nb_res;
   int offset = get_ul_slot_offset(fs, idx, true);
-  LOG_D(NR_MAC, "set_csi_meas_periodicity: uid = %d, offset = %d, ideal_period = %d", uid, offset, ideal_period);
+  LOG_D(NR_MAC, "set_csi_meas_periodicity: uid = %d, offset = %d, ideal_period = %d\n", uid, offset, pucch_res->periodicity);
   // checked for validity in verify_radio_configuration
   AssertFatal(offset < 320, "Not enough UL slots to accomodate all possible UEs. Need to rework the implementation\n");
-  if (check_periodicity(4, ideal_period, fs)) {
+  if (pucch_res->periodicity == 4) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots4;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots4 = offset;
-  } else if (check_periodicity(5, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 5) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots5;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots5 = offset;
-  } else if (check_periodicity(8, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 8) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots8;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots8 = offset;
-  } else if (check_periodicity(10, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 10) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots10;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots10 = offset;
-  } else if (check_periodicity(16, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 16) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots16;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots16 = offset;
-  } else if (check_periodicity(20, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 20) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots20;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots20 = offset;
-  } else if (check_periodicity(40, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 40) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots40;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots40 = offset;
-  } else if (check_periodicity(80, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 80) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots80;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots80 = offset;
-  } else if (check_periodicity(160, ideal_period, fs)) {
+  } else if (pucch_res->periodicity == 160) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots160;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots160 = offset;
-  } else {
+  } else if (pucch_res->periodicity == 320) {
     csirep->reportConfigType.choice.periodic->reportSlotConfig.present = NR_CSI_ReportPeriodicityAndOffset_PR_slots320;
     csirep->reportConfigType.choice.periodic->reportSlotConfig.choice.slots320 = offset;
-  }
+  } else
+    AssertFatal(false, "Invalid periodicity %d for CSI measurement report\n", pucch_res->periodicity);
 }
 
 static NR_CodebookConfig_t *config_csi_codebook(const nr_pdsch_AntennaPorts_t *antennaports, const int max_layers)
@@ -2113,8 +2281,9 @@ static NR_CodebookConfig_t *config_csi_codebook(const nr_pdsch_AntennaPorts_t *a
   return codebookConfig;
 }
 
-static void config_csi_meas_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
-                                   const NR_ServingCellConfigCommon_t *servingcellconfigcommon,
+static void config_csi_meas_report(const nr_cell_sched_t *cell,
+                                   NR_CSI_MeasConfig_t *csi_MeasConfig,
+                                   const nr_pucch_radio_res_t *pucch_res,
                                    NR_PUCCH_CSI_Resource_t *pucchcsires,
                                    struct NR_SetupRelease_PDSCH_Config *pdsch_Config,
                                    const nr_pdsch_AntennaPorts_t *antennaports,
@@ -2150,7 +2319,7 @@ static void config_csi_meas_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
   csirep->nzp_CSI_RS_ResourcesForInterference = NULL;
   csirep->reportConfigType.present = NR_CSI_ReportConfig__reportConfigType_PR_periodic;
   csirep->reportConfigType.choice.periodic = calloc(1, sizeof(*csirep->reportConfigType.choice.periodic));
-  set_csi_meas_periodicity(servingcellconfigcommon, csirep, uid, curr_bwp, antennaports, false);
+  set_csi_meas_periodicity(&cell->frame_structure, pucch_res, csirep, uid, false);
   asn1cSeqAdd(&csirep->reportConfigType.choice.periodic->pucch_CSI_ResourceList.list, pucchcsires);
   csirep->reportQuantity.present = NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_PMI_CQI;
   csirep->reportQuantity.choice.cri_RI_PMI_CQI = (NULL_t)0;
@@ -2211,8 +2380,10 @@ static long config_nrofReportedRS(const NR_UE_NR_Capability_t *uecap,
 static void config_rsrp_meas_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
                                     const NR_UE_NR_Capability_t *uecap,
                                     const NR_ServingCellConfigCommon_t *servingcellconfigcommon,
+                                    const nr_pucch_radio_res_t *pucch_res,
                                     NR_PUCCH_CSI_Resource_t *pucchcsires,
                                     const nr_mac_config_t *configuration,
+                                    const nr_cell_sched_t *cell,
                                     int rep_id,
                                     int uid,
                                     int curr_bwp,
@@ -2244,7 +2415,7 @@ static void config_rsrp_meas_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
   csirep->nzp_CSI_RS_ResourcesForInterference = NULL;
   csirep->reportConfigType.present = NR_CSI_ReportConfig__reportConfigType_PR_periodic;
   csirep->reportConfigType.choice.periodic = calloc(1, sizeof(*csirep->reportConfigType.choice.periodic));
-  set_csi_meas_periodicity(servingcellconfigcommon, csirep, uid, curr_bwp, pdschap, true);
+  set_csi_meas_periodicity(&cell->frame_structure, pucch_res, csirep, uid, true);
   asn1cSeqAdd(&csirep->reportConfigType.choice.periodic->pucch_CSI_ResourceList.list, pucchcsires);
   if (configuration->report_type == SSB_SINR) {
     csirep->reportQuantity.present = NR_CSI_ReportConfig__reportQuantity_PR_none;
@@ -2523,6 +2694,31 @@ static long get_NR_UE_TimersAndConstants_t301(const nr_mac_timers_t *timer_confi
       return NR_UE_TimersAndConstants__t301_ms2000;
     default:
       AssertFatal(1 == 0, "Invalid value configured for t301!\n");
+  }
+}
+
+static long get_NR_ReconfigurationWithSync_t304(const nr_mac_timers_t *timer_config)
+{
+  // TS 38.331 clause 6.3.2, ReconfigurationWithSync.
+  switch (timer_config->t304) {
+    case 50:
+      return NR_ReconfigurationWithSync__t304_ms50;
+    case 100:
+      return NR_ReconfigurationWithSync__t304_ms100;
+    case 150:
+      return NR_ReconfigurationWithSync__t304_ms150;
+    case 200:
+      return NR_ReconfigurationWithSync__t304_ms200;
+    case 500:
+      return NR_ReconfigurationWithSync__t304_ms500;
+    case 1000:
+      return NR_ReconfigurationWithSync__t304_ms1000;
+    case 2000:
+      return NR_ReconfigurationWithSync__t304_ms2000;
+    case 10000:
+      return NR_ReconfigurationWithSync__t304_ms10000;
+    default:
+      AssertFatal(false, "Invalid value configured for t304: %d ms\n", timer_config->t304);
   }
 }
 
@@ -3365,8 +3561,11 @@ static void fill_harq_IEs(NR_ServingCellConfig_t *scc, int num_dlharq, int num_u
 
 static NR_BWP_UplinkDedicated_t *configure_initial_ul_bwp(const NR_ServingCellConfigCommon_t *scc,
                                                           const nr_mac_config_t *configuration,
+                                                          const nr_cell_sched_t *cell,
                                                           int maxMIMO_Layers,
                                                           const NR_UE_NR_Capability_t *uecap,
+                                                          const NR_feature_set_ids_t *fs_ids,
+                                                          const nr_pucch_radio_res_t *pucch_res_config,
                                                           int id)
 {
   NR_BWP_UplinkDedicated_t *initialUplinkBWP = calloc(1, sizeof(*initialUplinkBWP));
@@ -3374,28 +3573,19 @@ static NR_BWP_UplinkDedicated_t *configure_initial_ul_bwp(const NR_ServingCellCo
   int curr_bwp = NRRIV2BW(genericParameters->locationAndBandwidth, MAX_BWP_SIZE);
   initialUplinkBWP->pucch_Config = calloc(1, sizeof(*initialUplinkBWP->pucch_Config));
   initialUplinkBWP->pucch_Config->present = NR_SetupRelease_PUCCH_Config_PR_setup;
-  NR_PUCCH_Config_t *pucch_Config = calloc(1, sizeof(*pucch_Config));
-  initialUplinkBWP->pucch_Config->choice.setup = pucch_Config;
-  pucch_Config->resourceSetToAddModList = calloc(1, sizeof(*pucch_Config->resourceSetToAddModList));
-  pucch_Config->resourceSetToReleaseList = NULL;
-  pucch_Config->resourceToAddModList = calloc(1, sizeof(*pucch_Config->resourceToAddModList));
-  pucch_Config->resourceToReleaseList = NULL;
-  config_pucch_resset0(scc, pucch_Config, id, curr_bwp, uecap, &configuration->pdsch_AntennaPorts);
-  config_pucch_resset1(scc, pucch_Config, id, curr_bwp, uecap, &configuration->pdsch_AntennaPorts);
-  set_pucch_power_config(pucch_Config);
-
-  initialUplinkBWP->pusch_Config = config_pusch(configuration, scc, uecap);
+  int scs = genericParameters->subcarrierSpacing;
+  initialUplinkBWP->pucch_Config->choice.setup = config_pucch(configuration, cell, uecap, pucch_res_config, scs, id);
+  initialUplinkBWP->pusch_Config = config_pusch(configuration, scc, uecap, fs_ids ? fs_ids->ul_feature_set_percc_id : 0);
   initialUplinkBWP->srs_Config = get_config_srs(scc,
                                                 uecap,
+                                                cell,
                                                 curr_bwp,
                                                 id,
                                                 0,
+                                                fs_ids ? fs_ids->ulset_id : 0,
                                                 maxMIMO_Layers,
-                                                configuration->minRXTXTIME,
+                                                configuration->min_k2,
                                                 configuration->do_SRS);
-
-  scheduling_request_config(pucch_Config, scc->uplinkConfigCommon->initialUplinkBWP->genericParameters.subcarrierSpacing);
-  set_dl_DataToUL_ACK(pucch_Config, configuration->minRXTXTIME);
   return initialUplinkBWP;
 }
 
@@ -3454,7 +3644,9 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
                                               const NR_UE_NR_Capability_t *uecap,
                                               const NR_ServingCellConfigCommon_t *scc,
                                               const nr_mac_config_t *config,
+                                              const nr_cell_sched_t *cell,
                                               int uid,
+                                              const nr_pucch_radio_res_t *pucch_res,
                                               int bwp_id,
                                               uint64_t bitmap,
                                               int ssb_index)
@@ -3499,7 +3691,15 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
   bool has_companion = (bitmap >> (63 - same_slot_index)) & 0x01;
   int symbol_index = has_companion ? ssb_index % 2 : 0;
   const int pdsch_AntennaPorts = config->pdsch_AntennaPorts.N1 * config->pdsch_AntennaPorts.N2 * config->pdsch_AntennaPorts.XP;
-  config_csirs(scc, csi_MeasConfig, pdsch_AntennaPorts, curr_bwp, config->do_CSIRS, symbol_index, ssb_index);
+  config_csirs(scc,
+               csi_MeasConfig,
+               cell,
+               pdsch_AntennaPorts,
+               curr_bwp,
+               config->do_CSIRS,
+               symbol_index,
+               pucch_res->periodicity,
+               ssb_index);
   config_csiim(config->do_CSIRS, pdsch_AntennaPorts, curr_bwp, csi_MeasConfig, ssb_index);
 
   NR_CSI_ResourceConfig_t *csires1 = calloc(1, sizeof(*csires1));
@@ -3516,7 +3716,7 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
   csires1->resourceType = NR_CSI_ResourceConfig__resourceType_periodic;
   asn1cSeqAdd(&csi_MeasConfig->csi_ResourceConfigToAddModList->list, csires1);
 
-  int pucch_Resource = 2;
+  int pucch_Resource = get_csi_pucch_id(pucch_res);
   if (config->do_CSIRS) {
     NR_CSI_ResourceConfig_t *csires0 = calloc(1, sizeof(*csires0));
     csires0->csi_ResourceConfigId = bwp_id;
@@ -3549,8 +3749,9 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
     NR_PUCCH_CSI_Resource_t *pucchcsi = calloc(1, sizeof(*pucchcsi));
     pucchcsi->uplinkBandwidthPartId = bwp_id;
     pucchcsi->pucch_Resource = pucch_Resource;
-    config_csi_meas_report(csi_MeasConfig,
-                           scc,
+    config_csi_meas_report(cell,
+                           csi_MeasConfig,
+                           pucch_res,
                            pucchcsi,
                            pdsch_Config,
                            &config->pdsch_AntennaPorts,
@@ -3565,8 +3766,10 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
   config_rsrp_meas_report(csi_MeasConfig,
                           uecap,
                           scc,
+                          pucch_res,
                           pucchrsrp,
                           config,
+                          cell,
                           bwp_id + 10,
                           uid,
                           curr_bwp,
@@ -3577,9 +3780,10 @@ static NR_CSI_MeasConfig_t *get_csiMeasConfig(const NR_ServingCellConfig_t *conf
 static NR_SpCellConfig_t *get_initial_SpCellConfig(int uid,
                                                    bool redcap,
                                                    const NR_ServingCellConfigCommon_t *scc,
-                                                   const nr_mac_config_t *configuration,
+                                                   const nr_cell_sched_t *cell,
                                                    int ssb_index)
 {
+  const nr_mac_config_t *configuration = &cell->radio_config;
   NR_SpCellConfig_t *SpCellConfig = calloc(1, sizeof(*SpCellConfig));
   SpCellConfig->servCellIndex = NULL;
   SpCellConfig->reconfigurationWithSync = NULL;
@@ -3606,24 +3810,26 @@ static NR_SpCellConfig_t *get_initial_SpCellConfig(int uid,
   pdsch_servingcellconfig->xOverhead = NULL;
   asn1cCallocOne(pdsch_servingcellconfig->nrofHARQ_ProcessesForPDSCH, NR_PDSCH_ServingCellConfig__nrofHARQ_ProcessesForPDSCH_n16);
   pdsch_servingcellconfig->pucch_Cell = NULL;
-  set_dl_maxmimolayers(pdsch_servingcellconfig, scc, NULL, configuration->maxMIMO_layers);
+  set_dl_maxmimolayers(pdsch_servingcellconfig, scc, NULL, 0, configuration->maxMIMO_layers);
 
   uint64_t bitmap = get_ssb_bitmap(scc);
+  const nr_pucch_radio_res_t *pucch_config = &cell->pucch_res_bwp[configuration->first_active_bwp];
   int first_active_bwp = 0;
   if (!redcap && configuration->num_additional_bwps > 0)
     first_active_bwp = configuration->first_active_bwp > 0 ? 1 : 0;
 
   asn1cCallocOne(configDedicated->firstActiveDownlinkBWP_Id, first_active_bwp);
   asn1cCallocOne(uplinkConfig->firstActiveUplinkBWP_Id, first_active_bwp);
-  if (first_active_bwp == 0) {
-    uplinkConfig->initialUplinkBWP = configure_initial_ul_bwp(scc, configuration, maxMIMO_Layers, NULL, uid);
-    configDedicated->initialDownlinkBWP = configure_initial_dl_bwp(scc, bitmap, NULL, configuration);
-  } else {
+  uplinkConfig->initialUplinkBWP = configure_initial_ul_bwp(scc, configuration, cell, maxMIMO_Layers, NULL, NULL, &cell->pucch_res_bwp[0], uid);
+  configDedicated->initialDownlinkBWP = configure_initial_dl_bwp(scc, bitmap, NULL, configuration);
+  if (first_active_bwp != 0) {
+    // BWP0 (the initial BWP) also gets a real dedicated PDCCH config (ue-Specific search
+    // space, via configure_initial_dl/ul_bwp above) even though it isn't the first active BWP.
     configDedicated->downlinkBWP_ToAddModList = calloc(1, sizeof(*configDedicated->downlinkBWP_ToAddModList));
     NR_BWP_Downlink_t *bwp = config_downlinkBWP(scc, NULL, false, true, configuration);
     asn1cSeqAdd(&configDedicated->downlinkBWP_ToAddModList->list, bwp);
     uplinkConfig->uplinkBWP_ToAddModList = calloc(1, sizeof(*uplinkConfig->uplinkBWP_ToAddModList));
-    NR_BWP_Uplink_t *ubwp = config_uplinkBWP(true, uid, maxMIMO_Layers, configuration, scc, NULL);
+    NR_BWP_Uplink_t *ubwp = config_uplinkBWP(true, uid, maxMIMO_Layers, configuration, cell, scc, NULL, NULL, pucch_config);
     asn1cSeqAdd(&uplinkConfig->uplinkBWP_ToAddModList->list, ubwp);
   }
 
@@ -3633,7 +3839,9 @@ static NR_SpCellConfig_t *get_initial_SpCellConfig(int uid,
                                                                     NULL,
                                                                     scc,
                                                                     configuration,
+                                                                    cell,
                                                                     uid,
+                                                                    pucch_config,
                                                                     first_active_bwp,
                                                                     bitmap,
                                                                     ssb_index);
@@ -3772,12 +3980,12 @@ NR_RLC_BearerConfig_t *get_DRB_RLC_BearerConfig(long lcChannelId,
 static bool verify_radio_configuration(int uid,
                                        bool redcap,
                                        const NR_ServingCellConfigCommon_t *scc,
-                                       const nr_mac_config_t *configuration)
+                                       const nr_cell_sched_t *cell)
 {
-  frame_structure_t *fs = &RC.nrmac[0]->frame_structure;
-  int srs_offset = get_ul_slot_offset(fs, uid, false);
-  // see configure_periodic_srs
-  if (srs_offset >= 2560) {
+  const nr_mac_config_t *configuration = &cell->radio_config;
+  const frame_structure_t *fs = &cell->frame_structure;
+  // see configure_periodic_srs, the only user of the SRS offset of the UE
+  if (configuration->do_SRS == PERIODIC_SRS && get_ul_slot_offset(fs, uid, false) >= 2560) {
     LOG_E(NR_RRC, "UID %d, cannot allocate resources for SRS, rejecting UE\n", uid);
     return false;
   }
@@ -3790,43 +3998,25 @@ static bool verify_radio_configuration(int uid,
     return false; // cannot allocate resources for CSI-RS
   }
 
-  const nr_pdsch_AntennaPorts_t *ap = &configuration->pdsch_AntennaPorts;
-  int pucch2_size = get_pucch2_size(ap->N1 * ap->N2 * ap->XP);
-  int curr_bwp = NRRIV2BW(scc->downlinkConfigCommon->initialDownlinkBWP->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
-  int num_pucch2 = get_nb_pucch2_per_slot(scc, curr_bwp, ap);
-  int pucchres0_startingPRB = (pucch2_size * num_pucch2) + uid;
-  // see config_pucch_resset0
-  if (pucchres0_startingPRB >= curr_bwp) {
-    LOG_E(NR_RRC, "UID %d, cannot allocate resources for PUCCH0, rejecting UE\n", uid);
-    return false; // cannot allocate resources for PUCCH0
+  if (uid >= cell->pucch_res_bwp[configuration->first_active_bwp].max_served_ues) {
+    LOG_E(NR_RRC, "UID %d cannot allocate resources for PUCCH, rejecting UE\n", uid);
+    return false;
   }
-  // see get_nb_pucch2_per_slot
-  if ((num_pucch2 * pucch2_size) + MAX_MOBILES_PER_GNB > curr_bwp) {
-    LOG_E(NR_RRC, "UID %d, cannot allocate resources for PUCCH2, rejecting UE\n", uid);
-    return false; // cannot allocate resources for PUCCH2
-  }
-  const int idx = (uid * 2 / num_pucch2) + 1;
-  int offset = get_ul_slot_offset(fs, idx, true);
-  // see set_csi_meas_periodicity
-  if (offset >= 320) {
-    LOG_E(NR_RRC, "UID %d, cannot allocate resources for CSI reporting, rejecting UE\n", uid);
-    return false; // cannot allocate resources for CSI report
-  }
-
   return true;
 }
 
 NR_CellGroupConfig_t *get_initial_cellGroupConfig(int uid,
                                                   bool redcap,
                                                   const NR_ServingCellConfigCommon_t *scc,
-                                                  const nr_mac_config_t *configuration,
+                                                  const nr_cell_sched_t *cell,
                                                   const nr_rlc_configuration_t *default_rlc_config,
                                                   int ssb_index)
 {
-  if (!verify_radio_configuration(uid, redcap, scc, configuration))
+  const nr_mac_config_t *configuration = &cell->radio_config;
+  if (!verify_radio_configuration(uid, redcap, scc, cell))
     return NULL;
 
-  NR_SpCellConfig_t *spCellConfig = get_initial_SpCellConfig(uid, redcap, scc, configuration, ssb_index);
+  NR_SpCellConfig_t *spCellConfig = get_initial_SpCellConfig(uid, redcap, scc, cell, ssb_index);
   NR_CellGroupConfig_t *cellGroupConfig = calloc(1, sizeof(*cellGroupConfig));
   cellGroupConfig->cellGroupId = 0;
 
@@ -3852,23 +4042,26 @@ NR_CellGroupConfig_t *get_initial_cellGroupConfig(int uid,
 }
 
 NR_CellGroupConfig_t *update_cellGroupConfig_for_reconfig(NR_CellGroupConfig_t *cellGroupConfig,
-                                                          const nr_mac_config_t *configuration,
+                                                          const nr_cell_sched_t *cell,
                                                           const NR_UE_NR_Capability_t *uecap,
+                                                          const NR_feature_set_ids_t *fs_ids,
                                                           const NR_ServingCellConfigCommon_t *scc,
                                                           int uid,
                                                           int old_bwp,
                                                           int new_bwp,
                                                           int ssb_index)
 {
+  const nr_mac_config_t *configuration = &cell->radio_config;
   NR_SpCellConfig_t *spCellConfig = cellGroupConfig->spCellConfig;
   NR_ServingCellConfig_t *configDedicated = spCellConfig->spCellConfigDedicated;
   NR_UplinkConfig_t *uplinkConfig = configDedicated->uplinkConfig;
   uint64_t bitmap = get_ssb_bitmap(scc);
   nr_mac_config_t local_config = *configuration;
+  const nr_pucch_radio_res_t *pucch_res_config = new_bwp >= 0 ? &cell->pucch_res_bwp[new_bwp] : &cell->pucch_res_bwp[old_bwp];
   if (new_bwp >= 0) {
     *configDedicated->firstActiveDownlinkBWP_Id = new_bwp != 0;  // 1 for any BWP != 0
     *uplinkConfig->firstActiveUplinkBWP_Id = new_bwp != 0;  // 1 for any BWP != 0
-    long ul_maxMIMO_Layers = set_ul_max_layers(configuration, uecap);
+    long ul_maxMIMO_Layers = set_ul_max_layers(configuration, uecap, fs_ids ? fs_ids->ul_feature_set_percc_id : 0);
     local_config.first_active_bwp = new_bwp;
     // add new BWP
     if (new_bwp == 0) {
@@ -3876,7 +4069,14 @@ NR_CellGroupConfig_t *update_cellGroupConfig_for_reconfig(NR_CellGroupConfig_t *
         configDedicated->initialDownlinkBWP = calloc_or_fail(1, sizeof(*configDedicated->initialDownlinkBWP));
       if (!uplinkConfig->initialUplinkBWP)
         uplinkConfig->initialUplinkBWP = calloc_or_fail(1, sizeof(*uplinkConfig->initialUplinkBWP));
-      uplinkConfig->initialUplinkBWP = configure_initial_ul_bwp(scc, &local_config, ul_maxMIMO_Layers, uecap, uid);
+      uplinkConfig->initialUplinkBWP = configure_initial_ul_bwp(scc,
+                                                                &local_config,
+                                                                cell,
+                                                                ul_maxMIMO_Layers,
+                                                                uecap,
+                                                                fs_ids,
+                                                                pucch_res_config,
+                                                                uid);
       configDedicated->initialDownlinkBWP = configure_initial_dl_bwp(scc, bitmap, uecap, &local_config);
     } else {
       if (!configDedicated->downlinkBWP_ToAddModList)
@@ -3885,7 +4085,15 @@ NR_CellGroupConfig_t *update_cellGroupConfig_for_reconfig(NR_CellGroupConfig_t *
       asn1cSeqAdd(&configDedicated->downlinkBWP_ToAddModList->list, dl_bwp);
       if (!uplinkConfig->uplinkBWP_ToAddModList)
         uplinkConfig->uplinkBWP_ToAddModList = calloc_or_fail(1, sizeof(*uplinkConfig->uplinkBWP_ToAddModList));
-      NR_BWP_Uplink_t *ul_bwp = config_uplinkBWP(true, uid, ul_maxMIMO_Layers, &local_config, scc, uecap);
+      NR_BWP_Uplink_t *ul_bwp = config_uplinkBWP(true,
+                                                 uid,
+                                                 ul_maxMIMO_Layers,
+                                                 &local_config,
+                                                 cell,
+                                                 scc,
+                                                 uecap,
+                                                 fs_ids,
+                                                 pucch_res_config);
       asn1cSeqAdd(&uplinkConfig->uplinkBWP_ToAddModList->list, ul_bwp);
     }
   }
@@ -3895,36 +4103,112 @@ NR_CellGroupConfig_t *update_cellGroupConfig_for_reconfig(NR_CellGroupConfig_t *
   const int copy_result = asn_copy(&asn_DEF_NR_CellGroupConfig, (void **)&clone_cg, cellGroupConfig);
   AssertFatal(copy_result == 0, "unable to copy NR_CellGroupConfig for cloning\n");
   NR_ServingCellConfig_t *clone_configDedicated = clone_cg->spCellConfig->spCellConfigDedicated;
-  clone_configDedicated->csi_MeasConfig->choice.setup  = get_csiMeasConfig(configDedicated,
-                                                                           uecap,
-                                                                           scc,
-                                                                           &local_config,
-                                                                           uid,
-                                                                           *uplinkConfig->firstActiveUplinkBWP_Id,
-                                                                           bitmap,
-                                                                           ssb_index);
 
-  if (new_bwp >= 0 && old_bwp > 0)
+  // get_csiMeasConfig() keys the NZP-CSI-RS and CSI-IM resource and set ids by ssb_index. The UE keeps
+  // each id until it is released (TS 38.331 §6.3.2 CSI-MeasConfig), so release the ids of the old beam.
+  // choice.setup aliases choice.release in the union: with release, the new config would leak and not be sent
+  DevAssert(clone_configDedicated->csi_MeasConfig->present == NR_SetupRelease_CSI_MeasConfig_PR_setup);
+  NR_CSI_MeasConfig_t *old_csi = clone_configDedicated->csi_MeasConfig->choice.setup;
+  NR_CSI_MeasConfig_t *csi = get_csiMeasConfig(configDedicated,
+                                               uecap,
+                                               scc,
+                                               &local_config,
+                                               cell,
+                                               uid,
+                                               pucch_res_config,
+                                               *uplinkConfig->firstActiveUplinkBWP_Id,
+                                               bitmap,
+                                               ssb_index);
+  if (old_csi) {
+    RELEASE_REMOVED_FROMLIST(old_csi->nzp_CSI_RS_ResourceToAddModList,
+                             csi->nzp_CSI_RS_ResourceToAddModList,
+                             csi->nzp_CSI_RS_ResourceToReleaseList,
+                             nzp_CSI_RS_ResourceId,
+                             NR_NZP_CSI_RS_ResourceId_t);
+    RELEASE_REMOVED_FROMLIST(old_csi->nzp_CSI_RS_ResourceSetToAddModList,
+                             csi->nzp_CSI_RS_ResourceSetToAddModList,
+                             csi->nzp_CSI_RS_ResourceSetToReleaseList,
+                             nzp_CSI_ResourceSetId,
+                             NR_NZP_CSI_RS_ResourceSetId_t);
+    RELEASE_REMOVED_FROMLIST(old_csi->csi_IM_ResourceToAddModList,
+                             csi->csi_IM_ResourceToAddModList,
+                             csi->csi_IM_ResourceToReleaseList,
+                             csi_IM_ResourceId,
+                             NR_CSI_IM_ResourceId_t);
+    RELEASE_REMOVED_FROMLIST(old_csi->csi_IM_ResourceSetToAddModList,
+                             csi->csi_IM_ResourceSetToAddModList,
+                             csi->csi_IM_ResourceSetToReleaseList,
+                             csi_IM_ResourceSetId,
+                             NR_CSI_IM_ResourceSetId_t);
+    ASN_STRUCT_FREE(asn_DEF_NR_CSI_MeasConfig, old_csi);
+  }
+  clone_configDedicated->csi_MeasConfig->choice.setup = csi;
+
+  if (new_bwp >= 0)
     clean_bwp_structures(clone_cg->spCellConfig);
   return clone_cg;
+}
+
+/* Handover target: CellGroupConfig is a delta over what the UE already has, so a
+ * source dedicated BWP the target doesn't itself configure is never dropped. Release
+ * whatever the source had that the target doesn't. */
+void release_stale_ho_source_bwps(NR_ServingCellConfig_t *target_cd, const NR_ServingCellConfig_t *source_cd)
+{
+  if (source_cd->downlinkBWP_ToAddModList) {
+    for (int i = 0; i < source_cd->downlinkBWP_ToAddModList->list.count; i++) {
+      long bwp_id = source_cd->downlinkBWP_ToAddModList->list.array[i]->bwp_Id;
+      bool target_has_it = false;
+      if (target_cd->downlinkBWP_ToAddModList)
+        for (int j = 0; j < target_cd->downlinkBWP_ToAddModList->list.count && !target_has_it; j++)
+          target_has_it = target_cd->downlinkBWP_ToAddModList->list.array[j]->bwp_Id == bwp_id;
+      if (target_has_it)
+        continue;
+      if (!target_cd->downlinkBWP_ToReleaseList)
+        target_cd->downlinkBWP_ToReleaseList = calloc_or_fail(1, sizeof(*target_cd->downlinkBWP_ToReleaseList));
+      asn1cSequenceAdd(target_cd->downlinkBWP_ToReleaseList->list, NR_BWP_Id_t, id);
+      *id = bwp_id;
+      LOG_I(NR_MAC, "HO: releasing source DL BWP %ld, not configured in target cell\n", bwp_id);
+    }
+  }
+  NR_UplinkConfig_t *target_uc = target_cd->uplinkConfig;
+  AssertFatal(target_uc, "HO target ServingCellConfig has no uplinkConfig\n");
+  if (source_cd->uplinkConfig && source_cd->uplinkConfig->uplinkBWP_ToAddModList) {
+    for (int i = 0; i < source_cd->uplinkConfig->uplinkBWP_ToAddModList->list.count; i++) {
+      long bwp_id = source_cd->uplinkConfig->uplinkBWP_ToAddModList->list.array[i]->bwp_Id;
+      bool target_has_it = false;
+      if (target_uc->uplinkBWP_ToAddModList)
+        for (int j = 0; j < target_uc->uplinkBWP_ToAddModList->list.count && !target_has_it; j++)
+          target_has_it = target_uc->uplinkBWP_ToAddModList->list.array[j]->bwp_Id == bwp_id;
+      if (target_has_it)
+        continue;
+      if (!target_uc->uplinkBWP_ToReleaseList)
+        target_uc->uplinkBWP_ToReleaseList = calloc_or_fail(1, sizeof(*target_uc->uplinkBWP_ToReleaseList));
+      asn1cSequenceAdd(target_uc->uplinkBWP_ToReleaseList->list, NR_BWP_Id_t, id);
+      *id = bwp_id;
+      LOG_I(NR_MAC, "HO: releasing source UL BWP %ld, not configured in target cell\n", bwp_id);
+    }
+  }
 }
 
 void update_cellGroupConfig(NR_CellGroupConfig_t *cellGroupConfig,
                             const int uid,
                             const NR_UE_NR_Capability_t *uecap,
-                            const nr_mac_config_t *configuration,
+                            const NR_feature_set_ids_t *fs_ids,
+                            const nr_cell_sched_t *cell,
                             const NR_ServingCellConfigCommon_t *scc)
 {
   DevAssert(cellGroupConfig != NULL);
   DevAssert(cellGroupConfig->spCellConfig != NULL);
   DevAssert(cellGroupConfig->spCellConfig->spCellConfigDedicated != NULL);
+  DevAssert(cell != NULL);
+  const nr_mac_config_t *configuration = &cell->radio_config;
   DevAssert(configuration != NULL);
   DevAssert(scc != NULL);
 
   NR_SpCellConfig_t *SpCellConfig = cellGroupConfig->spCellConfig;
   NR_ServingCellConfig_t *spCellConfigDedicated = SpCellConfig->spCellConfigDedicated;
   NR_PDSCH_ServingCellConfig_t *pdsch_servingcellconfig = spCellConfigDedicated->pdsch_ServingCellConfig->choice.setup;
-  set_dl_maxmimolayers(pdsch_servingcellconfig, scc, uecap, configuration->maxMIMO_layers);
+  set_dl_maxmimolayers(pdsch_servingcellconfig, scc, uecap, fs_ids->dl_feature_set_percc_id, configuration->maxMIMO_layers);
 
   if (configuration->disable_harq) {
     if (!pdsch_servingcellconfig->ext3)
@@ -3957,7 +4241,7 @@ void update_cellGroupConfig(NR_CellGroupConfig_t *cellGroupConfig,
   }
 
   NR_UplinkConfig_t *uplinkConfig = spCellConfigDedicated->uplinkConfig;
-  long maxMIMO_Layers = set_ul_max_layers(configuration, uecap);
+  long maxMIMO_Layers = set_ul_max_layers(configuration, uecap, fs_ids ? fs_ids->ul_feature_set_percc_id : 0);
   if (!uplinkConfig->pusch_ServingCellConfig)
     uplinkConfig->pusch_ServingCellConfig = calloc(1, sizeof(*uplinkConfig->pusch_ServingCellConfig));
   uplinkConfig->pusch_ServingCellConfig->present = NR_SetupRelease_PUSCH_ServingCellConfig_PR_setup;
@@ -3972,16 +4256,17 @@ void update_cellGroupConfig(NR_CellGroupConfig_t *cellGroupConfig,
   NR_BWP_UplinkDedicated_t *ul_bwp_Dedicated = NULL;
   int curr_bwp = 0;
   int bwp_id = 0;
-  if (uplinkConfig && uplinkConfig->initialUplinkBWP) {
-    ul_bwp_Dedicated = uplinkConfig->initialUplinkBWP;
-    curr_bwp = NRRIV2BW(scc->downlinkConfigCommon->initialDownlinkBWP->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
-  } else if (uplinkConfig && uplinkConfig->uplinkBWP_ToAddModList) {
+  if (uplinkConfig && uplinkConfig->firstActiveUplinkBWP_Id && *uplinkConfig->firstActiveUplinkBWP_Id > 0
+      && uplinkConfig->uplinkBWP_ToAddModList) {
     struct NR_UplinkConfig__uplinkBWP_ToAddModList *UL_BWP_list = uplinkConfig->uplinkBWP_ToAddModList;
     AssertFatal(UL_BWP_list->list.count == 1, "We should only have 1 BWP configured at a given time\n");
     NR_BWP_Uplink_t *ul_bwp = UL_BWP_list->list.array[0];
     curr_bwp = NRRIV2BW(ul_bwp->bwp_Common->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
     ul_bwp_Dedicated = ul_bwp->bwp_Dedicated;
     bwp_id = ul_bwp->bwp_Id;
+  } else if (uplinkConfig && uplinkConfig->initialUplinkBWP) {
+    ul_bwp_Dedicated = uplinkConfig->initialUplinkBWP;
+    curr_bwp = NRRIV2BW(scc->downlinkConfigCommon->initialDownlinkBWP->genericParameters.locationAndBandwidth, MAX_BWP_SIZE);
   }
   if (ul_bwp_Dedicated) {
     NR_PUSCH_Config_t *pusch_Config = ul_bwp_Dedicated->pusch_Config->choice.setup;
@@ -3992,11 +4277,13 @@ void update_cellGroupConfig(NR_CellGroupConfig_t *cellGroupConfig,
       ASN_STRUCT_FREE(asn_DEF_NR_SetupRelease_SRS_Config, ul_bwp_Dedicated->srs_Config);
       ul_bwp_Dedicated->srs_Config = get_config_srs(scc,
                                                     uecap,
+                                                    cell,
                                                     curr_bwp,
                                                     uid,
                                                     bwp_id,
+                                                    fs_ids ? fs_ids->ulset_id : 0,
                                                     maxMIMO_Layers,
-                                                    configuration->minRXTXTIME,
+                                                    configuration->min_k2,
                                                     configuration->do_SRS);
     }
     set_ul_mcs_table(configuration->force_UL256qam_off ? NULL : uecap, scc, pusch_Config);
@@ -4005,15 +4292,16 @@ void update_cellGroupConfig(NR_CellGroupConfig_t *cellGroupConfig,
   // Update DL BWP
   NR_BWP_DownlinkDedicated_t *bwp_Dedicated = NULL;
   int scs = -1;
-  if (spCellConfigDedicated->initialDownlinkBWP) {
-    bwp_Dedicated = spCellConfigDedicated->initialDownlinkBWP;
-    scs = scc->downlinkConfigCommon->initialDownlinkBWP->genericParameters.subcarrierSpacing;
-  } else if (spCellConfigDedicated->downlinkBWP_ToAddModList) {
+  if (spCellConfigDedicated->firstActiveDownlinkBWP_Id && *spCellConfigDedicated->firstActiveDownlinkBWP_Id > 0
+      && spCellConfigDedicated->downlinkBWP_ToAddModList) {
     struct NR_ServingCellConfig__downlinkBWP_ToAddModList *DL_BWP_list = spCellConfigDedicated->downlinkBWP_ToAddModList;
     AssertFatal(DL_BWP_list->list.count == 1, "We should only have 1 BWP configured at a given time\n");
     NR_BWP_Downlink_t *bwp = DL_BWP_list->list.array[0];
     bwp_Dedicated = bwp->bwp_Dedicated;
     scs = bwp->bwp_Common->genericParameters.subcarrierSpacing;
+  } else if (spCellConfigDedicated->initialDownlinkBWP) {
+    bwp_Dedicated = spCellConfigDedicated->initialDownlinkBWP;
+    scs = scc->downlinkConfigCommon->initialDownlinkBWP->genericParameters.subcarrierSpacing;
   }
   if (bwp_Dedicated) {
     set_dl_mcs_table(scs, configuration->force_256qam_off ? NULL : uecap, bwp_Dedicated, scc);
@@ -4047,9 +4335,11 @@ static NR_ServingCellConfigCommon_t *clone_ServingCellConfigCommon(const NR_Serv
 
 NR_CellGroupConfig_t *get_default_secondaryCellGroup(const NR_ServingCellConfigCommon_t *servingcellconfigcommon,
                                                      const NR_UE_NR_Capability_t *uecap,
+                                                     const NR_feature_set_ids_t *fs_ids,
                                                      int scg_id,
                                                      int servCellIndex,
                                                      const nr_mac_config_t *configuration,
+                                                     const nr_cell_sched_t *cell,
                                                      int uid,
                                                      int ssb_index)
 {
@@ -4107,18 +4397,20 @@ NR_CellGroupConfig_t *get_default_secondaryCellGroup(const NR_ServingCellConfigC
   ulConfig->initialUplinkBWP = initialUplinkBWP;
   initialUplinkBWP->pucch_Config = NULL;
 
-  initialUplinkBWP->pusch_Config = config_pusch(configuration, servingcellconfigcommon, uecap);
-
-  long maxMIMO_Layers = set_ul_max_layers(configuration, uecap);
+  int perccid = fs_ids ? fs_ids->ul_feature_set_percc_id : 0;
+  initialUplinkBWP->pusch_Config = config_pusch(configuration, servingcellconfigcommon, uecap, perccid);
+  long maxMIMO_Layers = set_ul_max_layers(configuration, uecap, perccid);
   int curr_bwp = NRRIV2BW(servingcellconfigcommon->downlinkConfigCommon->initialDownlinkBWP->genericParameters.locationAndBandwidth,
                           MAX_BWP_SIZE);
   initialUplinkBWP->srs_Config = get_config_srs(servingcellconfigcommon,
                                                 NULL,
+                                                cell,
                                                 curr_bwp,
                                                 uid,
                                                 0,
+                                                fs_ids ? fs_ids->ulset_id : 0,
                                                 maxMIMO_Layers,
-                                                configuration->minRXTXTIME,
+                                                configuration->min_k2,
                                                 configuration->do_SRS);
 
   // Downlink BWPs
@@ -4137,8 +4429,17 @@ NR_CellGroupConfig_t *get_default_secondaryCellGroup(const NR_ServingCellConfigC
 
   // Uplink BWPs
   int firstActiveUplinkBWP_Id = 1;
+  const nr_pucch_radio_res_t *pucch_res_config = &cell->pucch_res_bwp[firstActiveUplinkBWP_Id];
   ulConfig->uplinkBWP_ToAddModList = calloc(1, sizeof(*ulConfig->uplinkBWP_ToAddModList));
-  NR_BWP_Uplink_t *ubwp = config_uplinkBWP(false, uid, maxMIMO_Layers, configuration, servingcellconfigcommon, uecap);
+  NR_BWP_Uplink_t *ubwp = config_uplinkBWP(false,
+                                           uid,
+                                           maxMIMO_Layers,
+                                           configuration,
+                                           cell,
+                                           servingcellconfigcommon,
+                                           uecap,
+                                           fs_ids,
+                                           pucch_res_config);
   asn1cSeqAdd(&ulConfig->uplinkBWP_ToAddModList->list, ubwp);
   ulConfig->firstActiveUplinkBWP_Id = calloc(1, sizeof(*ulConfig->firstActiveUplinkBWP_Id));
   *ulConfig->firstActiveUplinkBWP_Id = firstActiveUplinkBWP_Id;
@@ -4173,7 +4474,11 @@ NR_CellGroupConfig_t *get_default_secondaryCellGroup(const NR_ServingCellConfigC
   pdsch_servingcellconfig->xOverhead = NULL;
   asn1cCallocOne(pdsch_servingcellconfig->nrofHARQ_ProcessesForPDSCH, NR_PDSCH_ServingCellConfig__nrofHARQ_ProcessesForPDSCH_n16);
   pdsch_servingcellconfig->pucch_Cell = NULL;
-  set_dl_maxmimolayers(pdsch_servingcellconfig, servingcellconfigcommon, uecap, configuration->maxMIMO_layers);
+  set_dl_maxmimolayers(pdsch_servingcellconfig,
+                       servingcellconfigcommon,
+                       uecap,
+                       fs_ids->dl_feature_set_percc_id,
+                       configuration->maxMIMO_layers);
   pdsch_servingcellconfig->ext1->processingType2Enabled = NULL;
   if (configuration->disable_harq) {
     if (!pdsch_servingcellconfig->ext3)
@@ -4196,7 +4501,9 @@ NR_CellGroupConfig_t *get_default_secondaryCellGroup(const NR_ServingCellConfigC
                                                                     uecap,
                                                                     servingcellconfigcommon,
                                                                     configuration,
+                                                                    cell,
                                                                     uid,
+                                                                    pucch_res_config,
                                                                     firstActiveUplinkBWP_Id,
                                                                     bitmap,
                                                                     ssb_index);
@@ -4217,11 +4524,12 @@ NR_CellGroupConfig_t *get_default_secondaryCellGroup(const NR_ServingCellConfigC
   return secondaryCellGroup;
 }
 
-NR_ReconfigurationWithSync_t *get_reconfiguration_with_sync(rnti_t rnti, uid_t uid, const NR_ServingCellConfigCommon_t *scc, int frame)
+NR_ReconfigurationWithSync_t *get_reconfiguration_with_sync(rnti_t rnti, uid_t uid, const nr_cell_sched_t *cell, int frame)
 {
+  const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
   NR_ReconfigurationWithSync_t *reconfigurationWithSync = calloc(1, sizeof(*reconfigurationWithSync));
   reconfigurationWithSync->newUE_Identity = rnti;
-  reconfigurationWithSync->t304 = NR_ReconfigurationWithSync__t304_ms2000;
+  reconfigurationWithSync->t304 = get_NR_ReconfigurationWithSync_t304(&cell->radio_config.timer_config);
   reconfigurationWithSync->rach_ConfigDedicated = NULL;
   reconfigurationWithSync->ext1 = NULL;
 
@@ -4371,7 +4679,7 @@ static bool extract_gap_offset_from_smtc(const NR_SSB_MTC_t *ssb_mtc, long *gapO
   return true;
 }
 
-measgap_config_t create_measgap_config(const NR_MeasurementTimingConfiguration_t *mtc, int scs, int min_rxtxtime)
+measgap_config_t create_measgap_config(const NR_MeasurementTimingConfiguration_t *mtc, int scs, int min_k1)
 {
   measgap_config_t mgc = {0};
   const NR_MeasTimingList_t *mtlist = mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming;
@@ -4399,17 +4707,17 @@ measgap_config_t create_measgap_config(const NR_MeasurementTimingConfiguration_t
   mgc.mgta = mgta;
   mgc.n_slots_mgta = ((int)(10 * get_mgta(mgta)) << scs) / 10;
 
-  // We start the timer K2 slots earlier to avoid scheduling feedback PUCCHs inside measGap
+  // We start the timer K1 slots earlier to avoid scheduling feedback PUCCHs inside measGap
   // or depending on the current min_rxtxtime earlier
   // TS 38.214 - Table 6.1.2.1.1.2
-  const int max_k2 = max(3, min_rxtxtime);
+  const int max_k1 = max(3, min_k1);
 
-  mgc.n_slots_advance = mgc.n_slots_mgta + max_k2;
+  mgc.n_slots_advance = mgc.n_slots_mgta + max_k1;
 
   mgc.mgl_ms = get_mgl(mgl);
   DevAssert(mgc.mgl_ms != -1);
   mgc.mgl = mgl;
-  mgc.mgl_slots = ((int)(10 * (mgc.mgl_ms + max_k2)) << scs) / 10;
+  mgc.mgl_slots = ((int)(10 * (mgc.mgl_ms + max_k1)) << scs) / 10;
 
   mgc.enable = true;
 
@@ -4432,6 +4740,51 @@ int encode_measgap_config(const measgap_config_t *c, uint8_t *buf)
   AssertFatal(enc_rval_mgc.encoded > 0, "Could not encode CellGroup, failed element %s\n", enc_rval_mgc.failed_type->name);
   ASN_STRUCT_FREE(asn_DEF_NR_MeasGapConfig, measGapConfig);
   return (int)((enc_rval_mgc.encoded + 7) >> 3);
+}
+
+#define NR_MAC_PRS_TX_POWER_DBM 0
+
+static void fill_prs_configuration(f1ap_prs_configuration_t *out,
+                                   const nr_mac_prs_config_t *cfg,
+                                   const f1ap_served_cell_info_t *du_cell)
+{
+  out->prs_resource_set_list_length = 1;
+  out->prs_resource_set = calloc_or_fail(1, sizeof(*out->prs_resource_set));
+  f1ap_prs_resource_set_t *set = &out->prs_resource_set[0];
+
+  set->prs_resource_set_id = 0;
+  if (du_cell->mode == F1AP_MODE_FDD) {
+    set->subcarrier_spacing = du_cell->fdd.dl_tbw.scs;
+    set->point_a = du_cell->fdd.dl_freqinfo.arfcn;
+  } else {
+    set->subcarrier_spacing = du_cell->tdd.tbw.scs;
+    set->point_a = du_cell->tdd.freqinfo.arfcn;
+  }
+  set->num_rb = cfg->num_rb;
+  set->start_prb = cfg->rb_offset;
+  set->comb_size = cfg->comb_size;
+  set->cp_type = 0;
+  set->resource_set_periodicity = cfg->period;
+  set->resource_set_slot_offset = cfg->offset;
+  set->resource_repetition_factor = cfg->repetition;
+  set->resource_time_gap = cfg->time_gap;
+  for (int k = 1; k < cfg->num_prs_resources; k++)
+    AssertFatal(cfg->resource[k].num_symbols == cfg->resource[0].num_symbols,
+                "PRS resources %d and 0 have different NumPRSSymbols: NRPPa has one value per resource set\n",
+                k);
+  set->resource_number_of_symbols = cfg->resource[0].num_symbols;
+  set->prs_resource_transmit_power = NR_MAC_PRS_TX_POWER_DBM;
+
+  set->prs_resource_list_length = cfg->num_prs_resources;
+  set->prs_resource = calloc_or_fail(cfg->num_prs_resources, sizeof(*set->prs_resource));
+  for (int k = 0; k < cfg->num_prs_resources; k++) {
+    f1ap_prs_resource_t *r = &set->prs_resource[k];
+    r->prs_resource_id = k;
+    r->sequence_id = cfg->resource[k].sequence_id;
+    r->re_offset = cfg->resource[k].re_offset;
+    r->resource_slot_offset = cfg->resource[k].slot_offset;
+    r->resource_symbol_offset = cfg->resource[k].symbol_start;
+  }
 }
 
 void create_trp_info_item(const f1ap_trp_information_req_t *req,
@@ -4476,7 +4829,8 @@ void create_trp_info_item(const f1ap_trp_information_req_t *req,
         }
         break;
       case F1AP_TRP_INFORMATION_TYPE_ITEM_PRS_CONFIG:
-        AssertFatal(false, "PRS config not supported\n");
+        trp_info_type_resp_item->present = F1AP_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_PRSCONFIGURATION;
+        fill_prs_configuration(&trp_info_type_resp_item->choice.prs_configuration, mac->prs_config, du_cell);
         break;
       case F1AP_TRP_INFORMATION_TYPE_ITEM_SSB_CONFIG:
         AssertFatal(false, "SSB config not supported\n");

@@ -26,9 +26,6 @@ extern uint16_t NB_UE_INST;
       {"opc",                        "USIM OPc\n",                   0, .strptr=&uicc->opcStr,                     .defstrval="c42449363bbad02b66d16bc975d77cc1", TYPE_STRING, 0}, \
       {"amf",                        "USIM amf\n",                   0, .strptr=&uicc->amfStr,                     .defstrval="8000",                             TYPE_STRING, 0}, \
       {"sqn",                        "USIM sqn\n",                   0, .strptr=&uicc->sqnStr,                     .defstrval="000000",                           TYPE_STRING, 0}, \
-      {"dnn",                        "UE dnn (apn)\n",               0, .strptr=&uicc->dnnStr,                     .defstrval="oai",                              TYPE_STRING, 0}, \
-      {"nssai_sst",                  "UE nssai\n",                   0, .iptr=&uicc->nssai_sst,                    .defintval=1,                                  TYPE_INT,    0}, \
-      {"nssai_sd",                   "UE nssai\n",                   0, .iptr=&uicc->nssai_sd,                     .defintval=0xffffff,                           TYPE_INT,    0}, \
       {"imeisv",                     "IMEISV\n",                     0, .strptr=&uicc->imeisvStr,                  .defstrval="6754567890123413",                 TYPE_STRING, 0}, \
       {"routing_indicator", "Routing Indicator\n",                   0, .strptr = &uicc->routing_indicatorStr,     .defstrval="0000",                             TYPE_STRING, 0}, \
       {"protection_scheme", "SUCI Profile Scheme\n",                 0, .iptr = &uicc->protection_scheme,          .defintval=0,                                  TYPE_INT,    0}, \
@@ -47,10 +44,22 @@ static inline uint8_t mkDigit(unsigned char in) {
   return 0;
 }
 
-static inline void to_hex(char *in, uint8_t *out, int size) {
-  for (size_t i=0; in[i]!=0 && i < size*2 ; i+=2) {
-    *out++=(mkDigit(in[i]) << 4) | mkDigit(in[i+1]);
-  }
+/* converts the hex string of USIM parameter name into at most size bytes. If exact is false,
+ * a shorter string is accepted and the remaining bytes stay zero */
+static void to_hex(const char *name, const char *in, uint8_t *out, int size, bool exact)
+{
+  const size_t len = strlen(in);
+  const size_t max = (size_t)size * 2;
+  AssertFatal(len % 2 == 0 && len <= max && (!exact || len == max),
+              "USIM %s: expected %s%zu hex digits, got %zu\n",
+              name,
+              exact ? "" : "an even number of at most ",
+              max,
+              len);
+  for (size_t i = 0; i < len; i++)
+    AssertFatal(isxdigit((unsigned char)in[i]), "USIM %s: character %zu is not a hex digit\n", name, i);
+  for (size_t i = 0; i < len; i += 2)
+    *out++ = (mkDigit(in[i]) << 4) | mkDigit(in[i + 1]);
 }
 
 uicc_t *init_uicc(char *sectionName) {
@@ -63,11 +72,15 @@ uicc_t *init_uicc(char *sectionName) {
   int ret = config_get(config_get_if(), uicc_params, sizeofArray(uicc_params), sectionName);
   AssertFatal(ret >= 0, "configuration couldn't be performed for uicc name: %s", sectionName);
   LOG_I(SIM, "UICC simulation: IMSI=%s, IMEISV=%s, Ki=%s, OPc=%s\n", uicc->imsiStr, uicc->imeisvStr, uicc->keyStr, uicc->opcStr);
-  to_hex(uicc->keyStr,uicc->key, sizeof(uicc->key) );
-  to_hex(uicc->opcStr,uicc->opc, sizeof(uicc->opc) );
-  to_hex(uicc->sqnStr,uicc->sqn, sizeof(uicc->sqn) );
-  to_hex(uicc->amfStr,uicc->amf, sizeof(uicc->amf) );
-  to_hex(uicc->home_network_public_keyStr, uicc->home_network_public_key, sizeof(uicc->home_network_public_key));
+  to_hex("key", uicc->keyStr, uicc->key, sizeof(uicc->key), true);
+  to_hex("opc", uicc->opcStr, uicc->opc, sizeof(uicc->opc), true);
+  to_hex("sqn", uicc->sqnStr, uicc->sqn, sizeof(uicc->sqn), false);
+  to_hex("amf", uicc->amfStr, uicc->amf, sizeof(uicc->amf), false);
+  to_hex("home_network_public_key",
+         uicc->home_network_public_keyStr,
+         uicc->home_network_public_key,
+         sizeof(uicc->home_network_public_key),
+         false);
   return uicc;
 }
 
@@ -97,25 +110,12 @@ uicc_t * checkUicc(int Mod_id) {
     sprintf(uiccName,"uicc%d",  Mod_id);
     uiccArray[Mod_id]=(void*)init_uicc(uiccName);
     uicc_t *uicc = uiccArray[Mod_id];
-    uicc->n_pdu_sessions = get_pdu_session_configs(uiccName, uicc->pdu_sessions, sizeof(uicc->pdu_sessions));
-    if (uicc->n_pdu_sessions > 0) {
-      LOG_I(SIM, "overriding potential %s.dnn/nssai_sst/nssai_sd from %s.pdu_sessions\n", uiccName, uiccName);
-    } else if (uicc->n_pdu_sessions < 0) {
-      // we could not load from "new" pdu_sessions list, so read from "legacy"
-      // config
+    uicc->n_pdu_sessions = get_pdu_session_configs(uiccName, uicc->pdu_sessions, sizeofArray(uicc->pdu_sessions));
+    if (uicc->n_pdu_sessions < 0)
       LOG_W(SIM,
-            "loading PDU session parameters from legacy UICC configuration. Please update to use %s.pdu_sessions instead to make this warning disappear\n",
+            "could not load PDU session parameters. Make sure to define %s.pdu_sessions option in config file\n"
+            "for further info, see doc/runmodem-nrue.md\n",
             uiccName);
-      sleep(3);
-      uicc->n_pdu_sessions = 1;
-      pdu_session_config_t *pdu = &uicc->pdu_sessions[0];
-      AssertFatal(uicc->dnnStr != NULL, "no default DNN, cannot create\n");
-      pdu->id = DEFAULT_NOS1_PDU_ID; // any default would do
-      pdu->dnn = strdup(uicc->dnnStr);
-      pdu->nssai.sst = uicc->nssai_sst;
-      pdu->nssai.sd = uicc->nssai_sd;
-      pdu->type = 1; /* = PDU_SESSION_TYPE_IPV4 */
-    } // else: uicc->n_pdu_sessions == 0 => don't request a PDU session
     for (int i = 0; i < uicc->n_pdu_sessions; ++i) {
       const pdu_session_config_t *pdu = &uicc->pdu_sessions[i];
       LOG_I(SIM,

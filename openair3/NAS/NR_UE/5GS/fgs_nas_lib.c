@@ -80,6 +80,9 @@ int mm_msg_encode(const fgmm_nas_message_plain_t *p, uint8_t *buffer, uint32_t l
     case FGS_SERVICE_REQUEST:
       enc_msg = encode_fgs_service_request(buffer, &p->mm_msg.service_request, len);
       break;
+    case FGS_CONFIGURATION_UPDATE_COMPLETE:
+      enc_msg = 0; // 5GMM header only (TS 24.501 8.2.20)
+      break;
     default:
       LOG_TRACE(ERROR, " Unexpected message type: 0x%x", p->header.message_type);
       enc_msg = TLV_ENCODE_WRONG_MESSAGE_TYPE;
@@ -121,7 +124,7 @@ int nas_protected_security_header_encode(uint8_t *buffer, const fgs_nas_message_
 /**
  * @brief Decode plain 5GMM header from buffer and return fgmm_msg_header_t instance
  */
-uint8_t decode_5gmm_msg_header(fgmm_msg_header_t *mm_header, const uint8_t *buffer, uint32_t len)
+int decode_5gmm_msg_header(fgmm_msg_header_t *mm_header, const uint8_t *buffer, uint32_t len)
 {
   if (len < sizeof(fgmm_msg_header_t)) {
     PRINT_ERROR("Failed to decode plain 5GMM header: buffer length too short\n");
@@ -136,7 +139,7 @@ uint8_t decode_5gmm_msg_header(fgmm_msg_header_t *mm_header, const uint8_t *buff
 /**
  * @brief Decode plain 5GSM header from buffer and return fgsm_msg_header_t instance
  */
-uint8_t decode_5gsm_msg_header(fgsm_msg_header_t *sm_header, const uint8_t *buffer, uint32_t len)
+int decode_5gsm_msg_header(fgsm_msg_header_t *sm_header, const uint8_t *buffer, uint32_t len)
 {
   if (len < sizeof(fgsm_msg_header_t)) {
     PRINT_ERROR("Failed to decode plain 5GSM header: buffer length too short\n");

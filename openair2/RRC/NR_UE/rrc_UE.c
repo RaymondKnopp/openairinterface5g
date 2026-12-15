@@ -33,8 +33,7 @@
 
 #include "LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "nr-uesoftmodem.h"
-#include "plmn_data.h"
-#include "nr_pdcp/nr_pdcp_oai_api.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 #include "openair3/SECU/secu_defs.h"
 #include "openair3/SECU/key_nas_deriver.h"
 
@@ -189,7 +188,12 @@ static void get_epochtime_from_sib19scheduling(NR_UE_RRC_SI_INFO *SI_info, int *
 
   *frame += (slot_end_sib19_window / N);
   int slot = slot_end_sib19_window % N;
-  *subframe = ceil(slot / slots_per_subframe);
+  *subframe = (slot + slots_per_subframe - 1) / slots_per_subframe;
+  if (*subframe >= 10) {
+    *frame += *subframe / 10;
+    *subframe %= 10;
+  }
+  *frame %= 1024;
 
   LOG_I(NR_RRC,
         "Get EPOCHTIME: x:%d, N:%d, slot_endw:%d, frame:%d, subframe:%d , slot:%d\n",
@@ -285,14 +289,8 @@ static void nr_rrc_process_ntnconfig(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *S
 
 static void nr_decode_SI(NR_UE_RRC_SI_INFO *SI_info, NR_SystemInformation_t *si, NR_UE_RRC_INST_t *rrc, int hfn, int frame)
 {
-  // Dump contents
-  if (si->criticalExtensions.present == NR_SystemInformation__criticalExtensions_PR_systemInformation
-      || si->criticalExtensions.present == NR_SystemInformation__criticalExtensions_PR_criticalExtensionsFuture_r16) {
-    LOG_D(NR_RRC,
-          "[UE] si->criticalExtensions.choice.NR_SystemInformation_t->sib_TypeAndInfo.list.count %d\n",
-          si->criticalExtensions.choice.systemInformation->sib_TypeAndInfo.list.count);
-  } else {
-    LOG_D(NR_RRC, "[UE] Unknown criticalExtension version (not Rel16)\n");
+  if (si->criticalExtensions.present != NR_SystemInformation__criticalExtensions_PR_systemInformation) {
+    LOG_W(NR_RRC, "Not implemented SystemInformation criticalExtension version\n");
     return;
   }
 
@@ -473,37 +471,67 @@ static void get_sib19_schedinfo(NR_UE_RRC_SI_INFO *SI_info, NR_SI_SchedulingInfo
   }
 }
 
-static void nr_rrc_process_sib1(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *SI_info, NR_SIB1_t *sib1)
+static void nr_rrc_send_sib1_to_mac(NR_UE_RRC_INST_t *rrc, NR_SIB1_t *sib1, bool can_start_ra, bool is_dedicatedSIB1)
 {
-  if(g_log->log_component[NR_RRC].level >= OAILOG_DEBUG)
-    xer_fprint(stdout, &asn_DEF_NR_SIB1, (const void *) sib1);
+  nr_mac_rrc_message_t rrc_msg = {0};
+  rrc_msg.payload_type = NR_MAC_RRC_CONFIG_SIB1;
+  nr_mac_rrc_config_sib1_t *config_sib1 = &rrc_msg.payload.config_sib1;
+  config_sib1->sib1 = sib1;
+  config_sib1->is_dedicated_sib1 = is_dedicatedSIB1;
+  config_sib1->can_start_ra = can_start_ra;
+  nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
+}
+
+static int plmn_digits_value(NR_MCC_MNC_Digit_t *const *digits, int count)
+{
+  int value = 0;
+  for (int i = 0; i < count; ++i) {
+    value = 10 * value + *digits[i];
+  }
+  return value;
+}
+
+static bool get_sib1_selected_plmn(const NR_PLMN_IdentityInfo_t *plmn_info, long selected, plmn_id_t *result)
+{
+  if (selected < 1 || selected > plmn_info->plmn_IdentityList.list.count)
+    return false;
+
+  NR_PLMN_Identity_t *const *ids = plmn_info->plmn_IdentityList.list.array;
+  /* TS 38.331 clause 6.3.2 (PLMN-Identity) lets an entry inherit the preceding MCC. */
+  const NR_MCC_t *mcc = NULL;
+  for (long i = selected - 1; i >= 0 && !mcc; --i)
+    mcc = ids[i]->mcc;
+  if (!mcc)
+    return false;
+
+  const NR_MNC_t *mnc = &ids[selected - 1]->mnc;
+  *result = (plmn_id_t){.mcc = plmn_digits_value(mcc->list.array, mcc->list.count),
+                        .mnc = plmn_digits_value(mnc->list.array, mnc->list.count),
+                        .mnc_digit_length = mnc->list.count};
+  return true;
+}
+
+static bool nr_rrc_process_sib1(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *SI_info, NR_SIB1_t *sib1, bool is_dedicatedSIB1)
+{
+  if (g_log->log_component[NR_RRC].level >= OAILOG_DEBUG)
+    xer_fprint(stdout, &asn_DEF_NR_SIB1, (const void *)sib1);
+
+  /* This UE currently selects within the first PLMN-IdentityInfo. */
+  const NR_PLMN_IdentityInfo_t *plmn_info = sib1->cellAccessRelatedInfo.plmn_IdentityInfoList.list.array[0];
+  plmn_id_t selected;
+  if (!get_sib1_selected_plmn(plmn_info, rrc->selected_plmn_identity, &selected)) {
+    RRCLOG_W("Ignoring SIB1: cannot read selected PLMN at index %ld\n", rrc->selected_plmn_identity);
+    return false;
+  }
   RRCLOG_A("SIB1 decoded\n");
 
-  plmn_id_t *plmn_id = malloc_or_fail(sizeof(plmn_id_t));
-
-  /* selected_plmn_identity is one-indexed */
-  AssertFatal(rrc->selected_plmn_identity > 0, "No PLMN selected");
-  /* only one PLMN info block is currently supported*/
-  NR_PLMN_Identity_t *plmn = sib1->cellAccessRelatedInfo.plmn_IdentityInfoList.list.array[0]
-                                 ->plmn_IdentityList.list.array[rrc->selected_plmn_identity - 1];
-
-  /* Convert MCC */
-  plmn_id->mcc = (*plmn->mcc->list.array[0]) * 100 + (*plmn->mcc->list.array[1]) * 10 + (*plmn->mcc->list.array[2]);
-
-  plmn_id->mnc_digit_length = plmn->mnc.list.count;
-
-  /* Convert MNC (2 or 3 digits) */
-  if (plmn->mnc.list.count == 3) {
-    plmn_id->mnc = (*plmn->mnc.list.array[0]) * 100 + (*plmn->mnc.list.array[1]) * 10 + (*plmn->mnc.list.array[2]);
-  } else {
-    plmn_id->mnc = (*plmn->mnc.list.array[0]) * 10 + (*plmn->mnc.list.array[1]);
-  }
-
+  plmn_id_t *plmn_id = malloc_or_fail(sizeof(*plmn_id));
+  *plmn_id = selected;
   nr_ue_nas_t *nas = get_ue_nas_info(rrc->ue_id);
   nas->sn_id = plmn_id;
 
   /* Extract 36-bit NR Cell Identity */
-  const NR_CellIdentity_t *ci = &sib1->cellAccessRelatedInfo.plmn_IdentityInfoList.list.array[0]->cellIdentity;
+  const NR_CellIdentity_t *ci = &plmn_info->cellIdentity;
   rrc->cell_identity = BIT_STRING_to_uint64(ci);
 
   nr_timer_start(&SI_info->sib1_timer);
@@ -535,12 +563,12 @@ static void nr_rrc_process_sib1(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *SI_inf
   // RRC storage of SIB1 timers and constants (eg needed in re-establishment)
   UPDATE_IE(rrc->timers_and_constants.sib1_TimersAndConstants, sib1->ue_TimersAndConstants, NR_UE_TimersAndConstants_t);
 
-  nr_mac_rrc_message_t rrc_msg = {0};
-  rrc_msg.payload_type = NR_MAC_RRC_CONFIG_SIB1;
-  nr_mac_rrc_config_sib1_t *config_sib1 = &rrc_msg.payload.config_sib1;
-  config_sib1->sib1 = sib1;
-  config_sib1->can_start_ra = !rrc->is_NTN_UE;
-  nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
+  asn1cFreeStruc(asn_DEF_NR_SIB1, SI_info->sib1);
+  const int copy_result = asn_copy(&asn_DEF_NR_SIB1, (void **)&SI_info->sib1, sib1);
+  AssertFatal(copy_result == 0, "unable to copy NR_SIB1_t\n");
+
+  nr_rrc_send_sib1_to_mac(rrc, sib1, !rrc->is_NTN_UE, is_dedicatedSIB1);
+  return true;
 }
 
 /** @brief Synchronize NH chain based on nextHopChainingCount
@@ -729,6 +757,55 @@ static void nr_rrc_process_dedicatedNAS_MessageList(NR_UE_RRC_INST_t *rrc, NR_RR
   }
 }
 
+/** @brief RRC notifies SDAP to stop the reader for all active PSI
+ * @note Fetch pdu_tun from NAS */
+static void nr_rrc_ue_tun_stop_readers(ue_id_t ue_id)
+{
+  nr_ue_nas_t *nas = get_ue_nas_info(ue_id);
+  for (int psi = 1; psi < MAX_NUM_PSI; psi++) {
+    nas_ue_pdu_tun_t *t = &nas->pdu_tun[psi];
+    if (nas->psi_status[psi] != PDU_SESSION_INACTIVE && t->sock >= 0)
+      nr_sdap_tun_stop_reader(&t->reader_thread);
+  }
+}
+
+/** @brief RRC notifies SDAP to start the idle listener for all active PSI
+ * @note Fetch pdu_tun from NAS */
+static void nr_rrc_ue_tun_start_idle_listeners(ue_id_t ue_id)
+{
+  nr_ue_nas_t *nas = get_ue_nas_info(ue_id);
+  for (int psi = 1; psi < MAX_NUM_PSI; psi++) {
+    nas_ue_pdu_tun_t *t = &nas->pdu_tun[psi];
+    if (nas->psi_status[psi] != PDU_SESSION_INACTIVE && t->sock >= 0)
+      nr_sdap_tun_start_idle_listener(ue_id, psi, t->sock, &t->reader_thread);
+  }
+}
+
+/** @brief Start the user-plane TUN UL reader for one PDU session
+ * Stop any prior reader on reader_thread, bind sock and qfi onto the SDAP entity, then start the reader
+ * @note reader_thread is NAS pdu_tun state, start/stop only through RRC */
+static void nr_rrc_ue_tun_start_user_plane(ue_id_t ue_id, int pdusession_id, int sock, int qfi, pthread_t *reader_thread)
+{
+  DevAssert(pdusession_id > 0 && pdusession_id < MAX_NUM_PSI);
+  DevAssert(sock >= 0);
+  DevAssert(reader_thread != NULL);
+  nr_sdap_entity_t *entity = nr_sdap_get_entity(ue_id, pdusession_id);
+  if (!entity) {
+    // NAS queued the request before the RRC connection was released, which removed the bearers: the next service
+    // accept starts the user plane again
+    LOG_W(NR_RRC,
+          "[UE %ld] PDU session %d has no SDAP entity (RRC connection released?), not starting its user plane\n",
+          ue_id,
+          pdusession_id);
+    return;
+  }
+  nr_sdap_tun_stop_reader(reader_thread);
+  nr_sdap_tun_bind(entity, sock, qfi);
+  char name[64];
+  snprintf(name, sizeof(name), "ue_tun_read_%ld_p%d", ue_id, pdusession_id);
+  nr_sdap_tun_start_reader(entity, reader_thread, name);
+}
+
 /** @brief Add bearer in PDCP/SDAP for 5GC association (SA) */
 static void rrc_ue_add_bearer(const int ue_id, const NR_DRB_ToAddMod_t *drb, const nr_pdcp_entity_security_keys_and_algos_t *sp)
 {
@@ -780,9 +857,11 @@ static void nr_rrc_ue_process_RadioBearerConfig(NR_UE_RRC_INST_t *rrc, NR_RadioB
         rrc->keyToUse = *radioBearerConfig->securityConfig->keyToUse;
       }
       // When the field is not included, continue to use the currently configured security algorithm
-      if (radioBearerConfig->securityConfig->securityAlgorithmConfig) {
-        rrc->cipheringAlgorithm = radioBearerConfig->securityConfig->securityAlgorithmConfig->cipheringAlgorithm;
-        rrc->integrityProtAlgorithm = *radioBearerConfig->securityConfig->securityAlgorithmConfig->integrityProtAlgorithm;
+      const NR_SecurityAlgorithmConfig_t *algos = radioBearerConfig->securityConfig->securityAlgorithmConfig;
+      if (algos) {
+        rrc->cipheringAlgorithm = algos->cipheringAlgorithm;
+        AssertFatal(algos->integrityProtAlgorithm, "Release of integrityProtAlgorithm (Need R) not supported\n");
+        rrc->integrityProtAlgorithm = *algos->integrityProtAlgorithm;
       }
     }
     security_rrc_parameters = get_security_rrc_parameters(rrc, true);
@@ -841,14 +920,18 @@ static void nr_rrc_ue_process_RadioBearerConfig(NR_UE_RRC_INST_t *rrc, NR_RadioB
           nr_pdcp_reestablishment(rrc->ue_id, DRB_id, false, &security_up_parameters);
         }
         AssertFatal(drb->recoverPDCP == NULL, "recoverPDCP not yet implemented\n");
-        /* sdap-Config is included (SA mode) */
-        NR_SDAP_Config_t *sdap_Config = drb->cnAssociation ? drb->cnAssociation->choice.sdap_Config : NULL;
         /* PDCP reconfiguration */
         if (drb->pdcp_Config)
           nr_pdcp_reconfigure_drb(rrc->ue_id, DRB_id, drb->pdcp_Config);
         /* SDAP entity reconfiguration */
-        if (sdap_Config)
-          nr_reconfigure_sdap_entity(sdap_Config, rrc->ue_id, sdap_Config->pdu_Session, DRB_id);
+        /* sdap-Config is included (SA mode) */
+        if (drb->cnAssociation && drb->cnAssociation->present == NR_DRB_ToAddMod__cnAssociation_PR_sdap_Config) {
+          NR_SDAP_Config_t *sdap_Config = drb->cnAssociation->choice.sdap_Config;
+          if (sdap_Config)
+            nr_reconfigure_sdap_entity(sdap_Config, rrc->ue_id, sdap_Config->pdu_Session, DRB_id);
+          else
+            RRCLOG_E("SDAP-Config not present despite element of choice signaling its presence\n");
+        }
       } else {
         set_DRB_status(rrc, DRB_id, RB_ESTABLISHED);
         rrc_ue_add_bearer(rrc->ue_id, radioBearerConfig->drb_ToAddModList->list.array[cnt], &security_up_parameters);
@@ -871,15 +954,16 @@ static void nr_rrc_signal_maxrtxindication(int ue_id)
  * This is typically used when tearing down all DRBs at UE side,
  * such as after a PDU session release or full reconfiguration.
  * @param rrc Pointer to NR_UE_RRC_INST_t structure
- * @param id Logical Channel ID (must be in range [0, NR_MAX_NUM_LCID-1]) */
-static void nr_rrc_release_rlc_entity(NR_UE_RRC_INST_t *rrc, int id)
+ * @param lcid Logical Channel ID (must be in range [1, NR_MAX_NUM_LCID]) */
+static void nr_rrc_release_rlc_entity(NR_UE_RRC_INST_t *rrc, int lcid)
 {
   DevAssert(rrc);
-  DevAssert(id >= 0 && id < NR_MAX_NUM_LCID);
-  if (rrc->active_RLC_entity[id]) {
-    rrc->active_RLC_entity[id] = false;
-    nr_rlc_release_entity(rrc->ue_id, id);
-    RRCLOG_I("RRC Released RLC entity lc_id=%d\n", id);
+  DevAssert(lcid > 0 && lcid <= NR_MAX_NUM_LCID);
+  const int idx = lcid - 1;
+  if (rrc->active_RLC_entity[idx]) {
+    rrc->active_RLC_entity[idx] = false;
+    nr_rlc_release_entity(rrc->ue_id, lcid);
+    RRCLOG_I("RRC Released RLC entity lc_id=%d\n", lcid);
   }
 }
 
@@ -897,13 +981,15 @@ static void nr_rrc_manage_rlc_bearers(NR_UE_RRC_INST_t *rrc, const NR_CellGroupC
     for (int i = 0; i < cellGroupConfig->rlc_BearerToAddModList->list.count; i++) {
       NR_RLC_BearerConfig_t *rlc_bearer = cellGroupConfig->rlc_BearerToAddModList->list.array[i];
       NR_LogicalChannelIdentity_t lcid = rlc_bearer->logicalChannelIdentity;
-      if (rrc->active_RLC_entity[lcid]) {
+      DevAssert(lcid > 0 && lcid <= NR_MAX_NUM_LCID);
+      const int idx = lcid - 1;
+      if (rrc->active_RLC_entity[idx]) {
         if (rlc_bearer->reestablishRLC)
           nr_rlc_reestablish_entity(rrc->ue_id, lcid);
         if (rlc_bearer->rlc_Config)
           nr_rlc_reconfigure_entity(rrc->ue_id, lcid, rlc_bearer->rlc_Config);
       } else {
-        rrc->active_RLC_entity[lcid] = true;
+        rrc->active_RLC_entity[idx] = true;
         AssertFatal(rlc_bearer->servedRadioBearer, "servedRadioBearer mandatory in case of setup\n");
         AssertFatal(rlc_bearer->servedRadioBearer->present != NR_RLC_BearerConfig__servedRadioBearer_PR_NOTHING,
                     "Invalid RB for RLC configuration\n");
@@ -915,7 +1001,7 @@ static void nr_rrc_manage_rlc_bearers(NR_UE_RRC_INST_t *rrc, const NR_CellGroupC
           NR_DRB_Identity_t drb_id = rlc_bearer->servedRadioBearer->choice.drb_Identity;
           if (!rlc_bearer->rlc_Config) {
             RRCLOG_E("RRC RLC-Config not present but is mandatory for setup\n");
-            rrc->active_RLC_entity[lcid] = false;
+            rrc->active_RLC_entity[idx] = false;
           } else {
             nr_rlc_add_drb(rrc->ue_id, drb_id, rlc_bearer);
             nr_rlc_set_rlf_handler(rrc->ue_id, nr_rrc_signal_maxrtxindication);
@@ -934,6 +1020,13 @@ static void nr_ue_meas_reset(meas_t *meas_cell, bool csi_meas)
     meas_cell->ss_rsrp_dBm.init = false;
 }
 
+/** @brief Clear the source PCell snapshot, including its keys */
+static void nr_rrc_clear_ho_source(NR_UE_RRC_INST_t *rrc)
+{
+  asn1cFreeStruc(asn_DEF_NR_SIB1, rrc->ho_source.sib1);
+  memset(&rrc->ho_source, 0, sizeof(rrc->ho_source));
+}
+
 static void nr_rrc_process_reconfigurationWithSync(NR_UE_RRC_INST_t *rrc,
                                                    NR_ReconfigurationWithSync_t *reconfigurationWithSync,
                                                    int gNB_index)
@@ -949,7 +1042,7 @@ static void nr_rrc_process_reconfigurationWithSync(NR_UE_RRC_INST_t *rrc,
 
   // Clear neighbor cell lists from measurement objects during handover
   rrcPerNB_t *rrcNB = &rrc->perNB[gNB_index];
-  for (int i = 0; i < MAX_MEAS_OBJ; i++) {
+  for (int i = 0; i < NR_MAX_MEAS_OBJ; i++) {
     if (rrcNB->MeasObj[i] && rrcNB->MeasObj[i]->measObject.present == NR_MeasObjectToAddMod__measObject_PR_measObjectNR) {
       NR_MeasObjectNR_t *measObjNR = rrcNB->MeasObj[i]->measObject.choice.measObjectNR;
       if (measObjNR->cellsToAddModList) {
@@ -959,6 +1052,23 @@ static void nr_rrc_process_reconfigurationWithSync(NR_UE_RRC_INST_t *rrc,
     }
   }
 
+  // source PCell snapshot, before it is overwritten by the target's
+  nr_rrc_clear_ho_source(rrc);
+  if (rrc->as_security_activated) {
+    rrc->ho_source.valid = true;
+    rrc->ho_source.phyCellID = rrc->phyCellID;
+    rrc->ho_source.rnti = rrc->rnti;
+    memcpy(rrc->ho_source.kgnb, rrc->kgnb, sizeof(rrc->ho_source.kgnb));
+    memcpy(rrc->ho_source.nh, rrc->nh, sizeof(rrc->ho_source.nh));
+    rrc->ho_source.nhcc = rrc->nhcc;
+    rrc->ho_source.cipheringAlgorithm = rrc->cipheringAlgorithm;
+    rrc->ho_source.integrityProtAlgorithm = rrc->integrityProtAlgorithm;
+    rrc->ho_source.keyToUse = rrc->keyToUse;
+    memcpy(rrc->ho_source.Srb, rrc->Srb, sizeof(rrc->ho_source.Srb));
+    memcpy(rrc->ho_source.status_DRBs, rrc->status_DRBs, sizeof(rrc->ho_source.status_DRBs));
+    rrc->ho_source.sib1 = rrcNB->SInfo.sib1;
+    rrcNB->SInfo.sib1 = NULL;
+  }
   l3_measurements_t *l3m = &rrcNB->l3_measurements;
   for (int i = 0; i < NUMBER_OF_NEIGHBORING_CELLS_MAX; i++) {
     nr_ue_meas_reset(&l3m->neighboring_cell[i], false);
@@ -1011,7 +1121,11 @@ static void nr_rrc_process_reconfigurationWithSync(NR_UE_RRC_INST_t *rrc,
   }
 }
 
-static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc, NR_CellGroupConfig_t *cgConfig, int gNB_index, bool dedicatedsib1)
+static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc,
+                                           NR_CellGroupConfig_t *cgConfig,
+                                           int gNB_index,
+                                           bool dedicatedsib1,
+                                           bool *reconf_with_sync_scc)
 {
   if (!check_cellgroup_config(cgConfig)) {
     // if we received a configuration not supported or with some wrong combination
@@ -1031,6 +1145,8 @@ static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc, NR_CellGroupCo
     NR_ReconfigurationWithSync_t *reconfigurationWithSync = spCellConfig->reconfigurationWithSync;
     if (reconfigurationWithSync) {
       RRCLOG_I("Processing reconfigurationWithSync\n");
+      if (reconf_with_sync_scc)
+        *reconf_with_sync_scc = reconfigurationWithSync->spCellConfigCommon != NULL;
       nr_rrc_process_reconfigurationWithSync(rrc, reconfigurationWithSync, gNB_index);
       // if RRCReconfiguration does not include dedicatedSIB1-Delivery
       // if the active downlink BWP, which is indicated by the firstActiveDownlinkBWP-Id for the target SpCell of the MCG,
@@ -1076,7 +1192,9 @@ static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc, NR_CellGroupCo
 static bool nr_rrc_ue_process_masterCellGroup(NR_UE_RRC_INST_t *rrc,
                                               OCTET_STRING_t *masterCellGroup,
                                               long *fullConfig,
-                                              int gNB_index)
+                                              int gNB_index,
+                                              bool dedicatedsib1,
+                                              bool *reconf_with_sync_scc)
 {
   AssertFatal(!fullConfig, "fullConfig not supported yet\n");
   NR_CellGroupConfig_t *cellGroupConfig = NULL;
@@ -1096,7 +1214,7 @@ static bool nr_rrc_ue_process_masterCellGroup(NR_UE_RRC_INST_t *rrc,
     xer_fprint(stdout, &asn_DEF_NR_CellGroupConfig, (const void *) cellGroupConfig);
   }
 
-  bool ret = nr_rrc_cellgroup_configuration(rrc, cellGroupConfig, gNB_index, false);
+  bool ret = nr_rrc_cellgroup_configuration(rrc, cellGroupConfig, gNB_index, dedicatedsib1, reconf_with_sync_scc);
   if (!ret)
     return false;
 
@@ -1118,8 +1236,16 @@ static bool nr_rrc_process_reconfiguration_v1530(NR_UE_RRC_INST_t *rrc, NR_RRCRe
     // TODO perform the full configuration procedure as specified in 5.3.5.11 of 331
     RRCLOG_E("RRCReconfiguration includes fullConfig but this is not implemented yet\n");
   }
+
+  bool reconf_with_sync_scc = false;
+  const bool dedicatedsib1 = rec_1530->dedicatedSIB1_Delivery != NULL;
   if (rec_1530->masterCellGroup) {
-    bool ret = nr_rrc_ue_process_masterCellGroup(rrc, rec_1530->masterCellGroup, rec_1530->fullConfig, gNB_index);
+    bool ret = nr_rrc_ue_process_masterCellGroup(rrc,
+                                                 rec_1530->masterCellGroup,
+                                                 rec_1530->fullConfig,
+                                                 gNB_index,
+                                                 dedicatedsib1,
+                                                 &reconf_with_sync_scc);
     if (!ret)
       return false;
   }
@@ -1129,9 +1255,7 @@ static bool nr_rrc_process_reconfiguration_v1530(NR_UE_RRC_INST_t *rrc, NR_RRCRe
     nr_pdcp_config_set_security(rrc->ue_id, 1, true, &sp);
   }
   NR_UE_RRC_SI_INFO *SI_info = &rrc->perNB[gNB_index].SInfo;
-  bool dedicatedsib1 = false;
-  if (rec_1530->dedicatedSIB1_Delivery) {
-    dedicatedsib1 = true;
+  if (dedicatedsib1) {
     NR_SIB1_t *sib1 = NULL;
     asn_dec_rval_t dec_rval = uper_decode(NULL,
                                           &asn_DEF_NR_SIB1,
@@ -1143,9 +1267,8 @@ static bool nr_rrc_process_reconfiguration_v1530(NR_UE_RRC_INST_t *rrc, NR_RRCRe
     if ((dec_rval.code != RC_OK) && (dec_rval.consumed == 0)) {
       RRCLOG_E("dedicatedSIB1-Delivery decode error\n");
       SEQUENCE_free(&asn_DEF_NR_SIB1, sib1, 1);
-    } else {
-      // mac layer will free sib1
-      nr_rrc_process_sib1(rrc, SI_info, sib1);
+    } else if (!nr_rrc_process_sib1(rrc, SI_info, sib1, reconf_with_sync_scc)) {
+      asn1cFreeStruc(asn_DEF_NR_SIB1, sib1);
     }
   }
   if (rec_1530->dedicatedSystemInformationDelivery) {
@@ -1219,6 +1342,28 @@ static void handle_meas_reporting_remove(rrcPerNB_t *rrc, int id, NR_UE_Timers_C
   memset(params, 0, sizeof(*params));
 }
 
+static void nr_rrc_release_meas_config(NR_UE_RRC_INST_t *rrc)
+{
+  for (int n = 0; n < NB_CNX_UE; n++) {
+    rrcPerNB_t *nb = &rrc->perNB[n];
+    for (int id = 0; id < NR_MAX_MEAS_ID; id++) {
+      handle_meas_reporting_remove(nb, id, &rrc->timers_and_constants);
+      asn1cFreeStruc(asn_DEF_NR_MeasIdToAddMod, nb->MeasId[id]);
+    }
+    for (int id = 0; id < NR_MAX_MEAS_OBJ; id++)
+      asn1cFreeStruc(asn_DEF_NR_MeasObjectToAddMod, nb->MeasObj[id]);
+    for (int id = 0; id < NR_MAX_MEAS_CONFIG; id++)
+      asn1cFreeStruc(asn_DEF_NR_ReportConfigToAddMod, nb->ReportConfig[id]);
+    for (int id = 0; id < MAX_QUANTITY_CONFIG; id++)
+      asn1cFreeStruc(asn_DEF_NR_QuantityConfigNR, nb->QuantityConfig[id]);
+    asn1cFreeStruc(asn_DEF_NR_MeasGapConfig, nb->measGapConfig);
+    nb->s_measure = 0;
+    nb->l3_measurements = (l3_measurements_t){0};
+    nb->l3_measurements.ssb_filter_coeff_rsrp = 1.0f;
+    nb->l3_measurements.csi_RS_filter_coeff_rsrp = 1.0f;
+  }
+}
+
 static void handle_measobj_remove(rrcPerNB_t *rrc, struct NR_MeasObjectToRemoveList *remove_list, NR_UE_Timers_Constants_t *timers)
 {
   // section 5.5.2.4 in 38.331
@@ -1230,7 +1375,7 @@ static void handle_measobj_remove(rrcPerNB_t *rrc, struct NR_MeasObjectToRemoveL
       // remove the entry with the matching measObjectId from the measObjectList
       asn1cFreeStruc(asn_DEF_NR_MeasObjectToAddMod, rrc->MeasObj[id - 1]);
       // remove all measId associated with this measObjectId from the measIdList
-      for (int j = 0; j < MAX_MEAS_ID; j++) {
+      for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
         if (rrc->MeasId[j] && rrc->MeasId[j]->measObjectId == id) {
           asn1cFreeStruc(asn_DEF_NR_MeasIdToAddMod, rrc->MeasId[j]);
           handle_meas_reporting_remove(rrc, j, timers);
@@ -1255,6 +1400,8 @@ static void update_nr_measobj(NR_MeasObjectNR_t *source, NR_MeasObjectNR_t *targ
   UPDATE_IE(target->ssbSubcarrierSpacing, source->ssbSubcarrierSpacing, NR_SubcarrierSpacing_t);
   UPDATE_IE(target->smtc1, source->smtc1, NR_SSB_MTC_t);
   if (source->smtc2) {
+    if (!target->smtc2)
+      target->smtc2 = calloc_or_fail(1, sizeof(*target->smtc2));
     target->smtc2->periodicity = source->smtc2->periodicity;
     if (source->smtc2->pci_List)
       UPDATE_IE(target->smtc2->pci_List, source->smtc2->pci_List, struct NR_SSB_MTC2__pci_List);
@@ -1262,14 +1409,18 @@ static void update_nr_measobj(NR_MeasObjectNR_t *source, NR_MeasObjectNR_t *targ
   else
     asn1cFreeStruc(asn_DEF_NR_SSB_MTC2, target->smtc2);
   UPDATE_IE(target->refFreqCSI_RS, source->refFreqCSI_RS, NR_ARFCN_ValueNR_t);
-  if (source->referenceSignalConfig.ssb_ConfigMobility)
+  if (source->referenceSignalConfig.ssb_ConfigMobility) {
+    if (!target->referenceSignalConfig.ssb_ConfigMobility)
+      target->referenceSignalConfig.ssb_ConfigMobility =
+          calloc_or_fail(1, sizeof(*target->referenceSignalConfig.ssb_ConfigMobility));
     update_ssb_configmob(source->referenceSignalConfig.ssb_ConfigMobility, target->referenceSignalConfig.ssb_ConfigMobility);
+  }
   UPDATE_IE(target->absThreshSS_BlocksConsolidation, source->absThreshSS_BlocksConsolidation, NR_ThresholdNR_t);
   UPDATE_IE(target->absThreshCSI_RS_Consolidation, source->absThreshCSI_RS_Consolidation, NR_ThresholdNR_t);
   UPDATE_IE(target->nrofSS_BlocksToAverage, source->nrofSS_BlocksToAverage, long);
   UPDATE_IE(target->nrofCSI_RS_ResourcesToAverage, source->nrofCSI_RS_ResourcesToAverage, long);
   target->quantityConfigIndex = source->quantityConfigIndex;
-  target->offsetMO = source->offsetMO;
+  UPDATE_NP_IE(target->offsetMO, source->offsetMO, NR_Q_OffsetRangeList_t);
   if (source->cellsToRemoveList) {
     RELEASE_IE_FROMLIST(source->cellsToRemoveList, target->cellsToAddModList, physCellId);
   }
@@ -1295,6 +1446,8 @@ static void update_nr_measobj(NR_MeasObjectNR_t *source, NR_MeasObjectNR_t *targ
     ADDMOD_IE_FROMLIST(source->allowedCellsToAddModList, target->allowedCellsToAddModList, pci_RangeIndex, NR_PCI_RangeElement_t);
   }
   if (source->ext1) {
+    if (!target->ext1)
+      target->ext1 = calloc_or_fail(1, sizeof(*target->ext1));
     UPDATE_IE(target->ext1->freqBandIndicatorNR, source->ext1->freqBandIndicatorNR, NR_FreqBandIndicatorNR_t);
     UPDATE_IE(target->ext1->measCycleSCell, source->ext1->measCycleSCell, long);
   }
@@ -1328,7 +1481,7 @@ static void handle_reportconfig_remove(rrcPerNB_t *rrc,
     NR_ReportConfigId_t id = *remove_list->list.array[i];
     // remove the entry with the matching reportConfigId from the reportConfigList
     asn1cFreeStruc(asn_DEF_NR_ReportConfigToAddMod, rrc->ReportConfig[id]);
-    for (int j = 0; j < MAX_MEAS_ID; j++) {
+    for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
       if (rrc->MeasId[j] && rrc->MeasId[j]->reportConfigId == id) {
         // remove all measId associated with the reportConfigId from the measIdList
         asn1cFreeStruc(asn_DEF_NR_MeasIdToAddMod, rrc->MeasId[j]);
@@ -1350,7 +1503,7 @@ static void handle_reportconfig_addmod(rrcPerNB_t *rrc,
     }
     NR_ReportConfigId_t id = rep->reportConfigId;
     if (rrc->ReportConfig[id]) {
-      for (int j = 0; j < MAX_MEAS_ID; j++) {
+      for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
         // for each measId associated with this reportConfigId included in the measIdList
         if (rrc->MeasId[j] && rrc->MeasId[j]->reportConfigId == id)
           handle_meas_reporting_remove(rrc, j, timers);
@@ -1367,10 +1520,10 @@ static void handle_quantityconfig(rrcPerNB_t *rrc, NR_QuantityConfig_t *quantity
       NR_QuantityConfigNR_t *quantityNR = quantityConfig->quantityConfigNR_List->list.array[i];
       if (!rrc->QuantityConfig[i])
         rrc->QuantityConfig[i] = calloc(1, sizeof(*rrc->QuantityConfig[i]));
-      rrc->QuantityConfig[i]->quantityConfigCell = quantityNR->quantityConfigCell;
+      UPDATE_NP_IE(rrc->QuantityConfig[i]->quantityConfigCell, quantityNR->quantityConfigCell, NR_QuantityConfigRS_t);
       // TODO: It remains to compute ssb_filter_coeff_rsrp and csi_RS_filter_coeff_rsrp for multiple quantityConfig
       // TS 38.331 - 5.5.3.2 Layer 3 filtering
-      NR_QuantityConfigRS_t *qcc = &quantityNR->quantityConfigCell;
+      NR_QuantityConfigRS_t *qcc = &rrc->QuantityConfig[i]->quantityConfigCell;
       l3_measurements_t *l3_measurements = &rrc->l3_measurements;
       if (qcc->ssb_FilterConfig.filterCoefficientRSRP)
         l3_measurements->ssb_filter_coeff_rsrp = 1. / pow(2, (*qcc->ssb_FilterConfig.filterCoefficientRSRP) / 4);
@@ -1380,7 +1533,7 @@ static void handle_quantityconfig(rrcPerNB_t *rrc, NR_QuantityConfig_t *quantity
         UPDATE_IE(rrc->QuantityConfig[i]->quantityConfigRS_Index, quantityNR->quantityConfigRS_Index, struct NR_QuantityConfigRS);
     }
   }
-  for (int j = 0; j < MAX_MEAS_ID; j++) {
+  for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
     // for each measId included in the measIdList
     if (rrc->MeasId[j])
       handle_meas_reporting_remove(rrc, j, timers);
@@ -1432,7 +1585,7 @@ static long get_measurement_report_interval_ms(NR_ReportInterval_t interval)
 
 static int get_meas_id(rrcPerNB_t *rrcNB, int report_config_id)
 {
-  for (int j = 0; j < MAX_MEAS_ID; j++) {
+  for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
     NR_MeasIdToAddMod_t *meas_id_toAddMod = rrcNB->MeasId[j];
     if (meas_id_toAddMod && meas_id_toAddMod->reportConfigId == report_config_id)
       return meas_id_toAddMod->measId;
@@ -1667,6 +1820,8 @@ static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
       bool dedicatedsib1 = false;
       if (ie->nonCriticalExtension)
         dedicatedsib1 = nr_rrc_process_reconfiguration_v1530(rrc, ie->nonCriticalExtension, gNB_index);
+      if (rrc->ho_source.valid)
+        rrc->ho_source.meas_config = ie->measConfig != NULL;
 
       if (ie->radioBearerConfig) {
         RRCLOG_I("RRCReconfiguration includes radio Bearer Configuration\n");
@@ -1701,7 +1856,7 @@ static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
           if (LOG_DEBUGFLAG(DEBUG_ASN1))
             xer_fprint(stdout, &asn_DEF_NR_CellGroupConfig, (const void *) cellGroupConfig);
 
-          bool ret = nr_rrc_cellgroup_configuration(rrc, cellGroupConfig, gNB_index, dedicatedsib1);
+          bool ret = nr_rrc_cellgroup_configuration(rrc, cellGroupConfig, gNB_index, dedicatedsib1, NULL);
           AssertFatal(ret, "CellGroup has wrong configuration for the UE. Unexpected\n");
           AssertFatal(!IS_SA_MODE(get_softmodem_params()), "secondaryCellGroup only used in NSA for now\n");
           nr_mac_rrc_message_t rrc_msg = {0};
@@ -1820,9 +1975,9 @@ NR_UE_RRC_INST_t* nr_rrc_init_ue(char* uecap_file, int instance_id, int num_ant_
   rrc->access_barred = false;
 
   FILE *f = NULL;
-  if (uecap_file)
+  if (uecap_file) {
     f = fopen(uecap_file, "r");
-  if (f) {
+    AssertFatal(f, "could not open UE capabilities file \"%s\": %s\n", uecap_file, strerror(errno));
     fseek(f, 0, SEEK_END);
     long file_size = ftell(f);
     rewind(f);
@@ -1830,13 +1985,10 @@ NR_UE_RRC_INST_t* nr_rrc_init_ue(char* uecap_file, int instance_id, int num_ant_
                 "UE Capabilities XER file %s is too large (%ld bytes, max 1MB)\n", uecap_file, file_size);
     char *UE_NR_Capability_xer = malloc_or_fail(file_size);
     size_t size = fread(UE_NR_Capability_xer, 1, file_size, f);
-    if (size == 0) {
-      RRCLOG_E("UE Capabilities XER file %s: read error\n", uecap_file);
-    } else {
-      asn_dec_rval_t dec_rval =
-          xer_decode(0, &asn_DEF_NR_UE_NR_Capability, (void *)&rrc->UECap.UE_NR_Capability, UE_NR_Capability_xer, size);
-      assert(dec_rval.code == RC_OK);
-    }
+    AssertFatal(size > 0, "UE Capabilities XER file %s: read error\n", uecap_file);
+    asn_dec_rval_t dec_rval =
+        xer_decode(0, &asn_DEF_NR_UE_NR_Capability, (void *)&rrc->UECap.UE_NR_Capability, UE_NR_Capability_xer, size);
+    DevAssert(dec_rval.code == RC_OK);
     free(UE_NR_Capability_xer);
     fclose(f);
     /* Verify consistency of num PHY antennas vs UE Capabilities */
@@ -2009,7 +2161,8 @@ static void nr_rrc_ue_decode_NR_BCCH_BCH_Message(NR_UE_RRC_INST_t *rrc,
   }
 
   NR_BCCH_BCH_Message_t *bcch_message = NULL;
-  if (rrc->phyCellID != phycellid || rrc->arfcn_ssb != ssb_arfcn) {
+  const bool cell_changed = rrc->phyCellID != phycellid || rrc->arfcn_ssb != ssb_arfcn;
+  if (cell_changed) {
     RRCLOG_I("BCCH update: phyCellID %d->%u, arfcn_ssb %ld->%ld\n", rrc->phyCellID, phycellid, rrc->arfcn_ssb, ssb_arfcn);
   }
   rrc->phyCellID = phycellid;
@@ -2027,12 +2180,20 @@ static void nr_rrc_ue_decode_NR_BCCH_BCH_Message(NR_UE_RRC_INST_t *rrc,
   }
   if (LOG_DEBUGFLAG(DEBUG_ASN1))
     xer_fprint(stdout, &asn_DEF_NR_BCCH_BCH_Message, (void *)bcch_message);
-    
+
+  NR_UE_RRC_SI_INFO *SI_info = &rrc->perNB[gNB_index].SInfo;
   // Actions following cell selection while T311 is running
   NR_UE_Timers_Constants_t *timers = &rrc->timers_and_constants;
   if (nr_timer_is_active(&timers->T311)) {
     nr_timer_stop(&timers->T311);
+    // TS 38.331 5.3.7.3: upon selecting a suitable cell, stop T311 and start T301
+    nr_timer_start(&timers->T301);
     rrc->ra_trigger = RRC_CONNECTION_REESTABLISHMENT;
+    // stored SIB1 is not valid for another cell
+    if (cell_changed) {
+      SI_info->sib1_validity = false;
+      SI_info->sib_pending = false;
+    }
 
     // apply the default MAC Cell Group configuration
     // (done at MAC by calling nr_ue_mac_default_configs)
@@ -2041,7 +2202,6 @@ static void nr_rrc_ue_decode_NR_BCCH_BCH_Message(NR_UE_RRC_INST_t *rrc,
     // not used
   }
 
-  NR_UE_RRC_SI_INFO *SI_info = &rrc->perNB[gNB_index].SInfo;
   bool barred = rrc->access_barred || bcch_message->message.choice.mib->cellBarred == NR_MIB__cellBarred_barred;
   int get_sib = 0;
   if (IS_SA_MODE(get_softmodem_params())
@@ -2077,41 +2237,14 @@ static void nr_rrc_ue_prepare_RRCReestablishmentRequest(NR_UE_RRC_INST_t *rrc)
 {
   uint8_t buffer[1024];
 
-  /* Compute shortMAC-I per TS 38.331 §5.3.7.4:
-   * over the ASN.1 encoded as per clause 8 VarShortMAC-Input;
-   * with the KRRCint key and integrity protection algorithm that was used in the source PCell
-   * of the PCell in which the trigger for the re-establishment occurred (other cases);
-   * with all input bits for COUNT, BEARER and DIRECTION set to binary ones */
+  /* shortMAC-I per TS 38.331 §5.3.7.4, with the KRRCint key and integrity protection algorithm
+   * that was used in the source PCell */
   AssertFatal(rrc->as_security_activated, "RRCReestablishmentRequest requires AS security to be activated\n");
-  uint8_t krrcint[16];
-  nr_derive_key(RRC_INT_ALG, rrc->integrityProtAlgorithm, rrc->kgnb, krrcint);
-
-  uint8_t var_input[8] = {0};
-  /* Write 62 bits MSB-first into var_input */
-  uint64_t hi = ((uint64_t)rrc->reestab_source_pci << 54) | (rrc->cell_identity << 18) | ((uint64_t)rrc->reestab_source_crnti << 2);
-  var_input[0] = (hi >> 56) & 0xFF;
-  var_input[1] = (hi >> 48) & 0xFF;
-  var_input[2] = (hi >> 40) & 0xFF;
-  var_input[3] = (hi >> 32) & 0xFF;
-  var_input[4] = (hi >> 24) & 0xFF;
-  var_input[5] = (hi >> 16) & 0xFF;
-  var_input[6] = (hi >> 8) & 0xFF;
-  var_input[7] = hi & 0xFF;
-
-  stream_security_context_t *ctx = stream_integrity_init(rrc->integrityProtAlgorithm, krrcint);
-  AssertFatal(ctx != NULL, "Failed to initialise integrity context for integrityProtAlgorithm %d\n", rrc->integrityProtAlgorithm);
-  nas_stream_cipher_t cipher = {
-      .context = ctx,
-      .count = 0xffffffff,
-      .bearer = 0x1f,
-      .direction = SECU_DIRECTION_DOWNLINK,
-      .message = var_input,
-      .blength = 64, /* 8 bytes: 62 bits content + 2 zero padding bits */
-  };
-  uint8_t mac[4];
-  stream_compute_integrity((eia_alg_id_e)rrc->integrityProtAlgorithm, &cipher, mac);
-  stream_integrity_free(rrc->integrityProtAlgorithm, ctx);
-  uint16_t short_mac_i = ((uint16_t)mac[2] << 8) | mac[3];
+  uint16_t short_mac_i = nr_derive_short_mac_i(rrc->integrityProtAlgorithm,
+                                               rrc->kgnb,
+                                               rrc->reestab_source_pci,
+                                               rrc->cell_identity,
+                                               rrc->reestab_source_crnti);
 
   int buf_size = do_RRCReestablishmentRequest(buffer, rrc->reestablishment_cause, rrc->reestab_source_pci, rrc->reestab_source_crnti, short_mac_i);
   nr_rlc_srb_recv_sdu(rrc->ue_id, 0, buffer, buf_size);
@@ -2121,6 +2254,9 @@ static void nr_rrc_prepare_msg3_payload(NR_UE_RRC_INST_t *rrc)
 {
   if (!IS_SA_MODE(get_softmodem_params()))
     return;
+  // Replace CCCH left queued by an abandoned RA before preparing the new request.
+  // Msg3 HARQ retransmissions reuse MAC's cached PDU and do not reach this path.
+  nr_rlc_reestablish_entity(rrc->ue_id, 0);
   switch (rrc->ra_trigger) {
     case RRC_CONNECTION_SETUP:
       // preparing RRC setup request payload in advance
@@ -2147,7 +2283,6 @@ static void nr_rrc_handle_msg3_indication(NR_UE_RRC_INST_t *rrc, rnti_t rnti)
       break;
     case RRC_CONNECTION_REESTABLISHMENT:
       rrc->rnti = rnti;
-      nr_timer_start(&tac->T301);
       int srb_id = 1;
       // re-establish PDCP for SRB1
       // (and suspend integrity protection and ciphering for SRB1)
@@ -2193,7 +2328,7 @@ static void nr_rrc_handle_msg3_indication(NR_UE_RRC_INST_t *rrc, rnti_t rnti)
 static void nr_rrc_ue_decode_NR_BCCH_DL_SCH_Message(NR_UE_RRC_INST_t *rrc,
                                                     const uint8_t gNB_index,
                                                     uint8_t *const Sdu,
-                                                    const uint8_t Sdu_len,
+                                                    const uint32_t Sdu_len,
                                                     int hfn,
                                                     int frame,
                                                     int slot)
@@ -2225,9 +2360,10 @@ static void nr_rrc_ue_decode_NR_BCCH_DL_SCH_Message(NR_UE_RRC_INST_t *rrc,
   if (bcch_message->message.present == NR_BCCH_DL_SCH_MessageType_PR_c1) {
     switch (bcch_message->message.choice.c1->present) {
       case NR_BCCH_DL_SCH_MessageType__c1_PR_systemInformationBlockType1:
-        nr_rrc_process_sib1(rrc, SI_info, bcch_message->message.choice.c1->choice.systemInformationBlockType1);
-        // mac layer will free after usage the sib1
-        bcch_message->message.choice.c1->choice.systemInformationBlockType1 = NULL;
+        if (nr_rrc_process_sib1(rrc, SI_info, bcch_message->message.choice.c1->choice.systemInformationBlockType1, false)) {
+          // MAC now owns the accepted SIB1.
+          bcch_message->message.choice.c1->choice.systemInformationBlockType1 = NULL;
+        }
         break;
       case NR_BCCH_DL_SCH_MessageType__c1_PR_systemInformation:
         RRCLOG_I("%d:%d Decoding SI\n", frame, slot);
@@ -2307,6 +2443,9 @@ static void nr_rrc_rrcsetup_fallback(NR_UE_RRC_INST_t *rrc)
   RRCLOG_W("Received RRCSetup in response to %s request\n",
            rrc->ra_trigger == RRC_CONNECTION_REESTABLISHMENT ? "RRCReestablishment" : "RRCResume");
 
+  // TS 38.331 clause 5.3.3.4: discard old dedicated measurements before setting up the new SRB1.
+  nr_rrc_release_meas_config(rrc);
+
   // discard any stored UE Inactive AS context and suspendConfig
   // TODO
 
@@ -2337,9 +2476,11 @@ static void nr_rrc_rrcsetup_fallback(NR_UE_RRC_INST_t *rrc)
       nr_pdcp_release_srb(rrc->ue_id, i);
     }
   }
-  for (int i = 1; i < NR_MAX_NUM_LCID; i++) {
+  for (int i = 1; i <= NR_MAX_NUM_LCID; i++) {
     nr_rrc_release_rlc_entity(rrc, i);
   }
+  // stop UE TUN readers before SDAP delete (connected reader holds entity pointer)
+  nr_rrc_ue_tun_stop_readers(rrc->ue_id);
   nr_sdap_delete_ue_entities(rrc->ue_id);
 
   // indicate to upper layers fallback of the RRC connection
@@ -2357,7 +2498,7 @@ static void nr_rrc_process_rrcsetup(NR_UE_RRC_INST_t *rrc, const NR_RRCSetup_t *
     nr_rrc_rrcsetup_fallback(rrc);
 
   // perform the cell group configuration procedure in accordance with the received masterCellGroup
-  bool ret = nr_rrc_ue_process_masterCellGroup(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->masterCellGroup, NULL, 0);
+  bool ret = nr_rrc_ue_process_masterCellGroup(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->masterCellGroup, NULL, 0, false, NULL);
   if (!ret)
     return;
   // perform the radio bearer configuration procedure in accordance with the received radioBearerConfig
@@ -2694,8 +2835,16 @@ static void nr_rrc_ue_process_rrcReestablishment(NR_UE_RRC_INST_t *rrc,
   // stop timer T301
   NR_UE_Timers_Constants_t *timers = &rrc->timers_and_constants;
   nr_timer_stop(&timers->T301);
+
+  if (!rrcReestablishment
+      || rrcReestablishment->criticalExtensions.present != NR_RRCReestablishment__criticalExtensions_PR_rrcReestablishment
+      || !rrcReestablishment->criticalExtensions.choice.rrcReestablishment) {
+    RRCLOG_E("Invalid or unsupported RRCReestablishment message\n");
+    nr_rrc_going_to_IDLE(rrc, RRC_CONNECTION_FAILURE, NULL);
+    return;
+  }
+
   NR_RRCReestablishment_IEs_t *ies = rrcReestablishment->criticalExtensions.choice.rrcReestablishment;
-  AssertFatal(ies, "Not expecting RRCReestablishment_IEs to be NULL\n");
 
   // Update KgNB based on the current K gNB key or the NH,
   // using the received nextHopChainingCount (per 33.501 6.9.2.3.4)
@@ -3150,7 +3299,7 @@ static void nr_ue_check_meas_report(NR_UE_RRC_INST_t *rrc, const uint8_t gnb_ind
   rrcPerNB_t *rrcNB = rrc->perNB + gnb_index;
   l3_measurements_t *l3_measurements = &rrcNB->l3_measurements;
 
-  for (int i = 0; i < MAX_MEAS_CONFIG; i++) {
+  for (int i = 0; i < NR_MAX_MEAS_CONFIG; i++) {
     NR_ReportConfigToAddMod_t *report_config = rrcNB->ReportConfig[i];
     if (report_config == NULL)
       continue;
@@ -3193,6 +3342,7 @@ static void nr_rrc_handle_ra_indication(NR_UE_RRC_INST_t *rrc, bool ra_succeeded
     // procedures described in 5.3.5.3 of 38.331 when
     // reconfigurationWithSync is included in spCellConfig
     nr_timer_stop(&timers->T304);
+    nr_rrc_clear_ho_source(rrc);
 
     // TODO apply the parts of the CQI reporting configuration,
     // the scheduling request configuration and the sounding RS
@@ -3304,6 +3454,9 @@ void *rrc_nrue(void *notUsed)
     break;
 
   case NR_RRC_MAC_SYNC_IND: {
+    // TS 38.331 clause 5.3.10.1 applies in RRC_CONNECTED only
+    if (rrc->nrRrcState != RRC_STATE_CONNECTED_NR)
+      break;
     nr_sync_msg_t sync_msg = NR_RRC_MAC_SYNC_IND(msg_p).in_sync ? IN_SYNC : OUT_OF_SYNC;
     NR_UE_Timers_Constants_t *tac = &rrc->timers_and_constants;
     handle_rlf_sync(tac, sync_msg);
@@ -3447,7 +3600,8 @@ void *rrc_nrue(void *notUsed)
       RRCLOG_I("Initial NAS UL: no SRB yet; buffered %u B for RRCSetupComplete dedicatedNAS (RRC state=%d)\n",
                req->nasMsg.length,
                rrc->nrRrcState);
-      if (rrc->nrRrcState == RRC_STATE_IDLE_NR) {
+      /* Without a valid SIB1, cell selection is ongoing: SIB1 reception starts RA (nr_rrc_process_sib1()). */
+      if (rrc->nrRrcState == RRC_STATE_IDLE_NR && rrc->perNB[0].SInfo.sib1_validity) {
         RA_trigger_t prev_trigger = rrc->ra_trigger;
         rrc->ra_trigger = RRC_CONNECTION_SETUP;
         nr_rrc_ue_prepare_RRCSetupRequest(rrc);
@@ -3469,6 +3623,30 @@ void *rrc_nrue(void *notUsed)
     rrc->fiveG_S_TMSI = req->fiveG_STMSI;
     /* Push the 5G-S-TMSI-derived UE_ID to MAC for paging PF/PO derivation */
     nr_rrc_mac_config_req_paging_ue_id(rrc->ue_id, rrc->fiveG_S_TMSI);
+    break;
+  }
+
+  case NAS_TUN_REQ: {
+    const nas_tun_req_t *req = &NAS_TUN_REQ(msg_p);
+    DevAssert(req->n_psi >= 0 && req->n_psi <= NAS_TUN_LIST_MAX);
+    if (req->action == NAS_TUN_START_USER_PLANE) {
+      for (int i = 0; i < req->n_psi; i++) {
+        const nas_tun_psi_t *p = &req->psi[i];
+        nr_rrc_ue_tun_start_user_plane(rrc->ue_id, p->pdusession_id, p->sock, p->qfi, p->reader_thread);
+      }
+    } else if (req->action == NAS_TUN_START_IDLE_LISTENER) {
+      nr_rrc_ue_tun_stop_readers(rrc->ue_id);
+      nr_rrc_ue_tun_start_idle_listeners(rrc->ue_id);
+    } else {
+      AssertFatal(false, "unknown NAS_TUN_REQ action %d\n", req->action);
+    }
+    break;
+  }
+
+  case NAS_MO_UL_DATA_IND: {
+    nr_rrc_ue_tun_stop_readers(rrc->ue_id);
+    MessageDef *nas_msg = itti_alloc_new_message(TASK_RRC_NRUE, rrc->ue_id, NAS_MO_UL_DATA_IND);
+    itti_send_msg_to_task(TASK_NAS_NRUE, rrc->ue_id, nas_msg);
     break;
   }
 
@@ -3543,6 +3721,10 @@ static void nr_rrc_initiate_rrcReestablishment(NR_UE_RRC_INST_t *rrc, NR_Reestab
   // reset MAC
   // release spCellConfig, if configured
   // perform cell selection in accordance with the cell selection process
+  RRCLOG_A("Initiating RRC re-establishment (cause=%s)\n",
+           cause == 0   ? "reconfigurationFailure"
+           : cause == 1 ? "handoverFailure"
+                        : "otherFailure");
   nr_rrc_trigger_mac_ra(rrc, NR_MAC_RA_START_REESTABLISHMENT);
 }
 
@@ -3555,7 +3737,6 @@ void handle_RRCRelease(NR_UE_RRC_INST_t *rrc)
   nr_timer_stop(&tac->T320);
   if (rrc->detach_after_release)
     rrc->nrRrcState = RRC_STATE_DETACH_NR;
-  const struct NR_RRCRelease_IEs *rrcReleaseIEs = rrc->RRCRelease ? rrc->RRCRelease->criticalExtensions.choice.rrcRelease : NULL;
   if (!rrc->as_security_activated) {
     // ignore any field included in RRCRelease message except waitTime
     // perform the actions upon going to RRC_IDLE as specified in 5.3.11 with the release cause 'other'
@@ -3566,7 +3747,8 @@ void handle_RRCRelease(NR_UE_RRC_INST_t *rrc)
     return;
   }
   bool suspend = false;
-  if (rrcReleaseIEs) {
+  if (rrc->RRCRelease && rrc->RRCRelease->criticalExtensions.present == NR_RRCRelease__criticalExtensions_PR_rrcRelease) {
+    const struct NR_RRCRelease_IEs *rrcReleaseIEs = rrc->RRCRelease->criticalExtensions.choice.rrcRelease;
     if (rrcReleaseIEs->redirectedCarrierInfo)
       RRCLOG_E("redirectedCarrierInfo in RRCRelease not handled\n");
     if (rrcReleaseIEs->cellReselectionPriorities)
@@ -3606,31 +3788,86 @@ void handle_rlf_detection(NR_UE_RRC_INST_t *rrc)
   }
 }
 
+/** @brief T304 expiry (TS 38.331 5.3.5.8.3, non-DAPS): revert back to the source PCell and initiate re-establishment */
+void handle_t304_expiry(NR_UE_RRC_INST_t *rrc)
+{
+  // MAC: release rach-ConfigDedicated, revert back to the source PCell
+  nr_mac_rrc_message_t rrc_msg = {0};
+  rrc_msg.payload_type = NR_MAC_RRC_CONFIG_RESET;
+  rrc_msg.payload.config_reset.cause = T304_EXPIRED;
+  nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
+
+  if (rrc->ho_source.valid) {
+    rrc->phyCellID = rrc->ho_source.phyCellID;
+    rrc->rnti = rrc->ho_source.rnti;
+    memcpy(rrc->kgnb, rrc->ho_source.kgnb, sizeof(rrc->kgnb));
+    memcpy(rrc->nh, rrc->ho_source.nh, sizeof(rrc->nh));
+    rrc->nhcc = rrc->ho_source.nhcc;
+    rrc->cipheringAlgorithm = rrc->ho_source.cipheringAlgorithm;
+    rrc->integrityProtAlgorithm = rrc->ho_source.integrityProtAlgorithm;
+    rrc->keyToUse = rrc->ho_source.keyToUse;
+    // revert back to the source PCell common configuration
+    NR_UE_RRC_SI_INFO *SI_info = &rrc->perNB[0].SInfo;
+    asn1cFreeStruc(asn_DEF_NR_SIB1, SI_info->sib1);
+    SI_info->sib1 = rrc->ho_source.sib1;
+    rrc->ho_source.sib1 = NULL;
+    if (SI_info->sib1 && SI_info->sib1_validity) {
+      NR_SIB1_t *sib1 = NULL;
+      const int copy_result = asn_copy(&asn_DEF_NR_SIB1, (void **)&sib1, SI_info->sib1);
+      AssertFatal(copy_result == 0, "unable to copy NR_SIB1_t\n");
+      nr_rrc_send_sib1_to_mac(rrc, sib1, false, false);
+    }
+    if (rrc->ho_source.meas_config)
+      RRCLOG_E("Reverting back to the source PCell measConfig not handled (handover command included measConfig)\n");
+    if (memcmp(rrc->ho_source.Srb, rrc->Srb, sizeof(rrc->Srb))
+        || memcmp(rrc->ho_source.status_DRBs, rrc->status_DRBs, sizeof(rrc->status_DRBs)))
+      RRCLOG_E("Reverting back to the source PCell radio bearers not handled (handover command added or released bearers)\n");
+  }
+  // TODO store the handover failure information in VarRLF-Report
+  bool srb2 = rrc->Srb[2] != RB_NOT_PRESENT;
+  bool any_drb = false;
+  for (int i = 0; i < MAX_DRBS_PER_UE; i++) {
+    if (rrc->status_DRBs[i] != RB_NOT_PRESENT) {
+      any_drb = true;
+      break;
+    }
+  }
+
+  if (rrc->as_security_activated && srb2 && any_drb)
+    nr_rrc_initiate_rrcReestablishment(rrc, NR_ReestablishmentCause_handoverFailure);
+  else {
+    NR_Release_Cause_t cause = rrc->as_security_activated ? RRC_CONNECTION_FAILURE : OTHER;
+    nr_rrc_going_to_IDLE(rrc, cause, NULL);
+  }
+  nr_rrc_clear_ho_source(rrc);
+}
+
 void nr_rrc_going_to_IDLE(NR_UE_RRC_INST_t *rrc,
                           NR_Release_Cause_t release_cause,
                           NR_RRCRelease_t *RRCRelease)
 {
   NR_UE_Timers_Constants_t *tac = &rrc->timers_and_constants;
-  struct NR_RRCRelease_IEs *rrcReleaseIEs = RRCRelease ? RRCRelease->criticalExtensions.choice.rrcRelease : NULL;
+  const struct NR_RRCRelease_IEs *rrcReleaseIEs =
+      (RRCRelease && RRCRelease->criticalExtensions.present == NR_RRCRelease__criticalExtensions_PR_rrcRelease)
+          ? RRCRelease->criticalExtensions.choice.rrcRelease
+          : NULL;
 
   // if going to RRC_IDLE was triggered by reception
   // of the RRCRelease message including a waitTime
   NR_RejectWaitTime_t *waitTime = NULL;
-  if (RRCRelease) {
-    if(rrcReleaseIEs) {
-      waitTime = rrcReleaseIEs->nonCriticalExtension ?
-                 rrcReleaseIEs->nonCriticalExtension->waitTime : NULL;
-      if (waitTime) {
-        nr_timer_stop(&tac->T302); // stop 302
-        // start timer T302 with the value set to the waitTime
-        int target = *waitTime * 1000; // waitTime is in seconds
-        nr_timer_setup(&tac->T302, target, 10);
-        nr_timer_start(&tac->T302);
-        // TODO inform upper layers that access barring is applicable
-        //      for all access categories except categories '0' and '2'.
-        // for now we just set the access barred in RRC
-        rrc->access_barred = true;
-      }
+  if (rrcReleaseIEs) {
+    waitTime = rrcReleaseIEs->nonCriticalExtension ?
+               rrcReleaseIEs->nonCriticalExtension->waitTime : NULL;
+    if (waitTime) {
+      nr_timer_stop(&tac->T302); // stop 302
+      // start timer T302 with the value set to the waitTime
+      int target = *waitTime * 1000; // waitTime is in seconds
+      nr_timer_setup(&tac->T302, target, 10);
+      nr_timer_start(&tac->T302);
+      // TODO inform upper layers that access barring is applicable
+      //      for all access categories except categories '0' and '2'.
+      // for now we just set the access barred in RRC
+      rrc->access_barred = true;
     }
   }
   if (!waitTime) {
@@ -3660,7 +3897,7 @@ void nr_rrc_going_to_IDLE(NR_UE_RRC_INST_t *rrc,
 
   for (int i = 0; i < NB_CNX_UE; i++) {
     l3_measurements_t *l3m = &rrc->perNB[i].l3_measurements;
-    for (int j = 0; j < MAX_MEAS_ID; j++) {
+    for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
       meas_report_params_t *p = &l3m->meas_report[j];
       nr_timer_stop(&p->TA2);
       nr_timer_stop(&p->TA3);
@@ -3688,8 +3925,12 @@ void nr_rrc_going_to_IDLE(NR_UE_RRC_INST_t *rrc,
       nr_pdcp_release_drb(rrc->ue_id, i);
     }
   }
-  // stop TUN threads and clean up SDAP entities
+  // Stop UE TUN readers before deleting SDAP entities,
+  // then start idle listeners so MO UL can trigger Service Request while CM-IDLE
+  nr_rrc_ue_tun_stop_readers(rrc->ue_id);
   nr_sdap_delete_ue_entities(rrc->ue_id);
+  if (rrc->nrRrcState != RRC_STATE_DETACH_NR)
+    nr_rrc_ue_tun_start_idle_listeners(rrc->ue_id);
 
   for (int i = 1; i < NR_NUM_SRB; i++) {
     if (rrc->Srb[i] != RB_NOT_PRESENT) {
@@ -3697,7 +3938,7 @@ void nr_rrc_going_to_IDLE(NR_UE_RRC_INST_t *rrc,
       nr_pdcp_release_srb(rrc->ue_id, i);
     }
   }
-  for (int i = 0; i < NR_MAX_NUM_LCID; i++) {
+  for (int i = 1; i <= NR_MAX_NUM_LCID; i++) {
     nr_rrc_release_rlc_entity(rrc, i);
   }
 
@@ -3810,11 +4051,20 @@ void start_sidelink(int instance)
 {
 
   NR_UE_RRC_INST_t *rrc = get_NR_UE_rrc_inst(instance);
+  nr_pdcp_entity_security_keys_and_algos_t security_up_parameters = get_security_rrc_parameters(rrc, false);
 
-  if (get_softmodem_params()->sl_mode == 2) {
+  // these 3 are configured differently in Sidelink 
+  int has_integrity = 0;
+  int has_ciphering = 0;
+  // int has_rohc = 0;
+
+  security_up_parameters.ciphering_algorithm = has_ciphering ? rrc->cipheringAlgorithm : 0;
+  security_up_parameters.integrity_algorithm = has_integrity ? rrc->integrityProtAlgorithm : 0;
+
+  if (get_softmodem_params()->sl_mode == SL_MODE2_SUPPORTED) {
 
     //Process the Sidelink Preconfiguration
-    rrc_ue_process_sidelink_Preconfiguration(rrc, get_softmodem_params()->sync_ref);
+    rrc_ue_process_sidelink_Preconfiguration(rrc, get_softmodem_params()->sync_ref, &security_up_parameters);
 
   }
 }

@@ -18,6 +18,8 @@
 #define MAX_SI_GROUPS 3
 #define NR_MAX_PDSCH_TBS 3824
 #define MAX_NUM_BEAM_PERIODS 4
+// OAI limit on digital beam table beam IDs (FAPI allows 0..32767): bounds L1's beam ID lookup table
+#define NR_MAX_DBT_BEAM_IDX 512
 #define MAX_BWP_SIZE 275
 #define NR_MAX_NUM_BWP 4
 #define NR_MAX_HARQ_PROCESSES 32
@@ -26,8 +28,7 @@
 #define NR_NB_SC_PER_RB 12
 #define NR_MAX_NUM_LCID 32
 #define NR_MAX_NUM_QFI 64
-#define MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER 36
-#define MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER 34
+#define MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER 36
 #define NR_MAX_SLOTS_PER_FRAME 160
 #define RNTI_NAMES /* see 38.321  Table 7.1-2  RNTI usage */      \
   R(TYPE_C_RNTI_) /* Cell RNTI */                                  \
@@ -44,11 +45,6 @@
   R(TYPE_TPC_PUCCH_RNTI_) /* PUCCH power control */               \
   R(TYPE_TPC_SRS_RNTI_)                                           \
   R(TYPE_MCS_C_RNTI_)
-
-/* FFS_NR_TODO it defines ue capability which is the number of slots        */
-/* - between reception of pdsch and transmission of its acknowlegment  (k1) */
-/* - between reception of un uplink grant and its related transmission (k2) */
-#define NR_UE_CAPABILITY_SLOT_RX_TO_TX (3)
 
 #define R(k) k ,
 typedef enum { RNTI_NAMES } nr_rnti_type_t;
@@ -72,8 +68,7 @@ static inline const char *rnti_types(nr_rnti_type_t rr)
 #define NR_SYMBOLS_PER_SLOT 14
 #define NR_SYMBOLS_PER_SLOT_EXTENDED_CP 12
 #define NR_MAX_NB_LAYERS 4
-#define MAX_NUM_NR_DLSCH_SEGMENTS (MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * NR_MAX_NB_LAYERS)
-#define MAX_NUM_NR_ULSCH_SEGMENTS (MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER * NR_MAX_NB_LAYERS)
+#define NR_MAX_QM 8
 #define NR_MAX_CSI_PORTS 12
 
 // Since the IQ samples are represented by SQ15 R+I (see https://en.wikipedia.org/wiki/Q_(number_format)) we need to compensate when
@@ -178,7 +173,7 @@ typedef struct {
   /// Max position in OFDM symbol related to time shift estimation based on DMRS-PDSCH/PUSCH
   int delay_max_pos;
   /// Max value related to time shift estimation based on DMRS-PDSCH/PUSCH
-  int delay_max_val;
+  int64_t delay_max_val;
 } delay_t;
 
 typedef struct {
@@ -237,10 +232,11 @@ void nr_timer_start(NR_timer_t *timer);
  */
 void nr_timer_stop(NR_timer_t *timer);
 /**
- * @brief To suspend/resume a timer
- * @param timer Timer to be stopped/suspended
+ * @brief To suspend/resume a timer (a suspended timer counts but does not expire)
+ * @param timer Timer to be suspended/resumed
+ * @param suspended true to suspend, false to resume
  */
-void nr_timer_suspension(NR_timer_t *timer);
+void nr_timer_suspension(NR_timer_t *timer, bool suspended);
 
 /**
  * @brief If active, it increases timer counter by an amout of units equal to step. It stops timer if expired
@@ -372,6 +368,17 @@ uint64_t nr_build_full_5g_s_tmsi(const uint64_t part1, const uint16_t part2);
 
 /** @brief Deconstruct full 5G-S-TMSI into its components */
 void nr_deconstruct_5g_s_tmsi(const uint64_t fiveg_s_tmsi, uint16_t *amf_set_id, uint8_t *amf_pointer, uint32_t *m_tmsi);
+
+/** @brief Helper for SL SCI2 in UE */
+int get_NREsci2(const int sci2_alpha,
+                const int sci2_payload_len,
+                const int sci2_beta_offset,
+                const int pssch_numsym,
+                const int pscch_numsym,
+                const int pscch_numrbs,
+                const int l_subch,
+                const int subchannel_size,
+                const int target_coderate);
 
 #define CEILIDIV(a,b) ((a+b-1)/b)
 #define ROUNDIDIV(a,b) (((a<<1)+b)/(b<<1))

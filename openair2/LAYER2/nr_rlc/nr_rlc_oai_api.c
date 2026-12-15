@@ -3,7 +3,7 @@
  */
 
 /* from openair */
-#include "rlc.h"
+#include "openair2/LAYER2/RLC/rlc.h"
 #include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 
 /* from nr rlc module */
@@ -11,6 +11,8 @@
 #include "nr_rlc_ue_manager.h"
 #include "nr_rlc_entity.h"
 #include "nr_rlc_oai_api.h"
+#include "nr_rlc_data_req_queue.h"
+#include "openair2/NRUP/nr_up.h"
 #include "NR_RLC-BearerConfig.h"
 #include "NR_DRB-ToAddMod.h"
 #include "NR_DRB-ToAddModList.h"
@@ -24,7 +26,6 @@
 #include "openair2/F1AP/f1ap_du_rrc_message_transfer.h"
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/F1AP/f1ap_ids.h"
-#include "openair3/ocp-gtpu/gtp_itf.h"
 #include <stdint.h>
 
 #include <executables/softmodem-common.h>
@@ -127,6 +128,7 @@ static nr_rlc_entity_t *get_rlc_entity_from_lcid(nr_rlc_ue_t *ue, logical_chan_i
   }
 }
 
+
 void nr_rlc_release_entity(int ue_id, logical_chan_id_t channel_id)
 {
   nr_rlc_manager_lock(nr_rlc_ue_manager);
@@ -157,8 +159,13 @@ void nr_mac_rlc_data_ind(const module_id_t  module_idP,
   nr_rlc_manager_lock(nr_rlc_ue_manager);
   nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
 
-  if(ue == NULL)
-    LOG_I(RLC, "RLC instance for the given UE was not found \n");
+  /* Possible since the MAC hands UL PDUs over after releasing sched_lock: the UE may have
+     been released in between.  get_rlc_entity_from_lcid() would dereference NULL. */
+  if (ue == NULL) {
+    LOG_I(RLC, "RLC instance for UE %04x not found, dropping %d UL PDU(s)\n", ue_id, num_data);
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return;
+  }
 
   for (int i = 0; i < num_data; ++i) {
     logical_chan_id_t ch = data[i].ch;
@@ -291,16 +298,17 @@ void nr_mac_rlc_status_ind(uint16_t ue_id, frame_t frame, int n_ch, const logica
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }
 
-rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
-                                const srb_flag_t srb_flagP,
-                                const rb_id_t rb_idP,
-                                const mui_t muiP,
-                                sdu_size_t sdu_sizeP,
-                                uint8_t *sdu_pP)
+int nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
+                    const srb_flag_t srb_flagP,
+                    const rb_id_t rb_idP,
+                    const mui_t muiP,
+                    sdu_size_t sdu_sizeP,
+                    uint8_t *sdu_pP)
 {
   int ue_id = ctxt_pP->rntiMaybeUEid;
   nr_rlc_ue_t *ue;
   nr_rlc_entity_t *rb;
+  int tx_space;
 
   LOG_D(RLC, "UE %d srb_flag %d rb_id %ld mui %d sdu_size %d\n", ue_id, srb_flagP, rb_idP, muiP, sdu_sizeP);
 
@@ -322,16 +330,20 @@ rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
 
   if (rb != NULL) {
     rb->set_time(rb, get_nr_rlc_current_time());
-    rb->recv_sdu(rb, (char *)sdu_pP, sdu_sizeP, muiP);
+    /* SDU present: normal PDU. NULL/0: DBS refresh only. */
+    if (sdu_pP != NULL && sdu_sizeP > 0)
+      rb->recv_sdu(rb, (char *)sdu_pP, sdu_sizeP, muiP);
+    tx_space = rb->available_tx_space(rb);
   } else {
     LOG_E(RLC, "%s:%d:%s: fatal: SDU sent to unknown RB\n", __FILE__, __LINE__, __FUNCTION__);
+    tx_space = -1;
   }
 
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 
   free(sdu_pP);
 
-  return RLC_OP_STATUS_OK;
+  return tx_space;
 }
 
 int nr_rlc_get_available_tx_space(const int ue_id, const logical_chan_id_t channel_idP)
@@ -353,6 +365,7 @@ int nr_rlc_get_available_tx_space(const int ue_id, const logical_chan_id_t chann
 
   return ret;
 }
+
 
 int nr_rlc_tx_list_occupancy(int ue_id, logical_chan_id_t lcid)
 {
@@ -398,6 +411,10 @@ int nr_rlc_module_init(nr_rlc_op_mode_t mode)
     inited_ue = 1;
 
   nr_rlc_ue_manager = new_nr_rlc_ue_manager(mode);
+
+  /* Async queue is for colocated PDCP->RLC only (mono gNB / UE) */
+  if (mode != NR_RLC_OP_MODE_SPLIT_GNB)
+    nr_rlc_data_req_queue_init();
 
   if (pthread_mutex_unlock(&lock)) abort();
 
@@ -483,17 +500,17 @@ rb_found:
         F1AP_UL_RRC_MESSAGE(msg).rrc_container_length = size;
         itti_send_msg_to_task(TASK_DU_F1, ENB_MODULE_ID_TO_INSTANCE(0 /*ctxt_pP->module_id*/), msg);
         return;
-      } else {
-        LOG_D(RLC, "Received uplink user-plane traffic at RLC-DU to be sent to the CU, size %d \n", size);
-        const f1ap_cudu_inst_t *inst = getCxt(0);
-        DevAssert(inst);
-        gtpv1uSendDirect(inst->gtpInst, ue->ue_id, rb_id, (uint8_t*) buf, size, false, false);
-        return;
       }
     }
   }
 
-  /* UE or monolithic gNB */
+  /* DRB UL: nr-up backend (F1-U or mono/UE direct) */
+  if (!is_srb) {
+    nr_up_dds_user_data(&ctx, ue->ue_id, rb_id, (uint8_t *)buf, size, entity->available_tx_space(entity));
+    return;
+  }
+
+  /* SRB: UE or monolithic direct RLC to local PDCP */
   memblock = malloc16(size);
   if (memblock == NULL) {
     LOG_E(RLC, "%s:%d:%s: ERROR: malloc16 failed\n", __FILE__, __LINE__, __FUNCTION__);
@@ -837,6 +854,71 @@ static void add_drb_am(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_B
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }
 
+static void add_drb_am_sl(int src_id, int drb_id, const NR_SL_RLC_BearerConfig_r16_t *rlc_BearerConfig)
+{
+  nr_rlc_entity_t            *nr_rlc_am;
+  nr_rlc_ue_t                *ue;
+
+  struct NR_SL_RLC_Config_r16 *r = rlc_BearerConfig->sl_RLC_Config_r16;
+  struct NR_SL_LogicalChannelConfig_r16 *l = rlc_BearerConfig->sl_MAC_LogicalChannelConfig_r16;
+  int logical_channel_group;
+
+  int t_status_prohibit;
+  int t_poll_retransmit;
+  int poll_pdu;
+  int poll_byte;
+  int max_retx_threshold;
+  int t_reassembly;
+  int sn_field_length;
+
+  if (!(drb_id >= 1 && drb_id <= MAX_DRBS_PER_UE)) {
+    LOG_E(RLC, "%s:%d:%s: fatal, bad srb id %d\n",
+          __FILE__, __LINE__, __FUNCTION__, drb_id);
+    exit(1);
+  }
+
+  logical_channel_group = *l->sl_LogicalChannelGroup_r16;
+
+  /* TODO: accept other values? */
+  if (logical_channel_group != 1) {
+    LOG_E(RLC, "%s:%d:%s: fatal error\n", __FILE__, __LINE__, __FUNCTION__);
+    //exit(1);
+  }
+
+  struct NR_SL_RLC_Config_r16__sl_AM_RLC_r16 *am;
+  am = r->choice.sl_AM_RLC_r16;
+  t_reassembly       = 35;
+  t_status_prohibit  = 35;
+  t_poll_retransmit  = decode_t_poll_retransmit(am->sl_T_PollRetransmit_r16);
+  poll_pdu           = decode_poll_pdu(am->sl_PollPDU_r16);
+  poll_byte          = decode_poll_byte(am->sl_PollByte_r16);
+  max_retx_threshold = decode_max_retx_threshold(am->sl_MaxRetxThreshold_r16);
+  sn_field_length    = decode_sn_field_length_am(*am->sl_SN_FieldLengthAM_r16);
+
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, src_id);
+  int local_id = 4 - 1; // TODO should not be hardcoded, but I don't find LCID?! LCID 0 for SRB 0 not mapped
+  ue->lcid2rb[local_id].type = NR_LCID_DRB;
+  ue->lcid2rb[local_id].choice.drb_id = drb_id;
+  if (ue->drb[drb_id-1] != NULL) {
+    LOG_W(RLC, "%s:%d:%s: DRB %d already exists for SL UE with src_id %04x, do nothing\n", __FILE__, __LINE__, __FUNCTION__, drb_id, src_id);
+  } else {
+    nr_rlc_am = new_nr_rlc_entity_am(RLC_RX_MAXSIZE,
+                                     RLC_TX_MAXSIZE,
+                                     deliver_sdu, ue,
+                                     successful_delivery, ue,
+                                     max_retx_reached, ue,
+                                     t_poll_retransmit,
+                                     t_reassembly, t_status_prohibit,
+                                     poll_pdu, poll_byte, max_retx_threshold,
+                                     sn_field_length);
+    nr_rlc_ue_add_drb_rlc_entity(ue, drb_id, nr_rlc_am);
+
+    LOG_I(RLC, "%s:%d:%s: added drb %d to UE with SRCID 0x%x\n", __FILE__, __LINE__, __FUNCTION__, drb_id, src_id);
+  }
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+}
+
 static void add_drb_um(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig)
 {
   struct NR_RLC_Config *r = rlc_BearerConfig->rlc_Config;
@@ -888,6 +970,57 @@ static void add_drb_um(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_B
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }
 
+static void add_drb_um_sl(int src_id, int drb_id, const NR_SL_RLC_BearerConfig_r16_t *rlc_BearerConfig)
+{
+  nr_rlc_entity_t            *nr_rlc_um;
+  nr_rlc_ue_t                *ue;
+
+  struct NR_SL_RLC_Config_r16 *r = rlc_BearerConfig->sl_RLC_Config_r16;
+  struct NR_SL_LogicalChannelConfig_r16 *l = rlc_BearerConfig->sl_MAC_LogicalChannelConfig_r16;
+  int logical_channel_group;
+
+  int sn_field_length;
+  int t_reassembly;
+
+  if (!(drb_id >= 1 && drb_id <= MAX_DRBS_PER_UE)) {
+    LOG_E(RLC, "%s:%d:%s: fatal, bad srb id %d\n",
+          __FILE__, __LINE__, __FUNCTION__, drb_id);
+    exit(1);
+  }
+
+  logical_channel_group = *l->sl_LogicalChannelGroup_r16;
+
+  /* TODO: accept other values? */
+  if (logical_channel_group != 1) {
+    LOG_E(RLC, "%s:%d:%s: fatal error\n", __FILE__, __LINE__, __FUNCTION__);
+    exit(1);
+  }
+
+  struct NR_SL_RLC_Config_r16__sl_UM_RLC_r16 *um;
+  um = r->choice.sl_UM_RLC_r16;
+  t_reassembly = 35; // up to UE implementation, choose 35ms
+  sn_field_length = decode_sn_field_length_um(*um->sl_SN_FieldLengthUM_r16);
+
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, src_id);
+  int local_id = 4 - 1; // TODO should not be hardcoded, but I don't find LCID?! LCID 0 for SRB 0 not mapped
+  ue->lcid2rb[local_id].type = NR_LCID_DRB;
+  ue->lcid2rb[local_id].choice.drb_id = drb_id;
+  if (ue->drb[drb_id-1] != NULL) {
+    LOG_W(RLC, "DEBUG add_drb_um %s:%d:%s: warning DRB %d already exist for SL ue %d, do nothing\n", __FILE__, __LINE__, __FUNCTION__, drb_id, src_id);
+  } else {
+    nr_rlc_um = new_nr_rlc_entity_um(RLC_RX_MAXSIZE,
+                                     RLC_TX_MAXSIZE,
+                                     deliver_sdu, ue,
+                                     t_reassembly,
+                                     sn_field_length);
+    nr_rlc_ue_add_drb_rlc_entity(ue, drb_id, nr_rlc_um);
+
+    LOG_D(RLC, "%s:%d:%s: added drb %d to UE with SRCID 0x%x\n", __FILE__, __LINE__, __FUNCTION__, drb_id, src_id);
+  }
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+}
+
 void nr_rlc_add_drb(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig)
 {
   switch (rlc_BearerConfig->rlc_Config->present) {
@@ -902,6 +1035,23 @@ void nr_rlc_add_drb(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_Bear
     exit(1);
   }
   LOG_I(RLC, "Added DRB to UE %d\n", ue_id);
+}
+
+void nr_rlc_add_drb_sl(int srcid, int drb_id, const NR_SL_RLC_BearerConfig_r16_t *rlc_BearerConfig)
+{
+  switch (rlc_BearerConfig->sl_RLC_Config_r16->present) {
+  case NR_SL_RLC_Config_r16_PR_sl_AM_RLC_r16:
+    add_drb_am_sl(srcid, drb_id, rlc_BearerConfig);
+    break;
+  case NR_SL_RLC_Config_r16_PR_sl_UM_RLC_r16:
+    add_drb_um_sl(srcid, drb_id, rlc_BearerConfig);
+    break;
+  default:
+    LOG_E(RLC, "%s:%d:%s: fatal: unhandled DRB type\n",
+          __FILE__, __LINE__, __FUNCTION__);
+    exit(1);
+  }
+  LOG_I(RLC, "%s:%s:%d: added SL_DRB %d to UE with SRCID 0x%x\n", __FILE__, __FUNCTION__, __LINE__, drb_id,srcid);
 }
 
 struct srb0_data {

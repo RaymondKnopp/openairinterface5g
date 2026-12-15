@@ -5,18 +5,11 @@
 #include <sched.h>
 #include <string.h>
 #include "assertions.h"
-#include "PHY/types.h"
 #include "PHY/defs_RU.h"
 #include "common/oai_version.h"
 #include "common/config/config_userapi.h"
-#include "common/utils/load_module_shlib.h"
 #include "common/ran_context.h"
-#include "radio/ETHERNET/if_defs.h"
-#include "PHY/phy_vars.h"
-#include "PHY/phy_extern.h"
-#include "PHY/TOOLS/phy_scope_interface.h"
 #include "common/utils/LOG/log.h"
-#include "openair2/ENB_APP/enb_paramdef.h"
 #include "system.h"
 #include "nfapi/oai_integration/vendor_ext.h"
 #include <executables/softmodem-common.h>
@@ -24,8 +17,9 @@
 #include "executables/nr-softmodem.h"
 #include "nr-oru.h"
 #include "common/utils/threadPool/thread-pool.h"
-#include "openair1/PHY/INIT/nr_phy_init.h"
 #include "openair1/SCHED_NR/sched_nr.h"
+#include "PHY/MODULATION/nr_modulation.h"
+#include "PHY/INIT/nr_parms.h"
 
 pthread_cond_t sync_cond;
 pthread_mutex_t sync_mutex;
@@ -45,40 +39,6 @@ int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
 void nfapi_setmode(nfapi_mode_t nfapi_mode)
 {
   return;
-}
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  if (s != NULL) {
-    printf("%s:%d %s() Exiting OAI softmodem: %s\n", file, line, function, s);
-  }
-  close_log_mem();
-  oai_exit = 1;
-  RU_t *ru = RC.ru ? RC.ru[0] : NULL;
-
-  if (ru) {
-    if (ru->threadPool) {
-      abortTpool(ru->threadPool);
-    }
-
-    if (ru->rfdevice.trx_end_func) {
-      ru->rfdevice.trx_end_func(&ru->rfdevice);
-      ru->rfdevice.trx_end_func = NULL;
-    }
-
-    if (ru->ifdevice.trx_end_func) {
-      ru->ifdevice.trx_end_func(&ru->ifdevice);
-      ru->ifdevice.trx_end_func = NULL;
-    }
-
-    pthread_mutex_destroy(ru->ru_mutex);
-    pthread_cond_destroy(ru->ru_cond);
-  }
-  if (assert) {
-    abort();
-  } else {
-    sleep(1); // allow lte-softmodem threads to exit first
-    exit(EXIT_SUCCESS);
-  }
 }
 
 static void get_options(configmodule_interface_t *cfg)
@@ -126,6 +86,7 @@ void beam_index_allocation(uint16_t fapi_beam_index,
                            int slot,
                            uint16_t bitmap_symbols,
                            int num_ant_max,
+                           int num_beams_period,
                            uint16_t **ant_beam_id_list)
 {
 }
@@ -154,7 +115,8 @@ int main(int argc, char **argv)
 {
   memset(&RC, 0, sizeof(RC));
   if ((uniqCfg = load_configmodule(argc, argv, 0)) == NULL) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return 1;
   }
 
   logInit();
@@ -184,7 +146,7 @@ int main(int argc, char **argv)
   RC.nb_RU = 1;
   RC.ru = malloc(sizeof(RC.ru));
 
-  init_NR_RU(config_get_if(), NULL);
+  NRRCconfig_RU(config_get_if());
 
   RU_t *ru = RC.ru[0];
   ORU_t oru = {0};
@@ -196,7 +158,11 @@ int main(int argc, char **argv)
   NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
   nr_dump_frame_parms(fp);
   init_symbol_rotation(fp);
-  init_timeshift_rotation(fp->ofdm_symbol_size, fp->nb_prefix_samples, fp->ofdm_offset_divisor, fp->timeshift_symbol_rotation);
+  init_timeshift_rotation(fp->ofdm_symbol_size,
+                          fp->N_RB_UL * NR_NB_SC_PER_RB,
+                          fp->nb_prefix_samples,
+                          fp->ofdm_offset_divisor,
+                          fp->timeshift_symbol_rotation);
   ru->if_south = LOCAL_RF;
   nr_phy_init_RU(oru.ru);
   fill_rf_config(ru, ru->rf_config_file);
@@ -219,6 +185,15 @@ int main(int argc, char **argv)
         oru.prach_info.start_symbol,
         oru.prach_info.N_dur);
   prepare_prach_item(&oru);
+  AssertFatal(oru.prach_item.pdu.prach_format == 8,
+              "prach_config_index %d: only PRACH format B4 is supported (got FAPI format %d)\n",
+              oru.prach_config_index,
+              oru.prach_item.pdu.prach_format);
+  if (oru.fh_config.prach_kbar < 0) {
+    // Short format: the PRACH SCS is the numerology
+    oru.fh_config.prach_kbar = 2 * get_PRACH_k_bar(fp->numerology_index, fp->numerology_index);
+  }
+  LOG_A(PHY, "PRACH kbar %d (int16)\n", oru.fh_config.prach_kbar);
 
   oru.fronthaul = oru_fh_init(&oru.fh_config);
   AssertFatal(oru.fronthaul != NULL, "Cannot configure oru fronthaul, check your config file/cmdline");
@@ -280,8 +255,13 @@ int main(int argc, char **argv)
     threadCreate(&oru.dl_read_threads[i], oru_north_read_worker, (void *)&oru, thread_name, oru.north_cores[i], OAI_PRIORITY_RT_MAX);
   }
 
+  int diag_countdown_s = 10;
   while (oai_exit == 0) {
-    oru_fh_print_stats(oru.fronthaul);
+    if (--diag_countdown_s <= 0) {
+      oru_fh_print_stats(oru.fronthaul);
+      oru_self_diagnosis(&oru);
+      diag_countdown_s = 10;
+    }
     sleep(1);
   }
 

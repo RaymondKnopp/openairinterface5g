@@ -9,7 +9,6 @@
 #ifndef __NR_REFSIG__H__
 #define __NR_REFSIG__H__
 
-#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/defs_nr_common.h"
 
 uint32_t *gold_cache(uint32_t key, int length);
@@ -18,7 +17,7 @@ uint32_t *nr_gold_pdcch(int N_RB_DL, int symbols_per_slot, unsigned short n_idDM
 uint32_t *nr_gold_pdsch(int N_RB_DL, int symbols_per_slot, int nid, int nscid, int slot, int symbol);
 uint32_t *nr_gold_pusch(int N_RB_UL, int symbols_per_slot, int Nid, int nscid, int slot, int symbol);
 uint32_t *nr_gold_csi_rs(int N_RB_DL, int symbols_per_slot, int slot, int symb, uint32_t Nid);
-uint32_t *nr_gold_prs(int nid, int slot, int symbol);
+uint32_t *nr_gold_prs(int nid, int symbols_per_slot, int slot, int symbol);
 
 int nr_pdsch_dmrs_rx(nr_prefix_type_t Ncp,
                      const unsigned int *nr_gold_pdsch,
@@ -62,4 +61,5 @@ int nr_pusch_lowpaprtype1_dmrs_rx(nr_prefix_type_t Ncp,
                                   uint32_t re_offset,
                                   uint8_t dmrs_type);
 
+c16_t get_modulated(const uint32_t *gold_sequence, const int idx_gold, const bool inverse);
 #endif

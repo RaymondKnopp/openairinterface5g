@@ -25,6 +25,7 @@
 #include "asn1_msg.h"
 #include "../nr_rrc_proto.h"
 #include "LAYER2/nr_pdcp/nr_pdcp_asn1_utils.h"
+#include "openair2/RRC/NR/rrc_gNB_measurements.h"
 
 #include "openair3/SECU/key_nas_deriver.h"
 
@@ -413,7 +414,7 @@ int do_NR_SecurityModeCommand(uint8_t *const buffer,
   return((enc_rval.encoded+7)/8);
 }
 
-int do_NR_SA_UECapabilityEnquiry(uint8_t *const buffer, const uint8_t Transaction_id)
+int do_NR_SA_UECapabilityEnquiry(uint8_t *const buffer, const uint8_t Transaction_id, const int band)
 {
   NR_UE_CapabilityRequestFilterNR_t *sa_band_filter;
   NR_FreqBandList_t *sa_band_list;
@@ -436,7 +437,7 @@ int do_NR_SA_UECapabilityEnquiry(uint8_t *const buffer, const uint8_t Transactio
   ue_capabilityrat_request->rat_Type = NR_RAT_Type_nr;
 
   sa_band_infoNR = (NR_FreqBandInformationNR_t*)calloc(1,sizeof(NR_FreqBandInformationNR_t));
-  sa_band_infoNR->bandNR = 78;
+  sa_band_infoNR->bandNR = band;
   sa_band_info = (NR_FreqBandInformation_t*)calloc(1,sizeof(NR_FreqBandInformation_t));
   sa_band_info->present = NR_FreqBandInformation_PR_bandInformationNR;
   sa_band_info->choice.bandInformationNR = sa_band_infoNR;
@@ -449,8 +450,9 @@ int do_NR_SA_UECapabilityEnquiry(uint8_t *const buffer, const uint8_t Transactio
 
   OCTET_STRING_t *req_freq = calloc(1, sizeof(*req_freq));
   AssertFatal(req_freq != NULL, "out of memory\n");
-  req_freq->size = uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRequestFilterNR, NULL, sa_band_filter, (void **)&req_freq->buf);
-  AssertFatal(req_freq->size > 0, "ASN1 message encoding failed (encoded %lu bytes)!\n", req_freq->size);
+  ssize_t encoded = uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRequestFilterNR, NULL, sa_band_filter, (void **)&req_freq->buf);
+  AssertFatal(encoded > 0, "ASN1 message encoding failed (encoded %ld)!\n", encoded);
+  req_freq->size = encoded;
 
   if ( LOG_DEBUGFLAG(DEBUG_ASN1) ) {
     xer_fprint(stdout, &asn_DEF_NR_UE_CapabilityRequestFilterNR, (void *)sa_band_filter);
@@ -570,6 +572,12 @@ static NR_RRCReconfiguration_IEs_t *build_RRCReconfiguration_IEs(const nr_rrc_re
       ie->nonCriticalExtension->masterKeyUpdate->keySetChangeIndicator = false;
       ie->nonCriticalExtension->masterKeyUpdate->nextHopChainingCount = params->nextHopChainingCount;
     }
+
+    /* fullConfig */
+    if (params->fullConfig) {
+      ie->nonCriticalExtension->fullConfig = calloc_or_fail(1, sizeof(*ie->nonCriticalExtension->fullConfig));
+      *ie->nonCriticalExtension->fullConfig = NR_RRCReconfiguration_v1530_IEs__fullConfig_true;
+    }
   }
 
   return ie;
@@ -590,18 +598,16 @@ static byte_array_t do_HO_RRCReconfiguration(nr_rrc_reconfig_param_t *params)
   int val = uper_encode_to_new_buffer(&asn_DEF_NR_RRCReconfiguration, NULL, &rrcReconf, (void **)&msg.buf);
   if (val <= 0) {
     LOG_E(NR_RRC, "ASN1 RRCReconfiguration message encoding failed\n");
-    ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_RRCReconfiguration, &rrcReconf);
-    return msg;
+  } else {
+    msg.len = val;
+    LOG_D(NR_RRC, "RRCReconfiguration: Encoded (%ld bytes)\n", msg.len);
   }
-  msg.len = val;
-  LOG_D(NR_RRC, "RRCReconfiguration: Encoded (%ld bytes)\n", msg.len);
 
   // don't free what we did not allocate, so set fields with pointers to NULL
   // if memory comes from outside
   ie->measConfig = NULL;
   if (ie->radioBearerConfig) {
     ie->radioBearerConfig->srb3_ToRelease = NULL;
-    ie->radioBearerConfig->drb_ToReleaseList = NULL;
     ie->radioBearerConfig->drb_ToAddModList = NULL;
     ie->radioBearerConfig->srb_ToAddModList = NULL;
     ie->radioBearerConfig->securityConfig = NULL;
@@ -682,17 +688,15 @@ byte_array_t do_RRCReconfiguration(const nr_rrc_reconfig_param_t *params)
   int val = uper_encode_to_new_buffer(&asn_DEF_NR_DL_DCCH_Message, NULL, &dl_dcch_msg, (void **)&msg.buf);
   if (val <= 0) {
     LOG_E(NR_RRC, "Failed to encode DL-DCCH message\n");
-    ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_DL_DCCH_Message, &dl_dcch_msg);
-    return msg;
+  } else {
+    msg.len = val;
+    LOG_D(NR_RRC, "RRCReconfiguration: Encoded (%ld bytes)\n", msg.len);
   }
-  msg.len = val;
-  LOG_D(NR_RRC, "RRCReconfiguration: Encoded (%ld bytes)\n", msg.len);
 
   // Do not free what is not allocated in this context
   ie->measConfig = NULL;
   if (ie->radioBearerConfig) {
     ie->radioBearerConfig->securityConfig = NULL;
-    ie->radioBearerConfig->drb_ToReleaseList = NULL;
     ie->radioBearerConfig->srb_ToAddModList = NULL;
     ie->radioBearerConfig->drb_ToAddModList = NULL;
   }
@@ -1173,7 +1177,8 @@ static NR_MeasIdToAddMod_t *get_MeasId(NR_MeasId_t measId, NR_ReportConfigId_t r
   return measid;
 }
 
-NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
+NR_MeasConfig_t *get_MeasConfig(gNB_RRC_UE_t *ue,
+                                const NR_MeasTiming_t *mt,
                                 int band,
                                 int nr_pci,
                                 NR_ReportConfigToAddMod_t *rc_PER,
@@ -1217,7 +1222,8 @@ NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
   // cell-specific offsets, blacklisted cells to be ignored and whitelisted cells to consider for measurements.
 
   // Serving cell
-  NR_MeasObjectToAddMod_t *mo1 = get_MeasObject(ft, band, ft->carrierFreq, 1);
+  int serving_cell_measobj_id = allocate_measurement_object_id(ue);
+  NR_MeasObjectToAddMod_t *mo1 = get_MeasObject(ft, band, ft->carrierFreq, serving_cell_measobj_id);
   NR_MeasObjectNR_t *monr1 = mo1->measObject.choice.measObjectNR;
   monr1->cellsToAddModList = calloc_or_fail(1, sizeof(*monr1->cellsToAddModList));
   NR_CellsToAddMod_t *cell = calloc_or_fail(1, sizeof(*cell));
@@ -1225,10 +1231,16 @@ NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
   ASN_SEQUENCE_ADD(&monr1->cellsToAddModList->list, cell);
   asn1cSeqAdd(&mc->measObjectToAddModList->list, mo1);
 
+  int *neighbour_measurement_object_id = NULL;
+  if (neigh_seq && neigh_seq->size)
+    neighbour_measurement_object_id = calloc_or_fail(neigh_seq->size, sizeof(int));
+
   // Neighbour cells
   if (neigh_seq) {
-    int mo_id = 2;
+    int i = 0;
     FOR_EACH_SEQ_ARR(nr_neighbour_cell_t *, neigh_cell, neigh_seq) {
+      int mo_id = allocate_measurement_object_id(ue);
+      neighbour_measurement_object_id[i] = mo_id;
       NR_MeasObjectToAddMod_t *mo_neighbour = get_MeasObject(ft,  neigh_cell->band, neigh_cell->absoluteFrequencySSB, mo_id);
       NR_MeasObjectNR_t *monr = mo_neighbour->measObject.choice.measObjectNR;
       monr->cellsToAddModList = calloc_or_fail(1, sizeof(*monr->cellsToAddModList));
@@ -1236,7 +1248,7 @@ NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
       cell->physCellId = neigh_cell->physicalCellId;
       ASN_SEQUENCE_ADD(&monr->cellsToAddModList->list, cell);
       asn1cSeqAdd(&mc->measObjectToAddModList->list, mo_neighbour);
-      mo_id++;
+      i++;
     }
   }
 
@@ -1246,19 +1258,20 @@ NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
   // object.
 
   // MeasId for Periodic report
-  int meas_idx = 0;
   if (rc_PER) {
-    for (; meas_idx < mc->measObjectToAddModList->list.count; meas_idx++) {
-      const NR_MeasObjectId_t measObjectId = mc->measObjectToAddModList->list.array[meas_idx]->measObjectId;
-      NR_MeasIdToAddMod_t *measid = get_MeasId(meas_idx + 1, rc_PER->reportConfigId, measObjectId);
+    for (int i = 0; i < mc->measObjectToAddModList->list.count; i++) {
+      const NR_MeasObjectId_t measObjectId = mc->measObjectToAddModList->list.array[i]->measObjectId;
+      int meas_idx = allocate_measurement_id(ue);
+      NR_MeasIdToAddMod_t *measid = get_MeasId(meas_idx, rc_PER->reportConfigId, measObjectId);
       asn1cSeqAdd(&mc->measIdToAddModList->list, measid);
     }
   }
 
   // MeasId for Event A2
   if (rc_A2) {
-    NR_MeasIdToAddMod_t *measid_A2 = get_MeasId(meas_idx + 1, rc_A2->reportConfigId, 1);
-    meas_idx++;
+    int meas_idx = allocate_measurement_id(ue);
+    int meas_obj_id = serving_cell_measobj_id;
+    NR_MeasIdToAddMod_t *measid_A2 = get_MeasId(meas_idx, rc_A2->reportConfigId, meas_obj_id);
     asn1cSeqAdd(&mc->measIdToAddModList->list, measid_A2);
   }
 
@@ -1272,8 +1285,9 @@ NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
         i++;
         continue;
       }
-      NR_MeasIdToAddMod_t *measid_A3 = get_MeasId(meas_idx + 1, reportConfigId, i + 2);
-      meas_idx++;
+      int meas_idx = allocate_measurement_id(ue);
+      int meas_obj_id = neighbour_measurement_object_id[i];
+      NR_MeasIdToAddMod_t *measid_A3 = get_MeasId(meas_idx, reportConfigId, meas_obj_id);
       asn1cSeqAdd(&mc->measIdToAddModList->list, measid_A3);
       i++;
     }
@@ -1287,6 +1301,8 @@ NR_MeasConfig_t *get_MeasConfig(const NR_MeasTiming_t *mt,
   asn1cCallocOne(qcnr->quantityConfigCell.ssb_FilterConfig.filterCoefficientRSRP, NR_FilterCoefficient_fc6);
   asn1cCallocOne(qcnr->quantityConfigCell.csi_RS_FilterConfig.filterCoefficientRSRP, NR_FilterCoefficient_fc6);
   asn1cSeqAdd(&mc->quantityConfig->quantityConfigNR_List->list, qcnr);
+
+  free(neighbour_measurement_object_id);
 
   return mc;
 }
@@ -1382,6 +1398,44 @@ void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *currentMC, byte_
   ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, rrcReconf);
 }
 
+/** @brief Extract and re-encode the UE Capability RAT Container List embedded in a received
+ *  HandoverPreparationInformation, in the standalone encoded form get_HandoverPreparationInformation()
+ *  expects back out of ue_cap_buffer for a subsequent handover -- carries UE capabilities across an
+ *  inter-CU handover so they survive to be re-sent if this UE is handed over again later. */
+byte_array_t extract_ue_cap_from_HandoverPreparationInformation(byte_array_t prep_info)
+{
+  byte_array_t out = {.buf = NULL, .len = 0};
+
+  NR_HandoverPreparationInformation_t *hpi = NULL;
+  asn_dec_rval_t dec_rval =
+      uper_decode_complete(NULL, &asn_DEF_NR_HandoverPreparationInformation, (void **)&hpi, (uint8_t *)prep_info.buf, prep_info.len);
+  if (dec_rval.code != RC_OK || !hpi) {
+    LOG_E(NR_RRC, "Failed to decode HandoverPreparationInformation to extract UE capabilities\n");
+    ASN_STRUCT_FREE(asn_DEF_NR_HandoverPreparationInformation, hpi);
+    return out;
+  }
+
+  /* the HandoverPreparationInformation comes from the source gNB: check its structure */
+  if (hpi->criticalExtensions.present != NR_HandoverPreparationInformation__criticalExtensions_PR_c1
+      || !hpi->criticalExtensions.choice.c1
+      || hpi->criticalExtensions.choice.c1->present != NR_HandoverPreparationInformation__criticalExtensions__c1_PR_handoverPreparationInformation
+      || !hpi->criticalExtensions.choice.c1->choice.handoverPreparationInformation) {
+    LOG_E(NR_RRC, "Invalid HandoverPreparationInformation in criticalExtensions.choice.c1, no UE capabilities\n");
+    ASN_STRUCT_FREE(asn_DEF_NR_HandoverPreparationInformation, hpi);
+    return out;
+  }
+
+  NR_UE_CapabilityRAT_ContainerList_t *clist = &hpi->criticalExtensions.choice.c1->choice.handoverPreparationInformation->ue_CapabilityRAT_List;
+  out.len = uper_encode_to_new_buffer(&asn_DEF_NR_UE_CapabilityRAT_ContainerList, NULL, (void *)clist, (void **)&out.buf);
+  if (out.len <= 0) {
+    LOG_E(NR_RRC, "Failed to re-encode UE Capability RAT Container List from HandoverPreparationInformation\n");
+    out = (byte_array_t){.buf = NULL, .len = 0};
+  }
+
+  ASN_STRUCT_FREE(asn_DEF_NR_HandoverPreparationInformation, hpi);
+  return out;
+}
+
 byte_array_t doRRCReconfiguration_from_HandoverCommand(const byte_array_t handoverCommand)
 {
   DevAssert(handoverCommand.buf);
@@ -1468,7 +1522,9 @@ byte_array_t get_HandoverCommandMessage(nr_rrc_reconfig_param_t *params)
 
   // Encode handoverCommand to buffer
   byte_array_t buffer = {.len = -1, .buf = NULL};
-  buffer.len = uper_encode_to_new_buffer(&asn_DEF_NR_HandoverCommand, NULL, (void *)&HoCommand, (void **)&buffer.buf);
+  ssize_t encoded = uper_encode_to_new_buffer(&asn_DEF_NR_HandoverCommand, NULL, (void *)&HoCommand, (void **)&buffer.buf);
+  AssertFatal(encoded > 0,"ASN1 message encoding failed HandoverCommand\n");
+  buffer.len = encoded;
   ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_HandoverCommand, &HoCommand);
 
   return buffer;
@@ -1512,8 +1568,9 @@ byte_array_t get_HandoverPreparationInformation(nr_rrc_reconfig_param_t *params)
     xer_fprint(stdout, &asn_DEF_NR_HandoverPreparationInformation, (void **)&hoPrepInfo);
 
   /* encode */
-  buffer.len = uper_encode_to_new_buffer(&asn_DEF_NR_HandoverPreparationInformation, NULL, (void *)&hoPrepInfo, (void *)&buffer.buf);
-  AssertFatal(buffer.len > 0, "ASN1 message encoding failed (%ld)!\n", buffer.len);
+  ssize_t encoded = uper_encode_to_new_buffer(&asn_DEF_NR_HandoverPreparationInformation, NULL, (void *)&hoPrepInfo, (void *)&buffer.buf);
+  AssertFatal(encoded > 0, "ASN1 message encoding failed (%ld)!\n", encoded);
+  buffer.len = encoded;
   ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_HandoverPreparationInformation, &hoPrepInfo);
   return buffer;
 }
@@ -1670,42 +1727,6 @@ int nr_pcch_decode(const byte_array_t pcch, nr_paging_params_t *out_params, int 
   *out_count = n;
   ASN_STRUCT_FREE(asn_DEF_NR_PCCH_Message, pcch_msg);
   return 0;
-}
-
-/* \brief generate HandoverPreparationInformation to be sent to the DU for
- * handover. Takes uecap_buf in encoded form as (1) this is the form present at
- * the CU already (2) we have to clone this information anyway, so can take it
- * in encoded form which we decode + add to the handoverPreparationInformation */
-int do_NR_HandoverPreparationInformation(const uint8_t *uecap_buf, int uecap_buf_size, uint8_t *buf, int buf_size)
-{
-  NR_HandoverPreparationInformation_t *hpi = calloc_or_fail(1, sizeof(*hpi));
-  hpi->criticalExtensions.present = NR_HandoverPreparationInformation__criticalExtensions_PR_c1;
-  hpi->criticalExtensions.choice.c1 = calloc_or_fail(1, sizeof(*hpi->criticalExtensions.choice.c1));
-  hpi->criticalExtensions.choice.c1->present =
-      NR_HandoverPreparationInformation__criticalExtensions__c1_PR_handoverPreparationInformation;
-  NR_HandoverPreparationInformation_IEs_t *hpi_ie = calloc_or_fail(1, sizeof(*hpi_ie));
-  hpi->criticalExtensions.choice.c1->choice.handoverPreparationInformation = hpi_ie;
-
-  NR_UE_CapabilityRAT_ContainerList_t *list = NULL;
-  asn_dec_rval_t dec_rval =
-      uper_decode_complete(NULL, &asn_DEF_NR_UE_CapabilityRAT_ContainerList, (void **)&list, uecap_buf, uecap_buf_size);
-  if (dec_rval.code == RC_OK) {
-    hpi_ie->ue_CapabilityRAT_List = *list;
-    free(list); /* list itself is not needed, members below will be freed in ASN_STRUCT_FREE */
-  } else {
-    /* problem with decoding, don't put a capability */
-    ASN_STRUCT_FREE(asn_DEF_NR_UE_CapabilityRAT_ContainerList, list);
-    list = NULL;
-  }
-
-  if (LOG_DEBUGFLAG(DEBUG_ASN1))
-    xer_fprint(stdout, &asn_DEF_NR_HandoverPreparationInformation, hpi);
-
-  asn_enc_rval_t enc_rval = uper_encode_to_buffer(&asn_DEF_NR_HandoverPreparationInformation, NULL, hpi, buf, buf_size);
-  AssertFatal(enc_rval.encoded > 0, "ASN1 message encoding failed (%s, %lu)!\n", enc_rval.failed_type->name, enc_rval.encoded);
-
-  ASN_STRUCT_FREE(asn_DEF_NR_HandoverPreparationInformation, hpi);
-  return (enc_rval.encoded + 7) / 8;
 }
 
 int do_NR_MeasConfig(const NR_MeasConfig_t *measconfig, uint8_t *buf, int buf_size)

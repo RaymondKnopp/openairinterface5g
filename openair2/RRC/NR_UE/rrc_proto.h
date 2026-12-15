@@ -16,6 +16,8 @@
 #include "NR_CellGroupConfig.h"
 #include "NR_RadioBearerConfig.h"
 #include "common/utils/ocp_itti/intertask_interface.h"
+#include "executables/nr-uesoftmodem.h"
+#include "LAYER2/nr_pdcp/nr_pdcp_oai_api.h"
 
 NR_UE_RRC_INST_t *nr_rrc_init_ue(char* uecap_file, int nb_inst, int num_ant_tx);
 NR_UE_RRC_INST_t* get_NR_UE_rrc_inst(int instance);
@@ -40,6 +42,7 @@ void *rrc_nrue(void *args_p);
 void nr_rrc_handle_timers(NR_UE_RRC_INST_t *rrc);
 void handle_rlf_detection(NR_UE_RRC_INST_t *rrc);
 void handle_302_expired_stopped(NR_UE_RRC_INST_t *rrc);
+void handle_t304_expiry(NR_UE_RRC_INST_t *rrc);
 
 int get_from_lte_ue_fd();
 
@@ -64,7 +67,7 @@ int configure_NR_SL_Preconfig(NR_UE_RRC_INST_t *rrc,int sync_source);
 void init_sidelink(NR_UE_RRC_INST_t *rrc);
 void start_sidelink(int instance);
 
-void rrc_ue_process_sidelink_Preconfiguration(NR_UE_RRC_INST_t *rrc_inst, int sync_ref);
+void rrc_ue_process_sidelink_Preconfiguration(NR_UE_RRC_INST_t *rrc_inst, sl_sync_source_enum_t sync_ref, nr_pdcp_entity_security_keys_and_algos_t *security_up_parameters);
 
 void nr_rrc_ue_decode_NR_SBCCH_SL_BCH_Message(NR_UE_RRC_INST_t *rrc,
                                               uint8_t* pduP,

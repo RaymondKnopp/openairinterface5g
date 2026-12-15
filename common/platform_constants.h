@@ -45,6 +45,9 @@
 
 #define NR_MAX_NB_PDU_SESSIONS (256)
 
+/** Maximum number of PLMNs (NGAP/RRC) */
+#define NR_MAX_NB_PLMNS 12
+
 #define NR_MAX_NB_ALLOWED_SNSSAI (8) /* Maximum number of allowed S-NSSAI in TS 38.413 */
 
 #define MAX_DRBS_PER_UE         (32)  /* Maximum number of Data Radio Bearers per UE
@@ -65,6 +68,8 @@
 #define RAB_OFFSET 0x000F
 
 #define MAX_NUM_SLICES 1024
+
+#define NR_MAX_BIT_RATE UINT64_C(4000000000000) /* number of bits delivered by NG-RAN in UL/DL */
 
 // RLC Entity
 #define RLC_TX_MAXSIZE       10000000

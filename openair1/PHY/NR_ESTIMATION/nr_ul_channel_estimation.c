@@ -3,6 +3,10 @@
  */
 
 #include "nr_common.h"
+#include "platform_types.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "nr_ul_estimation.h"
@@ -11,8 +15,8 @@
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
-#include "PHY/NR_UE_ESTIMATION/filt16a_32.h"
-#include "PHY/NR_TRANSPORT/nr_sch_dmrs.h"
+#include "PHY/nr_phy_common/inc/filt16a_32.h"
+#include "PHY/nr_phy_common/inc/nr_sch_dmrs.h"
 #include "PHY/NR_REFSIG/ul_ref_seq_nr.h"
 #include "executables/softmodem-common.h"
 #include "nr_phy_common.h"
@@ -50,28 +54,6 @@ typedef struct puschAntennaProc_s {
   c16_t *pusch_ch_est_dmrs_pos_slot_mem;
   int dmrs_symbol_start_idx;
 } puschAntennaProc_t;
-
-__attribute__((always_inline)) inline c16_t c32x16cumulVectVectWithSteps(c16_t *in1,
-                                                                         int *offset1,
-                                                                         const int step1,
-                                                                         c16_t *in2,
-                                                                         int *offset2,
-                                                                         const int step2,
-                                                                         const int modulo2,
-                                                                         const int N)
-{
-  int localOffset1 = *offset1;
-  int localOffset2 = *offset2;
-  c32_t cumul = {0};
-  for (int i = 0; i < N; i++) {
-    cumul = c32x16maddShift(in1[localOffset1], in2[localOffset2], cumul, 15);
-    localOffset1 += step1;
-    localOffset2 = (localOffset2 + step2) % modulo2;
-  }
-  *offset1 = localOffset1;
-  *offset2 = localOffset2;
-  return c16x32div(cumul, N);
-}
 
 static void nr_pusch_antenna_processing(void *arg)
 {
@@ -144,13 +126,13 @@ static void nr_pusch_antenna_processing(void *arg)
         c32_t ch = {0};
 
         for (int k_line = 0; k_line <= 1; k_line++) {
-          re_offset = (k0 + (n << 2) + (k_line << 1) + delta) % symbolSize;
+          re_offset = (k0 + (n << 2) + (k_line << 1) + delta);
           ch = c32x16maddShift(*pil, rxdataF[re_offset], ch, 16);
           pil++;
         }
 
         c16_t ch16 = {.r = (int16_t)ch.r, .i = (int16_t)ch.i};
-        *max_ch = max(abs(ch.r), abs(ch.i));
+        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
         for (int k = pilot_cnt << 1; k < (pilot_cnt << 1) + 4; k++) {
           ul_ls_est[k] = ch16;
         }
@@ -260,7 +242,7 @@ static void nr_pusch_antenna_processing(void *arg)
         c16_t ch1 = c16mulShift(*pil, rx[(k0 + n + 1) % symbolSize], 15);
         pil++;
         c16_t ch = c16addShift(ch0, ch1, 1);
-        *max_ch = max(abs(ch.r), abs(ch.i));
+        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
         multadd_real_four_symbols_vector_complex_scalar(filt8_rep4, ch, &ul_ls_est[n]);
         ul_ls_est[n + 4] = ch;
         ul_ls_est[n + 5] = ch;
@@ -309,7 +291,7 @@ static void nr_pusch_antenna_processing(void *arg)
 
       for (int pilot_cnt = 6; pilot_cnt < 6 * (nb_rb_pusch - 1); pilot_cnt += 6) {
         ch = c32x16cumulVectVectWithSteps(pilot, &pil_offset, 1, rxF, &re_offset, 2, symbolSize, 6);
-        *max_ch = max(abs(ch.r), abs(ch.i));
+        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
 
 #if NO_INTERP
         for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
@@ -393,7 +375,7 @@ static void nr_pusch_antenna_processing(void *arg)
         re_offset = (re_offset + 5) % symbolSize;
 
         ch = c16x32div(ch0, 4);
-        *max_ch = max(abs(ch.r), abs(ch.i));
+        *max_ch = max(*max_ch, max(abs(ch.r), abs(ch.i)));
 
 #if NO_INTERP
         for (c16_t *end = ul_ch + 12; ul_ch < end; ul_ch++)
@@ -596,13 +578,9 @@ int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
     rdata->ans = &ans;
     rdata->pusch_ch_est_dmrs_pos_slot_mem = pusch_ch_est_dmrs_pos_slot_mem;
     rdata->dmrs_symbol_start_idx = dmrs_symbol_start_idx;
-    // Call the nr_pusch_antenna_processing function
-    if (job_id == num_jobs - 1) {
-      // Run the last job inline
-      nr_pusch_antenna_processing(rdata);
-    } else {
-      pushTpool(&gNB->threadPool, task);
-    }
+    // Call the nr_pusch_antenna_processing function. The last job runs on this thread,
+    // which would otherwise just block in join_task_ans() below.
+    pushTpool_batch(&gNB->threadPool, task, job_id == num_jobs - 1);
   } // Antenna Loop
 
   join_task_ans(&ans);
@@ -631,152 +609,348 @@ int nr_pusch_channel_estimation(PHY_VARS_gNB *gNB,
   return 0;
 }
 
-/*******************************************************************
- *
- * NAME :         nr_pusch_ptrs_processing
- *
- * PARAMETERS :   gNB         : gNB data structure
- *                rel15_ul    : UL parameters
- *                pusch_vars  : PUSCH data
- *                nr_tti_rx   : slot rx TTI
- *            dmrs_symbol_flag: DMRS Symbol Flag
- *                symbol      : OFDM Symbol
- *                nb_re_pusch : PUSCH RE's
- *                nb_re_pusch : PUSCH RE's
- *
- * RETURN :       nothing
- *
- * DESCRIPTION :
- *  If ptrs is enabled process the symbol accordingly
- *  1) Estimate phase noise per PTRS symbol
- *  2) Interpolate PTRS estimated value in TD after all PTRS symbols
- *  3) Compensated DMRS based estimated signal with PTRS estimation for slot
- *********************************************************************/
-// #define DEBUG_UL_PTRS
-void nr_pusch_ptrs_processing(PHY_VARS_gNB *gNB,
-                              NR_DL_FRAME_PARMS *frame_parms,
-                              const nfapi_nr_pusch_pdu_t *rel15_ul,
-                              NR_gNB_PUSCH *pusch_vars,
-                              uint8_t nr_tti_rx,
-                              unsigned char symbol,
-                              int nb_rx_ant,
-                              uint32_t nb_re_pusch)
+uint8_t get_srs_fd_cdm(const uint8_t N_ap, const uint8_t K_TC, uint8_t cyclic_shift)
 {
-  int32_t *ptrs_re_symbol = NULL;
-  int8_t ret = 0;
-  uint8_t symbInSlot = rel15_ul->start_symbol_index + rel15_ul->nr_of_symbols;
-  uint8_t startSymbIndex = rel15_ul->start_symbol_index;
-  uint8_t nbSymb = rel15_ul->nr_of_symbols;
-  uint8_t L_ptrs = rel15_ul->pusch_ptrs.ptrs_time_density;
-  uint8_t K_ptrs = rel15_ul->pusch_ptrs.ptrs_freq_density;
-  uint16_t dmrsSymbPos = rel15_ul->ul_dmrs_symb_pos;
-  uint16_t nb_rb = rel15_ul->rb_size;
-  uint8_t ptrsReOffset = rel15_ul->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset;
+  uint8_t fd_cdm = N_ap;
+  switch (N_ap) {
+    case 4:
+      if ((K_TC == 2 && cyclic_shift >= 4) || (K_TC == 4 && cyclic_shift >= 6) || (K_TC == 8))
+        fd_cdm = 2;
+      break;
+    case 8:
+      if ((K_TC == 2 && cyclic_shift >= 4) || (K_TC == 4)) {
+        fd_cdm = 4;
+      } else if (K_TC == 8) {
+        fd_cdm = 2;
+      }
+      break;
+    default:
+      break;
+  }
+  return fd_cdm;
+}
 
-  /* loop over antennas */
-  for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
-    c16_t *phase_per_symbol = (c16_t *)pusch_vars->ptrs_phase_per_slot[aarx];
-    ptrs_re_symbol = &pusch_vars->ptrs_re_per_slot;
-    *ptrs_re_symbol = 0;
-    phase_per_symbol[symbol].i = 0;
-    /* set DMRS estimates to 0 angle with magnitude 1 */
-    if (is_dmrs_symbol(symbol, dmrsSymbPos)) {
-      /* set DMRS real estimation to 32767 */
-      phase_per_symbol[symbol].r = INT16_MAX; // 32767
-#ifdef DEBUG_UL_PTRS
-      printf("[PHY][PTRS]: DMRS Symbol %d -> %4d + j*%4d\n", symbol, phase_per_symbol[symbol].r, phase_per_symbol[symbol].i);
-#endif
-    } else { // real ptrs value is set to 0
-      phase_per_symbol[symbol].r = 0;
+// Hann window in Q15, from the cosine recurrence so there is one libm call per window.
+static void srs_noise_window(int n, int16_t *w)
+{
+  const double c1 = cos(2.0 * M_PI / (n - 1));
+  double a = 1.0;
+  double b = c1;
+  for (int i = 0; i < n; i++) {
+    w[i] = (int16_t)lroundf((float)(16383.5 * (1.0 - a)));
+    const double next = 2.0 * c1 * b - a;
+    a = b;
+    b = next;
+  }
+}
+
+static int srs_noise_fft_size(int num_ls)
+{
+  int n = 64;
+  while (n < num_ls && n < NR_SRS_NOISE_MAX_FFT)
+    n <<= 1;
+  return n;
+}
+
+// k-th smallest of a[0..n), reorders a so that a[0..k) <= a[k] <= a(k..n)
+// Does not sort the whole array like qsort(), it only keeps splitting the part that contains the k-th value
+static double quickselect_double(double *a, int n, int k)
+{
+  int lo = 0;
+  int hi = n - 1;
+  while (lo < hi) {
+    const double pivot = a[(lo + hi) / 2];
+    int l = lo;
+    int h = hi;
+    while (l <= h) {
+      while (a[l] < pivot)
+        l++;
+      while (a[h] > pivot)
+        h--;
+      if (l <= h) {
+        const double tmp = a[l];
+        a[l++] = a[h];
+        a[h--] = tmp;
+      }
     }
+    if (k <= h)
+      hi = h;
+    else if (k >= l)
+      lo = l;
+    else
+      break;
+  }
+  return a[k];
+}
 
-    if (symbol == startSymbIndex) {
-      pusch_vars->ptrs_symbols = 0;
-      set_ptrs_symb_idx(&pusch_vars->ptrs_symbols, nbSymb, startSymbIndex, 1 << L_ptrs, dmrsSymbPos);
+// Compute noise from the delay domain.
+// The channel sits in a few delay bins while the noise is spread over all of them, so the weakest bins hold noise only.
+void nr_srs_noise_accumulate(int p_index,
+                             const nfapi_nr_srs_pdu_t *srs_pdu,
+                             const nr_srs_info_t *nr_srs_info,
+                             const c16_t *srs_ls_estimated_channel,
+                             nr_srs_noise_acc_t *acc,
+                             nr_srs_prg_pow_t *pow_per_prg)
+{
+  const uint64_t subcarrier_offset = srs_pdu->bwp_start * NR_NB_SC_PER_RB;
+  const uint8_t N_ap = 1 << srs_pdu->num_ant_ports;
+  const uint8_t K_TC = 2 << srs_pdu->comb_size;
+  const uint16_t m_SRS_b = get_m_srs(srs_pdu->config_index, srs_pdu->bandwidth_index);
+  const uint16_t M_sc_b_SRS = m_SRS_b * NR_NB_SC_PER_RB / K_TC;
+  const uint8_t fd_cdm = get_srs_fd_cdm(N_ap, K_TC, srs_pdu->cyclic_shift);
+  const uint16_t prg_size = max((int)srs_pdu->beamforming.prg_size, 1);
+  const uint16_t num_prgs = max((int)srs_pdu->beamforming.num_prgs, 1);
+
+  const uint16_t first_sc = subcarrier_offset + nr_srs_info->k_0_p[p_index][0];
+  const uint16_t step = K_TC * fd_cdm;
+
+  // The per PRG signal power wants every estimate, the noise floor only needs enough delay bins
+  const int all_ls = M_sc_b_SRS / fd_cdm;
+  const int num_ls = min(all_ls, NR_SRS_NOISE_MAX_FFT);
+  if (num_ls < NR_SRS_NOISE_MIN_ESTIMATES) {
+    // every pair of the slot has the same num_ls, so no pair reads a floor and nr_srs_snr_per_prg returns early
+    LOG_W(NR_PHY, "SRS: %d LS estimates, cannot read a noise floor\n", num_ls);
+    return;
+  }
+
+  const int nfft = srs_noise_fft_size(num_ls);
+  c16_t freq[NR_SRS_NOISE_MAX_FFT] __attribute__((aligned(32))) = {0};
+  c16_t time[NR_SRS_NOISE_MAX_FFT] __attribute__((aligned(32))) = {0};
+  if (acc->win_len != num_ls) {
+    srs_noise_window(num_ls, acc->win);
+    acc->win_sq = 0;
+    for (int i = 0; i < num_ls; i++)
+      acc->win_sq += (uint64_t)acc->win[i] * acc->win[i];
+    acc->win_len = num_ls;
+  }
+
+  const int16_t *win = acc->win;
+  const uint32_t prg_len = NR_NB_SC_PER_RB * prg_size;
+  uint32_t offset = 0; // subcarrier distance from the first LS estimate
+  int prg = 0;
+  uint64_t pair_sum = 0; // LS power of this rx antenna and port pair, over the whole band
+  uint64_t energy = 0; // sum of |ls*w|^2, the windowed power in LS units
+  c16_t prev = {0, 0};
+  for (int i = 0; i < all_ls; i++) {
+    const c16_t ls = srs_ls_estimated_channel[first_sc + offset];
+
+    // Neighbouring LS estimates sit K_TC*fd_cdm subcarriers apart, which is exactly the span the
+    // despreading sums over, so their correlation measures how much of that sum is coherent.
+    if (i) {
+      acc->corr_re += (int64_t)ls.r * prev.r + (int64_t)ls.i * prev.i;
+      acc->corr_im += (int64_t)ls.i * prev.r - (int64_t)ls.r * prev.i;
+      acc->corr_cnt++;
     }
+    prev = ls;
+    while (prg < num_prgs - 1 && offset >= (prg + 1) * prg_len)
+      prg++;
+    const uint64_t p = c16amp2(ls);
+    pow_per_prg[prg].pow += p;
+    pow_per_prg[prg].cnt++;
+    pair_sum += p;
 
-    /* Check if current symbol contains PTRS */
-    if (is_ptrs_symbol(symbol, pusch_vars->ptrs_symbols)) {
-      /*------------------------------------------------------------------------------------------------------- */
-      /* 1) Estimate common phase error per PTRS symbol                                                                */
-      /*------------------------------------------------------------------------------------------------------- */
-      const uint32_t *gold = nr_gold_pusch(frame_parms->N_RB_UL,
-                                           frame_parms->symbols_per_slot,
-                                           gNB->gNB_config.cell_config.phy_cell_id.value,
-                                           rel15_ul->scid,
-                                           nr_tti_rx,
-                                           symbol);
-      nr_ptrs_cpe_estimation(K_ptrs,
-                             ptrsReOffset,
-                             nb_rb,
-                             rel15_ul->rnti,
-                             frame_parms->ofdm_symbol_size,
-                             &pusch_vars->rxdataF_comp[aarx][(symbol * nb_re_pusch)],
-                             gold,
-                             (int16_t *)&phase_per_symbol[symbol],
-                             ptrs_re_symbol);
+    if (i < num_ls) {
+      freq[i] = c16xmulConstShift(ls, win[i], 15);
+      energy += c16amp2(freq[i]);
     }
+    offset += step;
+  }
 
-    /* For last OFDM symbol at each antenna perform interpolation and compensation for the slot*/
-    if (symbol == (symbInSlot - 1)) {
-      /*------------------------------------------------------------------------------------------------------- */
-      /* 2) Interpolate PTRS estimated value in TD */
-      /*------------------------------------------------------------------------------------------------------- */
-      /* If L-PTRS is > 0 then we need interpolation */
-      if (L_ptrs > 0) {
-        ret = nr_ptrs_process_slot(dmrsSymbPos, pusch_vars->ptrs_symbols, (int16_t *)phase_per_symbol, startSymbIndex, nbSymb);
-        if (ret != 0) {
-          LOG_W(PHY, "[PTRS] Compensation is skipped due to error in PTRS slot processing !!\n");
+  if (energy == 0 || acc->win_sq == 0)
+    return;
+  const uint64_t wsq = acc->win_sq;
+
+  idft(get_idft(nfft), (int16_t *)freq, (int16_t *)time, 1);
+
+  uint32_t power[NR_SRS_NOISE_MAX_FFT];
+  uint64_t total = 0;
+  for (int t = 0; t < nfft; t++) {
+    power[t] = c16amp2(time[t]);
+    total += power[t];
+  }
+  if (total == 0)
+    return;
+
+  // power[t]/total is the share of this bin, scaling it by the windowed energy puts it back in LS units,
+  // so the bins of every antenna and port land on the same scale and simply add up.
+  const double unit = (double)nfft * (double)energy * 1073741824.0 / (double)wsq / (double)total;
+  for (int t = 0; t < nfft; t++)
+    acc->spectrum[t] += power[t] * unit;
+
+  if (acc->cnt < NR_SRS_NOISE_MAX_PAIRS && all_ls > 0)
+    acc->pair_pow[acc->cnt] = (double)pair_sum / all_ls;
+
+  acc->nfft = nfft;
+  acc->num_ls = num_ls;
+  acc->cnt++;
+}
+
+// A noise bin averaged over cnt antenna/port pairs follows Gamma(cnt)/cnt, so the percentile the floor
+// is read at sits below its mean by a factor that depends only on cnt: Wilson-Hilferty in closed form.
+static double srs_noise_quantile_scale(uint32_t cnt, int num_ls, double z)
+{
+  const double a = 1.0 / (9.0 * cnt);
+  const double wh = 1.0 - a - z * sqrt(a);
+  return wh * wh * wh * (1.0 + 5.0 / (num_ls * sqrt((double)cnt)));
+}
+
+// Fills the per PRG SNR and returns the wideband SNR
+uint32_t nr_srs_snr_per_prg(const nfapi_nr_srs_pdu_t *srs_pdu,
+                            uint32_t signal_power_avg,
+                            nr_srs_noise_acc_t *acc,
+                            const nr_srs_prg_pow_t *pow_per_prg,
+                            int16_t *snr_per_prg)
+{
+  const uint8_t N_ap = 1 << srs_pdu->num_ant_ports;
+  const uint8_t K_TC = 2 << srs_pdu->comb_size;
+  const uint8_t fd_cdm = get_srs_fd_cdm(N_ap, K_TC, srs_pdu->cyclic_shift);
+  const uint16_t num_prgs = max((int)srs_pdu->beamforming.num_prgs, 1);
+
+  if (acc->cnt == 0 || acc->nfft == 0)
+    return 1;
+
+  // Only two percentiles are read. Dividing by cnt keeps the order, so only the two selected bins are divided
+  double *bins = acc->spectrum;
+  const int idx1 = (acc->nfft * NR_SRS_NOISE_QUANTILE_NUM) / NR_SRS_NOISE_QUANTILE_DEN;
+  const int idx2 = (acc->nfft * NR_SRS_NOISE_QUANTILE2_NUM) / NR_SRS_NOISE_QUANTILE_DEN;
+  // Two ranks are enough, no full sort: the first select leaves the 20th percentile bin at idx2 with all
+  // smaller bins before it, the second finds the 10th percentile bin (the noise floor) among those
+  const double q2_bin = quickselect_double(bins, acc->nfft, idx2) / acc->cnt;
+  const double floor_bin = quickselect_double(bins, idx2, idx1) / acc->cnt;
+  const double scale_q1 = srs_noise_quantile_scale(acc->cnt, acc->num_ls, NR_SRS_NOISE_QUANTILE_Z);
+
+  // The percentile is noise plus whatever the channel leaves under that bin, so it is an upper
+  // bound. A second percentile gives a second equation: the pedestal cancels in the difference,
+  // leaving the noise times the difference of the two scales. That slope under-reads rather than
+  // over-reads, so it is taken only when it lands below the bound, and never under a quarter of it.
+  double noise = floor_bin / scale_q1;
+  const double scale_q2 = srs_noise_quantile_scale(acc->cnt, acc->num_ls, NR_SRS_NOISE_QUANTILE2_Z);
+  if (scale_q2 > scale_q1) {
+    const double slope = (q2_bin - floor_bin) / (scale_q2 - scale_q1);
+    if (slope < noise && slope > noise * NR_SRS_NOISE_SLOPE_MIN_RATIO)
+      noise = slope;
+  }
+  const int noise_dB_x10 = dB_fixed_x10(max((uint32_t)noise, 1u));
+
+  // The despreading only lifts the signal by fd_cdm where the channel is flat across the
+  // K_TC*fd_cdm subcarriers it sums. Taking that on faith costs 10*log10(fd_cdm) over a channel
+  // that decorrelates inside the span, so the gain is measured from the correlation between
+  // neighbouring estimates: fd_cdm when the channel is flat, 1 when it is gone by the end.
+  uint64_t band_pow = 0;
+  uint32_t band_cnt = 0;
+  for (int prg = 0; prg < num_prgs; prg++) {
+    band_pow += pow_per_prg[prg].pow;
+    band_cnt += pow_per_prg[prg].cnt;
+  }
+  double despread = fd_cdm;
+  if (fd_cdm > 1 && acc->corr_cnt && band_cnt) {
+    const double mean = (double)band_pow / band_cnt;
+    const double r1 = sqrt((double)acc->corr_re * acc->corr_re + (double)acc->corr_im * acc->corr_im) / acc->corr_cnt;
+    double rho = (mean > noise) ? r1 / (mean - noise) : 0.0;
+    if (rho > 1.0)
+      rho = 1.0;
+    if (!(rho > 0.0))
+      rho = 0.0;
+    // rho is measured across the whole span, so one step inside it carries the fd_cdm-th root
+    const double step_rho = pow(rho, 1.0 / fd_cdm);
+    double sum = fd_cdm;
+    for (int d = 1; d < fd_cdm; d++)
+      sum += 2.0 * (fd_cdm - d) * pow(step_rho, d);
+    despread = sum / fd_cdm;
+    if (despread < 1.0)
+      despread = 1.0;
+    if (despread > fd_cdm)
+      despread = fd_cdm;
+  }
+
+  // The LS power is averaged over every rx antenna and port pair, but a pair only carries signal
+  // when its port reaches its antenna, so the mean is diluted by the ones that do not. Counting
+  // the carriers against a threshold does not survive a timing offset: the delay breaks the port
+  // orthogonality over the despreading span, and that leakage is a fixed fraction of the signal,
+  // so it crosses any noise-referenced threshold once the SNR is high enough. The participation
+  // ratio weighs each pair by its own power instead: C for C equal pairs, 1 when one holds
+  // everything, and no threshold anywhere.
+  double excess_sum = 0.0;
+  double excess_sq = 0.0;
+  if (acc->cnt <= NR_SRS_NOISE_MAX_PAIRS) {
+    for (uint32_t i = 0; i < acc->cnt; i++) {
+      const double s = acc->pair_pow[i] - noise;
+      if (s > 0.0) {
+        excess_sum += s;
+        excess_sq += s * s;
+      }
+    }
+  }
+  double carrying = excess_sq > 0.0 ? excess_sum * excess_sum / excess_sq : (double)acc->cnt;
+  if (!(carrying >= 1.0))
+    carrying = 1.0;
+  if (carrying > (double)acc->cnt)
+    carrying = (double)acc->cnt;
+  const double dilution = (double)acc->cnt / carrying;
+
+  for (int prg = 0; prg < num_prgs; prg++) {
+    nr_srs_prg_pow_t w = pow_per_prg[prg];
+    int span = 0;
+
+    while (w.cnt < NR_SRS_NOISE_PRG_MIN_ESTIMATES && span < num_prgs) {
+      span++;
+      for (int s = -1; s <= 1; s += 2) {
+        const int j = prg + s * span;
+        if (j >= 0 && j < num_prgs) {
+          w.pow += pow_per_prg[j].pow;
+          w.cnt += pow_per_prg[j].cnt;
         }
       }
+    }
 
-      /*------------------------------------------------------------------------------------------------------- */
-      /* 3) Compensated DMRS based estimated signal with PTRS estimation                                        */
-      /*--------------------------------------------------------------------------------------------------------*/
-      for (uint8_t i = startSymbIndex; i < symbInSlot; i++) {
-        /* DMRS Symbol has 0 phase so no need to rotate the respective symbol */
-        /* Skip rotation if the slot processing is wrong */
-        if ((!is_dmrs_symbol(i, dmrsSymbPos)) && (ret == 0)) {
-#ifdef DEBUG_UL_PTRS
-          printf("[PHY][UL][PTRS]: Rotate Symbol %2d with  %d + j* %d\n", i, phase_per_symbol[i].r, phase_per_symbol[i].i);
-#endif
-          rotate_cpx_vector(&pusch_vars->rxdataF_comp[aarx][i * nb_re_pusch],
-                            phase_per_symbol[i],
-                            &pusch_vars->rxdataF_comp[aarx][i * nb_re_pusch],
-                            (nb_rb * NR_NB_SC_PER_RB),
-                            15);
-        } // if not DMRS Symbol
-      } // symbol loop
-    } // last symbol check
-  } // Antenna loop
+    // The LS estimates carry signal plus noise, so the noise comes off before the ratio. Around and
+    // below 0 dB the two are within their own estimation error, so the difference can land at or
+    // under zero, and dB_fixed_x10 takes a uint32_t. The floor is a ratio rather than an absolute
+    // power, which also bounds what a single faded PRG can report.
+    const double floor_signal = noise * NR_SRS_SNR_MIN_RATIO;
+    const double raw = w.cnt ? ((double)w.pow / w.cnt - noise) * dilution / despread : 0.0;
+    const double signal = max(raw, floor_signal);
+    snr_per_prg[prg] = (dB_fixed_x10(signal) - noise_dB_x10) / 10.0;
+
+    LOG_D(NR_PHY,
+          "SRS-SNR-PRG: rnti %04x, prg %3d, noise %u (%d dB), snr %d\n",
+          srs_pdu->rnti,
+          prg,
+          (uint32_t)noise,
+          noise_dB_x10 / 10,
+          snr_per_prg[prg]);
+  }
+
+  // The wideband SNR is the same estimator over the whole band: same mean, same noise, same scaling
+  const double signal = max(((double)signal_power_avg - noise) * dilution / despread, noise * NR_SRS_SNR_MIN_RATIO);
+  return (dB_fixed_x10(signal) - noise_dB_x10) / 10;
 }
 
 int nr_srs_ls_channel_estimation(int ant,
                                  int p_index,
                                  uint16_t ofdm_symbol_size,
-                                 uint16_t first_carrier_offset,
                                  uint8_t N_symb_SRS,
                                  const nfapi_nr_srs_pdu_t *srs_pdu,
                                  const nr_srs_info_t *nr_srs_info,
                                  const c16_t *srs_generated_signal,
                                  c16_t srs_received_signal[ofdm_symbol_size * N_symb_SRS],
                                  c16_t srs_ls_estimated_channel[ofdm_symbol_size * N_symb_SRS],
+                                 int64_t *ls_peak,
                                  delay_t *delay)
 {
 #ifdef SRS_DEBUG
   LOG_I(NR_PHY, "Calling %s function\n", __FUNCTION__);
 #endif
 
-  const uint64_t subcarrier_offset = first_carrier_offset + srs_pdu->bwp_start * NR_NB_SC_PER_RB;
+  const uint64_t subcarrier_offset = srs_pdu->bwp_start * NR_NB_SC_PER_RB;
 
   const uint8_t N_ap = 1 << srs_pdu->num_ant_ports;
   const uint8_t K_TC = 2 << srs_pdu->comb_size;
   const uint16_t m_SRS_b = get_m_srs(srs_pdu->config_index, srs_pdu->bandwidth_index);
   const uint16_t M_sc_b_SRS = m_SRS_b * NR_NB_SC_PER_RB / K_TC;
-  uint8_t fd_cdm = N_ap;
-  if (N_ap == 4 && ((K_TC == 2 && srs_pdu->cyclic_shift >= 4) || (K_TC == 4 && srs_pdu->cyclic_shift >= 6))) {
-    fd_cdm = 2;
-  }
+  uint8_t fd_cdm = get_srs_fd_cdm(N_ap, K_TC, srs_pdu->cyclic_shift);
+
+  int16_t scale = (N_ap > fd_cdm) ? N_ap / fd_cdm : 1;
 
   memset(srs_ls_estimated_channel, 0, ofdm_symbol_size * N_symb_SRS * sizeof(c16_t));
 
@@ -790,7 +964,7 @@ int nr_srs_ls_channel_estimation(int ant,
     UNUSED(ant);
 #endif
 
-    uint16_t subcarrier = CIRCULAR_INC(subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb], 0, ofdm_symbol_size);
+    uint16_t subcarrier = subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb];
 
     c16_t ls_estimated = {0};
     for (int k = 0; k < M_sc_b_SRS; k++) {
@@ -798,17 +972,36 @@ int nr_srs_ls_channel_estimation(int ant,
         ls_estimated = (c16_t){0, 0};
         uint16_t subcarrier_cdm = subcarrier;
 
+        // The despreading sums fd_cdm products and the result is then scaled by N_ap/fd_cdm, so the
+        // value on the way out can be several bits wider than one product. Accumulating in 64 bits
+        // and narrowing once at the end keeps every intermediate exact, and the narrowing clamps
+        // rather than wraps: a wrap would send the estimate to the opposite rail and that impulse
+        // spreads over every delay bin, which is what the noise floor is read from.
+        int64_t acc_re = 0;
+        int64_t acc_im = 0;
+
         for (int cdm_idx = 0; cdm_idx < fd_cdm; cdm_idx++) {
           c16_t generated_srs = srs_generated_signal[srs_symbol_offset + subcarrier_cdm];
           c16_t received_srs = srs_received_signal[srs_symbol_offset + subcarrier_cdm];
-          // We know that nr_srs_info->srs_generated_signal_bits bits are enough to represent the real and imaginary parts of
-          // generated_srs. So we only need a nr_srs_info->srs_generated_signal_bits shift to ensure that the result fits into 16
-          // bits.
-          ls_estimated = c16maddConjShift(generated_srs, received_srs, ls_estimated, nr_srs_info->srs_generated_signal_bits);
+          acc_re += (int64_t)generated_srs.r * received_srs.r + (int64_t)generated_srs.i * received_srs.i;
+          acc_im += (int64_t)generated_srs.r * received_srs.i - (int64_t)generated_srs.i * received_srs.r;
 
           // Subcarrier increment
-          subcarrier_cdm = CIRCULAR_INC(subcarrier_cdm, K_TC, ofdm_symbol_size);
+          subcarrier_cdm += K_TC;
         }
+
+        // We know that nr_srs_info->srs_generated_signal_bits bits are enough to represent the real and imaginary parts of
+        // generated_srs, so that shift takes the products back to the scale of the received signal. The scaling for
+        // N_ap > fd_cdm : N_ap/fd_cdm then follows, before the one narrowing to 16 bits.
+        acc_re = (acc_re >> nr_srs_info->srs_generated_signal_bits) * scale;
+        acc_im = (acc_im >> nr_srs_info->srs_generated_signal_bits) * scale;
+
+        // The clamp keeps a wrap from turning one estimate into an impulse across every delay
+        // bin; the peak says how close the received level came to needing it.
+        const int64_t mag = max(llabs(acc_re), llabs(acc_im));
+        if (mag > *ls_peak)
+          *ls_peak = mag;
+        ls_estimated = (c16_t){saturate_int16(acc_re), saturate_int16(acc_im)};
       }
 
       for (int ktc = 0; ktc < K_TC && srs_symbol_offset + subcarrier + ktc < ofdm_symbol_size * N_symb_SRS; ktc++) {
@@ -817,9 +1010,6 @@ int nr_srs_ls_channel_estimation(int ant,
 
 #ifdef SRS_DEBUG
       int subcarrier_log = subcarrier - subcarrier_offset;
-      if (subcarrier_log < 0) {
-        subcarrier_log = subcarrier_log + ofdm_symbol_size;
-      }
       if (subcarrier_log % 12 == 0) {
         LOG_I(NR_PHY, "------------------------------------ %d ------------------------------------\n", subcarrier_log / 12);
         LOG_I(NR_PHY, "\t  __genRe________genIm__|____rxRe_________rxIm__|____lsRe________lsIm_\n");
@@ -836,7 +1026,7 @@ int nr_srs_ls_channel_estimation(int ant,
 #endif
 
       // Subcarrier increment
-      subcarrier = CIRCULAR_INC(subcarrier, K_TC, ofdm_symbol_size);
+      subcarrier += K_TC;
     } // for (int k = 0; k < M_sc_b_SRS; k++)
 
     // Delay estimation
@@ -849,67 +1039,6 @@ int nr_srs_ls_channel_estimation(int ant,
   return 0;
 }
 
-void nr_srs_noise_power_estimation(uint16_t ofdm_symbol_size,
-                                   uint16_t first_carrier_offset,
-                                   uint8_t N_symb_SRS,
-                                   const nfapi_nr_srs_pdu_t *srs_pdu,
-                                   const nr_srs_info_t *nr_srs_info,
-                                   uint32_t signal_power,
-                                   const c16_t srs_received_noise[ofdm_symbol_size * N_symb_SRS],
-                                   uint32_t *noise_power,
-                                   int16_t *noise_power_per_rb)
-{
-  const uint64_t subcarrier_offset = first_carrier_offset + srs_pdu->bwp_start * NR_NB_SC_PER_RB;
-  const uint16_t m_SRS_b = get_m_srs(srs_pdu->config_index, srs_pdu->bandwidth_index);
-  int tot_subcarriers = m_SRS_b * NR_NB_SC_PER_RB;
-
-  uint16_t subcarrier = CIRCULAR_INC(subcarrier_offset + nr_srs_info->k_0_p[0][0], 0, ofdm_symbol_size);
-
-  if (subcarrier + tot_subcarriers < ofdm_symbol_size) {
-    *noise_power = signal_energy_nodc(&srs_received_noise[subcarrier], tot_subcarriers) / tot_subcarriers;
-  } else {
-    int size1 = ofdm_symbol_size - subcarrier;
-    int size2 = tot_subcarriers - size1;
-    uint64_t noise_power_p1 = signal_energy_nodc(&srs_received_noise[subcarrier], size1) * size1;
-    uint64_t noise_power_p2 = signal_energy_nodc(&srs_received_noise[0], size2) * size2;
-    *noise_power = (noise_power_p1 + noise_power_p2) / tot_subcarriers;
-  }
-
-  // Compute SNR per RB on symbol 0
-  subcarrier = CIRCULAR_INC(subcarrier_offset + nr_srs_info->k_0_p[0][0], 0, ofdm_symbol_size);
-  for (int rb = 0; rb < m_SRS_b; rb++) {
-    if (subcarrier + NR_NB_SC_PER_RB < ofdm_symbol_size) {
-      noise_power_per_rb[rb] += signal_energy_nodc(&srs_received_noise[subcarrier], NR_NB_SC_PER_RB);
-    } else {
-      int size1 = ofdm_symbol_size - subcarrier;
-      int size2 = NR_NB_SC_PER_RB - size1;
-      uint32_t noise_power_per_rb1 = signal_energy_nodc(&srs_received_noise[subcarrier], size1) * size1;
-      uint32_t noise_power_per_rb2 = signal_energy_nodc(&srs_received_noise[0], size2) * size2;
-      noise_power_per_rb[rb] += (noise_power_per_rb1 + noise_power_per_rb2) / NR_NB_SC_PER_RB;
-    }
-    noise_power_per_rb[rb] = max(noise_power_per_rb[rb], 1);
-    subcarrier = CIRCULAR_INC(subcarrier, NR_NB_SC_PER_RB, ofdm_symbol_size);
-
-#ifdef SRS_DEBUG
-    LOG_I(NR_PHY,
-          "[RB %3i] noise_power_per_rb = %i, SNR_per_rb = %i dB\n",
-          rb,
-          noise_power_per_rb[rb],
-          dB_fixed(signal_power) - dB_fixed(noise_power_per_rb[rb]));
-#endif
-  }
-
-#ifdef SRS_DEBUG
-  int32_t signal_power_dB = dB_fixed(signal_power);
-  int32_t noise_power_dB = dB_fixed(*noise_power);
-  LOG_I(NR_PHY,
-        "signal_power = %i dB, noise_power = %i dB, SNR = %i dB\n",
-        signal_power_dB,
-        noise_power_dB,
-        signal_power_dB - noise_power_dB);
-#endif
-}
-
 int nr_srs_channel_interpolation(int p_index,
                                  uint16_t ofdm_symbol_size,
                                  uint16_t first_carrier_offset,
@@ -918,19 +1047,19 @@ int nr_srs_channel_interpolation(int p_index,
                                  const nr_srs_info_t *nr_srs_info,
                                  const c16_t srs_ls_estimated_channel[ofdm_symbol_size * N_symb_SRS],
                                  int est_delay,
-                                 c16_t srs_received_noise[ofdm_symbol_size * N_symb_SRS],
                                  c16_t srs_estimated_channel_freq[ofdm_symbol_size * N_symb_SRS],
                                  c16_t srs_estimated_channel_time[NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size],
                                  c16_t srs_estimated_channel_time_shifted[NR_SRS_IDFT_OVERSAMP_FACTOR * ofdm_symbol_size],
                                  uint32_t *signal_power,
+                                 int *idft_shift,
                                  c16_t delay_table[2 * MAX_DELAY_COMP + 1][NR_MAX_OFDM_SYMBOL_SIZE])
 {
 #ifdef SRS_DEBUG
   LOG_I(NR_PHY, "Calling %s function\n", __FUNCTION__);
 #endif
 
-  const uint64_t subcarrier_offset = first_carrier_offset + srs_pdu->bwp_start * NR_NB_SC_PER_RB;
-  const uint64_t first_subcarrier = (first_carrier_offset - (ofdm_symbol_size >> 1)) + srs_pdu->bwp_start * NR_NB_SC_PER_RB;
+  const uint64_t subcarrier_offset = srs_pdu->bwp_start * NR_NB_SC_PER_RB;
+
   const uint8_t K_TC = 2 << srs_pdu->comb_size;
   const uint16_t m_SRS_b = get_m_srs(srs_pdu->config_index, srs_pdu->bandwidth_index);
   const uint16_t M_sc_b_SRS = m_SRS_b * NR_NB_SC_PER_RB / K_TC;
@@ -946,27 +1075,25 @@ int nr_srs_channel_interpolation(int p_index,
     LOG_I(NR_PHY, "============================== SRS symbol index %d ===========================\n", srs_symb);
 #endif
 
-    // Additional 4 in the array size is needed to maintain 16 byte memory alignment required for AVX2 instructions in channel
-    // interpolation
-    c16_t srs_est[ofdm_symbol_size + 4] __attribute__((aligned(32)));
-    memset(srs_est, 0, (ofdm_symbol_size + 4) * sizeof(c16_t));
+    c16_t srs_est[ofdm_symbol_size] __attribute__((aligned(32)));
+    memset(srs_est, 0, (ofdm_symbol_size) * sizeof(c16_t));
 
-    // Estimate 16 byte memory alignment offset for the first SRS subcarrier to use AVX2 instructions in channel interpolation
-    uint8_t mem_offset =
-        (16 - (((intptr_t)&srs_est[first_subcarrier + nr_srs_info->k_0_p[p_index][srs_symb]]) & 0xF)) / sizeof(c16_t);
-
-    uint16_t subcarrier_abs = mem_offset + first_subcarrier + nr_srs_info->k_0_p[p_index][srs_symb];
+    // Start of buffer is 32 byte aligned.
+    uint16_t subcarrier_abs = 0;
     c16_t *srs_estimated_channel16 = &srs_est[subcarrier_abs];
 
-    uint16_t subcarrier = CIRCULAR_INC(subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb], 0, ofdm_symbol_size);
+    uint16_t subcarrier = subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb];
 
     int delay_idx = get_delay_idx(est_delay, MAX_DELAY_COMP);
     const c16_t *srs_delay_table = delay_table[delay_idx];
 
+    // Delay table might be FFT shift sensitive. Not sure.
+    uint16_t subcarrier_delay =
+        CIRCULAR_INC(first_carrier_offset, subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb], ofdm_symbol_size);
     for (int k = 0; k < M_sc_b_SRS; k++) {
-
       // Apply delay
-      c16_t ls_estimated = c16mulShift(srs_ls_estimated_channel[srs_symbol_offset + subcarrier], srs_delay_table[subcarrier], 8);
+      c16_t ls_estimated =
+          c16mulShift(srs_ls_estimated_channel[srs_symbol_offset + subcarrier], srs_delay_table[subcarrier_delay], 8);
 
       // Channel interpolation
       if (srs_pdu->comb_size == 0) {
@@ -999,24 +1126,32 @@ int nr_srs_channel_interpolation(int p_index,
       }
 
       // Subcarrier increment
-      subcarrier = CIRCULAR_INC(subcarrier, K_TC, ofdm_symbol_size);
+      subcarrier += K_TC;
+      subcarrier_delay = CIRCULAR_INC(subcarrier_delay, K_TC, ofdm_symbol_size);
       subcarrier_abs += K_TC;
     } // for (int k = 0; k < M_sc_b_SRS; k++)
 
     // Revert delay
     int inv_delay_idx = get_delay_idx(-est_delay, MAX_DELAY_COMP);
     const c16_t *srs_inv_delay_table = delay_table[inv_delay_idx];
-    subcarrier_abs = mem_offset + first_subcarrier + nr_srs_info->k_0_p[p_index][srs_symb];
-    subcarrier = CIRCULAR_INC(subcarrier_offset + nr_srs_info->k_0_p[p_index][0], 0, ofdm_symbol_size);
+    subcarrier_abs = 0;
+    subcarrier_delay =
+        CIRCULAR_INC(first_carrier_offset, subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb], ofdm_symbol_size);
 
     for (int k = 0; k < K_TC * M_sc_b_SRS; k++) {
-      srs_est[subcarrier_abs] = c16mulShift(srs_est[subcarrier_abs], srs_inv_delay_table[subcarrier], 8);
+      srs_est[subcarrier_abs] = c16mulShift(srs_est[subcarrier_abs], srs_inv_delay_table[subcarrier_delay], 8);
       // Subcarrier increment
-      subcarrier = CIRCULAR_INC(subcarrier, 1, ofdm_symbol_size);
+      subcarrier_delay = CIRCULAR_INC(subcarrier_delay, 1, ofdm_symbol_size);
       subcarrier_abs++;
     }
 
-    memcpy(&srs_estimated_channel_freq[srs_symbol_offset], &srs_est[mem_offset], ofdm_symbol_size * sizeof(c16_t));
+    // Copy as DC in center.
+    const uint half_bw = ofdm_symbol_size - first_carrier_offset;
+    const uint neg_start = (ofdm_symbol_size >> 1) - half_bw + subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb];
+    memset(&srs_estimated_channel_freq[srs_symbol_offset], 0, sizeof(c16_t) * neg_start);
+    memcpy(&srs_estimated_channel_freq[srs_symbol_offset + neg_start],
+           srs_est,
+           (ofdm_symbol_size - neg_start) * sizeof(c16_t));
 
     // Average srs channel estimates over multiple symbols
     int16_t scale_factor = (1 << 15) / N_symb_SRS;
@@ -1026,35 +1161,30 @@ int nr_srs_channel_interpolation(int p_index,
                                        ofdm_symbol_size);
 
 #ifdef SRS_DEBUG
-    subcarrier = CIRCULAR_INC(subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb], 0, ofdm_symbol_size);
-    subcarrier_abs = first_subcarrier + nr_srs_info->k_0_p[p_index][srs_symb];
+    subcarrier = subcarrier_offset + nr_srs_info->k_0_p[p_index][srs_symb];
+    subcarrier_abs = neg_start;
 
     for (int k = 0; k < K_TC * M_sc_b_SRS; k++) {
       int subcarrier_log = subcarrier - subcarrier_offset;
-      if (subcarrier_log < 0) {
-        subcarrier_log = subcarrier_log + ofdm_symbol_size;
-      }
 
-      if (subcarrier_log % 12 == 0) {
+      if (k == 0 || subcarrier_log % NR_NB_SC_PER_RB == 0) {
         LOG_I(NR_PHY,
               "---------------------------- PRB %d, symbol %d -------------------------------\n",
-              subcarrier_log / 12,
+              subcarrier_log / NR_NB_SC_PER_RB,
               srs_symb);
-        LOG_I(NR_PHY, "\t  __lsRe__________lsIm__|____intRe_______intIm__|____noiRe_______noiIm__\n");
+        LOG_I(NR_PHY, "\t  __lsRe__________lsIm__|____intRe_______intIm__\n");
       }
 
       LOG_I(NR_PHY,
-            "(%4i) %6i\t%6i  |  %6i\t%6i  |  %6i\t%6i\n",
+            "(%4i) %6i\t%6i  |  %6i\t%6i\n",
             subcarrier_log,
             srs_ls_estimated_channel[srs_symbol_offset + subcarrier].r,
             srs_ls_estimated_channel[srs_symbol_offset + subcarrier].i,
             srs_estimated_channel_freq[srs_symbol_offset + subcarrier_abs].r,
-            srs_estimated_channel_freq[srs_symbol_offset + subcarrier_abs].i,
-            srs_received_noise[srs_symbol_offset + subcarrier].r,
-            srs_received_noise[srs_symbol_offset + subcarrier].i);
+            srs_estimated_channel_freq[srs_symbol_offset + subcarrier_abs].i);
 
       // Subcarrier increment
-      subcarrier = CIRCULAR_INC(subcarrier, 1, ofdm_symbol_size);
+      subcarrier++;
       subcarrier_abs++;
     }
 #endif
@@ -1073,7 +1203,11 @@ int nr_srs_channel_interpolation(int p_index,
   memcpy(&chF_interpol[0], &srs_estimated_channel_freq_avg[ofdm_symbol_size_half], ofdm_symbol_size_half * sizeof(c16_t));
   memcpy(&chF_interpol[start_offset], &srs_estimated_channel_freq_avg[0], ofdm_symbol_size_half * sizeof(c16_t));
 
-  // Convert to time domain oversampled
+  // Convert to time domain oversampled; the input is prescaled so that the IDFT output fits int16
+  *idft_shift = nr_idft_prescale_shift(chF_interpol, ofdm_os_size);
+  if (*idft_shift)
+    for (int i = 0; i < ofdm_os_size; i++)
+      chF_interpol[i] = (c16_t){chF_interpol[i].r >> *idft_shift, chF_interpol[i].i >> *idft_shift};
   freq2time(ofdm_os_size, (int16_t *)chF_interpol, (int16_t *)srs_estimated_channel_time);
 
   // Do FFT shift
@@ -1083,8 +1217,8 @@ int nr_srs_channel_interpolation(int p_index,
 
   // Compute wideband SNR on the symbol 0
   int tot_subcarriers = m_SRS_b * NR_NB_SC_PER_RB;
-  uint16_t subcarrier_abs = first_subcarrier + nr_srs_info->k_0_p[p_index][0];
-  *signal_power = signal_energy_nodc(&srs_estimated_channel_freq[subcarrier_abs], tot_subcarriers);
+  uint16_t subcarrier_abs = subcarrier_offset + nr_srs_info->k_0_p[p_index][0];
+  *signal_power = signal_energy_nodc(&srs_ls_estimated_channel[subcarrier_abs], tot_subcarriers);
 
   if (*signal_power == 0) {
     LOG_W(NR_PHY, "Received SRS signal power is 0\n");

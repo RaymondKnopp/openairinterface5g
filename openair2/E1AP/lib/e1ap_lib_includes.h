@@ -64,6 +64,15 @@
 #include "E1AP_PDU-Session-Resource-To-Setup-Mod-Item.h"
 #include "E1AP_DRB-To-Setup-Mod-Item-NG-RAN.h"
 #include "E1AP_PDU-Session-Resource-To-Remove-Item.h"
+#include "E1AP_ProtocolExtensionContainer.h"
+#include "E1AP_ProtocolExtensionField.h"
+// E1 Bearer Context Modification Required / Confirm
+#include "E1AP_BearerContextModificationRequired.h"
+#include "E1AP_System-BearerContextModificationRequired.h"
+#include "E1AP_PDU-Session-Resource-Required-To-Modify-Item.h"
+#include "E1AP_DRB-Required-To-Modify-List-NG-RAN.h"
+#include "E1AP_DRB-Required-To-Modify-Item-NG-RAN.h"
+#include "E1AP_BearerContextModificationConfirm.h"
 // E1 Bearer Context Modification Response
 #include "E1AP_PDU-Session-Resource-Modified-Item.h"
 #include "E1AP_DRB-Modified-List-NG-RAN.h"
@@ -73,5 +82,13 @@
 #include "E1AP_QoS-Flow-Failed-Item.h"
 #include "E1AP_DRB-Failed-To-Modify-Item-NG-RAN.h"
 #include "E1AP_ActivityNotificationLevel.h"
+// E1 Bearer Context Inactivity Notification
+#include "E1AP_BearerContextInactivityNotification.h"
+#include "E1AP_ActivityInformation.h"
+#include "E1AP_PDU-Session-Resource-Activity-List.h"
+#include "E1AP_PDU-Session-Resource-Activity-Item.h"
+#include "E1AP_PDU-Session-Resource-Activity.h"
+// E1 DL Data Notification
+#include "E1AP_DLDataNotification.h"
 
 #endif /* E1AP_LIB_INCLUDES_H_ */

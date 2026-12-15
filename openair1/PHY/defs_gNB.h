@@ -12,6 +12,7 @@
 #include "common/platform_constants.h"
 #include "defs_nr_common.h"
 #include "common/utils/bits.h"
+#include "common/utils/nr/nr_common.h"
 #include "CODING/nrPolar_tools/nr_polar_pbch_defs.h"
 #include "openair2/NR_PHY_INTERFACE/NR_IF_Module.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
@@ -19,11 +20,29 @@
 #include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nfapi_nr_interface_scf.h"
 #include "common/utils/threadPool/task_ans.h"
+
+/// 2-layer PUSCH detector. LBEST is 0 so an unconfigured gNB gets the default.
+typedef enum {
+  NR_PUSCH_RX_LBEST = 0, ///< reduced-search near-ML (QPSK/16QAM: exact ML, same kernel)
+  NR_PUSCH_RX_MMSE, ///< linear MMSE + scalar LLR: cheapest, ~1 dB behind L-best
+  NR_PUSCH_RX_ML, ///< exact max-log ML (64/256QAM full search): most expensive
+} nr_pusch_mimo_rx_t;
+
+/// Parses "lbest" | "mmse" | "ml"; returns -1 if unknown.
+static inline int nr_pusch_mimo_rx_from_str(const char *s)
+{
+  if (!strcmp(s, "lbest"))
+    return NR_PUSCH_RX_LBEST;
+  if (!strcmp(s, "mmse"))
+    return NR_PUSCH_RX_MMSE;
+  if (!strcmp(s, "ml"))
+    return NR_PUSCH_RX_ML;
+  return -1;
+}
 #include "openair1/PHY/defs_RU.h"
 #include "common/utils/ds/spsc_q.h"
 
 #define MAX_NUM_RU_PER_gNB 8
-#define MAX_PUCCH0_NID 8
 #define NR_SRS_IDFT_OVERSAMP_FACTOR 2
 #define NR_SRS_DETECTION_THRESHOLD 10
 
@@ -48,15 +67,9 @@ typedef struct {
 } prach_item_t;
 
 typedef struct {
-  int nb_id;
-  int Nid[MAX_PUCCH0_NID];
-  int lut[MAX_PUCCH0_NID][160][14];
-} NR_gNB_PUCCH0_LUT_t;
-
-typedef struct {
   int dump_frame;
   int round_trials[8];
-  int total_bytes_tx;
+  uint64_t total_bytes_tx;
   int total_bytes_rx;
   int current_Qm;
   int current_RI;
@@ -102,6 +115,8 @@ typedef struct {
 typedef struct {
   /// Nfapi DLSCH PDU
   const nfapi_nr_dl_tti_pdsch_pdu *pdsch_pdu;
+  // for rate-matching around CSI-RS
+  nfapi_nr_dl_tti_csi_rs_pdu_rel15_t csi_rm[MAX_CSI_RS_RM];
   /// freq allocation information
   freq_alloc_bitmap_t freq_alloc;
   /// pointer to pdu from MAC interface (this is "a" in 36.212)
@@ -120,6 +135,8 @@ typedef struct {
   uint8_t *f;
   /// REs unavailable for DLSCH (overlapping with PTRS, CSIRS etc.)
   uint32_t unav_res;
+  uint32_t csi_re_count[NR_SYMBOLS_PER_SLOT];
+  uint32_t csi_res_bitmap[NR_SYMBOLS_PER_SLOT];
 } NR_gNB_DLSCH_t;
 
 typedef struct {
@@ -129,10 +146,9 @@ typedef struct {
 
 typedef struct {
   /// Nfapi ULSCH PDU
-  nfapi_nr_pusch_pdu_t ulsch_pdu; // !!
+  nfapi_nr_pusch_pdu_t ulsch_pdu;
   /// Index of current HARQ round for this DLSCH
   uint8_t round;
-  bool new_rx;
   /////////////////////// ulsch decoding ///////////////////////
   /// flag used to clear d properly
   /// set to true in nr_fill_ulsch() when new_data_indicator is received
@@ -162,7 +178,7 @@ typedef struct {
   //////////////////////////////////////////////////////////////
 } NR_UL_gNB_HARQ_t;
 
-typedef struct {
+typedef struct NR_gNB_ULSCH_s {
   uint32_t frame;
   uint32_t slot;
   uint32_t unav_res;
@@ -221,19 +237,28 @@ typedef struct {
   /// For IFFT_FPGA this points to the same memory as PHY_vars->rx_vars[a].RX_DMA_BUFFER. //?
   /// - first index: tx antenna [0..16) where 16 is the total supported antenna ports.
   /// - second index: sample [0..ofdm_symbol_size*symbols_per_frame)
+  /// With a digital beam table, these are the num_tx_bb baseband ports: a PDU L1 beamforms with the table
+  /// (nr_dbt_pdu()) is generated on its logical antenna ports in a temporary buffer and beamformed onto them
+  /// (nr_dbt_beamform()); any other PDU is written onto the baseband ports of its spatial stream indices.
   c16_t **txdataF;
-  /// \brief Anaglogue beam ID for each OFDM symbol (used when beamforming not done in RU)
-  /// - first index: symbol index [0 .. symbols_per_frame)
-  /// - second index: beam ID for each antenna port [0 .. num_ports)
-  /// Array of beam id assigned to antenna ports in a frame
+  /// number of txdataF buffers: the baseband ports of the digital beam table, or nb_antennas_tx
+  int num_tx_bb;
+  /// with a digital beam table: scratch buffer the CSI-RS ports are generated in before being beamformed,
+  /// nb_antennas_tx slots long. NULL otherwise.
+  c16_t *csirs_scratch;
+  /// \brief Beam ID for each [symbol, antenna] pair, forwarded to the radio or fronthaul
+  /// (analog beamforming, FAPI beam IDs with the MSB set). NULL otherwise. A PDU whose beam IDs
+  /// have the MSB clear is beamformed by L1 with dbt_lut and leaves no beam ID here.
+  /// - first index: symbol [slot * fp->symbols_per_slot + sym_idx]
+  /// - second index: logical antenna [0..nb_rx/nb_tx]
   uint16_t **beam_id;
   int num_beams_period;
-  bool analog_bf;
-  int32_t *debugBuff;
-  int32_t debugBuff_sample_offset;
+  /// with a digital beam table: its entry for each of the NR_MAX_DBT_BEAM_IDX beam IDs, NULL if the ID is
+  /// not in the table. NULL without a table.
+  const nfapi_nr_dig_beam_t **dbt_lut;
 } NR_gNB_COMMON;
 
-typedef struct {
+typedef struct NR_gNB_PUSCH_s {
   /// \brief Hold the channel estimates in frequency domain based on DRS.
   /// - first index: rx antenna id [0..nb_antennas_rx[
   /// - second index: ? [0..12*N_RB_UL*frame_parms->symbols_per_tti[
@@ -254,21 +279,14 @@ typedef struct {
   uint32_t ulsch_noise_power_tot;
   /// \brief llr values.
   /// - first index: ? [0..1179743] (hard coded)
-  int16_t *llr;
+  int16_t *ulsch_llrs;
 #ifdef LDPC_CUDA
   /// \brief llr values link to device memory
   int16_t *llr_dev;
 #endif
-  // PTRS symbol index, to be updated every PTRS symbol within a slot.
-  uint8_t ptrs_symbol_index;
-  /// bit mask of PT-RS ofdm symbol indicies
-  uint16_t ptrs_symbols;
-  // PTRS subcarriers per OFDM symbol
-  int32_t ptrs_re_per_slot;
-  /// \brief Estimated phase error based upon PTRS on each symbol .
-  /// - first index: ? [0..7] Number of Antenna
-  /// - second index: ? [0...14] smybol per slot
-  int32_t **ptrs_phase_per_slot;
+  int16_t *ack_llrs;
+  int16_t *csi1_llrs;
+  int16_t *csi2_llrs;
   /// \brief Total RE count after DMRS/PTRS RE's are extracted from respective symbol.
   /// - first index: ? [0...14] smybol per slot
   int16_t *ul_valid_re_per_slot;
@@ -278,12 +296,12 @@ typedef struct {
   int DTX;
   /// delay estimation
   delay_t delay;
+  /// information for UCI on PUSCH
+  rate_match_info_uci_t uci_info;
 } NR_gNB_PUSCH;
 
 /// Context data structure for RX/TX portion of slot processing
 typedef struct {
-  /// Component Carrier index
-  uint8_t CC_id;
   /// timestamp transmitted to HW
   openair0_timestamp_t timestamp_tx;
   /// slot to act upon for transmission
@@ -306,8 +324,6 @@ typedef struct {
 
 /// Context data structure for eNB slot processing
 typedef struct gNB_L1_proc_t_s {
-  /// Component Carrier index
-  uint8_t CC_id;
   /// timestamp received from HW
   openair0_timestamp_t timestamp_rx;
   /// timestamp to send to "slave rru"
@@ -325,7 +341,7 @@ typedef struct gNB_L1_proc_t_s {
   gNB_L1_rxtx_proc_t L1_proc_tx;
 } gNB_L1_proc_t;
 
-typedef struct {
+typedef struct PHY_MEASUREMENTS_gNB_s {
   // common measurements
   //! estimated noise power (linear)
   unsigned int   n0_power[MAX_NUM_RU_PER_gNB];
@@ -347,16 +363,25 @@ typedef struct {
   int prach_I0;
 } PHY_MEASUREMENTS_gNB;
 
-// the current RRC resource allocation is that each UE gets its
-// "own" PUCCH resource (for F0) in a dedicated PRB in each slot
-// therefore, we can have up to "number of UE" UCI PDUs
-#define MAX_NUM_NR_UCI_PDUS MAX_MOBILES_PER_GNB
-
 /// Top-level PHY Data Structure for gNB
+#define NR_PRACH_RB_MASK_SLOTS 64
+#define NR_PRACH_RB_MASK_OCC_MAX 8
+
+/// PRACH occasions of one UL slot, excluded from the I0 measurement
+typedef struct {
+  int frame;
+  int slot;
+  int n;
+  struct {
+    int first_prb;
+    int nb_prb;
+    uint16_t symb_mask;
+  } occ[NR_PRACH_RB_MASK_OCC_MAX];
+} nr_prach_rb_mask_t;
+
 typedef struct PHY_VARS_gNB_s {
   /// Module ID indicator for this instance
   module_id_t Mod_id;
-  uint8_t CC_id;
   uint8_t configured;
   gNB_L1_proc_t proc;
   int num_RU;
@@ -369,6 +394,9 @@ typedef struct PHY_VARS_gNB_s {
   PHY_MEASUREMENTS_gNB measurements;
   NR_IF_Module_t *if_inst;
 
+  // split 7.2 fronthaul, non-NULL only if ru->if_south == REMOTE_IF4p5
+  struct fhi72_transport_s *fhi72_transport;
+
   nfapi_nr_ul_tti_request_t UL_tti_req;
 
   int max_nb_pdsch;
@@ -377,6 +405,8 @@ typedef struct PHY_VARS_gNB_s {
   NR_gNB_COMMON common_vars;
   spsc_q_t prach_ru_queue;
   spsc_q_t prach_l1rx_queue;
+  /// PRACH PRBs/symbols per UL slot (indexed by absolute slot modulo NR_PRACH_RB_MASK_SLOTS)
+  nr_prach_rb_mask_t prach_rb_mask[NR_PRACH_RB_MASK_SLOTS];
   // TODO: can we remove c from NR_gNB_DLSCH_t and put it on the stack?
   NR_gNB_DLSCH_t *dlsch;
   NR_gNB_PRS prs_vars;
@@ -395,7 +425,7 @@ typedef struct PHY_VARS_gNB_s {
   bool phase_comp;
 
   // PUCCH0 Look-up table for cyclic-shifts
-  NR_gNB_PUCCH0_LUT_t pucch0_lut;
+  NR_PUCCH0_LUT_t pucch0_lut;
 
   /// PBCH interleaver
   uint8_t nr_pbch_interleaver[NR_POLAR_PBCH_PAYLOAD_BITS];
@@ -420,6 +450,8 @@ typedef struct PHY_VARS_gNB_s {
 
   int pucch0_thres;
   int pusch_thres;
+  /// 2-layer PUSCH receiver (L1 "pusch_mimo_receiver", nr_ulsim -D)
+  nr_pusch_mimo_rx_t pusch_mimo_rx;
   int prach_thres;
   int srs_thres;
   uint64_t bad_pucch;
@@ -431,48 +463,29 @@ typedef struct PHY_VARS_gNB_s {
   time_stats_t l1_tx_proc;
   time_stats_t l1_rx_proc;
 
-  time_stats_t phy_proc_tx;
+  time_stats_t gnb_tx_procedures_stats;
   time_stats_t phy_proc_rx;
+  time_stats_t i0_meas;
   time_stats_t rx_prach;
 
   time_stats_t dlsch_encoding_stats;
-  time_stats_t dlsch_modulation_stats;
-  time_stats_t dlsch_scrambling_stats;
+  time_stats_t dlsch_ldpc_encode_stats;
+  time_stats_t dlsch_modulation_stats; // scrambling + modulation + layer mapping
+  time_stats_t dlsch_layer_clear_stats; // tx_layers[] clear before modulation
   time_stats_t dlsch_pdsch_generation_stats;
-  time_stats_t dlsch_layer_mapping_stats;
   time_stats_t dlsch_resource_mapping_stats;
   time_stats_t dlsch_precoding_stats;
-  time_stats_t tinput;
-  time_stats_t tinput_memcpy;
-  time_stats_t tprep;
-  time_stats_t tparity;
-  time_stats_t toutput;
-  time_stats_t tconcat;
+  time_stats_t dlsch_crc_stats;
 
-  time_stats_t dlsch_rate_matching_stats;
-  time_stats_t dlsch_interleaving_stats;
-  time_stats_t dlsch_segmentation_stats;
-
-  time_stats_t dci_generation_stats;
-  time_stats_t phase_comp_stats;
   time_stats_t rx_pusch_stats;
   time_stats_t rx_pusch_init_stats;
   time_stats_t rx_pusch_symbol_processing_stats;
-  time_stats_t ul_indication_stats;
   time_stats_t slot_indication_stats;
   time_stats_t ulsch_decoding_stats;
-  time_stats_t ts_deinterleave;
-  time_stats_t ts_rate_unmatch;
-  time_stats_t ts_seg_prep;
   time_stats_t ts_ldpc_decode;
-  time_stats_t ulsch_deinterleaving_stats;
   time_stats_t ulsch_channel_estimation_stats;
   time_stats_t pusch_channel_estimation_antenna_processing_stats;
-  time_stats_t ulsch_llr_stats;
-  time_stats_t ulsch_layer_demapping_stats;
-  time_stats_t ulsch_unscrambling_stats;
   time_stats_t pusch_extraction_stats;
-  time_stats_t pusch_channel_compensation_stats;
   time_stats_t rx_srs_stats;
   time_stats_t generate_srs_stats;
   time_stats_t get_srs_signal_stats;
@@ -481,6 +494,8 @@ typedef struct PHY_VARS_gNB_s {
   time_stats_t srs_report_tlv_stats;
   time_stats_t srs_beam_report_stats;
   time_stats_t srs_iq_matrix_stats;
+  time_stats_t pucch01_proc_rx;
+  time_stats_t pucch23_proc_rx;
 
   notifiedFIFO_t resp_L1;
   notifiedFIFO_t L1_tx_out;

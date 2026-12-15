@@ -8,15 +8,14 @@
 
 #include "PHY/defs_nr_UE.h"
 #include "NR_IF_Module.h"
-#include "NR_MAC_UE/mac_proto.h"
+#include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include "assertions.h"
 #include "SCHED_NR_UE/fapi_nr_ue_l1.h"
 #include "bits.h"
 #include "openair2/RRC/NR_UE/L2_interface_ue.h"
+#include "executables/nr-uesoftmodem.h"
 
-#define MAX_IF_MODULES 100
-
-static nr_ue_if_module_t *nr_ue_if_module_inst[MAX_IF_MODULES];
+static nr_ue_if_module_t *nr_ue_if_module_inst[MAX_NUM_NR_UE_INST];
 
 void print_ue_mac_stats(const module_id_t mod, const int frame_rx, const int slot_rx)
 {
@@ -151,13 +150,8 @@ static nr_dci_format_t handle_dci(NR_UE_MAC_INST_t *mac, frame_t frame, int slot
   // if notification of a reception of a PDCCH transmission of the SpCell is received from lower layers
   // if the C-RNTI MAC CE was included in Msg3
   // consider this Contention Resolution successful
-  if (mac->msg3_C_RNTI && mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION)
+  if (mac->msg3_C_RNTI && mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION && dci->rnti == mac->crnti)
     nr_ra_succeeded(mac, frame, slot);
-
-  // suspend RAR response window timer
-  // (in RFsim running multiple slot in parallel it might expire while decoding MSG2)
-  if (mac->ra.ra_state == nrRA_WAIT_RAR)
-    nr_timer_suspension(&mac->ra.response_window_timer);
 
   return nr_ue_process_dci_indication_pdu(mac, frame, slot, dci);
 }
@@ -192,13 +186,27 @@ static int8_t handle_pcch(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *dl_in
 // Note: sdu should always be processed because data and timing advance updates are transmitted by the UE
 static int8_t handle_dlsch(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *dl_info, int pdu_id)
 {
-  if (mac->ra.ra_state != nrRA_WAIT_RAR) // no HARQ for MSG2
-    update_harq_status(mac,
-                       dl_info->rx_ind->rx_indication_body[pdu_id].pdsch_pdu.harq_pid,
-                       dl_info->rx_ind->rx_indication_body[pdu_id].pdsch_pdu.cw_idx,
-                       dl_info->rx_ind->rx_indication_body[pdu_id].pdsch_pdu.ack_nack);
-  if(dl_info->rx_ind->rx_indication_body[pdu_id].pdsch_pdu.ack_nack)
-    nr_ue_send_sdu(mac, dl_info, pdu_id);
+  fapi_nr_rx_indication_body_t *rx = &dl_info->rx_ind->rx_indication_body[pdu_id];
+  if (rx->pdu_type != FAPI_NR_RX_PDU_TYPE_RAR) // no HARQ for Msg2
+    update_harq_status(mac, rx->pdsch_pdu.harq_pid, rx->pdsch_pdu.tb_idx, rx->pdsch_pdu.ack_nack);
+  if (!rx->pdsch_pdu.ack_nack)
+    return 0;
+  // TS 38.321 5.3.2.2: a retransmission of a TB already successfully decoded is acknowledged
+  // but not delivered again (e.g. Msg4 retransmitted because the gNB missed its HARQ-ACK)
+  // During contention resolution always deliver: the NDI of the first TC-RNTI assignment is toggled
+  if (rx->pdu_type == FAPI_NR_RX_PDU_TYPE_DLSCH) {
+    NR_UE_DL_HARQ_STATUS_t *harq = &mac->dl_harq_info[rx->pdsch_pdu.harq_pid][rx->pdsch_pdu.tb_idx];
+    bool contention_resolution = mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION || mac->ra.ra_state == nrRA_WAIT_MSGB;
+    // with HARQ feedback disabled for this process (TS 38.321 5.3.2.1, NTN), there is no retransmission: the gNB sends
+    // a new TB without toggling the NDI
+    const bool feedback = !get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, rx->pdsch_pdu.harq_pid);
+    if (feedback && harq->round > 0 && harq->tb_delivered && !contention_resolution) {
+      LOG_D(NR_MAC, "HARQ pid %d: retransmission of an already delivered TB, not delivered again\n", rx->pdsch_pdu.harq_pid);
+      return 0;
+    }
+    harq->tb_delivered = true;
+  }
+  nr_ue_send_sdu(mac, dl_info, pdu_id);
 
   return 0;
 }
@@ -218,14 +226,16 @@ static int8_t handle_l1_measurements(NR_UE_MAC_INST_t *mac, frame_t frame, int s
   return 0;
 }
 
-void update_harq_status(NR_UE_MAC_INST_t *mac, uint8_t harq_pid, int cw_idx, uint8_t ack_nack)
+void update_harq_status(NR_UE_MAC_INST_t *mac, uint8_t harq_pid, int tb_idx, uint8_t ack_nack)
 {
-  NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[harq_pid][cw_idx];
+  NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[harq_pid][tb_idx];
 
   if (current_harq->active) {
     LOG_D(PHY,"Updating harq_status for harq_id %d, ack/nak %d\n", harq_pid, current_harq->ack);
-    // we can prepare feedback for MSG4 in advance
-    if (mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION || mac->ra.ra_state == nrRA_WAIT_MSGB)
+    // we can prepare feedback for MSG4 in advance. Only on pucch-ResourceCommon: with a dedicated PUCCH-ResourceSet (RA in
+    // RRC_CONNECTED), the HARQ-ACK goes through the regular PUCCH scheduling
+    if ((mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION || mac->ra.ra_state == nrRA_WAIT_MSGB)
+        && current_harq->pucch_ResourceCommon >= 0)
       prepare_msg4_msgb_feedback(mac, harq_pid, ack_nack);
     else {
       current_harq->ack = ack_nack;
@@ -279,7 +289,6 @@ static uint32_t nr_ue_dl_processing(NR_UE_MAC_INST_t *mac, nr_downlink_indicatio
       nr_scheduled_response_t scheduled_response = {.dl_config = dl_config,
                                                     .mac = mac,
                                                     .module_id = dl_info->module_id,
-                                                    .CC_id = dl_info->cc_id,
                                                     .phy_data = dl_info->phy_data};
       nr_ue_if_module_inst[dl_info->module_id]->scheduled_response(&scheduled_response);
       memset(def_dci_pdu_rel15, 0, sizeof(*def_dci_pdu_rel15));
@@ -335,7 +344,7 @@ static uint32_t nr_ue_dl_processing(NR_UE_MAC_INST_t *mac, nr_downlink_indicatio
           if (!dl_info->rx_ind->rx_indication_body[i].pdsch_pdu.ack_nack) {
             LOG_W(PHY, "Received a RAR-Msg2 but LDPC decode failed\n");
             // resume RAR response window timer if MSG2 decoding failed
-            nr_timer_suspension(&mac->ra.response_window_timer);
+            nr_timer_suspension(&mac->ra.response_window_timer, false);
           } else {
             LOG_I(PHY, "[UE %d] RAR-Msg2 decoded\n", mac->ue_id);
           }
@@ -388,6 +397,7 @@ void nr_ue_slot_indication(uint8_t mod_id, bool is_tx)
 
 nr_ue_if_module_t *nr_ue_if_module_init(uint32_t module_id)
 {
+  AssertFatal(module_id < MAX_NUM_NR_UE_INST, "UE %u: at most %d UEs per process\n", module_id, MAX_NUM_NR_UE_INST);
   if (nr_ue_if_module_inst[module_id] == NULL) {
     nr_ue_if_module_inst[module_id] = (nr_ue_if_module_t *)malloc(sizeof(nr_ue_if_module_t));
     memset((void*)nr_ue_if_module_inst[module_id],0,sizeof(nr_ue_if_module_t));
@@ -409,6 +419,8 @@ nr_ue_if_module_t *nr_ue_if_module_init(uint32_t module_id)
   }
   return nr_ue_if_module_inst[module_id];
 }
+
+
 
 static void handle_sl_bch(int ue_id,
                           sl_nr_ue_mac_params_t *sl_mac,
@@ -443,6 +455,7 @@ static void handle_sl_bch(int ue_id,
         incov,
         frame,
         slot);
+  get_mac_inst(ue_id)->is_synced = true;
 
   sl_mac->decoded_DFN = frame;
   sl_mac->decoded_slot = slot;
@@ -451,13 +464,28 @@ static void handle_sl_bch(int ue_id,
 
   return;
 }
-/*
-if PSBCH rx - handle_psbch()
-  - Extract FN, Slot
-  - Extract TDD configuration from the 12 bits
-  - SEND THE SL-MIB to RRC
-if PSSCH DATa rx - handle slsch()
-*/
+
+int8_t handle_slsch(int module_idP,sl_nr_rx_indication_t *rx_ind,int pdu_id)
+{
+    nr_ue_process_mac_sl_pdu(module_idP,rx_ind,pdu_id);
+
+  return 0;
+}
+
+void handle_sl_sci1a(module_id_t module_id, int cc_id, uint32_t frame, uint32_t slot, sl_nr_sci_indication_pdu_t *const sci, void *phy_data) {
+
+
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  nr_ue_process_sci1_indication_pdu(mac,module_id,cc_id,frame,slot,sci,phy_data);
+}
+
+void handle_sl_sci2(module_id_t module_id, int cc_id, uint32_t frame, uint32_t slot, sl_nr_sci_indication_pdu_t *const sci, void *phy_data) {
+
+
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  nr_ue_process_sci2_indication_pdu(mac, module_id, cc_id, frame, slot, sci, phy_data);
+}
+
 void sl_nr_process_rx_ind(int ue_id,
                           int hfn,
                           uint32_t frame,
@@ -465,40 +493,88 @@ void sl_nr_process_rx_ind(int ue_id,
                           sl_nr_ue_mac_params_t *sl_mac,
                           sl_nr_rx_indication_t *rx_ind)
 {
-  uint8_t num_pdus = rx_ind->number_pdus;
-  uint8_t pdu_type = rx_ind->rx_indication_body[num_pdus - 1].pdu_type;
-
-  switch (pdu_type) {
+  for (int pdu_id = 0; pdu_id < rx_ind->number_pdus; pdu_id++) {
+    sl_nr_rx_indication_body_t *body = &rx_ind->rx_indication_body[pdu_id];
+    switch (body->pdu_type) {
     case SL_NR_RX_PDU_TYPE_SSB:
 
-      if (rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.decode_status) {
+      if (body->ssb_pdu.decode_status) {
         LOG_D(NR_MAC,
               "[UE%d]SL-MAC Received SL-SSB: RSRP:%d dBm/RE, rx_psbch_payload:%x, rx_slss_id:%d\n",
               ue_id,
-              rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.rsrp_dbm,
-              *((uint32_t *)rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.psbch_payload),
-              rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.rx_slss_id);
+              body->ssb_pdu.rsrp_dbm,
+              *((uint32_t *)body->ssb_pdu.psbch_payload),
+              body->ssb_pdu.rx_slss_id);
 
         handle_sl_bch(ue_id,
                       sl_mac,
-                      rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.psbch_payload,
+                      body->ssb_pdu.psbch_payload,
                       4,
                       hfn,
                       frame,
                       slot,
-                      rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.rx_slss_id);
-        sl_mac->ssb_rsrp_dBm = rx_ind->rx_indication_body[num_pdus - 1].ssb_pdu.rsrp_dbm;
+                      body->ssb_pdu.rx_slss_id);
+        sl_mac->ssb_rsrp_dBm = body->ssb_pdu.rsrp_dbm;
       } else {
         LOG_I(NR_MAC, "[UE%d]SL-MAC - NO SL-SSB Received\n", ue_id);
       }
 
       break;
     case SL_NR_RX_PDU_TYPE_SLSCH:
+    case SL_NR_RX_PDU_TYPE_SLSCH_PSFCH:
+
+        LOG_D(NR_MAC, "[UE%d]SL-MAC Received SLSCH: rx_slsch_pdu:%p, rx_slsch_len %d, ack_nack %d, harq_pid %d\n",
+                         ue_id,
+                         body->rx_slsch_pdu.pdu,
+                         body->rx_slsch_pdu.pdu_length,
+		                   body->rx_slsch_pdu.ack_nack,
+		                     body->rx_slsch_pdu.harq_pid);
+
+        handle_slsch(ue_id, rx_ind, pdu_id);
+      break;
+
+    case SL_NR_RX_PDU_TYPE_PSFCH:
+      LOG_D(NR_MAC,
+            "[UE%d] %4u.%2u received %u standalone PSFCH result(s)\n",
+            ue_id,
+            frame,
+            slot,
+            body->rx_psfch_pdu.num_results);
+      handle_nr_ue_sl_psfch(ue_id,
+                            frame,
+                            slot,
+                            &body->rx_psfch_pdu);
       break;
 
     default:
       AssertFatal(1 == 0, "Incorrect type received. %s\n", __FUNCTION__);
       break;
+    }
+    }
+}
+
+/* Process SCI indication from PHY */
+
+void sl_nr_process_sci_ind(uint16_t module_id, int cc_id, uint32_t frame, uint32_t slot, sl_nr_ue_mac_params_t *sl_mac, sl_nr_sci_indication_t *sci_ind, void *phy_data) {
+
+
+  uint8_t num_SCIs = sci_ind->number_of_SCIs;
+ 
+  for (int idx=0;idx<num_SCIs;idx++) {
+
+    switch (sci_ind->sci_pdu[idx].sci_format_type) { 
+      case SL_SCI_FORMAT_1A_ON_PSCCH:
+         LOG_D(NR_MAC,"%d.%d Received PSCCH PDU %d/%d PSCCH RSRP %d, length %d, sub-channel index %d, Nid %x, payload %llx\n", sci_ind->sfn,sci_ind->slot,1+idx,num_SCIs,sci_ind->sci_pdu[idx].pscch_rsrp,sci_ind->sci_pdu[idx].sci_payloadlen,sci_ind->sci_pdu[idx].subch_index,sci_ind->sci_pdu[idx].Nid,*(unsigned long long*)sci_ind->sci_pdu[idx].sci_payloadBits);
+         handle_sl_sci1a(module_id, cc_id, frame, slot, &sci_ind->sci_pdu[idx], phy_data);
+       break;
+      case SL_SCI_FORMAT_2_ON_PSSCH:
+         LOG_D(NR_MAC,"%d.%d Received PSSCH PDU %d/%d PSSCH RSRP %d, length %d, payload %llx\n", sci_ind->sfn,sci_ind->slot,1+idx,num_SCIs,sci_ind->sci_pdu[idx].pscch_rsrp,sci_ind->sci_pdu[idx].sci_payloadlen,*(unsigned long long*)sci_ind->sci_pdu[idx].sci_payloadBits);
+         handle_sl_sci2(module_id, cc_id, frame, slot, &sci_ind->sci_pdu[idx], phy_data);
+       break;
+      default:
+       AssertFatal(1==0,"Unhandled or unknown sci format %d\n",sci_ind->sci_pdu[idx].sci_format_type);
+       break;
+    }
   }
 }
 
@@ -517,13 +593,21 @@ void nr_ue_sl_indication(nr_sidelink_indication_t *sl_indication)
   uint16_t slot = sl_indication->slot_rx;
   uint16_t frame = sl_indication->frame_rx;
   int hfn = sl_indication->hfn_rx;
+  int cc_id = 0;
 
   sl_nr_ue_mac_params_t *sl_mac = mac->SL_MAC_PARAMS;
 
+  int ret = pthread_mutex_lock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+
   if (sl_indication->rx_ind) {
     sl_nr_process_rx_ind(ue_id, hfn, frame, slot, sl_mac, sl_indication->rx_ind);
+  } else if (sl_indication->sci_ind) {
+    sl_nr_process_sci_ind(ue_id, cc_id, frame, slot, sl_mac, sl_indication->sci_ind, sl_indication->phy_data);
   } else {
     nr_ue_sidelink_scheduler(sl_indication, mac);
   }
 
+  ret = pthread_mutex_unlock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
 }

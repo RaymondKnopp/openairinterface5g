@@ -8,6 +8,8 @@ import groovy.transform.Field
 @Field def branch = ''
 @Field def gitLocalBranch = ''
 @Field def downstreamResults = [:]
+@Field def downstreamUrls = [:]
+@Field def downstreamReportUrls = [:]
 
 // Location of the executor node
 def nodeExecutor = params.nodeExecutor
@@ -17,45 +19,9 @@ def doBuild = true
 def do4Gtest = false
 def do5Gtest = false
 def do5GUeTest = false
+def doORUtest = false
 
-// list of failing stages
-def failingStages = ""
 def mrValidationWarning = ""
-
-// Globally scoped status result variables for downstream jobs.
-def ubuntuBuildStatus = ''
-def ubuntuArmBuildStatus = ''
-def ubuntuJetsonBuildStatus = ''
-def rhelBuildStatus = ''
-def armBuildStatus = ''
-
-def physim5GStatus = ''
-def physimGH5GStatus = ''
-def channelSimStatus = ''
-def vrtSim5GStatus = ''
-def rfSim5GStatus = ''
-def flexricRAN5GStatus = ''
-
-def physim4GStatus = ''
-def rfSim4GStatus = ''
-def l2Sim4GStatus = ''
-def lteTDDB200Status = ''
-def lteFDDB200OAIUEStatus = ''
-def lteFDDB200Status = ''
-def lteTDD2x2N3xxStatus = ''
-
-def nsaTDDB200Status = ''
-def saTDDB200Status = ''
-def phytestLDPCoffloadStatus = ''
-def saAW2SStatus = ''
-def saAERIALStatus = ''
-def saMultiAntennaStatus = ''
-def saFHI72Status = ''
-def saFHI72MplaneStatus = ''
-def saORUStatus = ''
-def saHandoverStatus = ''
-def saAERIALOAIUEStatus = ''
-def saOAIUEStatus = ''
 
 pipeline {
   agent {
@@ -87,7 +53,6 @@ pipeline {
             echo "Commit ID           :   ${env.GIT_COMMIT}"
             branch = "${gitLocalBranch}-${env.GIT_COMMIT}"
           }
-          env.JOB_TIMESTAMP = sh(returnStdout: true, script: 'date --utc --rfc-3339=seconds | sed -e "s#+00:00##"').trim()
         }
       }
     }
@@ -105,6 +70,7 @@ pipeline {
               message += "- ${gitBaseUrl}/labels/5G-NR (perform 5G tests)\n"
               message += "- ${gitBaseUrl}/labels/nrUE (perform only 5G-UE related tests including physims excluding LDPC tests)\n"
               message += "- ${gitBaseUrl}/labels/CI (perform both 4G and 5G tests)\n"
+              message += "- ${gitBaseUrl}/labels/O-RU (perform only O-RU tests)\n"
               githubPRComment comment: githubPRMessage(message)
               error('Not performing CI due to lack of mandatory labels')
             }
@@ -122,6 +88,9 @@ pipeline {
             if (env.GITHUB_PR_LABELS.contains('nrUE')) {
               do5GUeTest = true
             }
+            if (env.GITHUB_PR_LABELS.contains('O-RU')) {
+              doORUtest = true
+            }
             if (env.GITHUB_PR_LABELS.contains('documentation')) {
               doBuild = false
             }
@@ -136,6 +105,7 @@ pipeline {
             do4Gtest    = ${do4Gtest}
             do5Gtest    = ${do5Gtest}
             do5GUeTest  = ${do5GUeTest}
+            doORUtest   = ${doORUtest}
           """
         }
       }
@@ -174,14 +144,6 @@ pipeline {
           triggerDownstreamJob ('RAN-Internal-Repo-Push')
         }
       }
-      post {
-        failure {
-          script {
-            currentBuild.result = 'FAILURE'
-            failingStages += '\n * Internal-Repo-Push - merge validation failed (merge conflict, git operation failure, or internal CI error)'
-          }
-        }
-      }
     }
     // Build Stages are Mandatory
     stage ("Image Building Processes") {
@@ -196,15 +158,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                ubuntuBuildStatus = finalizeDownstreamJob('RAN-Ubuntu-Image-Builder')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += ubuntuBuildStatus
+                finalizeDownstreamJob('RAN-Ubuntu-Image-Builder')
               }
             }
           }
@@ -218,15 +172,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                ubuntuArmBuildStatus = finalizeDownstreamJob('RAN-Ubuntu-ARM-Image-Builder')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += ubuntuArmBuildStatus
+                finalizeDownstreamJob('RAN-Ubuntu-ARM-Image-Builder')
               }
             }
           }
@@ -240,37 +186,21 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                ubuntuJetsonBuildStatus = finalizeDownstreamJob('RAN-Ubuntu-Jetson-Image-Builder')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += ubuntuJetsonBuildStatus
+                finalizeDownstreamJob('RAN-Ubuntu-Jetson-Image-Builder')
               }
             }
           }
         }
-        stage ("RHEL-Cluster-Image-Builder") {
+        stage ("RAN-CentOS-Cluster-Image-Builder") {
           steps {
             script {
-              triggerDownstreamJob ('RAN-RHEL-Cluster-Image-Builder')
+              triggerDownstreamJob ('RAN-CentOS-Cluster-Image-Builder')
             }
           }
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                rhelBuildStatus = finalizeDownstreamJob('RAN-RHEL-Cluster-Image-Builder')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += rhelBuildStatus
+                finalizeDownstreamJob('RAN-CentOS-Cluster-Image-Builder')
               }
             }
           }
@@ -284,15 +214,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                armBuildStatus = finalizeDownstreamJob('RAN-ARM-Cross-Compile-Builder')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += armBuildStatus
+                finalizeDownstreamJob('RAN-ARM-Cross-Compile-Builder')
               }
             }
           }
@@ -312,7 +234,6 @@ pipeline {
         failure {
           script {
             echo "Push to Docker-Hub KO"
-            failingStages += '\n * RAN-DockerHub-Push'
           }
         }
       }
@@ -330,15 +251,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                physim5GStatus = finalizeDownstreamJob('RAN-PhySim-Cluster-5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += physim5GStatus
+                finalizeDownstreamJob('RAN-PhySim-Cluster-5G')
               }
             }
           }
@@ -353,15 +266,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                physimGH5GStatus = finalizeDownstreamJob('RAN-PhySim-GraceHopper-5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += physimGH5GStatus
+                finalizeDownstreamJob('RAN-PhySim-GraceHopper-5G')
               }
             }
           }
@@ -376,15 +281,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                channelSimStatus = finalizeDownstreamJob('RAN-Channel-Simulation')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += channelSimStatus
+                finalizeDownstreamJob('RAN-Channel-Simulation')
               }
             }
           }
@@ -399,15 +296,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                physim4GStatus = finalizeDownstreamJob('RAN-PhySim-Cluster-4G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += physim4GStatus
+                finalizeDownstreamJob('RAN-PhySim-Cluster-4G')
               }
             }
           }
@@ -422,15 +311,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                rfSim4GStatus = finalizeDownstreamJob('RAN-RF-Sim-Test-4G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += rfSim4GStatus
+                finalizeDownstreamJob('RAN-RF-Sim-Test-4G')
               }
             }
           }
@@ -445,15 +326,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                vrtSim5GStatus = finalizeDownstreamJob('RAN-VRT-Sim-Test-5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += vrtSim5GStatus
+                finalizeDownstreamJob('RAN-VRT-Sim-Test-5G')
               }
             }
           }
@@ -468,15 +341,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                rfSim5GStatus = finalizeDownstreamJob('RAN-RF-Sim-Test-5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += rfSim5GStatus
+                finalizeDownstreamJob('RAN-RF-Sim-Test-5G')
               }
             }
           }
@@ -491,15 +356,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                flexricRAN5GStatus = finalizeDownstreamJob('OAI-FLEXRIC-RAN-Integration-Test')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += flexricRAN5GStatus
+                finalizeDownstreamJob('OAI-FLEXRIC-RAN-Integration-Test')
               }
             }
           }
@@ -514,15 +371,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                l2Sim4GStatus = finalizeDownstreamJob('RAN-L2-Sim-Test-4G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += l2Sim4GStatus
+                finalizeDownstreamJob('RAN-L2-Sim-Test-4G')
               }
             }
           }
@@ -537,15 +386,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                lteFDDB200Status = finalizeDownstreamJob('RAN-LTE-FDD-LTEBOX-Container')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += lteFDDB200Status
+                finalizeDownstreamJob('RAN-LTE-FDD-LTEBOX-Container')
               }
             }
           }
@@ -561,15 +402,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                lteFDDB200OAIUEStatus = finalizeDownstreamJob('RAN-LTE-FDD-OAIUE-OAICN4G-Container')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += lteFDDB200OAIUEStatus
+                finalizeDownstreamJob('RAN-LTE-FDD-OAIUE-OAICN4G-Container')
               }
             }
           }
@@ -584,15 +417,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                lteTDDB200Status = finalizeDownstreamJob('RAN-LTE-TDD-LTEBOX-Container')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += lteTDDB200Status
+                finalizeDownstreamJob('RAN-LTE-TDD-LTEBOX-Container')
               }
             }
           }
@@ -607,15 +432,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                nsaTDDB200Status = finalizeDownstreamJob('RAN-NSA-B200-Module-LTEBOX-Container')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += nsaTDDB200Status
+                finalizeDownstreamJob('RAN-NSA-B200-Module-LTEBOX-Container')
               }
             }
           }
@@ -630,15 +447,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saTDDB200Status = finalizeDownstreamJob('RAN-SA-B200-Module-SABOX-Container')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saTDDB200Status
+                finalizeDownstreamJob('RAN-SA-B200-Module-SABOX-Container')
               }
             }
           }
@@ -653,15 +462,22 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                phytestLDPCoffloadStatus = finalizeDownstreamJob('RAN-gNB-N300-Timing-Phytest-LDPC')
+                finalizeDownstreamJob('RAN-gNB-N300-Timing-Phytest-LDPC')
               }
             }
-            failure {
+          }
+        }
+        stage ("gNB-UE-HIP-LDPC") {
+          when { expression {do5Gtest || do5GUeTest} }
+          steps {
+            script {
+              triggerDownstreamJob ('RAN-gNB-UE-HIP-LDPC')
+            }
+          }
+          post {
+            always {
               script {
-                currentBuild.result = 'FAILURE'
-                failingStages += phytestLDPCoffloadStatus
+                finalizeDownstreamJob('RAN-gNB-UE-HIP-LDPC')
               }
             }
           }
@@ -676,15 +492,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                lteTDD2x2N3xxStatus = finalizeDownstreamJob('RAN-LTE-TDD-2x2-Container')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += lteTDD2x2N3xxStatus
+                finalizeDownstreamJob('RAN-LTE-TDD-2x2-Container')
               }
             }
           }
@@ -699,15 +507,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saAW2SStatus = finalizeDownstreamJob('RAN-SA-AW2S-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saAW2SStatus
+                finalizeDownstreamJob('RAN-SA-AW2S-CN5G')
               }
             }
           }
@@ -722,15 +522,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saAERIALStatus = finalizeDownstreamJob('RAN-SA-AERIAL-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saAERIALStatus
+                finalizeDownstreamJob('RAN-SA-AERIAL-CN5G')
               }
             }
           }
@@ -745,15 +537,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saMultiAntennaStatus = finalizeDownstreamJob('RAN-SA-Multi-Antenna-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saMultiAntennaStatus
+                finalizeDownstreamJob('RAN-SA-Multi-Antenna-CN5G')
               }
             }
           }
@@ -768,15 +552,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saFHI72Status = finalizeDownstreamJob('RAN-SA-FHI72-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saFHI72Status
+                finalizeDownstreamJob('RAN-SA-FHI72-CN5G')
               }
             }
           }
@@ -791,21 +567,28 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saFHI72MplaneStatus = finalizeDownstreamJob('RAN-SA-FHI72-MPLANE-CN5G')
+                finalizeDownstreamJob('RAN-SA-FHI72-MPLANE-CN5G')
               }
             }
-            failure {
+          }
+        }
+        stage ("SA-FHI72-FR2-CN5G") {
+          when { expression {do5Gtest} }
+          steps {
+            script {
+              triggerDownstreamJob ('RAN-SA-FHI72-FR2-CN5G')
+            }
+          }
+          post {
+            always {
               script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saFHI72MplaneStatus
+                finalizeDownstreamJob('RAN-SA-FHI72-FR2-CN5G')
               }
             }
           }
         }
         stage ("SA-ORU-CN5G") {
-          when { expression {do5Gtest} }
+          when { expression {do5Gtest || doORUtest} }
           steps {
             script {
               triggerDownstreamJob ('RAN-SA-ORU-CN5G')
@@ -814,15 +597,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saORUStatus = finalizeDownstreamJob('RAN-SA-ORU-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saORUStatus
+                finalizeDownstreamJob('RAN-SA-ORU-CN5G')
               }
             }
           }
@@ -837,15 +612,22 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saHandoverStatus = finalizeDownstreamJob('RAN-SA-Handover-CN5G')
+                finalizeDownstreamJob('RAN-SA-Handover-CN5G')
               }
             }
-            failure {
+          }
+        }
+        stage ("SA-Celeos-NTN") {
+          when { expression {do5Gtest || do5GUeTest} }
+          steps {
+            script {
+              triggerDownstreamJob ('RAN-SA-Celeos-NTN')
+            }
+          }
+          post {
+            always {
               script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saHandoverStatus
+                finalizeDownstreamJob('RAN-SA-Celeos-NTN')
               }
             }
           }
@@ -860,15 +642,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saAERIALOAIUEStatus = finalizeDownstreamJob('RAN-SA-AERIAL-OAIUE-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saAERIALOAIUEStatus
+                finalizeDownstreamJob('RAN-SA-AERIAL-OAIUE-CN5G')
               }
             }
           }
@@ -883,15 +657,7 @@ pipeline {
           post {
             always {
               script {
-                // Using a unique variable name for each test stage to avoid overwriting on a global variable
-                // due to parallel-time concurrency
-                saOAIUEStatus = finalizeDownstreamJob('RAN-SA-OAIUE-CN5G')
-              }
-            }
-            failure {
-              script {
-                currentBuild.result = 'FAILURE'
-                failingStages += saOAIUEStatus
+                finalizeDownstreamJob('RAN-SA-OAIUE-CN5G')
               }
             }
           }
@@ -924,6 +690,21 @@ pipeline {
       script {
         if (env.GITHUB_PR_NUMBER) {
           def message = "**CI Build:** [#${env.BUILD_NUMBER}](${BUILD_URL}) | **Failed** on the following stages:"
+          // Built after all parallel branches joined, from the same per-job results as the GitHub checks:
+          // a stage-level post { failure } also fires on a passing stage once the build result is FAILURE.
+          def failingStages = ''
+          for (def jobName : downstreamResults.keySet().sort()) {
+            if (downstreamResults[jobName] == 'SUCCESS') {
+              continue
+            }
+            def url = downstreamReportUrls[jobName] ?: downstreamUrls[jobName] ?: BUILD_URL
+            if (jobName == 'RAN-Internal-Repo-Push') {
+              failingStages += "\n * [Internal-Repo-Push](${url}) - merge validation failed" +
+                               " (merge conflict, git operation failure, or internal CI error)"
+            } else {
+              failingStages += "\n * [${jobName}](${url})"
+            }
+          }
           if (failingStages) {
             message += failingStages
           } else {
@@ -950,13 +731,15 @@ pipeline {
   }
 }
 
-// ----  Slave Job functions
+// ----  Downstream Job functions
 
 def triggerDownstreamJob (jobName) {
   // Workaround for the "cancelled" pipeline notification
   // The downstream job is triggered with the propagate false so the following commands are executed
   // Its status is now PASS/SUCCESS from a stage pipeline point of view
   // localStatus variable MUST be analyzed to properly assess the status
+  // Pre-set so the job is still reported as failed if triggering it throws
+  downstreamResults[jobName] = 'FAILURE'
   def localStatus = build job: jobName,
     parameters: [
       string(name: 'targetRepo', value: String.valueOf(env.GIT_URL)),
@@ -969,13 +752,14 @@ def triggerDownstreamJob (jobName) {
       string(name: 'repository', value: String.valueOf(params.ciRepositoryURL)),
       string(name: 'branch', value: String.valueOf(branch))
     ], propagate: false
+  downstreamUrls[jobName] = localStatus.getAbsoluteUrl()
   def localResult = localStatus.getResult()
-  echo "${jobName} Slave Job status is ${localResult}"
+  echo "${jobName} Downstream Job status is ${localResult}"
   downstreamResults[jobName] = localStatus.resultIsBetterOrEqualTo('SUCCESS') ? 'SUCCESS' : 'FAILURE'
   if (localStatus.resultIsBetterOrEqualTo('SUCCESS')) {
-    echo "${jobName} Slave Job is OK"
+    echo "${jobName} Downstream Job is OK"
   } else {
-    error "${jobName} Slave Job is KO"
+    error "${jobName} Downstream Job is KO"
   }
 }
 
@@ -990,12 +774,12 @@ def triggerCN5GDownstreamJob (jobName) {
       string(name: 'FULL_RAN_TAG', value: String.valueOf(fullRanTag))
     ], propagate: false
   def localResult = localStatus.getResult()
-  echo "${jobName} Slave Job status is ${localResult}"
+  echo "${jobName} Downstream Job status is ${localResult}"
   downstreamResults[jobName] = localStatus.resultIsBetterOrEqualTo('SUCCESS') ? 'SUCCESS' : 'FAILURE'
   if (localStatus.resultIsBetterOrEqualTo('SUCCESS')) {
-    echo "${jobName} Slave Job is OK"
+    echo "${jobName} Downstream Job is OK"
   } else {
-    error "${jobName} Slave Job is KO"
+    error "${jobName} Downstream Job is KO"
   }
 }
 
@@ -1015,9 +799,7 @@ def finalizeDownstreamJob(jobName) {
         filter: 'test_results*.html',
         selector: lastCompleted(),
         optional: true)
-      if (fileExists(fileName)) {
-        sh "sed -i -e 's#TEMPLATE_BUILD_TIME#${env.JOB_TIMESTAMP}#' ${fileName}"
-      } else {
+      if (!fileExists(fileName)) {
         sh "echo \"could not copy results from ${jobName}, please check pipeline ${BUILD_URL}\" > ${fileName}"
       }
       archiveArtifacts artifacts: fileName
@@ -1025,6 +807,7 @@ def finalizeDownstreamJob(jobName) {
       // no need to add a prefixed '/'
       artifactUrl += 'artifact/' + fileName
     }
+    downstreamReportUrls[jobName] = artifactUrl
     if (env.GITHUB_PR_NUMBER) {
       githubNotify account: params.gitAccount,
                    repo: params.gitRepo,
@@ -1034,7 +817,5 @@ def finalizeDownstreamJob(jobName) {
                    targetUrl: "${artifactUrl}",
                    context: jobName
     }
-    artifactUrl = "\n * [${jobName}](${artifactUrl})"
-    return artifactUrl
   }
 }

@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <arpa/inet.h>
 #include "aper_encoder.h"
 #include "assertions.h"
@@ -105,13 +106,67 @@ ngap_cause_t decode_ngap_cause(const NGAP_Cause_t *in)
   return out;
 }
 
+const char *ngap_cause_to_string(const ngap_cause_t *cause)
+{
+  DevAssert(cause);
+  const text_info_t *text_info = NULL;
+  size_t text_info_size = 0;
+
+  switch (cause->type) {
+    case NGAP_CAUSE_RADIO_NETWORK: {
+      static const text_info_t ngap_cause_radio_network_text_info[] = {FOREACH_CAUSE_RADIO_NETWORK(TO_TEXT)};
+      text_info = ngap_cause_radio_network_text_info;
+      text_info_size = sizeofArray(ngap_cause_radio_network_text_info);
+      break;
+    }
+
+    case NGAP_CAUSE_TRANSPORT: {
+      static const text_info_t ngap_cause_transport_text_info[] = {FOREACH_CAUSE_TRANSPORT(TO_TEXT)};
+      text_info = ngap_cause_transport_text_info;
+      text_info_size = sizeofArray(ngap_cause_transport_text_info);
+      break;
+    }
+
+    case NGAP_CAUSE_NAS: {
+      static const text_info_t ngap_cause_nas_text_info[] = {FOREACH_CAUSE_NAS(TO_TEXT)};
+      text_info = ngap_cause_nas_text_info;
+      text_info_size = sizeofArray(ngap_cause_nas_text_info);
+      break;
+    }
+
+    case NGAP_CAUSE_PROTOCOL: {
+      static const text_info_t ngap_cause_protocol_text_info[] = {FOREACH_CAUSE_PROTOCOL(TO_TEXT)};
+      text_info = ngap_cause_protocol_text_info;
+      text_info_size = sizeofArray(ngap_cause_protocol_text_info);
+      break;
+    }
+
+    case NGAP_CAUSE_MISC: {
+      static const text_info_t ngap_cause_misc_text_info[] = {FOREACH_CAUSE_MISC(TO_TEXT)};
+      text_info = ngap_cause_misc_text_info;
+      text_info_size = sizeofArray(ngap_cause_misc_text_info);
+      break;
+    }
+
+    case NGAP_CAUSE_NOTHING:
+    default:
+      return "UNKNOWN";
+  }
+
+  if (cause->value < text_info_size) {
+    return text_info[cause->value].text;
+  }
+
+  return "UNKNOWN";
+}
+
 nr_guami_t decode_ngap_guami(const NGAP_GUAMI_t *in)
 {
   nr_guami_t out = {0};
   TBCD_TO_MCC_MNC(&in->pLMNIdentity, out.plmn.mcc, out.plmn.mnc, out.plmn.mnc_digit_length);
-  OCTET_STRING_TO_INT8(&in->aMFRegionID, out.amf_region_id);
-  OCTET_STRING_TO_INT16(&in->aMFSetID, out.amf_set_id);
-  OCTET_STRING_TO_INT8(&in->aMFPointer, out.amf_pointer);
+  out.amf_region_id = BIT_STRING_to_uint8(&in->aMFRegionID);
+  out.amf_set_id = BIT_STRING_to_uint16(&in->aMFSetID);
+  out.amf_pointer = BIT_STRING_to_uint8(&in->aMFPointer);
   return out;
 }
 
@@ -390,5 +445,17 @@ bool eq_ngap_plmn(const plmn_id_t *a, const plmn_id_t *b)
   _EQ_CHECK_INT(a->mcc, b->mcc);
   _EQ_CHECK_INT(a->mnc, b->mnc);
   _EQ_CHECK_INT(a->mnc_digit_length, b->mnc_digit_length);
+  return true;
+}
+
+bool eq_ngap_guami(const nr_guami_t *a, const nr_guami_t *b)
+{
+  DevAssert(a != NULL && b != NULL);
+  if (!eq_ngap_plmn(&a->plmn, &b->plmn)) {
+    return false;
+  }
+  _EQ_CHECK_INT(a->amf_region_id, b->amf_region_id);
+  _EQ_CHECK_INT(a->amf_set_id, b->amf_set_id);
+  _EQ_CHECK_INT(a->amf_pointer, b->amf_pointer);
   return true;
 }

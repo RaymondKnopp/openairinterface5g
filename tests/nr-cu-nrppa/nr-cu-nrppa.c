@@ -16,6 +16,7 @@
 #include "executables/nr-uesoftmodem.h"
 #include "openair3/NRPPA/nrppa_gNB_location_information_transfer.c"
 #include "openair3/NRPPA/nrppa_gNB_measurement_information_transfer.h"
+#include "openair2/SDAP/nr_sdap/nr_sdap_qos_rule.h"
 
 RAN_CONTEXT_t RC;
 THREAD_STRUCT thread_struct;
@@ -29,16 +30,6 @@ uint16_t mnc = 1;
 uint8_t mnc_len = 2;
 int NB_UE_INST = 1;
 positioning_config_t *positioning_config = NULL;
-
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  if (assert) {
-    abort();
-  } else {
-    sleep(1); // allow other threads to exit first
-    exit(EXIT_SUCCESS);
-  }
-}
 
 nfapi_mode_t nfapi_mod = -1;
 void nfapi_setmode(nfapi_mode_t nfapi_mode)
@@ -58,19 +49,37 @@ ngran_node_t get_node_type()
 nrUE_params_t *get_nrUE_params(void)
 {
   static nrUE_params_t params = {0};
-  params.extra_pdu_id = -1;
   return &params;
 }
 
-void create_ue_ip_if(void)
+void nr_sdap_qos_rule_add(ue_id_t ue_id,
+                         int pdusession_id,
+                         uint8_t rule_id,
+                         uint8_t qfi,
+                         uint8_t precedence,
+                         bool is_default,
+                         const packet_filter_decoded_t *pf_list,
+                         int num_pf)
 {
 }
 
-void create_ue_eth_if(void)
+void nr_sdap_qos_rule_remove(ue_id_t ue_id, int pdusession_id, uint8_t rule_id)
 {
 }
 
-void set_qfi(void)
+void nr_sdap_qos_rule_update(ue_id_t ue_id,
+                            int pdusession_id,
+                            uint8_t rule_id,
+                            uint8_t qfi,
+                            uint8_t precedence,
+                            bool is_default,
+                            const packet_filter_decoded_t *pf_list,
+                            int num_pf,
+                            bool replace)
+{
+}
+
+void nr_sdap_qos_rule_delete_pf(ue_id_t ue_id, int pdusession_id, uint8_t rule_id, const uint8_t *pf_ids, int num_ids)
 {
 }
 
@@ -647,7 +656,8 @@ int main(int argc, char **argv)
 {
   // load the config file
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == NULL) {
-    exit_fun("[SOFTMODEM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
   logInit();
 

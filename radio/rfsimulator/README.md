@@ -39,7 +39,7 @@ flowchart TD
 
 # Build
 
-## From [build_oai](../../../doc/BUILD.md) script
+## From [build_oai](../../doc/BUILD.md) script
 The RF simulator is implemented as an OAI device and always built when you build the OAI eNB or the OAI UE.
 
 Using the `-w SIMU` option it is possible to just re-build the RF simulator device.
@@ -79,6 +79,7 @@ The RF simulator is using the configuration module, and its parameters are defin
 |`--rfsimulator.[0].options saviq`     | store IQs to a file for future replay                                          | disabled               |
 |`--rfsimulator.[0].options chanmod`   | enable the channel model                                                       | disabled               |
 |`--rfsimulator.[0].IQfile <file>`     | path to a file to store the IQ samples to (only with `saviq`)                  | `/tmp/rfsimulator.iqs` |
+|`--rfsimulator.[0].ploss`             | coupling loss in dB (positive = attenuation, negative = net gain) of the model created by `rfsimu setmodel` | 0 |
 |`--rfsimulator.[0].prop_delay`        | simulated receive-path (gNB: UL, UE: DL) propagation delay in ms               | 0                      |
 |`--rfsimulator.[0].wait_timeout`      | wait timeout when no UE is connected                                           | 1                      |
 
@@ -155,7 +156,7 @@ Notes:
 1. This starts the gNB and UE in the `phy-test` UP-only mode where the gNB is started as if a UE had already connected. See [`RUNMODEM.md`](../../doc/RUNMODEM.md) for more details.
 2. `<TARGET_GNB_IP_ADDRESS>` should be the IP interface address of the remote host running the gNB executable, if the gNB and nrUE run on separate hosts, or be omitted if they are on the same host.
 3. To enable the noS1 mode, `--noS1` option should be added to the command line, see again [`RUNMODEM.md`](../../doc/RUNMODEM.md).
-4. Information on operating the gNB/UE with a 5GC can be found here. [here](../../../doc/NR_SA_Tutorial_OAI_CN5G.md).
+4. Information on operating the gNB/UE with a 5GC can be found here. [here](../../doc/NR_SA_Tutorial_OAI_CN5G.md).
 
 ## Store and replay
 
@@ -188,6 +189,20 @@ So, additionally to other parameters, this parameter should be given when execut
 ```
 --rfsimulator.[0].prop_delay 238.74
 ```
+
+### Selecting Keplerian orbital ephemeris for the LEO satellite channel model  
+  
+By default, when a `SAT_LEO_TRANS`/`SAT_LEO_REGEN` channel model computes the  
+satellite's circular-orbit position/velocity, it reports it to the gNB MAC  
+using the `positionVelocity-r17` representation of SIB19. To instead report  
+it using the `orbital-r17` (Keplerian elements) representation, pass:
+--channelmod.use_orbital 1
+
+on the gNB command line. If not provided, this defaults to `false` and the  
+existing `positionVelocity-r17` behaviour is used.  
+  
+See [`ntn-configuration.md`](../../doc/ntn-configuration.md#dynamic-keplerian-orbital-parameters-orbital-r17-for-leo-satellite)
+for the field definitions and scale factors of `orbital-r17`.  
 
 Note:
 
@@ -222,44 +237,34 @@ beam ID at a time — not a set of concurrent beams. Different antennas may be a
 one beam ID simultaneously. The beam vector sent alongside the samples therefore always has one entry per
 antenna, and there is no separate "concurrent beam count" to configure.
 
+Only the gNB side has a real, switchable beam — a physical property of its antenna array and the
+channel. The UE does not switch beams; it simply sits at a fixed position relative to the gNB's beam
+space, so the loss it experiences depends only on which of the gNB's beams is currently active.
+
 ## Configuration
 
-Several new CLI parameters were added
+Command line parameters to be set on gNB side only.
 
-* `--rfsimulator.[0].enable_beams` : enable beam domain simulation. Should match on server and all clients.
-* `--rfsimulator.[0].beam_gains <comma separated list>` : define a matrix of additional pathloss values (in dB)
-to simulate the effect of different beam combinations in the RF simulator. You provide a comma-separated
-list of numbers, which forms the first row of a square matrix. The rest of the matrix is filled by projecting
-these values onto the diagonals, making it symmetric.
+* `--rfsimulator.[0].enable_beams` : enable beam domain simulation
+* `--rfsimulator.[0].beam_gains <comma separated list>` : one gain/loss value (in dB) per gNB beam id.
+`beam_gains[k]` is the additional gain (negative = loss) applied, on top of the channel model (if present), whenever
+the gNB's antenna is on beam `k`.
 
- Example list: `0,-2,-3`
- Resulting matrix:
- ```
- [[0,-2,-3],
-  [-2,0,-2],
-  [-3,-2,0]]
- ```
+Example: `0,-2,-3` means the 1st beam is the reference, the 2nd beam has 2 dB extra loss, the 3rd beam has 3 dB extra loss.
 
- The beam gain matrix will be used during beam combining. RX beam selects the row and TX beam selects column.
- Using the example above, if gNB is receiving in beam 1 and the UE is transmitting in beam 1, an additional
- 2 dB pathloss will be applied on top of the pathloss from the channel model (if present).
-
-* `--rfsimulator.[0].beam_ids <beam_ids>` : where `<beam_ids>` is a comma-separated list of initial beam IDs,
-   one per antenna/IQ stream (`nb_tx`/`nb_rx`).
-   For gNB: initial beam ID per antenna, i.e. which beam the gNB transmits/receives on before calling the beam API.
-   For UE: beam position in beam space in the simulation. The UE is not expected to use the beam API for now.
+All beam gain is applied once, on the gNB side (on Tx for DL, on Rx for UL), using whichever beam the gNB is currently on.
+The UE's own samples are never touched: DL arrives already scaled, and UL is scaled by the receiver (the gNB), not the sender.
 
 ## Runtime commands
 
-### Moving the UE in beam space
+### Changing the beam gains
 
-Use telnet command `rfsimulator setbeamids <beam_id1,beam_id2,...>` (one beam ID per antenna). It corresponds to
-the `beam_ids` CLI parameter described above and works the same way, replacing the beam ID(s) currently in effect.
+Use telnet command `rfsimulator setbeamgains <gain1,gain2,...>` to replace the gNB's beam gain table at
+runtime, e.g. to script a UE moving through the gNB's beam space over the course of a test without
+restarting the simulator.
 
-### Modifying the gNB beam
-
-It is possible to test the beam domain simulation without implementing the beam APIs. The same telnet command can be used
-to modify the tx/rx beam of the gNB. The gNB does not need to be beam-aware and use the new APIs. 
+Shrinking the table below the number of beams actually in use will crash on the next lookup against an
+out-of-range beam id; there is no runtime validation against what the gNB is currently sweeping.
 
 ## Programming guide
 

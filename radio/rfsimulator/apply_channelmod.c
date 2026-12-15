@@ -119,7 +119,7 @@ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t T
 
       if (TS / (unsigned int)channelDesc->sampling_rate != (TS + nbSamples) / (unsigned int)channelDesc->sampling_rate) {
         LOG_I(HW,
-              "Satellite orbit: time %f s, Position = (%f, %f, %f), Velocity = (%f, %f, %f)\n",
+              "Satellite orbits: time %f s, Position = (%f, %f, %f), Velocity = (%f, %f, %f)\n",
               t,
               pos_sat_x,
               pos_sat_y,
@@ -146,7 +146,18 @@ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t T
             .velocity.X = vel_sat_x / 0.06,
             .velocity.Y = vel_sat_y / 0.06,
             .velocity.Z = vel_sat_z / 0.06,
+
+			// Initial Keplerian angles chosen so that the standard orbit-to-ECI
+			// transformation reduces to the Cartesian trajectory y = r*sin(M), z = r*cos(M).
+            .use_orbital = get_use_orbital(),
+            .semi_major_axis = radius_sat,
+            .eccentricity = 0.0,
+            .periapsis = M_PI / 2.0,
+            .longitude = 3.0 * M_PI / 2.0,
+            .inclination = M_PI / 2.0,
+            .mean_anomaly = fmod(w_sat * t, 2.0 * M_PI),
         };
+
         // Here we update the SIB19 information directly in the gNB MAC layer.
         // Without rf-simulaor, in a real system or with an external channel emulator, the SIB19 updates would
         // be provided via an external interface (e.g. O-RAN E2 interface) to the MAC layer (in the O-DU).
@@ -215,24 +226,25 @@ void update_channel_model(channel_desc_t *channelDesc, int nbSamples, uint64_t T
 */
 void rxAddInput(c16_t **input_sig, cf_t *after_channel_sig, int rxAnt, channel_desc_t *channelDesc, int nbSamples)
 {
-  // channelDesc->path_loss_dB should contain the total path gain
-  // so, in actual RF: tx gain + path loss + rx gain (+antenna gain, ...)
+  // channelDesc->path_loss_dB is the total path loss (positive = attenuation)
+  // so, in actual RF: path loss - tx gain - rx gain (-antenna gain, ...)
   // UE and NB gain control to be added
   // Fixme: not sure when it is "volts" so dB is 20*log10(...) or "power", so dB is 10*log10(...)
-  const double pathLossLinear = pow(10, channelDesc->path_loss_dB / 20.0);
+  const double pathGainLinear = pow(10, -channelDesc->path_loss_dB / 20.0);
   // Energy in one sample to calibrate input noise
   // the normalized OAI value seems to be 256 as average amplitude (numerical amplification = 1)
   const double noise_per_sample = pow(10, channelDesc->noise_power_dB / 10.0) * 256;
   const int nbTx = channelDesc->nb_tx;
   double Doppler_phase_cur = channelDesc->Doppler_phase_cur[rxAnt];
   Doppler_phase_cur -= 2 * M_PI * round(Doppler_phase_cur / (2 * M_PI));
+  allocCast3D(ch, struct complexd, channelDesc->ch, channelDesc->nb_tx, channelDesc->nb_rx, channelDesc->channel_length, false);
 
   for (int i = 0; i < nbSamples; i++) {
     cf_t *out_ptr = after_channel_sig + i;
     struct complexd rx_tmp = {0};
 
     for (int txAnt = 0; txAnt < nbTx; txAnt++) {
-      const struct complexd *channelModel = channelDesc->ch[rxAnt + (txAnt * channelDesc->nb_rx)];
+      const struct complexd *channelModel = ch[txAnt][rxAnt];
 
       // const struct complex *channelModelEnd=channelModel+channelDesc->channel_length;
       for (int l = 0; l < (int)channelDesc->channel_length; l++) {
@@ -255,8 +267,8 @@ void rxAddInput(c16_t **input_sig, cf_t *after_channel_sig, int rxAnt, channel_d
       Doppler_phase_cur += channelDesc->Doppler_phase_inc;
     }
 
-    out_ptr->r += rx_tmp.r * pathLossLinear + noise_per_sample * gaussZiggurat(0.0, 1.0);
-    out_ptr->i += rx_tmp.i * pathLossLinear + noise_per_sample * gaussZiggurat(0.0, 1.0);
+    out_ptr->r += rx_tmp.r * pathGainLinear + noise_per_sample * gaussZiggurat(0.0, 1.0);
+    out_ptr->i += rx_tmp.i * pathGainLinear + noise_per_sample * gaussZiggurat(0.0, 1.0);
     out_ptr++;
   }
 

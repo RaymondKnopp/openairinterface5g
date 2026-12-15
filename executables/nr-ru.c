@@ -16,10 +16,10 @@
 #include "common/utils/assertions.h"
 #include "common/utils/system.h"
 #include "common/utils/fsn.h"
+#include "common/utils/load_module_shlib.h"
 #include "common/ran_context.h"
 
 #include "radio/ETHERNET/ethernet_lib.h"
-
 #include "PHY/defs_nr_common.h"
 #include "PHY/phy_extern.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
@@ -46,8 +46,8 @@ static int DEFRUTPCORES[] = {-1,-1,-1,-1};
 #include "nfapi_interface.h"
 #include <nfapi/oai_integration/vendor_ext.h>
 #include "executables/nr-softmodem-common.h"
-
-static void NRRCconfig_RU(configmodule_interface_t *cfg);
+#include "executables/nr-softmodem.h"
+#include "radio/COMMON/gnb_fhi72_if.h"
 
 /*************************************************************/
 /* Southbound Fronthaul functions, RCC/RAU                   */
@@ -85,25 +85,17 @@ void fh_if5_south_in(RU_t *ru, int *frame, int *tti)
   start_meas(&ru->rx_fhaul);
 
   ru->ifdevice.trx_read_func2(&ru->ifdevice, &proc->timestamp_rx, NULL, get_samples_per_slot(*tti, fp));
+  if (oai_exit)
+    return;
+
   if (proc->first_rx == 1)
     ru->ts_offset = proc->timestamp_rx;
   proc->frame_rx = ((proc->timestamp_rx - ru->ts_offset) / (fp->samples_per_subframe * 10)) & 1023;
   proc->tti_rx = get_slot_from_timestamp(proc->timestamp_rx - ru->ts_offset, fp);
 
   if (proc->first_rx == 0) {
-    if (proc->tti_rx != *tti) {
-      LOG_E(PHY,"Received Timestamp doesn't correspond to the time we think it is (proc->tti_rx %d, subframe %d)\n",proc->tti_rx,*tti);
-      if (!oai_exit)
-        exit_fun("Exiting");
-      return;
-    }
-
-    if (proc->frame_rx != *frame) {
-      LOG_E(PHY,"Received Timestamp doesn't correspond to the time we think it is (proc->frame_rx %d frame %d proc->tti_rx %d tti %d)\n",proc->frame_rx,*frame,proc->tti_rx,*tti);
-      if (!oai_exit)
-        exit_fun("Exiting");
-      return;
-    }
+    AssertFatal(proc->tti_rx == *tti, "Received Timestamp doesn't correspond to the time we think it is (proc->tti_rx %d, subframe %d)\n",proc->tti_rx,*tti);
+    AssertFatal(proc->frame_rx == *frame, "Received Timestamp doesn't correspond to the time we think it is (proc->frame_rx %d frame %d proc->tti_rx %d tti %d)\n",proc->frame_rx,*frame,proc->tti_rx,*tti);
   } else {
     proc->first_rx = 0;
     *frame = proc->frame_rx;
@@ -113,7 +105,7 @@ void fh_if5_south_in(RU_t *ru, int *frame, int *tti)
   stop_meas(&ru->rx_fhaul);
   struct timespec rxmeas;
   clock_gettime(CLOCK_MONOTONIC, &rxmeas);
-  double fhtime = ru->rx_fhaul.p_time/(cpu_freq_GHz*1000.0);
+  double fhtime = ru->rx_fhaul.p_time/(1000.0);
   if (fhtime > 800)
     LOG_W(PHY,
           "IF5 %d.%d => RX %d.%d first_rx %d: time %f, rxstart %ld\n",
@@ -122,7 +114,7 @@ void fh_if5_south_in(RU_t *ru, int *frame, int *tti)
           proc->frame_rx,
           proc->tti_rx,
           proc->first_rx,
-          ru->rx_fhaul.p_time / (cpu_freq_GHz * 1000.0),
+          ru->rx_fhaul.p_time / (1000.0),
           rxmeas.tv_nsec);
   else
     LOG_D(PHY,
@@ -132,7 +124,7 @@ void fh_if5_south_in(RU_t *ru, int *frame, int *tti)
           proc->frame_rx,
           proc->tti_rx,
           proc->first_rx,
-          ru->rx_fhaul.p_time / (cpu_freq_GHz * 1000.0),
+          ru->rx_fhaul.p_time / (1000.0),
           rxmeas.tv_nsec);
 }
 
@@ -196,26 +188,19 @@ static void rx_rf(RU_t *ru, int *frame, int *slot)
         fp->slots_per_frame);
 
   if (proc->first_rx == 0) {
-    if (proc->tti_rx != *slot) {
-      LOG_E(PHY,
-            "Received Timestamp (%lu) doesn't correspond to the time we think it is (proc->tti_rx %d, slot %d)\n",
-            proc->timestamp_rx,
-            proc->tti_rx,
-            *slot);
-      exit_fun("Exiting");
-    }
-
-    if (proc->frame_rx != *frame) {
-      LOG_E(PHY,
-            "Received Timestamp (%lu) doesn't correspond to the time we think it is (proc->frame_rx %d frame %d, proc->tti_rx %d, "
-            "slot %d)\n",
-            proc->timestamp_rx,
-            proc->frame_rx,
-            *frame,
-            proc->tti_rx,
-            *slot);
-      exit_fun("Exiting");
-    }
+    AssertFatal(proc->tti_rx == *slot,
+                "Received Timestamp (%lu) doesn't correspond to the time we think it is (proc->tti_rx %d, slot %d)\n",
+                proc->timestamp_rx,
+                proc->tti_rx,
+                *slot);
+    AssertFatal(proc->frame_rx == *frame,
+                "Received Timestamp (%lu) doesn't correspond to the time we think it is (proc->frame_rx %d frame %d, proc->tti_rx "
+                "%d, slot %d)\n",
+                proc->timestamp_rx,
+                proc->frame_rx,
+                *frame,
+                proc->tti_rx,
+                *slot);
   } else {
     proc->first_rx = 0;
     *frame = proc->frame_rx;
@@ -247,51 +232,6 @@ static void rx_rf(RU_t *ru, int *frame, int *slot)
   stop_meas(&ru->rx_fhaul);
 }
 
-static radio_tx_gpio_flag_t get_gpio_flags(RU_t *ru, int slot)
-{
-  radio_tx_gpio_flag_t flags_gpio = 0;
-  NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
-  openair0_config_t *cfg0 = &ru->openair0_cfg;
-
-  switch (cfg0->gpio_controller) {
-    case RU_GPIO_CONTROL_GENERIC:
-      // currently we switch beams at the beginning of a slot and we take the beam index of the first symbol of this slot
-      // we only send the beam to the gpio if the beam is different from the previous slot
-
-      if (ru->common.beam_id) {
-        int prev_slot = (slot - 1 + fp->slots_per_frame) % fp->slots_per_frame;
-        uint16_t **beam_ids = ru->common.beam_id;
-        uint16_t prev_beam = beam_ids[prev_slot * fp->symbols_per_slot][0];
-        int beam = beam_ids[slot * fp->symbols_per_slot][0];
-        if (prev_beam != beam) {
-          flags_gpio = beam | TX_GPIO_CHANGE; // enable change of gpio
-          LOG_I(HW, "slot %d, beam %d\n", slot, beam_ids[slot * fp->symbols_per_slot][0]);
-        }
-      }
-      break;
-
-    case RU_GPIO_CONTROL_INTERDIGITAL: {
-      // the beam index is written in bits 8-10 of the flags
-      // bit 11 enables the gpio programming
-      int beam = 0;
-      if ((slot % 10 == 0) && ru->common.beam_id && (ru->common.beam_id[slot * fp->symbols_per_slot][0] < 64)) {
-        // beam = ru->common.beam_id[0][slot*fp->symbols_per_slot] | 64;
-        beam = 1024; // hardcoded now for beam32 boresight
-        // beam = 127; //for the sake of trying beam63
-        LOG_D(HW, "slot %d, beam %d\n", slot, beam);
-      }
-      flags_gpio = beam | TX_GPIO_CHANGE;
-      // flags_gpio |= beam << 8; // MSB 8 bits are used for beam
-      LOG_I(HW, "slot %d, beam %d, flags_gpio %d\n", slot, beam, flags_gpio);
-      break;
-    }
-    default:
-      AssertFatal(false, "illegal GPIO controller %d\n", cfg0->gpio_controller);
-  }
-
-  return flags_gpio;
-}
-
 int tx_rf_symbols(RU_t *ru, int frame, int slot, uint64_t timestamp, int start_symbol, int num_symbols)
 {
   RU_proc_t *proc = &ru->proc;
@@ -307,7 +247,6 @@ int tx_rf_symbols(RU_t *ru, int frame, int slot, uint64_t timestamp, int start_s
   int sf_extension = 0;
   int siglen = get_samples_per_slot(slot, fp);
   radio_tx_burst_flag_t flags_burst = TX_BURST_INVALID;
-  radio_tx_gpio_flag_t flags_gpio = 0;
   int transmitted_symbols = num_symbols;
 
   if (cfg->cell_config.frame_duplex_type.value == TDD && !get_softmodem_params()->continuous_tx && !IS_SOFTMODEM_RFSIM) {
@@ -359,10 +298,7 @@ int tx_rf_symbols(RU_t *ru, int frame, int slot, uint64_t timestamp, int start_s
     siglen = get_samples_symbol_duration(fp, slot, start_symbol, num_symbols);
   }
 
-  if (ru->openair0_cfg.gpio_controller != RU_GPIO_CONTROL_NONE)
-    flags_gpio = get_gpio_flags(ru, slot);
-
-  const int flags = flags_burst | (flags_gpio << 4);
+  const int flags = flags_burst;
   proc->first_tx = 0;
 
   int nt = ru->nb_tx;
@@ -395,26 +331,17 @@ int tx_rf_symbols(RU_t *ru, int frame, int slot, uint64_t timestamp, int start_s
   return transmitted_symbols;
 }
 
-// Pushes the per-antenna analog beam IDs assigned to this slot's symbols (ru->common.beam_id,
-// filled in from the gNB's precoding step) down to the RF device, one trx_set_beams() call per
-// symbol at which the beam vector changes. Only relevant for devices that need to be told about
-// beams explicitly (e.g. rfsimulator); USRP GPIO-controlled beam switching is handled separately
-// via get_gpio_flags(), embedded directly in the TX burst flags.
-//
-// Must run after nr_feptx_tp()/nr_feptx_prec() have copied this slot's beam_id from the gNB's
-// common_vars (done from ru_tx_func(), called below in tx_rf()) -- calling this any earlier reads
-// last frame's leftover beam_id instead of the one the MAC scheduler just picked for this slot.
+// Pushes the per-antenna split 8 analog beam IDs assigned to this slot's symbols down to
+// the RF device, one trx_set_beams() call per symbol at which the beam vector changes.
+// However, USRP GPIO-controlled beamforming currently only handles one beam.
 //
 // Only calls trx_set_beams() when the beam vector actually changes between symbols, to avoid
 // issuing redundant beam-switch commands to real hardware.
 static void ctrl_rf(RU_t *ru, int frame, int slot, uint64_t timestamp)
 {
-  if (!ru->rfdevice.trx_set_beams || !ru->gNB_list[0]->common_vars.analog_bf)
-    return;
-
   NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
   int nb_tx = ru->nb_tx;
-  uint16_t **beam_id = ru->common.beam_id;
+  uint16_t **beam_id = ru->gNB_list[0]->common_vars.beam_id;
 
   uint16_t last_beams[nb_tx];
   memcpy(last_beams, beam_id[slot * fp->symbols_per_slot], nb_tx * sizeof(uint16_t));
@@ -435,7 +362,6 @@ static void ctrl_rf(RU_t *ru, int frame, int slot, uint64_t timestamp)
 
 void tx_rf(RU_t *ru, int frame, int slot, uint64_t timestamp)
 {
-  ctrl_rf(ru, frame, slot, timestamp);
   tx_rf_symbols(ru, frame, slot, timestamp, 0, 14);
 }
 
@@ -461,8 +387,8 @@ void fill_rf_config(RU_t *ru, char *rf_config_file)
 
   cfg->configFilename = rf_config_file;
 
-  AssertFatal(ru->nb_tx > 0 && ru->nb_tx <= 8, "openair0 does not support more than 8 antennas\n");
-  AssertFatal(ru->nb_rx > 0 && ru->nb_rx <= 8, "openair0 does not support more than 8 antennas\n");
+  AssertFatal(ru->nb_tx > 0 && ru->nb_tx <= OPENAIR0_MAX_ANTENNAS, "openair0 does not support more than %d antennas\n", OPENAIR0_MAX_ANTENNAS);
+  AssertFatal(ru->nb_rx > 0 && ru->nb_rx <= OPENAIR0_MAX_ANTENNAS, "openair0 does not support more than %d antennas\n", OPENAIR0_MAX_ANTENNAS);
 
   cfg->num_rb_dl = N_RB;
   cfg->tx_num_channels = ru->nb_tx;
@@ -503,18 +429,47 @@ void fill_rf_config(RU_t *ru, char *rf_config_file)
   }
 }
 
-void fill_split7_2_config(split7_config_t *split7, const nfapi_nr_config_request_scf_t *config, const NR_DL_FRAME_PARMS *fp)
+void fill_split7_2_config(const RU_t *ru)
 {
+  split7_config_t *split7 = &ru->gNB_list[0]->fhi72_transport->s7cfg;
+  const nfapi_nr_config_request_scf_t *config = &ru->config;
+  const NR_DL_FRAME_PARMS *fp = ru->nr_frame_parms;
+
+  AssertFatal(ru->nb_tx > 0 && ru->nb_tx <= OPENAIR0_MAX_ANTENNAS, "split 7.2 does not support more than %d antennas\n", OPENAIR0_MAX_ANTENNAS);
+  AssertFatal(ru->nb_rx > 0 && ru->nb_rx <= OPENAIR0_MAX_ANTENNAS, "split 7.2 does not support more than %d antennas\n", OPENAIR0_MAX_ANTENNAS);
+
+  split7->duplex_mode = fp->frame_type == TDD ? duplex_mode_TDD : duplex_mode_FDD;
+  split7->num_rb_dl = fp->N_RB_DL;
+  split7->num_tx_bb = nr_get_num_tx_bb(config);
+  AssertFatal(split7->num_tx_bb <= ru->nb_tx, "%d L1 TX ports, but the RU has %d TX antennas\n", split7->num_tx_bb, ru->nb_tx);
+  split7->num_rx_bb = nr_get_num_rx_bb(config);
+  AssertFatal(split7->num_rx_bb <= ru->nb_rx, "%d L1 RX ports, but the RU has %d RX antennas\n", split7->num_rx_bb, ru->nb_rx);
+  split7->num_distributed_ru = 1;
+  double sample_rate;
+  get_samplerate_and_bw(fp->numerology_index, fp->N_RB_DL, fp->threequarter_fs, &sample_rate, &split7->tx_bw, &split7->rx_bw);
+  split7->tx_freq = fp->dl_CarrierFreq;
+  split7->tx_gain = ru->att_tx;
+  split7->rx_freq = fp->ul_CarrierFreq;
+  split7->rxdataF = ru->common.rxdataF;
+  split7->tpool = ru->threadPool;
+
   const nfapi_nr_prach_config_t *prach_config = &config->prach_config;
   const nfapi_nr_tdd_table_t *tdd_table = &config->tdd_table;
   const nfapi_nr_cell_config_t *cell_config = &config->cell_config;
   const nfapi_nr_carrier_config_t *carrier_config = &config->carrier_config;
 
   split7->mu = config->ssb_config.scs_common.value;
+  split7->slots_per_frame = fp->slots_per_frame;
+  split7->sl_ahead = ru->sl_ahead;
+  AssertFatal(fp->slots_per_frame <= sizeofArray(split7->slot_dir), "%d slots per frame not supported\n", fp->slots_per_frame);
+  for (int slot = 0; slot < fp->slots_per_frame; slot++) {
+    split7->slot_dir[slot] = nr_slot_select(config, 0, slot);
+  }
   DevAssert(prach_config->prach_ConfigurationIndex.tl.tag == NFAPI_NR_CONFIG_PRACH_CONFIG_INDEX_TAG);
   split7->prach_index = prach_config->prach_ConfigurationIndex.value;
   AssertFatal(prach_config->num_prach_fd_occasions.value >= 1, "must have at least one PRACH occasion\n");
   split7->prach_freq_start = prach_config->num_prach_fd_occasions_list[0].k1.value;
+  split7->prach_kbar = 2 * get_PRACH_k_bar(prach_config->prach_sub_c_spacing.value, fp->numerology_index);
 
   DevAssert(cell_config->frame_duplex_type.tl.tag == NFAPI_NR_CONFIG_FRAME_DUPLEX_TYPE_TAG);
   if (cell_config->frame_duplex_type.value == 1 /* TDD */) {
@@ -577,7 +532,8 @@ int setup_RU_buffers(RU_t *ru)
       int card = i / 4;
       int ant = i % 4;
       LOG_D(PHY, "Mapping RU id %u, tx_ant %d, on card %d, chain %d\n", ru->idx, i, ru->rf_map.card + card, ru->rf_map.chain + ant);
-      free(ru->common.txdata[i]);
+      // nr_phy_init_RU() advanced the buffer by sf_extension
+      free(&ru->common.txdata[i][-ru->sf_extension]);
       ru->common.txdata[i] = ru->openair0_cfg.txbase[ru->rf_map.chain + ant];
 
       for (int j = 0; j < 16; j++) {
@@ -590,25 +546,6 @@ int setup_RU_buffers(RU_t *ru)
   }
 
   return(0);
-}
-
-void ru_tx_func(void *param)
-{
-  processingData_RU_t *info = (processingData_RU_t *) param;
-  RU_t *ru = info->ru;
-  int frame_tx = info->frame_tx;
-  int slot_tx = info->slot_tx;
-
-  // do TX front-end processing if needed (precoding and/or IDFTs)
-  if (ru->feptx_prec)
-    ru->feptx_prec(ru,frame_tx,slot_tx);
-
-  // do OFDM with/without TX front-end processing  if needed
-  if (ru->feptx_ofdm)
-    ru->feptx_ofdm(ru, frame_tx, slot_tx);
-
-  if (ru->fh_south_out)
-    ru->fh_south_out(ru, frame_tx, slot_tx, info->timestamp_tx);
 }
 
 /* @brief wait for the next RX TTI to be free
@@ -628,7 +565,7 @@ void ru_tx_func(void *param)
  * @param frame_rx the frame to wait for
  * @param slot_rx the slot to wait for
  */
-static bool wait_free_rx_tti(notifiedFIFO_t *L1_rx_out, bool rx_tti_busy[RU_RX_SLOT_DEPTH], int frame_rx, int slot_rx)
+bool wait_free_rx_tti(notifiedFIFO_t *L1_rx_out, bool rx_tti_busy[RU_RX_SLOT_DEPTH], int frame_rx, int slot_rx)
 {
   int idx = slot_rx % RU_RX_SLOT_DEPTH;
   if (rx_tti_busy[idx]) {
@@ -653,6 +590,51 @@ static bool wait_free_rx_tti(notifiedFIFO_t *L1_rx_out, bool rx_tti_busy[RU_RX_S
   return true;
 }
 
+/* @brief RX slot processing: front-end (DFT), scope copy and PRACH extraction */
+static void ru_rx_slot(RU_t *ru, PHY_VARS_gNB *gNB, int frame_rx, int slot_rx)
+{
+  ru->feprx(ru, slot_rx);
+
+  LOG_D(NR_PHY, "Setting %d.%d (%d) to busy\n", frame_rx, slot_rx, slot_rx % RU_RX_SLOT_DEPTH);
+  LOG_D(PHY, "RU proc: frame_rx = %d, tti_rx = %d\n", frame_rx, slot_rx);
+  gNBscopeCopy(gNB,
+               gNBRxdataF,
+               ru->common.rxdataF[0],
+               sizeof(c16_t),
+               1,
+               gNB->frame_parms.samples_per_slot_wCP,
+               slot_rx * gNB->frame_parms.samples_per_slot_wCP);
+
+  if (ru->common.rxdata) { // PRACH extraction needs time-domain samples
+    fsn_t now = {.f = frame_rx, .s = slot_rx, .mu = ru->nr_frame_parms->numerology_index};
+    prach_item_t p;
+    while (get_next_nr_prach(&gNB->prach_ru_queue, &now, &p)) {
+      // need to extract RACH data for later processing by rx_nr_prach()
+      rx_nr_prach_ru(&p, ru->common.rxdata, ru->nr_frame_parms, ru->N_TA_offset, gNB->enable_analog_das);
+      bool success = spsc_q_put(&gNB->prach_l1rx_queue, &p, sizeof(p));
+      // assume prach_l1rx_queue never full: prach_ru_queue filled at
+      // constant pace, but prach_l1rx_queue emptied as fast as possible,
+      // see rx_func()
+      DevAssert(success);
+    }
+  }
+}
+
+/* @brief push a TX job for the given slot to the gNB TX pipeline */
+void ru_push_tx_job(PHY_VARS_gNB *gNB, int frame_tx, int slot_tx, int frame_rx, int slot_rx, uint64_t timestamp_tx)
+{
+  notifiedFIFO_elt_t *resTx = newNotifiedFIFO_elt(sizeof(processingData_L1tx_t), 0, &gNB->L1_tx_out, NULL);
+  resTx->key = slot_tx;
+  processingData_L1tx_t *syncMsgTx = NotifiedFifoData(resTx);
+  *syncMsgTx = (processingData_L1tx_t){.gNB = gNB,
+                                       .frame = frame_tx,
+                                       .slot = slot_tx,
+                                       .frame_rx = frame_rx,
+                                       .slot_rx = slot_rx,
+                                       .timestamp_tx = timestamp_tx};
+  pushNotifiedFIFO(&gNB->L1_tx_out, resTx);
+}
+
 void *ru_thread(void *param)
 {
   static int ru_thread_status;
@@ -660,93 +642,33 @@ void *ru_thread(void *param)
   RU_proc_t          *proc    = &ru->proc;
   NR_DL_FRAME_PARMS  *fp      = ru->nr_frame_parms;
   PHY_VARS_gNB *gNB = RC.gNB[0]; // this RU main loop handes only one RU
-  int                ret;
   int                slot     = fp->slots_per_frame-1;
   int                frame    = 1023;
   char               threadname[40];
-  int initial_wait = 0;
 
   bool rx_tti_busy[RU_RX_SLOT_DEPTH] = {false};
+
   // set default return value
   ru_thread_status = 0;
   // set default return value
   sprintf(threadname,"ru_thread %u",ru->idx);
+
   LOG_I(PHY,"Starting RU %d (%s,%s) on cpu %d\n",ru->idx,NB_functions[ru->function],NB_timing[ru->if_timing],sched_getcpu());
-  ru->config = gNB->gNB_config;
 
-  nr_init_frame_parms(&ru->config, fp);
-  nr_dump_frame_parms(fp);
-  nr_phy_init_RU(ru);
-  fill_rf_config(ru, ru->rf_config_file);
-  fill_split7_2_config(&ru->openair0_cfg.split7, &ru->config, fp);
-
-  // Start IF device if any
-  if (ru->nr_start_if) {
-    LOG_I(PHY, "starting transport\n");
-    ret = openair0_transport_load(&ru->ifdevice, &ru->openair0_cfg);
-    AssertFatal(ret == 0, "RU %u: openair0_transport_init() ret %d: cannot initialize transport protocol\n", ru->idx, ret);
-
-    if (ru->ifdevice.get_internal_parameter) {
-      /* it seems the device can "overwrite" (request?) to set the callbacks
-       * for fh_south_in()/fh_south_out() differently */
-      void *t = ru->ifdevice.get_internal_parameter("fh_if4p5_south_in");
-      if (t != NULL)
-        ru->fh_south_in = t;
-      t = ru->ifdevice.get_internal_parameter("fh_if4p5_south_out");
-      if (t != NULL)
-        ru->fh_south_out = t;
-    }
-
-    int cpu = sched_getcpu();
-    if (ru->ru_thread_core > -1 && cpu != ru->ru_thread_core) {
-      /* we start the ru_thread using threadCreate(), which already sets CPU
-       * affinity; let's force it here again as per feature request #732 */
-      cpu_set_t cpuset;
-      CPU_ZERO(&cpuset);
-      CPU_SET(ru->ru_thread_core, &cpuset);
-      int ret = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-      AssertFatal(ret == 0, "Error in pthread_getaffinity_np(): ret: %d, errno: %d", ret, errno);
-      LOG_I(PHY, "RU %d: manually set CPU affinity to CPU %d\n", ru->idx, ru->ru_thread_core);
-    }
-
-    LOG_I(PHY, "Starting IF interface for RU %d, nb_rx %d\n", ru->idx, ru->nb_rx);
-    AssertFatal(ru->nr_start_if(ru) == 0, "Could not start the IF device\n");
-
-  } else if (ru->if_south == LOCAL_RF) { // configure RF parameters only
-    ret = openair0_device_load(&ru->rfdevice,&ru->openair0_cfg);
-    AssertFatal(ret==0,"Cannot connect to local radio\n");
-  }
-
-  if (setup_RU_buffers(ru)!=0) {
-    LOG_E(PHY, "Exiting, cannot initialize RU Buffers\n");
-    exit(-1);
-  }
-
-  LOG_I(PHY, "Signaling main thread that RU %d is ready, sl_ahead %d\n",ru->idx,ru->sl_ahead);
-  pthread_mutex_lock(&RC.ru_mutex);
-  RC.ru_mask &= ~(1<<ru->idx);
-  pthread_cond_signal(&RC.ru_cond);
-  pthread_mutex_unlock(&RC.ru_mutex);
   wait_sync("ru_thread");
 
-  // Start RF device if any
+  // start streaming only after sync, when ru_thread() is about to read
   if (ru->start_rf) {
-    ret = ru->start_rf(ru);
+    int ret = ru->start_rf(ru);
     AssertFatal(ret == 0, "RU %u: start_rf() ret %d: cannot start RF device\n", ru->idx, ret);
     LOG_I(PHY, "RU %d rf device ready\n", ru->idx);
-  } else
-    LOG_I(PHY, "RU %d no rf device\n", ru->idx);
+  }
 
-  LOG_I(PHY, "RU %d RF started cpu_meas_enabled %d\n", ru->idx, cpu_meas_enabled);
-  // start trx write thread
-  if (usrp_tx_thread == 1) {
-    if (ru->start_write_thread) {
-      if (ru->start_write_thread(ru) != 0) {
-        LOG_E(HW, "Could not start tx write thread\n");
-      } else {
-        LOG_I(PHY, "tx write thread ready\n");
-      }
-    }
+  if (usrp_tx_thread == 1 && ru->start_write_thread) {
+    if (ru->start_write_thread(ru) != 0)
+      LOG_E(HW, "Could not start tx write thread\n");
+    else
+      LOG_I(PHY, "tx write thread ready\n");
   }
 
   // This is a forever while loop, it loops over subframes which are scheduled by incoming samples from HW devices
@@ -772,21 +694,6 @@ void *ru_thread(void *param)
     AssertFatal(ru->fh_south_in, "No fronthaul interface at south port");
     ru->fh_south_in(ru, &frame, &slot);
 
-    if (initial_wait == 1 && proc->frame_rx < 300) {
-      if (proc->frame_rx > 0 && ((proc->frame_rx % 100) == 0) && proc->tti_rx == 0) {
-        LOG_D(PHY, "delay processing to let RX stream settle, frame %d (trials %d)\n", proc->frame_rx, ru->rx_fhaul.trials);
-        print_meas(&ru->rx_fhaul, "rx_fhaul", NULL, NULL);
-        reset_meas(&ru->rx_fhaul);
-      }
-      continue;
-    }
-    if (proc->frame_rx>=300)  {
-      initial_wait = 0;
-    }
-    if (initial_wait == 0 && ru->rx_fhaul.trials > 1000) {
-        reset_meas(&ru->rx_fhaul);
-        reset_meas(&ru->tx_fhaul);
-    }
     proc->timestamp_tx = proc->timestamp_rx;
     for (int i = proc->tti_rx; i < proc->tti_rx + ru->sl_ahead; i++)
       proc->timestamp_tx += get_samples_per_slot(i % fp->slots_per_frame, fp);
@@ -812,48 +719,90 @@ void *ru_thread(void *param)
     if (slot_type == NR_UPLINK_SLOT || slot_type == NR_MIXED_SLOT) {
       if (!wait_free_rx_tti(&gNB->L1_rx_out, rx_tti_busy, proc->frame_rx, proc->tti_rx))
         break; // nothing to wait for: we have to stop
-      if (ru->feprx) {
-        ru->feprx(ru,proc->tti_rx);
-        LOG_D(NR_PHY, "Setting %d.%d (%d) to busy\n", proc->frame_rx, proc->tti_rx, proc->tti_rx % RU_RX_SLOT_DEPTH);
-        //LOG_M("rxdata.m","rxs",ru->common.rxdata[0],1228800,1,1);
-        LOG_D(PHY,"RU proc: frame_rx = %d, tti_rx = %d\n", proc->frame_rx, proc->tti_rx);
-        gNBscopeCopy(gNB,
-                     gNBRxdataF,
-                     ru->common.rxdataF[0],
-                     sizeof(c16_t),
-                     1,
-                     gNB->frame_parms.samples_per_slot_wCP,
-                     proc->tti_rx * gNB->frame_parms.samples_per_slot_wCP);
+      ru_rx_slot(ru, gNB, proc->frame_rx, proc->tti_rx);
+    }
 
-        // Do PRACH RU processing
-        fsn_t now = {.f = proc->frame_rx, .s = proc->tti_rx, .mu = fp->numerology_index};
-        prach_item_t p;
-        while (get_next_nr_prach(&gNB->prach_ru_queue, &now, &p)) {
-          // need to extract RACH data for later processing by rx_nr_prach()
-          rx_nr_prach_ru(&p, ru->common.rxdata, ru->nr_frame_parms, ru->N_TA_offset, gNB->enable_analog_das);
-          bool success = spsc_q_put(&gNB->prach_l1rx_queue, &p, sizeof(p));
-          // assume prach_l1rx_queue never full: prach_ru_queue filled at
-          // constant pace, but prach_l1rx_queue emptied as fast as possible,
-          // see rx_func()
-          DevAssert(success);
-        } // end if (prach_id >= 0)
-      } // end if (ru->feprx)
-    } // end if (slot_type == NR_UPLINK_SLOT || slot_type == NR_MIXED_SLOT) {
-
-    notifiedFIFO_elt_t *resTx = newNotifiedFIFO_elt(sizeof(processingData_L1tx_t), 0, &gNB->L1_tx_out, NULL);
-    resTx->key = proc->tti_tx;
-    processingData_L1tx_t *syncMsgTx = NotifiedFifoData(resTx);
-    *syncMsgTx = (processingData_L1tx_t){.gNB = gNB,
-                                         .frame = proc->frame_tx,
-                                         .slot = proc->tti_tx,
-                                         .frame_rx = proc->frame_rx,
-                                         .slot_rx = proc->tti_rx,
-                                         .timestamp_tx = proc->timestamp_tx};
-    pushNotifiedFIFO(&gNB->L1_tx_out, resTx);
+    ru_push_tx_job(gNB, proc->frame_tx, proc->tti_tx, proc->frame_rx, proc->tti_rx, proc->timestamp_tx);
   }
 
   ru_thread_status = 0;
   return &ru_thread_status;
+}
+
+/* attach the RU to all gNBs in its list */
+static void attach_NR_RU(RU_t *ru)
+{
+  AssertFatal(ru->num_gNB > 0, "RU %d not attached to any gNB\n", ru->idx);
+  for (int i = 0; i < ru->num_gNB; i++) {
+    PHY_VARS_gNB *gNB = ru->gNB_list[i];
+    gNB->RU_list[gNB->num_RU++] = ru;
+  }
+}
+
+/* common RU setup: config, frame parameters and buffers */
+static void configure_NR_RU(RU_t *ru)
+{
+  PHY_VARS_gNB *gNB = ru->gNB_list[0];
+
+  *ru->nr_frame_parms = gNB->frame_parms; // carrier frequencies, threequarter_fs
+  ru->config = gNB->gNB_config;
+  nr_init_frame_parms(&ru->config, ru->nr_frame_parms);
+  nr_dump_frame_parms(ru->nr_frame_parms);
+  nr_phy_init_RU(ru);
+}
+
+/* split 8 (LOCAL_RF/REMOTE_IF5): load the device, start the IF interface and spawn ru_thread(),
+ * which starts RF/streaming after sync */
+static void start_split8(RU_t *ru)
+{
+  int ret;
+  if (ru->if_south == REMOTE_IF5) {
+    LOG_I(PHY, "starting transport\n");
+    ret = openair0_transport_load(&ru->ifdevice, &ru->openair0_cfg);
+    AssertFatal(ret == 0, "RU %u: openair0_transport_init() ret %d: cannot initialize transport protocol\n", ru->idx, ret);
+
+    LOG_I(PHY, "Starting IF interface for RU %d, nb_rx %d\n", ru->idx, ru->nb_rx);
+    AssertFatal(ru->nr_start_if(ru) == 0, "Could not start the IF device\n");
+
+  } else if (ru->if_south == LOCAL_RF) { // configure RF parameters only
+    ret = openair0_device_load(&ru->rfdevice,&ru->openair0_cfg);
+    AssertFatal(ret==0,"Cannot connect to local radio\n");
+  }
+
+  if (setup_RU_buffers(ru)!=0) {
+    LOG_E(PHY, "Exiting, cannot initialize RU Buffers\n");
+    exit(-1);
+  }
+
+  threadCreate(&ru->proc.pthread_FH, ru_thread, ru, "ru_thread", ru->ru_thread_core, OAI_PRIORITY_RT_MAX);
+}
+
+/* RU thread pool on num_tp_cores/tp_cores: FEP for split 8, U-plane (de)compression for split 7.2 */
+static void init_ru_tpool(RU_t *ru)
+{
+  int threadCnt = ru->num_tpcores;
+  if (threadCnt < 2)
+    LOG_E(PHY, "Number of threads for gNB should be more than 1. Allocated only %d\n", threadCnt);
+  char pool[80];
+  int s_offset = sprintf(pool,"%d",ru->tpcores[0]);
+  for (int icpu = 1; icpu < threadCnt; icpu++) {
+    s_offset += sprintf(pool + s_offset, ",%d", ru->tpcores[icpu]);
+  }
+  LOG_I(PHY, "RU thread-pool core string %s (size %d)\n", pool, threadCnt);
+  ru->threadPool = malloc(sizeof(tpool_t));
+  initTpool(pool, ru->threadPool, cpumeas(CPUMEAS_GETSTATE));
+}
+
+/* split 7.2 (REMOTE_IF4p5): load the fhi_72 library; oran_fhi72_init() spawns split7_thread() */
+static void start_split72(RU_t *ru)
+{
+  if (ru->num_tpcores > 0)
+    init_ru_tpool(ru);
+  ru->gNB_list[0]->fhi72_transport = calloc_or_fail(1, sizeof(*ru->gNB_list[0]->fhi72_transport));
+  fill_split7_2_config(ru);
+  fhi72_init_t init = (fhi72_init_t)load_transport_shlib("oran_fhi72_init");
+  int ret = init(ru->gNB_list[0]);
+  AssertFatal(ret == 0, "Cannot start split7_thread %u\n", ru->idx);
 }
 
 int start_streaming(RU_t *ru) {
@@ -863,9 +812,8 @@ int start_streaming(RU_t *ru) {
 
 int nr_start_if(struct RU_t_s *ru)
 {
-  if (ru->if_south <= REMOTE_IF5)
-    for (int i = 0; i < ru->nb_rx; i++)
-      ru->openair0_cfg.rxbase[i] = ru->common.rxdata[i];
+  for (int i = 0; i < ru->nb_rx; i++)
+    ru->openair0_cfg.rxbase[i] = ru->common.rxdata[i];
   ru->openair0_cfg.rxsize = ru->nr_frame_parms->samples_per_subframe*10;
   return ru->ifdevice.trx_start_func(&ru->ifdevice);
 }
@@ -892,12 +840,6 @@ void kill_NR_RU_proc(int inst) {
   RU_t *ru = RC.ru[inst];
   RU_proc_t *proc = &ru->proc;
 
-  if (ru->if_south != REMOTE_IF4p5) {
-    abortTpool(ru->threadPool);
-    abortNotifiedFIFO(ru->respfeprx);
-    abortNotifiedFIFO(ru->respfeptx);
-  }
-
   /* Note: it seems pthread_FH and and FEP thread below both use
    * mutex_fep/cond_fep. Thus, we unlocked above for pthread_FH above and do
    * the same for FEP thread below again (using broadcast() to ensure both
@@ -906,26 +848,42 @@ void kill_NR_RU_proc(int inst) {
   proc->instance_cnt_fep[0] = 0;
   pthread_cond_broadcast(proc->cond_fep);
   pthread_mutex_unlock(proc->mutex_fep);
-  pthread_join(proc->pthread_FH, NULL);
+
+  /* Join the RU thread BEFORE aborting the RU thread pool: ru_thread() is a
+   * producer of that pool (nr_fep_tp()/feptx push tasks on every UL/DL slot).
+   * abortTpool() frees the pool's queues, so a push from ru_thread() after
+   * that point races a destroyed mutex (EINVAL) and asserts. oai_exit is
+   * already set at this point and the RF reads are non-blocking, so the join
+   * returns promptly. */
+  if (proc->pthread_FH) {
+    LOG_I(PHY, "Stopping RU %d processing thread\n", inst);
+    pthread_join(proc->pthread_FH, NULL);
+  }
+
+  // split 7.2 has a pool only if num_tp_cores is configured
+  if (ru->threadPool)
+    abortTpool(ru->threadPool);
+  if (ru->if_south != REMOTE_IF4p5) {
+    abortNotifiedFIFO(ru->respfeprx);
+    abortNotifiedFIFO(ru->respfeptx);
+  }
 
   // everything should be stopped now, we can safely stop the RF device
-  if (ru->stop_rf == NULL) {
-    LOG_W(PHY, "No stop_rf() for RU %d defined, cannot stop RF!\n", ru->idx);
-    return;
+  if (ru->stop_rf) {
+    int rc = ru->stop_rf(ru);
+    if (rc != 0) {
+      LOG_W(PHY, "stop_rf() returned %d, RU %d RF device did not stop properly!\n", rc, ru->idx);
+      return;
+    }
+    LOG_I(PHY, "RU %d RF device stopped\n",ru->idx);
   }
-  int rc = ru->stop_rf(ru);
-  if (rc != 0) {
-    LOG_W(PHY, "stop_rf() returned %d, RU %d RF device did not stop properly!\n", rc, ru->idx);
-    return;
-  }
-  LOG_I(PHY, "RU %d RF device stopped\n",ru->idx);
 }
 
-void set_function_spec_param(RU_t *ru)
+/* split 8 (LOCAL_RF/REMOTE_IF5): RU callbacks and front-end thread pool */
+static void init_split8(RU_t *ru)
 {
   switch (ru->if_south) {
     case LOCAL_RF:   // this is an RU with integrated RF (RRU, gNB)
-      reset_meas(&ru->rx_fhaul);
       AssertFatal(ru->function == gNodeB_3GPP, "ru->function %d not supported for LOCAL_RF\n", ru->function);
       ru->feprx = nr_fep_tp; // this is frequency-shift + DFTs
       ru->feptx_ofdm = nr_feptx_tp; // this is fep with idft and precoding
@@ -933,6 +891,7 @@ void set_function_spec_param(RU_t *ru)
       ru->nr_start_if = NULL; // no if interface
       ru->fh_south_in = rx_rf; // local synchronous RF RX
       ru->fh_south_out = tx_rf; // local synchronous RF TX
+      ru->fh_south_ctrl = ctrl_rf; // beam API
       ru->start_rf = start_rf; // need to start the local RF interface
       ru->stop_rf = stop_rf;
       ru->start_write_thread = start_write_thread; // starting RF TX in different thread
@@ -950,30 +909,22 @@ void set_function_spec_param(RU_t *ru)
       ru->nr_start_if = nr_start_if; // need to start if interface for IF5
       break;
 
-    case REMOTE_IF4p5:
-      ru->feprx = NULL; // DFTs
-      ru->feptx_prec = nr_feptx_prec; // Precoding operation
-      ru->feptx_ofdm = NULL; // no OFDM mod
-      ru->fh_south_in = NULL;
-      ru->fh_south_out = NULL;
-      ru->start_rf = NULL; // no local RF
-      ru->stop_rf = NULL;
-      ru->start_write_thread = NULL;
-      ru->nr_start_if = nr_start_if; // need to start if interface for IF4p5
-      break;
-
     default:
       LOG_E(PHY, "RU with invalid or unknown southbound interface type %d\n", ru->if_south);
       break;
   } // switch on interface type
+
+  init_ru_tpool(ru);
+  // FEP RX result FIFO
+  ru->respfeprx = malloc(sizeof(notifiedFIFO_t));
+  initNotifiedFIFO(ru->respfeprx);
+  // FEP TX result FIFO
+  ru->respfeptx = malloc(sizeof(notifiedFIFO_t));
+  initNotifiedFIFO(ru->respfeptx);
 }
 
 void init_NR_RU(configmodule_interface_t *cfg, char *rf_config_file)
 {
-  // create status mask
-  RC.ru_mask = 0;
-  pthread_mutex_init(&RC.ru_mutex,NULL);
-  pthread_cond_init(&RC.ru_cond,NULL);
   // read in configuration file)
   NRRCconfig_RU(cfg);
   LOG_I(PHY,"number of L1 instances %d, number of RU %d, number of CPU cores %d\n",RC.nb_nr_L1_inst,RC.nb_RU,get_nprocs());
@@ -985,87 +936,33 @@ void init_NR_RU(configmodule_interface_t *cfg, char *rf_config_file)
     ru->rf_config_file = rf_config_file;
     ru->idx            = ru_id;
     ru->ts_offset      = 0;
-    // use gNB_list[0] as a reference for RU frame parameters
-    // NOTE: multiple CC_id are not handled here yet!
-
-    if (ru->num_gNB > 0) {
-      LOG_D(PHY, "%s() RC.ru[%d].num_gNB:%d ru->gNB_list[0]:%p RC.gNB[0]:%p rf_config_file:%s\n", __FUNCTION__, ru_id, ru->num_gNB, ru->gNB_list[0], RC.gNB[0], ru->rf_config_file);
-
-      if (ru->gNB_list[0] == 0) {
-        LOG_E(PHY,"%s() DJP - ru->gNB_list ru->num_gNB are not initialized - so do it manually\n", __FUNCTION__);
-        ru->gNB_list[0] = RC.gNB[0];
-        ru->num_gNB=1;
-      }
-    }
-
-
-    PHY_VARS_gNB *gNB_RC = NULL;
-    PHY_VARS_gNB *gNB0 = NULL;
-    if (RC.nb_nr_L1_inst > 0) {
-      gNB_RC = RC.gNB[0];
-      gNB0 = ru->gNB_list[0];
-    }
     LOG_D(PHY, "RU FUnction:%d ru->if_south:%d\n", ru->function, ru->if_south);
 
-    if (gNB0) {
-      if (gNB_RC) {
-        LOG_D(PHY, "Copying frame parms from gNB in RC to gNB %d in ru %d and frame_parms in ru\n", gNB0->Mod_id, ru->idx);
-        *ru->nr_frame_parms = gNB_RC->frame_parms;
-        gNB0->frame_parms = gNB_RC->frame_parms;
-        // attach all RU to all gNBs in its list/
-        LOG_D(PHY,"ru->num_gNB:%d gNB0->num_RU:%d\n", ru->num_gNB, gNB0->num_RU);
-        for (int i = 0; i < ru->num_gNB; i++) {
-          gNB0 = ru->gNB_list[i];
-          gNB0->RU_list[gNB0->num_RU++] = ru;
-        }
-      }
-    }
-
-    set_function_spec_param(ru);
-
+    // NOTE: multiple CC_id are not handled here yet!
+    attach_NR_RU(ru);
+    configure_NR_RU(ru);
     // init RU_proc -> needed for timing alignment
     ru->proc = (RU_proc_t){.ru = ru, .first_rx = 1, .first_tx = 1};
 
-    if (ru->if_south != REMOTE_IF4p5) {
-      int threadCnt = ru->num_tpcores;
-      if (threadCnt < 2)
-        LOG_E(PHY, "Number of threads for gNB should be more than 1. Allocated only %d\n", threadCnt);
-      char pool[80];
-      int s_offset = sprintf(pool,"%d",ru->tpcores[0]);
-      for (int icpu = 1; icpu < threadCnt; icpu++) {
-        s_offset += sprintf(pool + s_offset, ",%d", ru->tpcores[icpu]);
-      }
-      LOG_I(PHY, "RU thread-pool core string %s (size %d)\n", pool, threadCnt);
-      ru->threadPool = malloc(sizeof(tpool_t));
-      initTpool(pool, ru->threadPool, cpumeas(CPUMEAS_GETSTATE));
-      // FEP RX result FIFO
-      ru->respfeprx = malloc(sizeof(notifiedFIFO_t));
-      initNotifiedFIFO(ru->respfeprx);
-      // FEP TX result FIFO
-      ru->respfeptx = malloc(sizeof(notifiedFIFO_t));
-      initNotifiedFIFO(ru->respfeptx);
+    if (ru->if_south == REMOTE_IF4p5) {
+      start_split72(ru);
+    } else {
+      init_split8(ru);
+      fill_rf_config(ru, ru->rf_config_file);
+      start_split8(ru);
     }
   } // for ru_id
-
-  LOG_D(HW,"[nr-softmodem.c] RU threads created\n");
-}
-
-void start_NR_RU()
-{
-  RU_t *ru = RC.ru[0];
-  threadCreate(&ru->proc.pthread_FH, ru_thread, ru, "ru_thread", ru->ru_thread_core, OAI_PRIORITY_RT_MAX);
 }
 
 void stop_RU(int nb_ru) {
   for (int inst = 0; inst < nb_ru; inst++) {
-    LOG_I(PHY, "Stopping RU %d processing threads\n", inst);
     kill_NR_RU_proc(inst);
   }
 }
 
 /* --------------------------------------------------------*/
 /* from here function to use configuration module          */
-static void NRRCconfig_RU(configmodule_interface_t *cfg)
+void NRRCconfig_RU(configmodule_interface_t *cfg)
 {
   paramdef_t RUParams[] = RUPARAMS_DESC;
   paramlist_def_t RUParamList = {CONFIG_STRING_RU_LIST, NULL, 0};
@@ -1075,20 +972,24 @@ static void NRRCconfig_RU(configmodule_interface_t *cfg)
     return;
 
   RC.ru = (RU_t **)malloc(RC.nb_RU * sizeof(RU_t *));
-  RC.ru_mask = (1 << RC.nb_RU) - 1;
 
   for (int j = 0; j < RC.nb_RU; j++) {
     RU_t *ru = RC.ru[j] = calloc(1, sizeof(*RC.ru[j]));
     ru->idx = j;
     ru->nr_frame_parms = calloc(1, sizeof(*ru->nr_frame_parms));
     paramdef_t *param = RUParamList.paramarray[j];
+    // RUPARAMS_DESC is shared with LTE, where do_precoding is used
+    AssertFatal(!config_isparamset(param, RU_DO_PRECODING), "RU %d: do_precoding is not supported in NR, remove it from the configuration\n", j);
     if (RC.nb_nr_L1_inst > 0)
       ru->num_gNB = param[RU_ENB_LIST_IDX].numelt;
     else
       ru->num_gNB = 0;
 
-    for (int i = 0; i < ru->num_gNB; i++)
-      ru->gNB_list[i] = RC.gNB[param[RU_ENB_LIST_IDX].iptr[i]];
+    for (int i = 0; i < ru->num_gNB; i++) {
+      int gnb_idx = param[RU_ENB_LIST_IDX].iptr[i];
+      AssertFatal(gnb_idx >= 0 && gnb_idx < RC.nb_nr_L1_inst, "RU %d: invalid gNB instance %d\n", j, gnb_idx);
+      ru->gNB_list[i] = RC.gNB[gnb_idx];
+    }
 
     if (config_isparamset(param, RU_SDR_ADDRS)) {
       ru->openair0_cfg.sdr_addrs = strdup(*param[RU_SDR_ADDRS].strptr);
@@ -1209,6 +1110,9 @@ static void NRRCconfig_RU(configmodule_interface_t *cfg)
     ru->openair0_cfg.rxfh_cores[0] = *param[RU_RXFH_CORE_ID].iptr;
     ru->openair0_cfg.txfh_cores[0] = *param[RU_TXFH_CORE_ID].iptr;
     ru->num_tpcores = *param[RU_NUM_TP_CORES].iptr;
+    // split 7.2 (de)compresses inline unless a pool is configured explicitly
+    if (ru->if_south == REMOTE_IF4p5 && !config_isparamset(param, RU_NUM_TP_CORES))
+      ru->num_tpcores = 0;
     ru->half_slot_parallelization = *param[RU_HALF_SLOT_PARALLELIZATION].iptr;
     ru->ru_thread_core = *param[RU_RU_THREAD_CORE].iptr;
     LOG_D(PHY, "[RU %d] Setting half-slot parallelization to %d\n", j, ru->half_slot_parallelization);

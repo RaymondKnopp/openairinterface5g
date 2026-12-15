@@ -5,26 +5,31 @@
 </h1>
 
 <p align="center">
-    <a href="https://github.com/duranta-project/openairinterface5g/blob/develop/LICENSE"><img src="https://img.shields.io/badge/license-CSSL--v1.0-blue" alt="License"></a>
-    <a href="https://releases.ubuntu.com/22.04/"><img src="https://img.shields.io/badge/OS-Ubuntu22-Green" alt="Supported OS Ubuntu 22"></a>
-    <a href="https://releases.ubuntu.com/24.04/"><img src="https://img.shields.io/badge/OS-Ubuntu24-Green" alt="Supported OS Ubuntu 24"></a>
-    <a href="https://releases.ubuntu.com/26.04/"><img src="https://img.shields.io/badge/OS-Ubuntu26-Green" alt="Supported OS Ubuntu 26"></a>
-    <a href="https://www.redhat.com/en/technologies/linux-platforms/enterprise-linux"><img src="https://img.shields.io/badge/OS-RHEL9-Green" alt="Supported OS RHEL9"></a>
-    <a href="https://getfedora.org/en/workstation/"><img src="https://img.shields.io/badge/OS-Fedora44-Green" alt="Supported OS Fedora 44"></a>
+    <a href="https://github.com/duranta-project/openairinterface5g/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-rebeccapurple?style=flat-square&logo=github" alt="Release v3.0.0"></a>
+    <a href="https://github.com/duranta-project/openairinterface5g/blob/develop/LICENSE"><img src="https://img.shields.io/badge/license-CSSL--v1.0-rebeccapurple" alt="License"></a>
 </p>
 
 <p align="center">
-    <a href="https://jenkins-oai.eurecom.fr/job/RAN-Ubuntu-Image-Builder/"><img src="https://img.shields.io/jenkins/build?jobUrl=https%3A%2F%2Fjenkins-oai.eurecom.fr%2Fjob%2FRAN-Ubuntu-Image-Builder%2F&label=build-Ubuntu-x86%20Images"></a>
-    <a href="https://jenkins-oai.eurecom.fr/job/RAN-RHEL-Cluster-Image-Builder/"><img src="https://img.shields.io/jenkins/build?jobUrl=https%3A%2F%2Fjenkins-oai.eurecom.fr%2Fjob%2FRAN-RHEL-Cluster-Image-Builder%2F&label=build-RHEL-Cluster%20Images"></a>
-    <a href="https://jenkins-oai.eurecom.fr/job/RAN-Ubuntu-ARM-Image-Builder/"><img src="https://img.shields.io/jenkins/build?jobUrl=https%3A%2F%2Fjenkins-oai.eurecom.fr%2Fjob%2FRAN-Ubuntu-ARM-Image-Builder%2F&label=build-Ubuntu-ARM%20Images"></a>
+    <a href="https://releases.ubuntu.com/22.04/"><img src="https://img.shields.io/badge/Ubuntu-22.04-E95420?logo=ubuntu&logoColor=white" alt="Supported OS Ubuntu 22"></a>
+    <a href="https://releases.ubuntu.com/24.04/"><img src="https://img.shields.io/badge/Ubuntu-24.04-E95420?logo=ubuntu&logoColor=white" alt="Supported OS Ubuntu 24"></a>
+    <a href="https://releases.ubuntu.com/26.04/"><img src="https://img.shields.io/badge/Ubuntu-26.04-E95420?logo=ubuntu&logoColor=white" alt="Supported OS Ubuntu 26"></a>
+    <a href="https://www.redhat.com/en/technologies/linux-platforms/enterprise-linux"><img src="https://img.shields.io/badge/RHEL-9-EE0000?logo=redhat&logoColor=white" alt="Supported OS RHEL9"></a>
+    <a href="https://www.centos.org/centos-stream/"><img src="https://img.shields.io/badge/CentOS_Stream-10-262577?logo=centos&logoColor=white" alt="Supported OS CentOS Stream 10"></a>
+    <a href="https://rockylinux.org/"><img src="https://img.shields.io/badge/Rocky-9-10B981?logo=rockylinux&logoColor=white" alt="Supported OS Rocky 9"></a>
+    <a href="https://fedoraproject.org/"><img src="https://img.shields.io/badge/Fedora-44-51A2DA?logo=fedora&logoColor=white" alt="Supported OS Fedora 44"></a>
+    <a href="https://fedoraproject.org/"><img src="https://img.shields.io/badge/Fedora-45-51A2DA?logo=fedora&logoColor=white" alt="Supported OS Fedora 45"></a>
+    <a href="https://www.debian.org/releases/bullseye/"><img src="https://img.shields.io/badge/Debian-11-A81D33?logo=debian&logoColor=white" alt="Supported OS Debian 11"></a>
+    <a href="https://www.debian.org/releases/bookworm/"><img src="https://img.shields.io/badge/Debian-12-A81D33?logo=debian&logoColor=white" alt="Supported OS Debian 12"></a>
+    <a href="https://www.debian.org/releases/trixie/"><img src="https://img.shields.io/badge/Debian-13-A81D33?logo=debian&logoColor=white" alt="Supported OS Debian 13"></a>
 </p>
 
 <p align="center">
-  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-gnb"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-gnb?label=gNB%20docker%20pulls"></a>
-  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-nr-ue"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-nr-ue?label=NR-UE%20docker%20pulls"></a>
-  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-enb"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-enb?label=eNB%20docker%20pulls"></a>
-  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-lte-ue"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-lte-ue?label=LTE-UE%20docker%20pulls"></a>
-  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-nr-cuup"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-nr-cuup?label=NR-CUUP%20docker%20pulls"></a>
+  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-gnb"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-gnb?label=gNB%20docker%20pulls&color=2496ED"></a>
+  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-nr-ue"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-nr-ue?label=nrUE%20docker%20pulls&color=2496ED"></a>
+  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-enb"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-enb?label=eNB%20docker%20pulls&color=2496ED"></a>
+  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-lte-ue"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-lte-ue?label=lteUE%20docker%20pulls&color=2496ED"></a>
+  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-nr-cuup"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-nr-cuup?label=nr-cuup%20docker%20pulls&color=2496ED"></a>
+  <a href="https://hub.docker.com/r/oaisoftwarealliance/oai-gnb-fhi72"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/oaisoftwarealliance/oai-gnb-fhi72?label=gnb-fhi72%20docker%20pulls&color=2496ED"></a>
 </p>
 
 # Duranta - OpenAirInterface
@@ -34,85 +39,116 @@ wireless software stack for 4G, 5G and future networking technologies. It
 supports simulation, prototyping, and end-to-end deployments on
 Commercial-Off-The-Shelf (COTS) hardware. Built for research and
 experimentation, it provides standard-compliant interfaces and is released
-under the Collaborative Standards Software License (CSSL).
+under the Collaborative Standards Software License v1.0 (CSSL).
 
 ## License
 
- *  [OAI License Model](http://www.openairinterface.org/?page_id=101)
- *  [CSSL v1.0](http://www.openairinterface.org/?page_id=698)
-
-The source code is distributed under [**CSSL v1.0**](LICENSE).
+The source code is distributed under [**CSSL v1.0**](./LICENSE).
 Some files, such as for orchestration, are distributed under
 [MIT license](./LICENSES/preferred/MIT.txt). Documentation is distributed under
-[Creative Commons Attribution 4.0 International license](LICENSES/preferred/CC-BY-4.0.txt).
+[Creative Commons Attribution 4.0 International license](./LICENSES/preferred/CC-BY-4.0.txt).
 
 All the files without an explicit copyright header have an implicit "Copyright
 of OpenAirInterface Authors".
 
-Please see [NOTICE](NOTICE) for other licenses which are used in the software.
+Please see [NOTICE](./NOTICE) for other licenses which are used in the software,
+and [LICENSES](./LICENSES/) for the full license texts.
 
-In the past OAI source code has been re-licensed sometimes, here is the
+In the past OAI source code has been re-licensed several times, here is the
 history:
 
-1. CSSL v1.0 starting tag 2026.w14
-2. OAI Public License v1.1 starting tag v1.0 till af4b0d53
-3. OAI Public License v1.0: starting tag v.04 till v1.0
-4. GPL 3: starting tag v.0 till v.04 (only initial implementation of 4G)
+1. [CSSL v1.0](./LICENSE): starting tag `2026.w14`
+2. [OAI Public License v1.1](./LICENSES/deprecated/OAI-PL-v1.1.txt): starting tag `v0.6.1` till `af4b0d53e9f4c3bf0e5f82f58781eac07f312b86`
+3. [OAI Public License v1.0](https://github.com/duranta-project/openairinterface5g/blob/v0.4/LICENSE): starting tag `v0.4` till `v0.6.1`
+4. [GPL 3](https://github.com/duranta-project/openairinterface5g/blob/v0.3/COPYING): starting tag `v0.1` till `v0.4` (only initial implementation of 4G)
 
-## Where to Start
+## Getting Started
 
- *  [General overview of documentation](./doc/README.md)
- *  [The implemented features](./doc/FEATURE_SET.md)
- *  [System Requirements for Using OAI Stack](./doc/system_requirements.md)
- *  [How to build](./doc/BUILD.md)
- *  [How to run the modems](./doc/RUNMODEM.md)
+The [documentation overview](./doc/README.md) is the entry point to all
+guides, tutorials, and design documents. To contribute, read the
+[contributing guidelines](./CONTRIBUTING.md). Sub-system documentation may also
+live in the corresponding directories; to list all READMEs, run
+`find . -iname "readme*"`.
 
-Not all information is available in a central place, and information for
-specific sub-systems might be available in the corresponding sub-directories.
-To find all READMEs, this command might be handy:
+Stable releases are listed on the
+[releases page](https://github.com/duranta-project/openairinterface5g/releases)
+with notable changes in the [changelog](./CHANGELOG.md). Weekly integration
+tags (`YYYY.wXX`) mark the integration branches merged into `develop`.
 
-```
-find . -iname "readme*"
-```
+## RAN Repository Structure
 
-## RAN repository structure
-
-The OpenAirInterface (OAI) software is composed of the following parts: 
+The repository is organized as follows:
 
 ```
 openairinterface5g
-├── charts
-├── ci-scripts        : Meta-scripts used by the OSA CI process. Contains also configuration files used day-to-day by CI.
-├── CMakeLists.txt    : Top-level CMakeLists.txt for building
-├── cmake_targets     : Build utilities to compile (simulation, emulation and real-time platforms), and generated build files.
-├── common            : Some common OAI utilities, some other tools can be found at openair2/UTILS.
+├── .github           : GitHub workflows and repository configuration
+├── LICENSES          : Preferred, deprecated, and exception license texts
+├── charts            : Helm charts for running 4G and 5G physical simulators
+├── ci-scripts        : OAI CI framework, test scenarios, and configuration files
+├── CMakeLists.txt    : Top-level CMake configuration
+├── cmake_targets     : Build and dependency-management utilities
+├── common            : Common configuration, utilities, and shared infrastructure
 ├── doc               : Documentation
-├── docker            : Dockerfiles to build for Ubuntu and RHEL
-├── executables       : Top-level executable source files (gNB, eNB, ...)
-├── maketags          : Script to generate emacs tags.
-├── nfapi             : (n)FAPI code for MAC-PHY interface
-├── openair1          : Layer 1 (3GPP LTE Rel-10/12 PHY, NR Rel-15 PHY)
-├── openair2          : Layer 2 (3GPP LTE Rel-10 MAC/RLC/PDCP/RRC/X2AP, LTE Rel-14 M2AP, NR Rel-15+ MAC/RLC/PDCP/SDAP/RRC/X2AP/F1AP/E1AP), E2AP
-├── openair3          : Layer 3 (3GPP LTE Rel-10 S1AP/GTP, NR Rel-15 NGAP/GTP)
-├── openshift         : OpenShift helm charts for some deployment options of OAI
-├── radio             : Drivers for various radios such as USRP, AW2S, RFsim, 7.2 FHI, ...
-├── targets           : Some configuration files; only historical relevance, and might be deleted in the future
-└── tools             : Tools for use by the developers/ci machines: code analysis and formatting
+├── docker            : Dockerfiles for building Ubuntu and CentOS Stream images
+├── executables       : Top-level gNB, eNB, UE, CU, DU, and O-RU entry points
+├── fronthaul         : Native OAI 7.2x fronthaul implementation
+├── maketags          : Script to generate Emacs tags
+├── nfapi             : FAPI and nFAPI implementations for the MAC-PHY interface
+├── openair1          : LTE and NR physical layer
+├── openair2          : MAC, RLC, PDCP, SDAP, RRC, and application protocols
+├── openair3          : NAS, S1AP, NGAP, GTP, and related layer-3 protocols
+├── openshift         : OpenShift build configs and image streams used by CI
+├── radio             : Radio and simulation drivers
+├── targets           : Example configuration files and legacy resources
+├── tests             : Component and integration tests
+└── tools             : Developer and CI analysis, formatting, and plotting tools
 ```
 
-## How to get support from the Community
+## Governance
 
-You can ask your question on the [mailing lists](https://github.com/duranta-project/openairinterface5g/wiki/MailingList).
+This repository is part of [Duranta](https://lfnetworking.org/projects/duranta/),
+an [LF Networking](https://lfnetworking.org/) project overseen by its Technical
+Steering Committee (TSC). See the
+[governance repository](https://github.com/duranta-project/governance) for:
 
-Your email should contain below information:
+- [Technical Charter](https://github.com/duranta-project/governance/blob/main/Duranta_Project_Technical_Charter.pdf)
+- [Contributor License Agreement](https://github.com/duranta-project/governance/blob/main/docs/easy_cla_process.md)
+- [TSC members, maintainers, and collaborators](https://github.com/duranta-project/governance/blob/main/CONTRIBUTING.md)
 
-- A clear subject in your email.
-- For all the queries there should be [Query\] in the subject of the email and for problems there should be [Problem\].
-- In case of a problem, add a small description.
-- Do not share any photos unless you want to share a diagram.
-- OAI gNB/DU/CU/CU-CP/CU-UP configuration file in `.conf` format only.
-- Logs of OAI gNB/DU/CU/CU-CP/CU-UP in `.log` or `.txt` format only.
-- In case your question is related to performance, include a small description of the machine (Operating System, Kernel version, CPU, RAM and networking card) and diagram of your testing environment.
-- Known/open issues are present on [Github](https://github.com/duranta-project/openairinterface5g/issues), so keep checking.
+Governance decisions are discussed in the
+[TSC Meetings](https://github.com/duranta-project/openairinterface5g/wiki/Technical-Steering-Committee-(TSC)--Meeting).
 
-Always remember a structured email will help us understand your issues quickly.
+## Community and Support
+
+Before asking a question or reporting an issue, check the existing
+[issues](https://github.com/duranta-project/openairinterface5g/issues) and
+[discussions](https://github.com/duranta-project/openairinterface5g/discussions).
+
+- [GitHub Issues](https://github.com/duranta-project/openairinterface5g/issues):
+  report bugs and request features.
+- [GitHub Discussions](https://github.com/duranta-project/openairinterface5g/discussions):
+  ask questions, share ideas, and follow announcements.
+- [Mailing Lists](https://github.com/duranta-project/openairinterface5g/wiki/MailingList):
+  technical questions and troubleshooting by email.
+- [Developer Meetings](https://github.com/duranta-project/openairinterface5g/wiki/Developer-Meetings):
+  follow ongoing development and technical discussions.
+- [Security Policy](./SECURITY.md): how to report security vulnerabilities.
+
+### What to Include in Your Request
+
+To get a quick answer, include:
+
+- A clear subject, prefixed with `[Query]` for questions or `[Problem]` for
+  problems (mailing lists).
+- For problems, a short description and the steps to reproduce it.
+- The commit (`git rev-parse HEAD`) or release tag you are using, and any
+  local changes or patches (`git diff`).
+- The command line used to start the affected gNB, DU, CU, CU-CP, CU-UP, or UE.
+- Configuration files (`.conf` or `.yaml`) and logs (`.log` or `.txt`) of the
+  affected gNB, DU, CU, CU-CP, CU-UP, or UE.
+- For performance questions, the OS, kernel version, CPU, RAM, network card,
+  and a diagram of your setup.
+- Diagrams rather than photos or screenshots, whenever possible.
+- Whether you used an AI tool to write the request or analyze the problem,
+  as `TOOL-NAME: LLM-MODEL-VERSION`. Keep AI-generated text short and to the
+  point; do not submit long AI-written descriptions.

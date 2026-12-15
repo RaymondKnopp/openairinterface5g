@@ -6,7 +6,7 @@
 #include "nr_polar_psbch_defs.h"
 #include "common/utils/LOG/log.h"
 
-#define PolarKey ((messageType << 24) | (messageLength << 8) | aggregation_level)
+#define PolarKey (((uint64_t)messageType << 48) | ((uint64_t)messageLength << 32) | (uint32_t)aggregation_level)
 static t_nrPolar_params *PolarList = NULL;
 pthread_mutex_t PolarListMutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -46,7 +46,7 @@ static void nr_polar_delete(void)
   pthread_mutex_unlock(&PolarListMutex);
 }
 
-t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, uint8_t aggregation_level)
+t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, int aggregation_level)
 {
   // The lock is weak, because we never delete in the list, only at exit time
   // therefore, returning t_nrPolar_params * from the list is safe for future usage
@@ -96,7 +96,10 @@ t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, ui
     // printf("Initializing polar parameters for PBCH (K %d, E
     // %d)\n",newPolarInitNode->payloadBits,newPolarInitNode->encoderLength);
 
-  } else if (messageType == NR_POLAR_DCI_MESSAGE_TYPE) {
+  } else if (messageType == NR_POLAR_DCI_MESSAGE_TYPE || messageType == NR_POLAR_SCI_MESSAGE_TYPE
+             || messageType == NR_POLAR_SCI2_MESSAGE_TYPE) {
+    // SCI formats 1-A and 2-x share the DCI polar parameters (TS 38.212 Sec. 8.3.3, 8.4.4),
+    // only the rate matching output length E differs.
     newPolarInitNode->n_max = NR_POLAR_DCI_N_MAX;
     newPolarInitNode->i_il = NR_POLAR_DCI_I_IL;
     newPolarInitNode->i_seg = NR_POLAR_DCI_I_SEG;
@@ -105,17 +108,22 @@ t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, ui
     newPolarInitNode->i_bil = NR_POLAR_DCI_I_BIL;
     newPolarInitNode->crcParityBits = NR_POLAR_DCI_CRC_PARITY_BITS;
     newPolarInitNode->payloadBits = messageLength;
-    newPolarInitNode->encoderLength = aggregation_level * 108;
+    if (messageType == NR_POLAR_SCI_MESSAGE_TYPE)
+      // aggregation_level holds the PSCCH size in PRBs: 9 payload REs per PRB, QPSK
+      newPolarInitNode->encoderLength = aggregation_level * 18;
+    else if (messageType == NR_POLAR_SCI2_MESSAGE_TYPE)
+      // aggregation_level holds the number of SCI-2 REs on PSSCH, QPSK
+      newPolarInitNode->encoderLength = aggregation_level * 2;
+    else
+      newPolarInitNode->encoderLength = aggregation_level * 108;
     newPolarInitNode->crcCorrectionBits = NR_POLAR_DCI_CRC_ERROR_CORRECTION_BITS;
     newPolarInitNode->crc_generator_matrix =
         crc24c_generator_matrix(newPolarInitNode->payloadBits + newPolarInitNode->crcParityBits); // G_P
     // printf("Initializing polar parameters for DCI (K %d, E %d, L
     // %d)\n",newPolarInitNode->payloadBits,newPolarInitNode->encoderLength,aggregation_level);
 
-  } else if (messageType == NR_POLAR_UCI_PUCCH_MESSAGE_TYPE) {
-    AssertFatal(aggregation_level > 2,
-                "Aggregation level (%d) for PUCCH 2 encoding is NPRB and should be > 2\n",
-                aggregation_level);
+  } else if (messageType == NR_POLAR_UCI_PUCCH_MESSAGE_TYPE || messageType == NR_POLAR_UCI_PUSCH_MESSAGE_TYPE) {
+    AssertFatal(aggregation_level > 2, "Aggregation level %d for PUCCH 2 encoding is NPRB and should be > 2\n", aggregation_level);
     AssertFatal(messageLength > 11, "Message length %d is too short for polar encoding of UCI\n", messageLength);
 
     // TS 38.212 - Section 6.3.1.2.1 UCI encoded by Polar code
@@ -127,7 +135,9 @@ t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, ui
     } else {
       AssertFatal(1 == 0, "L = %i is an invalid value\n", L);
     }
-    newPolarInitNode->encoderLength = aggregation_level * 16;
+
+    // For UCI on PUSCH the encoder length (value E at rate matching output) is computed outside and passed as aggregation level
+    newPolarInitNode->encoderLength = messageType == NR_POLAR_UCI_PUCCH_MESSAGE_TYPE ? aggregation_level * 16 : aggregation_level;
     newPolarInitNode->i_seg = 0;
     if ((messageLength >= 360 && newPolarInitNode->encoderLength >= 1088) || (messageLength >= 1013)) {
       newPolarInitNode->i_seg = 1;
@@ -135,8 +145,8 @@ t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, ui
     }
 
     // TS 38.212 - Section 6.3.1.3.1 UCI encoded by Polar code
-    newPolarInitNode->n_max = NR_POLAR_PUCCH_N_MAX;
-    newPolarInitNode->i_il = NR_POLAR_PUCCH_I_IL;
+    newPolarInitNode->n_max = NR_POLAR_UCI_N_MAX;
+    newPolarInitNode->i_il = NR_POLAR_UCI_I_IL;
     newPolarInitNode->crcParityBits = L;
     int Kr = messageLength + L;
     if (Kr >= 18 && Kr <= 25) {
@@ -153,7 +163,7 @@ t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, ui
       AssertFatal(1 == 0, "Kr = %i is an invalid value\n", Kr);
     }
 
-    newPolarInitNode->i_bil = NR_POLAR_PUCCH_I_BIL;
+    newPolarInitNode->i_bil = NR_POLAR_UCI_I_BIL;
     newPolarInitNode->payloadBits = messageLength;
     newPolarInitNode->crcCorrectionBits = NR_POLAR_PUCCH_CRC_ERROR_CORRECTION_BITS;
     // LOG_D(PHY,"New polar node, encoderLength %d, aggregation_level %d\n",newPolarInitNode->encoderLength,aggregation_level);
@@ -230,8 +240,7 @@ t_nrPolar_params *nr_polar_params(int8_t messageType, uint16_t messageLength, ui
 
 void nr_polar_print_polarParams()
 {
-  uint8_t i = 0;
-
+  int i = 0;
   if (PolarList == NULL) {
     printf("polarParams is empty.\n");
   } else {
@@ -239,14 +248,13 @@ void nr_polar_print_polarParams()
     while (polarParams != NULL) {
       printf("polarParams[%d] = %d, %d, %d\n",
              i,
-             polarParams->idx >> 24,
-             (polarParams->idx >> 8) & 0xFFFF,
-             polarParams->idx & 0xFF);
+             (int)(polarParams->idx >> 48),
+             (int)((polarParams->idx >> 32) & 0xFFFF),
+             (int)(polarParams->idx & 0xFFFFFFFF));
       polarParams = polarParams->nextPtr;
       i++;
     }
   }
-
   return;
 }
 

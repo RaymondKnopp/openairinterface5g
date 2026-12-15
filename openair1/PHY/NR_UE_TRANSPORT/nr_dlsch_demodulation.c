@@ -6,21 +6,23 @@
  * \brief Top-level routines for demodulating the PDSCH physical channel from 38-211, V15.2 2018-06
  */
 
+#include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "common/platform_constants.h"
 #include "nr_phy_common.h"
+#include "nr_channel_compensation.h"
+#include "nr_compute_llr.h"
 #include "nr_layer_demapping.h"
 #include "PHY/defs_nr_UE.h"
 #include "nr_transport_proto_ue.h"
-#include "PHY/sse_intrin.h"
 #include "T.h"
 #include "bits.h"
-#include "openair1/PHY/NR_UE_ESTIMATION/nr_estimation.h"
-#include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "common/utils/nr/nr_common.h"
+#include "utils.h"
 #include <complex.h>
 #include "openair1/PHY/TOOLS/phy_scope_interface.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/nfapi_nr_interface.h"
+#include <stdint.h>
 
 // #define DEBUG_HARQ(a...) printf(a)
 #define DEBUG_HARQ(...)
@@ -30,88 +32,12 @@
 #define print_ints(s,x) printf("%s = %d %d %d %d\n",s,(x)[0],(x)[1],(x)[2],(x)[3])
 #define print_shorts(s,x) printf("%s = [%d+j*%d, %d+j*%d, %d+j*%d, %d+j*%d]\n",s,(x)[0],(x)[1],(x)[2],(x)[3],(x)[4],(x)[5],(x)[6],(x)[7])
 
-static bool overlap_csi_symbol(fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu, int symbol)
-{
-  int num_l0 [18] = {1, 1, 1, 1, 2, 1, 2, 2, 1, 2, 2, 2, 2, 2, 4, 2, 2, 4};
-  for (int s = 0; s < num_l0[csi_pdu->row - 1]; s++) {
-    if (symbol == csi_pdu->symb_l0 + s)
-      return true;
-  }
-  // check also l1 if relevant
-  if (csi_pdu->row == 13 || csi_pdu->row == 14 || csi_pdu->row == 16 || csi_pdu->row == 17) {
-    for (int s = 0; s < 2; s++) { // two consecutive symbols including l1
-      if (symbol == csi_pdu->symb_l1 + s)
-        return true;
-    }
-  }
-  return false;
-}
-
-static uint32_t build_csi_overlap_bitmap(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config, int symbol)
-{
-  // LS 16 bits for even RBs, MS 16 bits for odd RBs
-  uint32_t csi_res_bitmap = 0;
-  int num_k[18] = {1, 1, 1, 1, 1, 4, 2, 2, 6, 3, 4, 4, 3, 3, 3, 4, 4, 4};
-  for (int i = 0; i < dlsch_config->numCsiRsForRateMatching; i++) {
-    fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_config->csiRsForRateMatching[i];
-
-    if (!overlap_csi_symbol(csi_pdu, symbol))
-      continue;
-
-    int num_kp = 1;
-    int mult = 1;
-    int k0_step = 0;
-    int num_k0 = 1;
-    switch (csi_pdu->row) {
-      case 1:
-        k0_step = 4;
-        num_k0 = 3;
-        break;
-      case 2:
-        break;
-      case 4:
-        num_kp = 2;
-        mult = 4;
-        k0_step = 2;
-        num_k0 = 2;
-        break;
-      default:
-        num_kp = 2;
-        mult = 2;
-    }
-    int found = 0;
-    int bit = 0;
-    uint32_t temp_res_map = 0;
-    while (found < num_k[csi_pdu->row - 1]) {
-      if ((csi_pdu->freq_domain >> bit) & 0x01) {
-        for (int k0 = 0; k0 < num_k0; k0++) {
-          for (int kp = 0; kp < num_kp; kp++) {
-            int re = (bit * mult) + (k0 * k0_step) + kp;
-            temp_res_map |= (1 << re);
-          }
-        }
-        found++;
-      }
-      bit++;
-      AssertFatal(bit < 13,
-                  "Couldn't find %d positive bits in bitmap %d for CSI freq. domain\n",
-                  num_k[csi_pdu->row - 1],
-                  csi_pdu->freq_domain);
-    }
-    if (csi_pdu->freq_density < 2)
-      csi_res_bitmap |= (temp_res_map << (16 * csi_pdu->freq_density));
-    else
-      csi_res_bitmap |= (temp_res_map + (temp_res_map << 16));
-  }
-  return csi_res_bitmap;
-}
-
 //==============================================================================================
 // Pre-processing for LLR computation
 //==============================================================================================
 
 static void nr_dlsch_channel_level_median(uint32_t rx_size_symbol,
-                                          int32_t dl_ch_estimates_ext[][rx_size_symbol],
+                                          c16_t dl_ch_estimates_ext[][rx_size_symbol],
                                           int32_t median[MAX_ANT][MAX_ANT],
                                           int n_tx,
                                           int n_rx,
@@ -154,7 +80,7 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
                                  uint32_t pdsch_est_size,
                                  int32_t dl_ch_estimates[][pdsch_est_size],
                                  c16_t rxdataF_ext[][rx_size_symbol],
-                                 int32_t dl_ch_estimates_ext[][rx_size_symbol],
+                                 c16_t dl_ch_estimates_ext[][rx_size_symbol],
                                  unsigned char symbol,
                                  uint8_t pilots,
                                  const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
@@ -162,7 +88,9 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
                                  uint8_t Nl,
                                  NR_DL_FRAME_PARMS *fp,
                                  uint32_t csi_res_bitmap,
-                                 int chest_time_type)
+                                 int chest_time_type,
+                                 uint16_t rnti,
+                                 bool is_ptrs)
 {
   int config_type = dlsch_config->dmrsConfigType;
   int n_dmrs_cdm_groups = dlsch_config->n_dmrs_cdm_groups;
@@ -202,45 +130,42 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
   else
     validDmrsEst = get_next_dmrs_symbol_in_slot(dlsch_config->dlDmrsSymbPos, 0, 14); // get first dmrs symbol index
 
+  const uint k_rb_ref = is_ptrs ? get_ptrs_k_RB(freq_alloc->num_rbs, dlsch_config->PTRSFreqDensity, rnti) : 0;
+  const uint k_ptrs = dlsch_config->PTRSFreqDensity;
+  const uint k_re_ref = dlsch_config->PTRSReOffset;
   int pos = 0;
   int block_start, block_end;
   int offset = 0;
   while (find_next_rb_block(freq_alloc->bitmap, dlsch_config->BWPSize, &pos, &block_start, &block_end)) {
     int start_rb = block_start + dlsch_config->BWPStart;
     int nb_rb = block_end - block_start + 1;
-    const int start_re = CIRCULAR_INC(fp->first_carrier_offset, start_rb * NR_NB_SC_PER_RB, fp->ofdm_symbol_size);
+    const int start_re = start_rb * NR_NB_SC_PER_RB;
     for (int aarx = 0; aarx < fp->nb_antennas_rx; aarx++) {
       c16_t *rxF_ext = rxdataF_ext[aarx] + offset;
       c16_t *rxF = &rxdataF[aarx][symbol * fp->ofdm_symbol_size];
       for (int l = 0; l < Nl; l++) {
         int32_t *dl_ch0 = &dl_ch_estimates[(l * fp->nb_antennas_rx) + aarx][validDmrsEst * fp->ofdm_symbol_size];
-        int32_t *dl_ch0_ext = dl_ch_estimates_ext[(l * fp->nb_antennas_rx) + aarx] + offset;
-        if (pilots == 0 && csi_res_bitmap == 0) { // data symbol only
-          if (l == 0) {
-            if (start_re + nb_rb * NR_NB_SC_PER_RB <= fp->ofdm_symbol_size) {
-              memcpy(rxF_ext, &rxF[start_re], nb_rb * NR_NB_SC_PER_RB * sizeof(int32_t));
-            } else {
-              int neg_length = fp->ofdm_symbol_size - start_re;
-              int pos_length = nb_rb * NR_NB_SC_PER_RB - neg_length;
-              memcpy(rxF_ext, &rxF[start_re], neg_length * sizeof(int32_t));
-              memcpy(&rxF_ext[neg_length], rxF, pos_length * sizeof(int32_t));
-            }
-          }
+        c16_t *dl_ch0_ext = dl_ch_estimates_ext[(l * fp->nb_antennas_rx) + aarx] + offset;
+        if (!is_ptrs && pilots == 0 && csi_res_bitmap == 0) { // data symbol only
+          if (l == 0)
+            memcpy(rxF_ext, &rxF[start_re], nb_rb * NR_NB_SC_PER_RB * sizeof(int32_t));
           memcpy(dl_ch0_ext, dl_ch0, nb_rb * NR_NB_SC_PER_RB * sizeof(int32_t));
         } else {
           int j = 0;
           int k = start_re;
           for (int rb = start_rb; rb < start_rb + nb_rb; rb++) {
-            uint32_t overlap_map = rb % 2 ?  dmrs_csi_overlap_odd : dmrs_csi_overlap_even;
+            const uint start_rb_alloc = freq_alloc->first_rb + dlsch_config->BWPStart;
+            uint16_t ptrs_re_map = is_ptrs ? get_ptrs_re_bitmap(rb - start_rb_alloc, k_re_ref, k_ptrs, k_rb_ref) : 0;
+            uint32_t overlap_map = (ptrs_re_map & 0xfff) | (rb % 2 ? dmrs_csi_overlap_odd : dmrs_csi_overlap_even);
             for (int re = 0; re < NR_NB_SC_PER_RB; re++) {
               if (((overlap_map >> re) & 0x01) == 0) {
                 // DATA RE
                 if (l == 0)
                   rxF_ext[j] = rxF[k];
-                dl_ch0_ext[j] = dl_ch0[re];
+                dl_ch0_ext[j] = *(c16_t *)(dl_ch0 + re);
                 j++;
               }
-              k = CIRCULAR_INC(k, 1, fp->ofdm_symbol_size);
+              k++;
             }
             dl_ch0 += 12;
           }
@@ -510,54 +435,39 @@ uint8_t nr_matrix_inverse(int32_t size,
  */
 static void nr_dlsch_mmse(uint32_t pdsch_buf_size_max,
                           uint32_t rx_size_symbol,
-                          unsigned char n_rx,
                           unsigned char nl, // number of layer
                           c16_t rxdataF_comp[nl][pdsch_buf_size_max],
                           c16_t dl_ch_mag[][pdsch_buf_size_max],
                           c16_t dl_ch_magb[][pdsch_buf_size_max],
                           c16_t dl_ch_magr[][pdsch_buf_size_max],
-                          int32_t dl_ch_estimates_ext[][rx_size_symbol],
                           unsigned char mod_order,
                           int shift,
                           int length,
-                          uint32_t noise_var)
+                          uint32_t noise_var,
+                          c16_t rho[nl * nl][pdsch_buf_size_max])
 {
   uint32_t nb_rb_0 = (length + 11) / 12;
   c16_t determ_fin[12 * nb_rb_0] __attribute__((aligned(32)));
 
-  ///Allocate H^*H matrix elements and sub elements
-  c16_t conjH_H_elements_data[n_rx][nl][nl][12 * nb_rb_0];
+  // H^H H (scaled by 1/2^shift) = the nl x nl Gram already computed by the channel compensation:
+  // rho[i * nl + j] = Sum_rx conj(ch_i) * ch_j. conjH_H[ctx][rtx] = conj(ch_rtx) * ch_ctx = rho[rtx * nl + ctx].
+  c16_t conjH_H_elements_data[nl][nl][12 * nb_rb_0] __attribute__((aligned(32)));
   memset(conjH_H_elements_data, 0, sizeof(conjH_H_elements_data));
-  c16_t *conjH_H_elements[n_rx][nl][nl];
-  for (int aarx = 0; aarx < n_rx; aarx++)
-    for (int rtx = 0; rtx < nl; rtx++)
-      for (int ctx = 0; ctx < nl; ctx++)
-        conjH_H_elements[aarx][rtx][ctx] = conjH_H_elements_data[aarx][rtx][ctx];
-
-  //Compute H^*H matrix elements and sub elements:(1/2^log2_maxh)*conjH_H_elements
-  for (int rtx = 0; rtx < nl; rtx++) {//row
-    for (int ctx = 0; ctx < nl; ctx++) {//column
-      for (int aarx = 0; aarx < n_rx; aarx++)  {
-        c16_t *ch0r = (c16_t *)dl_ch_estimates_ext[rtx * n_rx + aarx];
-        c16_t *ch0c = (c16_t *)dl_ch_estimates_ext[ctx * n_rx + aarx];
-        mult_cpx_conj_vector(ch0r,
-                             ch0c,
-                             conjH_H_elements[aarx][ctx][rtx], // sic
-                             nb_rb_0 * NR_NB_SC_PER_RB,
-                             shift);
-        if (aarx != 0)
-          nr_a_sum_b(conjH_H_elements[0][ctx][rtx], conjH_H_elements[aarx][ctx][rtx], nb_rb_0);
-      }
+  c16_t *conjH_H_elements[nl][nl];
+  for (int rtx = 0; rtx < nl; rtx++)
+    for (int ctx = 0; ctx < nl; ctx++) {
+      conjH_H_elements[ctx][rtx] = conjH_H_elements_data[ctx][rtx];
+      memcpy(conjH_H_elements[ctx][rtx], rho[rtx * nl + ctx], length * sizeof(c16_t));
     }
-  }
 
   // Add noise_var such that: H^h * H + noise_var * I
   if (noise_var != 0) {
-    simde__m128i nvar_128i = simde_mm_set1_epi32(noise_var >> 3);
+    const int16_t noise_var_q15 = noise_var >> shift > INT16_MAX ? INT16_MAX : noise_var >> shift;
+    simde__m128i nvar_128i = simde_mm_set_epi16(0, noise_var_q15, 0, noise_var_q15, 0, noise_var_q15, 0, noise_var_q15);
     for (int p = 0; p < nl; p++) {
-      simde__m128i *conjH_H_128i = (simde__m128i *)conjH_H_elements[0][p][p];
+      simde__m128i *conjH_H_128i = (simde__m128i *)conjH_H_elements[p][p];
       for (int k = 0; k < 3 * nb_rb_0; k++) {
-        conjH_H_128i[0] = simde_mm_add_epi32(conjH_H_128i[0], nvar_128i);
+        conjH_H_128i[0] = simde_mm_add_epi16(conjH_H_128i[0], nvar_128i);
         conjH_H_128i++;
       }
     }
@@ -574,7 +484,7 @@ static void nr_dlsch_mmse(uint32_t pdsch_buf_size_max,
 
   int fp_flag = 1;//0: float point calc 1: Fixed point calc
   nr_matrix_inverse(nl,
-                    conjH_H_elements[0], // Input matrix
+                    conjH_H_elements, // Input matrix
                     inv_H_h_H, // Inverse
                     determ_fin, // determin
                     nb_rb_0,
@@ -660,27 +570,6 @@ static void nr_dlsch_mmse(uint32_t pdsch_buf_size_max,
   }
 }
 
-static void nr_dlsch_layer_demapping(const uint8_t Nl,
-                                     const uint8_t mod_order,
-                                     const int llrLayerSize,
-                                     const int16_t llr_layers[NR_SYMBOLS_PER_SLOT][Nl][llrLayerSize],
-                                     const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
-                                     const uint32_t re_len[NR_SYMBOLS_PER_SLOT],
-                                     int16_t *llr)
-{
-  const int s0 = dlsch_config->start_symbol;
-  const int s1 = dlsch_config->number_symbols;
-  int k = 0;
-
-  for (int i = s0; i < (s0 + s1); i++) {
-    int16_t *p_layer[Nl];
-    for (int l = 0; l < Nl; l++)
-      p_layer[l] = (int16_t *)llr_layers[i][l];
-    nr_layer_demapping(Nl, mod_order, re_len[i], p_layer, llr + k);
-    k += re_len[i] * mod_order * Nl;
-  }
-}
-
 /* Computes LLRs from compensated PDSCH signal per OFDM symbol for all layers */
 static int nr_dlsch_llr(const NR_UE_DLSCH_t *dlsch,
                         const int len,
@@ -725,69 +614,59 @@ static int nr_dlsch_llr(const NR_UE_DLSCH_t *dlsch,
 
 /* Main Function */
 
-int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
-                const UE_nr_rxtx_proc_t *proc,
-                NR_UE_DLSCH_t *dlsch,
-                const freq_alloc_bitmap_t *freq_alloc,
-                fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
-                NR_DL_UE_HARQ_t *dlsch_harq,
-                unsigned char symbol,
-                bool first_symbol_flag,
-                unsigned char harq_pid,
-                uint32_t pdsch_est_size,
-                int32_t dl_ch_estimates[][pdsch_est_size],
-                int16_t *llr,
-                uint32_t dl_valid_re[NR_SYMBOLS_PER_SLOT],
-                c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
-                int32_t *log2_maxh,
-                uint32_t pdsch_buf_size_max,
-                int nbRx,
-                c16_t rxdataF_comp[][NR_MAX_NB_LAYERS][pdsch_buf_size_max],
-                c16_t dl_ch_mag[][NR_MAX_NB_LAYERS][pdsch_buf_size_max],
-                c16_t dl_ch_magb[][NR_MAX_NB_LAYERS][pdsch_buf_size_max],
-                c16_t dl_ch_magr[][NR_MAX_NB_LAYERS][pdsch_buf_size_max],
-                c16_t ptrs_phase_per_slot[][NR_SYMBOLS_PER_SLOT],
-                int32_t ptrs_re_per_slot[][NR_SYMBOLS_PER_SLOT],
-                uint32_t nvar,
-                pdsch_scope_req_t *scope_req,
-                c16_t rho_dl[][NR_MAX_NB_LAYERS * NR_MAX_NB_LAYERS][pdsch_buf_size_max])
+uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
+                     const UE_nr_rxtx_proc_t *proc,
+                     NR_UE_DLSCH_t *dlsch,
+                     const freq_alloc_bitmap_t *freq_alloc,
+                     fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                     NR_DL_UE_HARQ_t *dlsch_harq,
+                     unsigned char symbol,
+                     bool first_symbol_flag,
+                     unsigned char harq_pid,
+                     uint32_t pdsch_est_size,
+                     int32_t dl_ch_estimates[][pdsch_est_size],
+                     int16_t *llr,
+                     c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
+                     int32_t *log2_maxh,
+                     uint32_t pdsch_buf_size_max,
+                     int nbRx,
+                     int max_layers,
+                     c16_t rxdataF_comp[][pdsch_buf_size_max],
+                     c16_t dl_ch_mag[][pdsch_buf_size_max],
+                     c16_t dl_ch_magb[][pdsch_buf_size_max],
+                     c16_t dl_ch_magr[][pdsch_buf_size_max],
+                     c16_t ptrs_phase,
+                     uint ptrs_re_per_symbol,
+                     uint32_t nvar,
+                     pdsch_scope_req_t *scope_req,
+                     c16_t rho_dl[][pdsch_buf_size_max],
+                     uint16_t is_ptrs)
 {
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   const int nl = dlsch->cw_info.Nl;
   const int matrixSz = nbRx * nl;
-  const uint32_t rx_size_symbol = (freq_alloc->num_rbs * NR_NB_SC_PER_RB + 15) & ~15;
-  __attribute__((aligned(64))) int32_t dl_ch_estimates_ext[matrixSz][rx_size_symbol];
+  const uint32_t rx_size_symbol = ceil_mod(freq_alloc->num_rbs * NR_NB_SC_PER_RB, 16);
+  __attribute__((aligned(64))) c16_t dl_ch_estimates_ext[matrixSz][rx_size_symbol];
 
-  // Use ML-based LLR for 2-layer MIMO with QPSK/16QAM/64QAM (nl==2, qamModOrder<=6).
-  // Controlled by ue->do_ml (set via -E flag in dlsim, or ue->do_ml in the UE struct).
-  // When false (default), MMSE equalization is used for all configurations.
-  bool do_ml = ue->do_ml;
+  // ml: joint ML LLR for 2-layer QPSK/16QAM/64QAM. lbest additionally covers 2-layer 256QAM
+  // (otherwise MMSE + single-layer LLR). MMSE (default) for everything else, including 3-4 layers.
+  const bool do_ml = ue->pdsch_mimo_rx != NR_PDSCH_RX_MMSE;
+  const bool lbest_gate = ue->pdsch_mimo_rx == NR_PDSCH_RX_LBEST;
+  const bool ml256 = lbest_gate;
 
   // Reinterpret flat dl_ch_estimates_ext as [nl][nbRx][rx_size_symbol]
   c16_t(*chFext)[nbRx][rx_size_symbol] = (void *)dl_ch_estimates_ext;
 
   c16_t *p_rxComp[nl];
   for (int l = 0; l < nl; l++)
-    p_rxComp[l] = rxdataF_comp[symbol][l];
+    p_rxComp[l] = rxdataF_comp[l];
 
-  NR_UE_COMMON *common_vars  = &ue->common_vars;
   const int frame = proc->frame_rx;
   const int nr_slot_rx = proc->nr_slot_rx;
-  const int gNB_id = proc->gNB_id;
   uint8_t slot = 0;
 
-  uint32_t nb_re_pdsch = -1;
+  uint32_t nb_re_pdsch = 0; // overwritten with the real RE count below
   DevAssert(dlsch_harq);
-
-  if (gNB_id > 2) {
-    LOG_E(PHY, "Illegal gNB_id %d\n", gNB_id);
-    return(-1);
-  }
-
-  if (!common_vars) {
-    LOG_E(PHY, "dlsch_demodulation.c: Null common_vars\n");
-    return(-1);
-  }
 
   if(symbol > fp->symbols_per_slot >> 1)
     slot = 1;
@@ -795,66 +674,34 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   uint8_t pilots = (dlsch_config->dlDmrsSymbPos >> symbol) & 1;
   uint8_t config_type = dlsch_config->dmrsConfigType;
 
-  const bool need_rho = do_ml ? (nl == 2 && dlsch_config->cw_info->qamModOrder <= 6) : false;
+  // rho = full nl x nl Gram (H^H H): every multi-layer receiver (ML / L-best search and the
+  // linear MMSE) reads it. Single-layer (MRC) needs no rho.
+  const bool need_rho = (nl >= 2);
 
-  //----------------------------------------------------------
-  //--------------------- RBs extraction ---------------------
-  //----------------------------------------------------------
-  const bool meas_enabled = cpumeas(CPUMEAS_GETSTATE);
   int nb_rb_pdsch = freq_alloc->num_rbs;
-
-  start_meas_nr_ue_phy(ue, DLSCH_EXTRACT_RBS_STATS);
-  __attribute__((aligned(64))) c16_t rxdataF_ext[nbRx][rx_size_symbol];
-  memset(rxdataF_ext, 0, sizeof(rxdataF_ext));
-
-  uint32_t csi_res_bitmap = build_csi_overlap_bitmap(dlsch_config, symbol);
+  uint32_t csi_res_bitmap = 0;
+  for (int i = 0; i < dlsch_config->numCsiRsForRateMatching; i++) {
+    fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_config->csiRsForRateMatching[i];
+    csi_res_bitmap |= build_csi_overlap_bitmap(csi_pdu->row,
+                                               csi_pdu->symb_l0,
+                                               csi_pdu->symb_l1,
+                                               csi_pdu->freq_density,
+                                               csi_pdu->freq_domain,
+                                               symbol);
+  }
   LOG_D(PHY, "%d.%d symbol %d csi overlap bitmap %d\n", frame, nr_slot_rx, symbol, csi_res_bitmap);
 
-  nr_dlsch_extract_rbs(fp->samples_per_slot_wCP,
-                       rxdataF,
-                       rx_size_symbol,
-                       pdsch_est_size,
-                       dl_ch_estimates,
-                       rxdataF_ext,
-                       dl_ch_estimates_ext,
-                       symbol,
-                       pilots,
-                       dlsch_config,
-                       freq_alloc,
-                       nl,
-                       fp,
-                       csi_res_bitmap,
-                       ue->chest_time);
-  stop_meas_nr_ue_phy(ue, DLSCH_EXTRACT_RBS_STATS);
-  if (scope_req->copy_chanest_to_scope) {
-    size_t size = sizeof(c16_t) * nb_rb_pdsch * NR_NB_SC_PER_RB;
-    int copy_index = symbol - dlsch_config->start_symbol;
-    int offset = copy_index * size;
-    UEscopeCopyUnsafe(ue, pdschChanEstimates, dl_ch_estimates_ext[0], size, offset, copy_index);
-  }
-  if (meas_enabled) {
-    LOG_D(PHY,
-          "[AbsSFN %u.%d] Slot%d Symbol %d: Pilot/Data extraction %5.2f \n",
-          frame,
-          nr_slot_rx,
-          slot,
-          symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_EXTRACT_RBS_STATS].p_time / (cpuf * 1000.0));
-  }
-  if (ue->phy_sim_pdsch_rxdataF_ext)
-    memcpy(ue->phy_sim_pdsch_rxdataF_ext + symbol * sizeof(rxdataF_ext), rxdataF_ext, sizeof(rxdataF_ext));
-
-  nb_re_pdsch = (pilots == 1) ?
-                ((config_type == NFAPI_NR_DMRS_TYPE1) ? nb_rb_pdsch * (12 - 6 * dlsch_config->n_dmrs_cdm_groups) :
-                nb_rb_pdsch * (12 - 4 * dlsch_config->n_dmrs_cdm_groups)):
-                (nb_rb_pdsch * 12);
+  nb_re_pdsch = (pilots == 1) ? ((config_type == NFAPI_NR_DMRS_TYPE1) ? nb_rb_pdsch * (12 - 6 * dlsch_config->n_dmrs_cdm_groups)
+                                                                      : nb_rb_pdsch * (12 - 4 * dlsch_config->n_dmrs_cdm_groups))
+                              : (nb_rb_pdsch * 12);
+  nb_re_pdsch -= ptrs_re_per_symbol;
   // Subtract CSI-RS REs from PDSCH RE count
   if (csi_res_bitmap != 0) {
     uint32_t csi_re_count = 0;
     uint32_t csi_res_even = csi_res_bitmap & 0xfff;
     uint32_t csi_res_odd = (csi_res_bitmap >> 16) & 0xfff;
     uint32_t count_even = count_bits(&csi_res_even, 1);
-    uint32_t count_odd  = count_bits(&csi_res_odd, 1);
+    uint32_t count_odd = count_bits(&csi_res_odd, 1);
     int start = freq_alloc->first_rb + dlsch_config->BWPStart;
     int end = freq_alloc->last_rb + 1;
     for (int rb = start; rb < end; rb++) {
@@ -873,26 +720,62 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     }
   }
 
+  if (nb_re_pdsch == 0) {
+    // Symbol fully occupied by DMRS with no multiplexed data (e.g. DMRS Type 1 with
+    // n_dmrs_cdm_groups == 2): a normal condition, not an error. Nothing to compute here.
+    return 0;
+  }
+
+  //----------------------------------------------------------
+  //--------------------- RBs extraction ---------------------
+  //----------------------------------------------------------
+  const bool meas_enabled = cpumeas(CPUMEAS_GETSTATE);
+
+  start_meas_nr_ue_phy(ue, DLSCH_EXTRACT_RBS_STATS);
+  __attribute__((aligned(64))) c16_t rxdataF_ext[nbRx][rx_size_symbol];
+  memset(rxdataF_ext, 0, sizeof(rxdataF_ext));
+
+  nr_dlsch_extract_rbs(fp->samples_per_slot_wCP,
+                       rxdataF,
+                       rx_size_symbol,
+                       pdsch_est_size,
+                       dl_ch_estimates,
+                       rxdataF_ext,
+                       dl_ch_estimates_ext,
+                       symbol,
+                       pilots,
+                       dlsch_config,
+                       freq_alloc,
+                       nl,
+                       fp,
+                       csi_res_bitmap,
+                       ue->chest_time,
+                       dlsch->rnti,
+                       is_ptrs);
+  stop_meas_nr_ue_phy(ue, DLSCH_EXTRACT_RBS_STATS);
+  if (scope_req->copy_chanest_to_scope) {
+    size_t size = sizeof(c16_t) * nb_rb_pdsch * NR_NB_SC_PER_RB;
+    int copy_index = symbol - dlsch_config->start_symbol;
+    int offset = copy_index * size;
+    UEscopeCopyUnsafe(ue, pdschChanEstimates, dl_ch_estimates_ext[0], size, offset, copy_index);
+  }
+  if (meas_enabled) {
+    LOG_D(PHY,
+          "[AbsSFN %u.%d] Slot%d Symbol %d: Pilot/Data extraction %5.2f \n",
+          frame,
+          nr_slot_rx,
+          slot,
+          symbol,
+          ue->phy_cpu_stats.cpu_time_stats[DLSCH_EXTRACT_RBS_STATS].p_time / (1000.0));
+  }
+  if (ue->phy_sim_pdsch_rxdataF_ext)
+    memcpy(ue->phy_sim_pdsch_rxdataF_ext + symbol * sizeof(rxdataF_ext), rxdataF_ext, sizeof(rxdataF_ext));
+
   if (scope_req->copy_rxdataF_to_scope) {
     size_t size = sizeof(c16_t) * nb_re_pdsch;
     int copy_index = symbol - dlsch_config->start_symbol;
     UEscopeCopyUnsafe(ue, pdschRxdataF, rxdataF_ext[0], size, scope_req->scope_rxdataF_offset, copy_index);
     scope_req->scope_rxdataF_offset += size;
-  }
-  //----------------------------------------------------------
-  //--------------------- Channel Scaling --------------------
-  //----------------------------------------------------------
-  start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_SCALE_STATS);
-  nr_scale_channel(rx_size_symbol, dl_ch_estimates_ext, 0, nb_re_pdsch, nl, nbRx, 0);
-  stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_SCALE_STATS);
-  if (meas_enabled) {
-    LOG_D(PHY,
-          "[AbsSFN %u.%d] Slot%d Symbol %d: Channel Scale  %5.2f \n",
-          frame,
-          nr_slot_rx,
-          slot,
-          symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_SCALE_STATS].p_time / (cpuf * 1000.0));
   }
 
   //----------------------------------------------------------
@@ -900,19 +783,17 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   //----------------------------------------------------------
   start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_LEVEL_STATS);
   if (first_symbol_flag) {
-    int32_t avg[nl * nbRx];
-    if (nb_re_pdsch)
-      nr_channel_level(0, rx_size_symbol, (c16_t (*)[rx_size_symbol])dl_ch_estimates_ext, nbRx, nl, avg, nb_re_pdsch);
-    else
-      LOG_E(NR_PHY, "Average channel level is 0: nb_rb_pdsch = %d, nb_re_pdsch = %d\n", nb_rb_pdsch, nb_re_pdsch);
+    int32_t avg[nl][nbRx];
+    for (int i = 0; i < nl; i++)
+      nr_channel_level(0, rx_size_symbol, chFext[i], nbRx, avg[i], nb_re_pdsch);
     int avgs = 0;
     int32_t median[MAX_ANT][MAX_ANT];
     for (int l = 0; l < nl; l++)
       for (int aarx = 0; aarx < nbRx; aarx++) {
-        avgs = cmax(avgs, avg[l * nbRx + aarx]);
-        LOG_D(PHY, "nb_rb %d avg_%d_%d Power per SC is %d\n", nb_rb_pdsch, aarx, l, avg[l * nbRx + aarx]);
+        avgs = cmax(avgs, avg[l][aarx]);
+        LOG_D(PHY, "nb_rb %d avg_%d_%d Power per SC is %d\n", nb_rb_pdsch, aarx, l, avg[l][aarx]);
         LOG_D(PHY, "avgs Power per SC is %d\n", avgs);
-        median[l][aarx] = avg[l * nbRx + aarx];
+        median[l][aarx] = avg[l][aarx];
       }
 
     if (nl > 1) {
@@ -925,20 +806,26 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     }
     // Output shift: half channel energy (log2|h|^2/2) + MRC antenna gain.
     // Single-layer adds +1 guard bit (raw peak); multi-layer uses median so no guard needed.
+    // 2-layer ML / L-best: the input level is capped (nr_2layer_log2_maxh) so a hot input cannot
+    // overflow the quadratic metrics, and the offset is mod-order-dependent (nr_ml_llr_maxh_off) so
+    // the near-ML LLRs don't saturate at low mod orders. The linear MMSE (nr_dlsch_mmse) normalizes
+    // in its matrix inverse and loses precision with the cap, so it keeps the plain level.
     if (nl == 1)
       *log2_maxh = (log2_approx(avgs) >> 1) + 1 + log2_approx(nbRx >> 1);
-    else
+    else if (!do_ml)
       *log2_maxh = (log2_approx(avgs) >> 1) + log2_approx(nbRx >> 1);
+    else
+      *log2_maxh = nr_2layer_log2_maxh(avgs) + nr_ml_llr_maxh_off(dlsch->cw_info.qamModOrder, lbest_gate) + log2_approx(nbRx >> 1);
     LOG_D(PHY, "[DLSCH] AbsSubframe %d.%d log2_maxh = %d (%d)\n", frame % 1024, nr_slot_rx, *log2_maxh, avgs);
 #if T_TRACER
     T(T_UE_PHY_PDSCH_ENERGY,
-      T_INT(gNB_id),
+      T_INT(proc->gNB_id),
       T_INT(frame % 1024),
       T_INT(nr_slot_rx),
-      T_INT(avg[0]), // layer 0, antenna 0
-      T_INT(nbRx > 1 ? avg[1] : 0), // layer 0, antenna 1
-      T_INT(nl > 1 ? avg[nbRx] : 0), // layer 1, antenna 0
-      T_INT(nl > 1 && nbRx > 1 ? avg[nbRx + 1] : 0)); // layer 1, antenna 1
+      T_INT(avg[0][0]), // layer 0, antenna 0
+      T_INT(nbRx > 1 ? avg[0][1] : 0), // layer 0, antenna 1
+      T_INT(nl > 1 ? avg[1][0] : 0), // layer 1, antenna 0
+      T_INT(nl > 1 && nbRx > 1 ? avg[1][1] : 0)); // layer 1, antenna 1
 #endif
   }
   stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_LEVEL_STATS);
@@ -950,7 +837,7 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
           slot,
           symbol,
           first_symbol_flag,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_LEVEL_STATS].p_time / (cpuf * 1000.0));
+          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_LEVEL_STATS].p_time / (1000.0));
   }
 
   //----------------------------------------------------------
@@ -963,11 +850,12 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                           nl,
                           rxdataF_ext,
                           chFext,
-                          dl_ch_mag[symbol],
-                          dl_ch_magb[symbol],
-                          dl_ch_magr[symbol],
+                          dl_ch_mag,
+                          dl_ch_magb,
+                          dl_ch_magr,
                           p_rxComp,
-                          need_rho ? (c16_t(*)[nl][pdsch_buf_size_max])rho_dl[symbol] : NULL,
+                          need_rho ? (c16_t(*)[nl][pdsch_buf_size_max])rho_dl : NULL,
+                          ptrs_phase,
                           dlsch->cw_info.qamModOrder,
                           0, // symbol already baked into p_rxComp
                           *log2_maxh);
@@ -980,7 +868,7 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
           slot,
           symbol,
           *log2_maxh,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_COMPENSATION_STATS].p_time / (cpuf * 1000.0));
+          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_COMPENSATION_STATS].p_time / (1000.0));
   }
   // Please keep it: useful for debugging
 #ifdef DEBUG_PDSCH_RX
@@ -994,46 +882,28 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   snprintf(filename, 50, "dl_ch_estimates_ext0_symb_%d_nr_slot_rx_%d.m", symbol, nr_slot_rx);
   write_output(filename, "dl_ch_estimates_ext0", &dl_ch_estimates_ext[0][0], rx_size_symbol, 1, 1);
   snprintf(filename, 50, "rxdataF_comp00_symb_%d_nr_slot_rx_%d.m", symbol, nr_slot_rx);
-  write_output(filename, "rxdataF_comp00", &rxdataF_comp[0][0][symbol * pdsch_buf_size_max], pdsch_buf_size_max, 1, 1);
+  write_output(filename, "rxdataF_comp00", rxdataF_comp[0], pdsch_buf_size_max, 1, 1);
 #endif
 
   // MRC is performed inline by nr_channel_compensation; apply MMSE for multi-layer
   start_meas_nr_ue_phy(ue, DLSCH_MRC_MMSE_STATS);
-  if (nb_re_pdsch) {
-    const uint8_t qamModOrder = dlsch->cw_info.qamModOrder;
-
-    if ((nl > 2) || (nl == 2 && !do_ml)) {
-      nr_dlsch_mmse(pdsch_buf_size_max,
-                    rx_size_symbol,
-                    nbRx,
-                    nl,
-                    rxdataF_comp[symbol],
-                    dl_ch_mag[symbol],
-                    dl_ch_magb[symbol],
-                    dl_ch_magr[symbol],
-                    dl_ch_estimates_ext,
-                    qamModOrder,
-                    *log2_maxh,
-                    nb_re_pdsch,
-                    nvar);
-    } else if ((nl == 2) && (qamModOrder > 6) && do_ml) {
-      nr_mmse_2layers(p_rxComp,
-                      rx_size_symbol,
-                      pdsch_buf_size_max,
-                      nbRx,
-                      nl,
-                      dl_ch_mag[symbol],
-                      dl_ch_magb[symbol],
-                      dl_ch_magr[symbol],
-                      chFext,
-                      freq_alloc->num_rbs,
-                      qamModOrder,
-                      *log2_maxh,
-                      0,
-                      nb_re_pdsch,
-                      nvar);
-    }
+  const uint8_t qamModOrder = dlsch->cw_info.qamModOrder;
+  if (nl > 2) {
+    nr_dlsch_mmse(pdsch_buf_size_max,
+                  rx_size_symbol,
+                  nl,
+                  rxdataF_comp,
+                  dl_ch_mag,
+                  dl_ch_magb,
+                  dl_ch_magr,
+                  qamModOrder,
+                  *log2_maxh,
+                  nb_re_pdsch,
+                  nvar,
+                  rho_dl);
   }
+  // 2-layer MMSE (mmse receiver, or 256QAM with the ml receiver) is fused per RE with its LLR
+  // below (nr_compute_MMSE_llr), so rxdataF_comp stays the MRC output here for nl == 2.
   stop_meas_nr_ue_phy(ue, DLSCH_MRC_MMSE_STATS);
 
   if (meas_enabled) {
@@ -1043,128 +913,143 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
           nr_slot_rx,
           slot,
           symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_MRC_MMSE_STATS].p_time / (cpuf * 1000.0));
+          ue->phy_cpu_stats.cpu_time_stats[DLSCH_MRC_MMSE_STATS].p_time / (1000.0));
   }
 
-  /* Store the valid DL RE's */
-  dl_valid_re[symbol] = nb_re_pdsch;
-  int startSymbIdx = 0;
-  int nbSymb = 0;
-  int pduBitmap = 0;
+  /* LLR computation and layer demapping per symbol: channel compensation has
+   * already filled rxdataF_comp/dl_ch_mag* for this symbol; consume them now
+   * while the data is still hot in cache, then write directly into llr. */
+  const int llr_per_symbol = nb_re_pdsch * qamModOrder;
 
-  if(dlsch_harq->status == NR_ACTIVE) {
-    startSymbIdx = dlsch_config->start_symbol;
-    nbSymb = dlsch_config->number_symbols;
-    pduBitmap = dlsch_config->pduBitmap;
-  }
-
-  /* PTRS processing for multiple antenna ports is broken because the following
-  function estimates phase offset from and applies compensation to rxdataF_comp
-  for each antenna port but rxdataF_comp has MRCed data. */
-  /* TODO: Move PTRS phase estimation before immediately after DMRS channels
-  estimation and apply PTRS phase compensation in nr_channel_compensationi() */
-  /* Check for PTRS bitmap and process it respectively */
-  if((pduBitmap & 0x1) && (dlsch->rnti_type == TYPE_C_RNTI_)) {
-    nr_pdsch_ptrs_processing(1, // rxdataF_comp is MRCed so no point in processing all antenna ports. Fixme.
-                             ptrs_phase_per_slot,
-                             ptrs_re_per_slot,
-                             pdsch_buf_size_max,
-                             nl,
-                             rxdataF_comp,
-                             fp,
-                             dlsch_config,
-                             nr_slot_rx,
-                             symbol,
-                             freq_alloc->num_rbs,
-                             dlsch->rnti,
-                             &dlsch->ptrs_symbols,
-                             &dlsch->ptrs_symbol_index);
-    dl_valid_re[symbol] -= ptrs_re_per_slot[0][symbol];
-  }
-
-  /* at last symbol in a slot calculate LLR's for whole slot */
-  if (symbol == (startSymbIdx + nbSymb - 1)) {
-    /* create LLR layer buffer */
-    int max_symb_re = 0;
-    GET_ARRAY_MAX(dl_valid_re, NR_SYMBOLS_PER_SLOT, max_symb_re);
-    const int llr_per_symbol = max_symb_re * dlsch->cw_info.qamModOrder;
-    __attribute__((aligned(64))) int16_t layer_llr[NR_SYMBOLS_PER_SLOT][nl][llr_per_symbol];
-
-    // Generate LLR from PTRS compensated signal
-    const uint8_t qamModOrder = dlsch->cw_info.qamModOrder;
+  start_meas_nr_ue_phy(ue, DLSCH_LLR_LAYER_DEMAP_STATS);
+  if (nl == 2 && do_ml && (qamModOrder <= 6 || (qamModOrder == 8 && ml256))) {
+    // 2-layer QPSK/16QAM/64QAM (and 256QAM with the lbest receiver):
+    // joint ML-LLR using inter-layer Tx correlation
+    // rho_dl is laid out as [nl*nl][rx_size_symbol]:
+    // index 1 = rho[0][1], index nl (=2) = rho[1][0]
+    // padded to 16 REs: the SIMD ML LLR kernels write whole groups of REs
+    __attribute__((aligned(32))) int16_t sym_llr[2][ceil_mod(nb_re_pdsch, 16) * qamModOrder];
     start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-    for (int llr_sym = startSymbIdx; llr_sym < startSymbIdx + nbSymb; llr_sym++) {
-      if (nl == 2 && qamModOrder <= 6 && do_ml) {
-        // 2-layer QPSK/16QAM/64QAM: joint ML-LLR using inter-layer Tx correlation
-        // rho_dl[llr_sym] is laid out as [nl*nl][rx_size_symbol]:
-        // index 1 = rho[0][1], index nl (=2) = rho[1][0]
-        nr_compute_ML_llr(rxdataF_comp[llr_sym][0],
-                          rxdataF_comp[llr_sym][1],
-                          dl_ch_mag[llr_sym][0],
-                          dl_ch_mag[llr_sym][1],
-                          layer_llr[llr_sym][0],
-                          layer_llr[llr_sym][1],
-                          rho_dl[llr_sym][1],
-                          rho_dl[llr_sym][nl],
-                          dl_valid_re[llr_sym],
-                          qamModOrder);
-      } else {
-        nr_dlsch_llr(dlsch,
-                     dl_valid_re[llr_sym],
-                     pdsch_buf_size_max,
-                     dl_ch_mag[llr_sym][0],
-                     dl_ch_magb[llr_sym][0],
-                     dl_ch_magr[llr_sym][0],
-                     nbRx,
-                     rxdataF_comp[llr_sym],
-                     llr_per_symbol,
-                     layer_llr[llr_sym]);
-      }
-    }
+    nr_compute_ML_llr(rxdataF_comp[0],
+                      rxdataF_comp[1],
+                      dl_ch_mag[0],
+                      dl_ch_mag[1],
+                      sym_llr[0],
+                      sym_llr[1],
+                      rho_dl[1],
+                      rho_dl[nl],
+                      nb_re_pdsch,
+                      qamModOrder,
+                      lbest_gate);
+    stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+
+    int16_t *p_symllr[2] = {sym_llr[0], sym_llr[1]};
+    start_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
+    nr_layer_demapping(2, qamModOrder, nb_re_pdsch, p_symllr, llr);
+    stop_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
+  } else if (nl == 2) {
+    // 2-layer linear MMSE, every case the ML branch above did not take (mmse receiver, or 256QAM
+    // with the ml receiver): fused Gram-fed per-RE MMSE (L=1) + per-layer LLR, as in the gNB inner_rx.
+    __attribute__((aligned(32))) int16_t sym_llr[2][llr_per_symbol];
+    int16_t *p_symllr[2] = {sym_llr[0], sym_llr[1]};
+    start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+    nr_compute_MMSE_llr(p_rxComp,
+                        rx_size_symbol,
+                        pdsch_buf_size_max,
+                        nbRx,
+                        nl,
+                        dl_ch_mag,
+                        dl_ch_magb,
+                        dl_ch_magr,
+                        chFext,
+                        freq_alloc->num_rbs,
+                        qamModOrder,
+                        *log2_maxh,
+                        0, // symbol already baked into p_rxComp
+                        nb_re_pdsch,
+                        nvar,
+                        rho_dl[0],
+                        rho_dl[1],
+                        rho_dl[nl],
+                        rho_dl[nl + 1],
+                        p_symllr,
+                        true); // per-symbol scale: keep the per-RE reliability in the LLRs
     stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
     start_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
-    nr_dlsch_layer_demapping(nl, dlsch->cw_info.qamModOrder, llr_per_symbol, layer_llr, dlsch_config, dl_valid_re, llr);
+    nr_layer_demapping(2, qamModOrder, nb_re_pdsch, p_symllr, llr);
     stop_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
+  } else if (nl == 1) {
+    /* Single layer: write LLRs directly into the output buffer — no temp buffer or
+     * demapping step needed. */
+    start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+    nr_dlsch_llr(dlsch,
+                 nb_re_pdsch,
+                 pdsch_buf_size_max,
+                 dl_ch_mag[0],
+                 dl_ch_magb[0],
+                 dl_ch_magr[0],
+                 nbRx,
+                 rxdataF_comp,
+                 llr_per_symbol,
+                 (int16_t(*)[llr_per_symbol])llr);
+    stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+  } else {
+    /* Multi-layer: LLR into per-layer temp buffers, then demapped into output. */
+    __attribute__((aligned(32))) int16_t sym_llr[nl][llr_per_symbol];
+    start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+    nr_dlsch_llr(dlsch,
+                 nb_re_pdsch,
+                 pdsch_buf_size_max,
+                 dl_ch_mag[0],
+                 dl_ch_magb[0],
+                 dl_ch_magr[0],
+                 nbRx,
+                 rxdataF_comp,
+                 llr_per_symbol,
+                 sym_llr);
+    stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
 
-    if (UEScopeHasTryLock(ue)) {
-      metadata mt = {.frame = proc->frame_rx, .slot = proc->nr_slot_rx };
-      int total_valid_res = 0;
-      for (int i = startSymbIdx; i < startSymbIdx + nbSymb; i++) {
-        total_valid_res += dl_valid_re[i];
-      }
-      if (UETryLockScopeData(ue, pdschRxdataF_comp, sizeof(c16_t), 1,  total_valid_res, &mt)) {
-        size_t offset = 0;
-        for (int i = startSymbIdx; i < startSymbIdx + nbSymb; i++) {
-          size_t data_size = sizeof(c16_t) * dl_valid_re[i];
-          UEscopeCopyUnsafe(ue, pdschRxdataF_comp, &rxdataF_comp[i][0][0], data_size, offset, i);
-          offset += data_size;
-        }
-        UEunlockScopeData(ue, pdschRxdataF_comp)
-      }
-    } else {
-      UEscopeCopy(ue, pdschRxdataF_comp, rxdataF_comp[0], sizeof(c16_t), nl, pdsch_buf_size_max, 0);
-    }
+    int16_t *p_symllr[nl];
+    for (int l = 0; l < nl; l++)
+      p_symllr[l] = sym_llr[l];
+    start_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
+    nr_layer_demapping(nl, qamModOrder, nb_re_pdsch, p_symllr, llr);
+    stop_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
+  }
+  stop_meas_nr_ue_phy(ue, DLSCH_LLR_LAYER_DEMAP_STATS);
+
+  // rxdataF_comp is 1-symbol-wide like rxdataF_ext above, so only copy to scope when the
+  // try-lock succeeded; without it, skip rather than show stale data, same as pdschRxdataF.
+  if (scope_req->copy_rxdataF_comp_to_scope) {
+    UEscopeCopyUnsafe(ue,
+                      pdschRxdataF_comp,
+                      rxdataF_comp[0],
+                      nb_re_pdsch * sizeof(c16_t),
+                      scope_req->scope_rxdataF_comp_offset,
+                      symbol);
+    scope_req->scope_rxdataF_comp_offset += nb_re_pdsch * sizeof(c16_t);
   }
 
   if (meas_enabled) {
     LOG_D(PHY,
-          "[AbsSFN %u.%d] Slot%d Symbol %d: LLR Computation  %5.2f \n",
+          "[AbsSFN %u.%d] Slot%d Symbol %d: LLR Computation %5.2f us Layer Demapping %5.2f us\n",
           frame,
           nr_slot_rx,
           slot,
           symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_LLR_STATS].p_time / (cpuf * 1000.0));
+          ue->phy_cpu_stats.cpu_time_stats[DLSCH_LLR_STATS].p_time / (1000.0),
+          ue->phy_cpu_stats.cpu_time_stats[DLSCH_LAYER_DEMAPPING].p_time / (1000.0));
   }
 
 #if T_TRACER
   T(T_UE_PHY_PDSCH_IQ,
-    T_INT(gNB_id),
+    T_INT(proc->gNB_id),
     T_INT(frame % 1024),
     T_INT(nr_slot_rx),
     T_INT(nb_rb_pdsch),
     T_INT(fp->N_RB_DL),
     T_INT(fp->symbols_per_slot),
-    T_BUFFER(&rxdataF_comp[gNB_id][0], 2 * fp->N_RB_DL * 12 * fp->symbols_per_slot * 2));
+    T_BUFFER(rxdataF_comp[0], nb_re_pdsch * sizeof(c16_t)));
 #endif
 
   if (ue->phy_sim_pdsch_rxdataF_comp) {
@@ -1172,13 +1057,14 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
       memcpy((c16_t *)ue->phy_sim_pdsch_dl_ch_estimates + pdsch_est_size * a, dl_ch_estimates, pdsch_est_size * sizeof(c16_t));
     }
     for (int l = 0; l < nl; l++) {
-      int offset = (void *)rxdataF_comp[symbol][l] - (void *)rxdataF_comp[0];
-      memcpy(ue->phy_sim_pdsch_rxdataF_comp + offset, rxdataF_comp[symbol][l], sizeof(c16_t) * pdsch_buf_size_max);
+      /* Reproduce the [symbol][layer][re] layout that dlsim expects in phy_sim_pdsch_rxdataF_comp. */
+      size_t byte_offset = (size_t)(symbol * max_layers + l) * pdsch_buf_size_max * sizeof(c16_t);
+      memcpy((char *)ue->phy_sim_pdsch_rxdataF_comp + byte_offset, rxdataF_comp[l], sizeof(c16_t) * pdsch_buf_size_max);
     }
   }
   if (ue->phy_sim_pdsch_dl_ch_estimates_ext)
     memcpy(ue->phy_sim_pdsch_dl_ch_estimates_ext + symbol * sizeof(dl_ch_estimates_ext),
            dl_ch_estimates_ext,
            sizeof(dl_ch_estimates_ext));
-  return 0;
+  return nb_re_pdsch;
 }

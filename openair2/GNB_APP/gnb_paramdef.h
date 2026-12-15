@@ -81,6 +81,8 @@ typedef enum {
 #define GNB_CONFIG_STRING_DOSRS                         "do_SRS"
 #define GNB_CONFIG_STRING_NRCELLID                      "nr_cellid"
 #define GNB_CONFIG_STRING_MINRXTXTIME                   "min_rxtxtime"
+#define GNB_CONFIG_STRING_MIN_K1                        "min_k1"
+#define GNB_CONFIG_STRING_MIN_K2                        "min_k2"
 #define GNB_CONFIG_STRING_ULPRBBLACKLIST                "ul_prbblacklist"
 #define GNB_CONFIG_STRING_UMONDEFAULTDRB                "um_on_default_drb"
 #define GNB_CONFIG_STRING_FORCE256QAMOFF                "force_256qam_off"
@@ -144,6 +146,8 @@ typedef enum {
 {GNB_CONFIG_STRING_DOSRS,        GNB_CONFIG_HLP_DOSRS,   0,           .strptr=NULL, .defstrval="none",            TYPE_STRING,    0},  \
 {GNB_CONFIG_STRING_NRCELLID,                     NULL,   0,            .u64ptr=NULL,.defint64val=1,               TYPE_UINT64,    0},  \
 {GNB_CONFIG_STRING_MINRXTXTIME,                  NULL,   0,            .iptr=NULL,  .defintval=2,                 TYPE_INT,       0},  \
+{GNB_CONFIG_STRING_MIN_K1,                       NULL,   0,            .iptr=NULL,  .defintval=-1,                TYPE_INT,       0},  \
+{GNB_CONFIG_STRING_MIN_K2,                       NULL,   0,            .iptr=NULL,  .defintval=-1,                TYPE_INT,       0},  \
 {GNB_CONFIG_STRING_ULPRBBLACKLIST,               NULL,   0,            .strptr=NULL,.defstrval="",                TYPE_STRING,    0},  \
 {GNB_CONFIG_STRING_UMONDEFAULTDRB,               NULL, PARAMFLAG_BOOL, .uptr=NULL,  .defuintval=0,                TYPE_UINT,      0},  \
 {GNB_CONFIG_STRING_FORCE256QAMOFF, GNB_CONFIG_HLP_FORCE256QAMOFF, PARAMFLAG_BOOL, .iptr=NULL, .defintval=0,       TYPE_INT,       0},  \
@@ -189,24 +193,26 @@ typedef enum {
 #define GNB_DO_SRS_IDX                  19
 #define GNB_NRCELLID_IDX                20
 #define GNB_MINRXTXTIME_IDX             21
-#define GNB_ULPRBBLACKLIST_IDX          22
-#define GNB_UMONDEFAULTDRB_IDX          23
-#define GNB_FORCE256QAMOFF_IDX          24
-#define GNB_ENABLE_SDAP_IDX             25
-#define GNB_GNB_DU_ID_IDX               26
-#define GNB_GNB_CU_UP_ID_IDX            27
-#define GNB_USE_DELTA_MCS_IDX           28
-#define GNB_FORCEUL256QAMOFF_IDX        29
-#define GNB_MAXMIMOLAYERS_IDX           30
-#define GNB_DISABLE_HARQ_IDX            31
-#define GNB_NUM_DL_HARQ_IDX             32
-#define GNB_NUM_UL_HARQ_IDX             33
-#define GNB_UESS_AGG_LEVEL_LIST_IDX     34
-#define GNB_CU_SIBS_IDX                 35
-#define GNB_DU_SIBS_IDX                 36
-#define GNB_CONFIG_REP_IDX              37
-#define GNB_1ST_ACTIVE_BWP_IDX          38
-#define GNB_LIMIT_RSRP_REPORT_IDX       39
+#define GNB_MIN_K1_IDX                  22
+#define GNB_MIN_K2_IDX                  23
+#define GNB_ULPRBBLACKLIST_IDX          24
+#define GNB_UMONDEFAULTDRB_IDX          25
+#define GNB_FORCE256QAMOFF_IDX          26
+#define GNB_ENABLE_SDAP_IDX             27
+#define GNB_GNB_DU_ID_IDX               28
+#define GNB_GNB_CU_UP_ID_IDX            29
+#define GNB_USE_DELTA_MCS_IDX           30
+#define GNB_FORCEUL256QAMOFF_IDX        31
+#define GNB_MAXMIMOLAYERS_IDX           32
+#define GNB_DISABLE_HARQ_IDX            33
+#define GNB_NUM_DL_HARQ_IDX             34
+#define GNB_NUM_UL_HARQ_IDX             35
+#define GNB_UESS_AGG_LEVEL_LIST_IDX     36
+#define GNB_CU_SIBS_IDX                 37
+#define GNB_DU_SIBS_IDX                 38
+#define GNB_CONFIG_REP_IDX              39
+#define GNB_1ST_ACTIVE_BWP_IDX          40
+#define GNB_LIMIT_RSRP_REPORT_IDX       41
 
 #define TRACKING_AREA_CODE_OKRANGE {0x0001,0xFFFD}
 #define NUM_DL_HARQ_OKVALUES {2,4,6,8,10,12,16,32}
@@ -236,6 +242,8 @@ typedef enum {
              {"none", "periodic", "aperiodic"}, \
              {NO_SRS, PERIODIC_SRS, APERIODIC_SRS}, \
              3 } }, \
+  { .s5 = { NULL } },                                             \
+  { .s5 = { NULL } },                                             \
   { .s5 = { NULL } },                                             \
   { .s5 = { NULL } },                                             \
   { .s5 = { NULL } },                                             \
@@ -632,6 +640,7 @@ typedef enum {
 #define GNB_CONFIG_STRING_TIMERS_T311                    "t311"
 #define GNB_CONFIG_STRING_TIMERS_N311                    "n311"
 #define GNB_CONFIG_STRING_TIMERS_T319                    "t319"
+#define GNB_CONFIG_STRING_TIMERS_T304                    "t304"
 
 /*-------------------------------------------------------------------------------------------------------------------------------------*/
 /*                                            TIMERS configuration parameters                                                          */
@@ -648,6 +657,8 @@ typedef enum {
 {GNB_CONFIG_STRING_TIMERS_T311,                       NULL,     0,            .iptr=NULL,  .defintval=3000,  TYPE_INT,      0},       \
 {GNB_CONFIG_STRING_TIMERS_N311,                       NULL,     0,            .iptr=NULL,  .defintval=1,     TYPE_INT,      0},       \
 {GNB_CONFIG_STRING_TIMERS_T319,                       NULL,     0,            .iptr=NULL,  .defintval=400,   TYPE_INT,      0},       \
+{GNB_CONFIG_STRING_TIMERS_T304,                       NULL,     0,            .iptr=NULL,  .defintval=2000,  TYPE_INT,      0,        \
+ .chkPptr = &(checkedparam_t){.s1 = {config_check_intval, {50, 100, 150, 200, 500, 1000, 2000, 10000}, 8}}},                          \
 }
 
 #define GNB_TIMERS_SR_PROHIBIT_TIMER_IDX       0
@@ -660,6 +671,7 @@ typedef enum {
 #define GNB_TIMERS_T311_IDX                    7
 #define GNB_TIMERS_N311_IDX                    8
 #define GNB_TIMERS_T319_IDX                    9
+#define GNB_TIMERS_T304_IDX                    10
 
 /*-------------------------------------------------------------------------------------------------------------------------------------*/
 /*                                            RedCap configuration parameters                                                          */
@@ -798,6 +810,23 @@ typedef enum {
   }
 /*-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------*/
 /*-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------*/
+
+/* Xn configuration section */
+#define GNB_CONFIG_STRING_XN_PARAMETERS                              "Xn_INTERFACE"
+
+#define GNB_CONFIG_STRING_GNB_IPV4_ADDRESS_FOR_XNC                   "gnb_ipv4_address_for_xnc"
+
+#define XNPARAMS_DESC { \
+  {GNB_CONFIG_STRING_GNB_IPV4_ADDRESS_FOR_XNC, "interface ip address for xnc",   0,               .strptr=NULL, .defstrval=0,      TYPE_STRING, 0}, \
+}
+
+#define GNB_CONFIG_STRING_CANDIDATE_GNB_IPV4_ADDRESS_FOR_XNC         "candidate_gnb_ipv4_address_for_xnc"
+
+#define GNB_CONFIG_STRING_CANDIDATE_GNB_ADDRESS_FOR_XNC         "ip"
+
+#define XN_CANDIDATE_PARAMS_DESC { \
+  {GNB_CONFIG_STRING_CANDIDATE_GNB_ADDRESS_FOR_XNC, "candidate node ip address for xnc", 0, .strptr=NULL, .defstrval=0, TYPE_STRING, 0}, \
+}
 
 /* E1 configuration section */
 #define GNB_CONFIG_STRING_E1_PARAMETERS                   "E1_INTERFACE"
@@ -1025,6 +1054,20 @@ typedef enum {
 #define CONFIG_NR_PDCP_DISCARD_TIMER "discard_timer"
 
 /*----------------------------------------------------------------------*/
+/* nr pdcp global configuration                                         */
+/*----------------------------------------------------------------------*/
+
+#define CONFIG_STRING_NR_PDCP "pdcp"
+
+#define CONFIG_NR_PDCP_MAX_COUNT "max_count"
+
+#define NR_PDCP_GLOBALPARAMS_DESC { \
+    { CONFIG_NR_PDCP_MAX_COUNT, "max_count", 0, .uptr=NULL, \
+      .defuintval=(uint32_t)3 * (uint32_t)1024 * (uint32_t)1024 * (uint32_t)1024, \
+      TYPE_UINT32, 0 } \
+}
+
+/*----------------------------------------------------------------------*/
 /* nr pdcp drb configuration                                            */
 /*----------------------------------------------------------------------*/
 
@@ -1056,6 +1099,20 @@ typedef enum {
           .okstrval = { VALUES_NR_PDCP_DISCARD_TIMER_STR }, \
           .setintval = { VALUES_NR_PDCP_DISCARD_TIMER }, \
           .num_okstrval = SIZEOF_NR_PDCP_DISCARD_TIMER }}} \
+}
+
+/*----------------------------------------------------------------------*/
+
+#define CONFIG_STRING_NRDC "nrdc"
+
+#define CONFIG_NRDC_COMBINATION_LIST "combinations"
+
+#define CONFIG_NRDC_MCG "mcg"
+#define CONFIG_NRDC_SCG "scg"
+
+#define NRDC_PARAMS_DESC { \
+  { CONFIG_NRDC_MCG, "mcg", PARAMFLAG_MANDATORY, .u64ptr=NULL, .defint64val=0, TYPE_UINT64, 0 }, \
+  { CONFIG_NRDC_SCG, "scg", PARAMFLAG_MANDATORY, .u64ptr=NULL, .defint64val=0, TYPE_UINT64, 0 }, \
 }
 
 /*----------------------------------------------------------------------*/

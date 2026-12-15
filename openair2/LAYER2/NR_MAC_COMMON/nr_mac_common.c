@@ -5,6 +5,7 @@
 #include <math.h>
 #include "nr_mac.h"
 #include "nr_mac_common.h"
+#include "common/utils/oai_asn1.h"
 #include "NR_PagingCycle.h"
 #include "common/utils/bits.h"
 #include <limits.h>
@@ -2198,6 +2199,20 @@ uint8_t get_l0_ul(uint8_t mapping_type, uint8_t dmrs_typeA_position)
   return ((mapping_type==typeA)?dmrs_typeA_position:0);
 }
 
+pusch_dmrs_AdditionalPosition_t get_pusch_dmrs_pos(const long *dmrs_AdditionalPosition)
+{
+  if (!dmrs_AdditionalPosition)
+    return pusch_dmrs_pos2;
+  if (*dmrs_AdditionalPosition == NR_DMRS_UplinkConfig__dmrs_AdditionalPosition_pos0)
+    return pusch_dmrs_pos0;
+  if (*dmrs_AdditionalPosition == NR_DMRS_UplinkConfig__dmrs_AdditionalPosition_pos1)
+    return pusch_dmrs_pos1;
+  if (*dmrs_AdditionalPosition == NR_DMRS_UplinkConfig__dmrs_AdditionalPosition_pos3)
+    return pusch_dmrs_pos3;
+  AssertFatal(false, "Invalid PUSCH DMRS additional position\n");
+  return pusch_dmrs_pos2;
+}
+
 int32_t get_l_prime(uint8_t duration_in_symbols,
                     uint8_t mapping_type,
                     pusch_dmrs_AdditionalPosition_t additional_pos,
@@ -2328,8 +2343,8 @@ uint8_t get_K_ptrs(uint32_t nrb0, uint32_t nrb1, uint32_t N_RB)
 *
 *********************************************************************/
 
-uint16_t get_nr_srs_offset(NR_SRS_PeriodicityAndOffset_t periodicityAndOffset) {
-
+int get_nr_srs_offset(NR_SRS_PeriodicityAndOffset_t periodicityAndOffset)
+{
   switch(periodicityAndOffset.present) {
     case NR_SRS_PeriodicityAndOffset_PR_sl1:
       return periodicityAndOffset.choice.sl1;
@@ -2366,10 +2381,11 @@ uint16_t get_nr_srs_offset(NR_SRS_PeriodicityAndOffset_t periodicityAndOffset) {
     case NR_SRS_PeriodicityAndOffset_PR_sl2560:
       return periodicityAndOffset.choice.sl2560;
     case NR_SRS_PeriodicityAndOffset_PR_NOTHING:
-      LOG_W(NR_MAC,"NR_SRS_PeriodicityAndOffset_PR_NOTHING\n");
-      return 0;
+      LOG_E(NR_MAC,"NR_SRS_PeriodicityAndOffset_PR_NOTHING\n");
+      return -1;
     default:
-      return 0;
+      LOG_E(NR_MAC, "Invalid SRS periodicityAndOffset\n");
+      return -1;
   }
 }
 
@@ -2705,7 +2721,7 @@ static uint8_t compute_srs_resource_indicator_size(long *maxMIMO_Layers, NR_PUSC
       // parameter srs-ResourceSetToAddModList, and associated with the higher layer parameter usage of value codeBook.
       int count = srs_codebook_nb_res(srs_config);
       if (count > 0)
-        nbits = ceil(log2(count));
+        nbits = ceil_log2_u32(count);
 #ifdef DEBUG_SRS_RESOURCE_IND
       LOG_I(NR_MAC, "srs_config->srs_ResourceSetToAddModList->list.count = %i\n", srs_config->srs_ResourceSetToAddModList->list.count);
       LOG_I(NR_MAC, "count = %i\n", count);
@@ -2732,7 +2748,7 @@ static uint8_t compute_srs_resource_indicator_size(long *maxMIMO_Layers, NR_PUSC
       int count = srs_non_codebook_nb_res(srs_config);
       int lsum = srs_binomial_sum(count, Lmax);
       if (lsum > 0)
-        nbits = ceil(log2(lsum));
+        nbits = ceil_log2_u32(lsum);
 #ifdef DEBUG_SRS_RESOURCE_IND
       LOG_I(NR_MAC, "srs_config->srs_ResourceSetToAddModList->list.count = %i\n", srs_config->srs_ResourceSetToAddModList->list.count);
       LOG_I(NR_MAC, "count = %i\n", count);
@@ -3009,7 +3025,8 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       size += 20;
       // HARQ pid - 4bits , Spec 38.212 section 7.3.1.1.1
       dci_pdu->harq_pid.nbits = 4;
-      dci_pdu->frequency_domain_assignment.nbits = (uint8_t)ceil(log2((N_RB * (N_RB + 1)) >>1)); // Freq domain assignment -- hopping scenario to be updated
+      // Freq domain assignment -- hopping scenario to be updated
+      dci_pdu->frequency_domain_assignment.nbits = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
       size += dci_pdu->frequency_domain_assignment.nbits;
       if (alt_size) {
         if(alt_size >= size)
@@ -3060,18 +3077,19 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
         if (pusch_Config->resourceAllocation == 0)
           dci_pdu->frequency_domain_assignment.nbits = numRBG;
         else if (pusch_Config->resourceAllocation == 1)
-          dci_pdu->frequency_domain_assignment.nbits = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
-        else
-          dci_pdu->frequency_domain_assignment.nbits = ((int)ceil(log2((N_RB * (N_RB + 1)) >> 1)) > numRBG) ? (int)ceil(log2((N_RB * (N_RB + 1)) >> 1)) + 1 : numRBG + 1;
-      }
-      else
-        dci_pdu->frequency_domain_assignment.nbits = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
+          dci_pdu->frequency_domain_assignment.nbits = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
+        else {
+          int val = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
+          dci_pdu->frequency_domain_assignment.nbits = val > numRBG ? val + 1 : numRBG + 1;
+        }
+      } else
+        dci_pdu->frequency_domain_assignment.nbits = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
       LOG_D(NR_MAC, "PUSCH Frequency Domain Assignment nbits %d, N_RB %d\n", dci_pdu->frequency_domain_assignment.nbits, N_RB);
       size += dci_pdu->frequency_domain_assignment.nbits;
       // Time domain assignment
       NR_PUSCH_TimeDomainResourceAllocationList_t *tdalistul = get_ul_tdalist(UL_BWP, coreset->controlResourceSetId, ss_type, rnti_type);
       num_entries = tdalistul ?  tdalistul->list.count : 16; // 16 in default table
-      dci_pdu->time_domain_assignment.nbits = (int)ceil(log2(num_entries));
+      dci_pdu->time_domain_assignment.nbits = ceil_log2_u32(num_entries);
       LOG_D(NR_MAC, "PUSCH Time Domain Allocation nbits %d, pusch_Config %p\n", dci_pdu->time_domain_assignment.nbits, pusch_Config);
       size += dci_pdu->time_domain_assignment.nbits;
       // Frequency Hopping flag
@@ -3176,7 +3194,7 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       size = 28;
       // HARQ pid - 4 bits. Spec 38.212 section 7.3.1.2.1
       dci_pdu->harq_pid.nbits = 4;
-      dci_pdu->frequency_domain_assignment.nbits = (uint8_t)ceil(log2((N_RB * (N_RB + 1)) >> 1)); // Freq domain assignment
+      dci_pdu->frequency_domain_assignment.nbits = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1); // Freq domain assignment
       size += dci_pdu->frequency_domain_assignment.nbits;
       if(ss_type == NR_SearchSpace__searchSpaceType_PR_ue_Specific && alt_size >= size)
         size += alt_size - size; // Padding to match 0_0 size
@@ -3215,14 +3233,16 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       if (pdsch_Config && pdsch_Config->resourceAllocation == 0)
          dci_pdu->frequency_domain_assignment.nbits = numRBG;
       else if (pdsch_Config == NULL || pdsch_Config->resourceAllocation == 1)
-         dci_pdu->frequency_domain_assignment.nbits = (int)ceil(log2((N_RB * (N_RB + 1)) >> 1));
-      else
-         dci_pdu->frequency_domain_assignment.nbits = ((int)ceil(log2((N_RB * (N_RB + 1)) >> 1)) > numRBG) ? (int)ceil(log2((N_RB * (N_RB + 1)) >> 1)) + 1 : numRBG + 1;
+         dci_pdu->frequency_domain_assignment.nbits = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
+      else {
+        int val = ceil_log2_u32((N_RB * (N_RB + 1)) >> 1);
+        dci_pdu->frequency_domain_assignment.nbits = val > numRBG ? val + 1 : numRBG + 1;
+      }
       size += dci_pdu->frequency_domain_assignment.nbits;
       LOG_D(NR_MAC,"dci_pdu->frequency_domain_assignment.nbits %d (N_RB %d)\n",dci_pdu->frequency_domain_assignment.nbits,N_RB);
       NR_PDSCH_TimeDomainResourceAllocationList_t *tdalist = get_dl_tdalist(DL_BWP, coreset->controlResourceSetId, ss_type, rnti_type);
       num_entries = tdalist ?  tdalist->list.count : 16; // 16 in default table
-      dci_pdu->time_domain_assignment.nbits = (int)ceil(log2(num_entries));
+      dci_pdu->time_domain_assignment.nbits = ceil_log2_u32(num_entries);
       LOG_D(NR_MAC,"pdsch tda.nbits= %d\n",dci_pdu->time_domain_assignment.nbits);
       size += dci_pdu->time_domain_assignment.nbits;
       // VRB to PRB mapping 
@@ -3249,8 +3269,8 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       // ZP CSI-RS trigger
       if (pdsch_Config && 
           pdsch_Config->aperiodic_ZP_CSI_RS_ResourceSetsToAddModList != NULL) {
-        uint8_t nZP = pdsch_Config->aperiodic_ZP_CSI_RS_ResourceSetsToAddModList->list.count;
-        dci_pdu->zp_csi_rs_trigger.nbits = (int)ceil(log2(nZP+1));
+        uint32_t nZP = pdsch_Config->aperiodic_ZP_CSI_RS_ResourceSetsToAddModList->list.count;
+        dci_pdu->zp_csi_rs_trigger.nbits = ceil_log2_u32(nZP + 1);
       }
       size += dci_pdu->zp_csi_rs_trigger.nbits;
       // TB1- MCS 5, NDI 1, RV 2
@@ -3275,8 +3295,8 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       // PUCCH resource indicator
       size += 3;
       // PDSCH to HARQ timing indicator
-      uint8_t I = (pucch_Config && pucch_Config->dl_DataToUL_ACK) ? pucch_Config->dl_DataToUL_ACK->list.count : 8;
-      dci_pdu->pdsch_to_harq_feedback_timing_indicator.nbits = (int)ceil(log2(I));
+      uint32_t I = (pucch_Config && pucch_Config->dl_DataToUL_ACK) ? pucch_Config->dl_DataToUL_ACK->list.count : 8;
+      dci_pdu->pdsch_to_harq_feedback_timing_indicator.nbits = ceil_log2_u32(I);
       size += dci_pdu->pdsch_to_harq_feedback_timing_indicator.nbits;
       LOG_D(NR_MAC,"dci_pdu->pdsch_to_harq_feedback_timing_indicator.nbits %d\n",dci_pdu->pdsch_to_harq_feedback_timing_indicator.nbits);
       // Antenna ports
@@ -3354,6 +3374,20 @@ int ul_ant_bits(NR_DMRS_UplinkConfig_t *NR_DMRS_UplinkConfig, long transformPrec
   }
 }
 
+static pdsch_dmrs_AdditionalPosition_t get_pdsch_dmrs_pos(const long *dmrs_AdditionalPosition)
+{
+  if (!dmrs_AdditionalPosition)
+    return pdsch_dmrs_pos2;
+  if (*dmrs_AdditionalPosition == NR_DMRS_DownlinkConfig__dmrs_AdditionalPosition_pos0)
+    return pdsch_dmrs_pos0;
+  if (*dmrs_AdditionalPosition == NR_DMRS_DownlinkConfig__dmrs_AdditionalPosition_pos1)
+    return pdsch_dmrs_pos1;
+  if (*dmrs_AdditionalPosition == NR_DMRS_DownlinkConfig__dmrs_AdditionalPosition_pos3)
+    return pdsch_dmrs_pos3;
+  AssertFatal(false, "Invalid PDSCH DMRS additional position\n");
+  return pdsch_dmrs_pos2;
+}
+
 int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
                        int dci_format,
                        int dmrs_TypeA_Position,
@@ -3362,7 +3396,6 @@ int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
                        mappingType_t mappingtype,
                        int length)
 {
-  int dmrs_AdditionalPosition = 0;
   NR_DMRS_DownlinkConfig_t *dmrs_config = NULL;
 
   LOG_D(NR_MAC,
@@ -3383,8 +3416,7 @@ int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
   }
   // in case of DCI FORMAT 1_0 or dedicated pdsch config not received additionposition = pos2, len1 should be used
   // referred to section 5.1.6.2 in 38.214
-  dmrs_AdditionalPosition = 2;
-
+  pdsch_dmrs_AdditionalPosition_t dmrs_AdditionalPosition = pdsch_dmrs_pos2;
   if (pdsch_Config != NULL) {
     if (mappingtype == typeA) { // Type A
       if (dci_format != NR_DL_DCI_FORMAT_1_0
@@ -3400,8 +3432,8 @@ int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
     }
 
     // default values of additionalposition is pos2
-    if (dmrs_config && dmrs_config->dmrs_AdditionalPosition != NULL)
-      dmrs_AdditionalPosition = *dmrs_config->dmrs_AdditionalPosition;
+    if (dmrs_config)
+      dmrs_AdditionalPosition = get_pdsch_dmrs_pos(dmrs_config->dmrs_AdditionalPosition);
   }
 
   // columns 0-3 for TypeA, 4-7 for TypeB
@@ -3417,7 +3449,8 @@ int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
 
   if (mappingtype == typeA) {
     // Section 7.4.1.1.2 in Spec 38.211
-    AssertFatal((l0 == 2) || (l0 == 3 && dmrs_AdditionalPosition != 3),"Wrong config, If dmrs_TypeA_Position POS3, ADD POS cannot be POS3 \n");
+    AssertFatal((l0 == 2) || (l0 == 3 && dmrs_AdditionalPosition != pdsch_dmrs_pos3),
+                "Wrong config, If dmrs_TypeA_Position POS3, ADD POS cannot be POS3\n");
     // Table 5.1.2.1-1 in Spec 38.214
     AssertFatal(startSymbol <= l0, "Wrong config, Start symbol %d cannot be later than dmrs_TypeA_Position %d \n", startSymbol, l0);
     // Section 7.4.1.1.2 in Spec 38.211
@@ -3539,9 +3572,9 @@ bool set_dl_ptrs_values(NR_PTRS_DownlinkConfig_t *ptrs_config,
                          mcsIndex,
                          mcsTable);
   }
-  *portIndex =*ptrs_config->epre_Ratio;
-  *nERatio = *ptrs_config->resourceElementOffset;
-  *reOffset  = 0;
+  *nERatio = *ptrs_config->epre_Ratio;
+  *reOffset = *ptrs_config->resourceElementOffset;
+  *portIndex = 1; // First port
   /* If either or both of the parameters PT-RS time density (LPT-RS) and PT-RS frequency density (KPT-RS), shown in Table
    * 5.1.6.3-1 and Table 5.1.6.3-2, indicates that 'PT-RS not present', the UE shall assume that PT-RS is not present
    */
@@ -3597,11 +3630,14 @@ uint16_t get_ssb_start_symbol(const long band, NR_SubcarrierSpacing_t scs, int i
   }
 }
 
-void csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
+bool csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
                        const struct NR_CSI_ResourcePeriodicityAndOffset *periodicityAndOffset,
                        int *period,
                        int *offset)
 {
+  *period = 0;
+  *offset = 0;
+
   if(periodicityAndOffset != NULL) {
 
     NR_CSI_ResourcePeriodicityAndOffset_PR p_and_o = periodicityAndOffset->present;
@@ -3662,10 +3698,13 @@ void csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
     default:
       AssertFatal(1==0,"No periodicity and offset found in CSI resource");
     }
-
+    return true;
   }
 
   if(csirep != NULL) {
+    if (csirep->reportConfigType.present != NR_CSI_ReportConfig__reportConfigType_PR_periodic
+        || csirep->reportConfigType.choice.periodic == NULL)
+      return false;
 
     NR_CSI_ReportPeriodicityAndOffset_PR p_and_o = csirep->reportConfigType.choice.periodic->reportSlotConfig.present;
 
@@ -3713,7 +3752,21 @@ void csi_period_offset(const NR_CSI_ReportConfig_t *csirep,
     default:
       AssertFatal(1==0,"No periodicity and offset resource found in CSI report");
     }
+    return true;
   }
+
+  return false;
+}
+
+bool is_periodic_occasion(int frame, int slot, int slots_per_frame, int period, int offset)
+{
+  if (period <= 0)
+    return false;
+
+  // (slots_per_frame * frame + slot - offset) mod period == 0
+  // Signed arithmetic on purpose: with unsigned frame_t, a negative left operand right after SFN wrap-around
+  // would wrap to 2^32 - d and could give a spurious occasion
+  return (slots_per_frame * frame + slot - offset) % period == 0;
 }
 
 uint8_t get_BG(uint32_t A, uint16_t R)
@@ -4478,7 +4531,7 @@ static void compute_rsrp_or_sinr_bitlen(const NR_CSI_ReportConfig_t *csi_reportc
     csi_report->CSI_report_bitlen.nb_ssbri_cri = 2;
 
   if (nb_resources) {
-    csi_report->CSI_report_bitlen.cri_ssbri_bitlen = ceil(log2 (nb_resources));
+    csi_report->CSI_report_bitlen.cri_ssbri_bitlen = ceil_log2_u32(nb_resources);
     if (is_RSRP_configured) {
       csi_report->CSI_report_bitlen.rsrp_bitlen = 7; // From spec 38.212 Table 6.3.1.1.2-6: CRI, SSBRI, and RSRP
       csi_report->CSI_report_bitlen.diff_rsrp_bitlen = 4; // From spec 38.212 Table 6.3.1.1.2-6: CRI, SSBRI, and RSRP
@@ -4524,7 +4577,7 @@ static uint8_t compute_ri_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, 
   // codebook type1 single panel
   if (type1single->nrOfAntennaPorts.present == NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts_PR_two) {
     nb_allowed_ri = number_of_bits_set(ri_restriction);
-    ri_bitlen = ceil(log2(nb_allowed_ri));
+    ri_bitlen = ceil_log2_u32(nb_allowed_ri);
     // from the spec 38.212 and table  6.3.1.1.2-3: RI, LI, CQI, and CRI of codebookType=typeI-SinglePanel
     ri_bitlen = ri_bitlen < 1 ? ri_bitlen : 1;
     csi_report->csi_meas_bitlen.ri_bitlen = ri_bitlen;
@@ -4534,7 +4587,7 @@ static uint8_t compute_ri_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, 
         NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_two_one_TypeI_SinglePanel_Restriction) {
       // 4 ports
       nb_allowed_ri = number_of_bits_set(ri_restriction);
-      ri_bitlen = ceil(log2(nb_allowed_ri));
+      ri_bitlen = ceil_log2_u32(nb_allowed_ri);
       // from the spec 38.212 and table  6.3.1.1.2-3: RI, LI, CQI, and CRI of codebookType=typeI-SinglePanel
       ri_bitlen = ri_bitlen < 2 ? ri_bitlen : 2;
       csi_report->csi_meas_bitlen.ri_bitlen = ri_bitlen;
@@ -4542,7 +4595,7 @@ static uint8_t compute_ri_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, 
     else {
       // more than 4 ports
       nb_allowed_ri = number_of_bits_set(ri_restriction);
-      ri_bitlen = ceil(log2(nb_allowed_ri));
+      ri_bitlen = ceil_log2_u32(nb_allowed_ri);
       csi_report->csi_meas_bitlen.ri_bitlen = ri_bitlen;
     }
   }
@@ -4567,95 +4620,128 @@ static void compute_li_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, uin
       else
         LOG_E(NR_MAC, "Only type1 single panel codebook configuration is supported\n");
       // codebook type1 single panel
-      if (type1single)
-        csi_report->csi_meas_bitlen.li_bitlen[i] = ceil(log2(i + 1)) < 2 ? ceil(log2(i + 1)) : 2;
-      else
+      if (type1single) {
+        int val = ceil_log2_u32(i + 1);
+        csi_report->csi_meas_bitlen.li_bitlen[i] = val < 2 ? val : 2;
+      } else
         csi_report->csi_meas_bitlen.li_bitlen[i] = 0;
     }
   }
 }
 
-static void get_n1n2_o1o2_singlepanel(int *n1,
-                                      int *n2,
-                                      int *o1,
-                                      int *o2,
-                                      const struct NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo *morethantwo)
+// a_k of a codebook subset restriction, a_{A_c - 1} first in the BIT STRING (TS 38.331 CodebookConfig), into bit k % 64 of
+// word k / 64; all set if longer than 128 bits (16 ports and more, not searched by the UE PHY)
+static void codebook_subset_from_bit_string(const BIT_STRING_t *bs, uint64_t subset[2])
+{
+  const int nbits = bs->size * 8 - bs->bits_unused;
+  if (nbits > 128) {
+    subset[0] = subset[1] = UINT64_MAX;
+    return;
+  }
+  subset[0] = subset[1] = 0;
+  for (int k = 0; k < nbits; k++) {
+    const int pos = nbits - 1 - k;
+    if ((bs->buf[pos / 8] >> (7 - pos % 8)) & 1)
+      subset[k / 64] |= 1ULL << (k % 64);
+  }
+}
+
+static void get_n1n2_o1o2_singlepanel(
+    int *n1,
+    int *n2,
+    int *o1,
+    int *o2,
+    const BIT_STRING_t **subset_restriction,
+    const struct NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo *morethantwo)
 {
   // Table 5.2.2.2.1-2 in 38.214 for supported configurations
   switch(morethantwo->n1_n2.present){
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_two_one_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.two_one_TypeI_SinglePanel_Restriction;
       *n1 = 2;
       *n2 = 1;
       *o1 = 4;
       *o2 = 1;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_two_two_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.two_two_TypeI_SinglePanel_Restriction;
       *n1 = 2;
       *n2 = 2;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_four_one_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.four_one_TypeI_SinglePanel_Restriction;
       *n1 = 4;
       *n2 = 1;
       *o1 = 4;
       *o2 = 1;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_three_two_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.three_two_TypeI_SinglePanel_Restriction;
       *n1 = 3;
       *n2 = 2;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_six_one_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.six_one_TypeI_SinglePanel_Restriction;
       *n1 = 6;
       *n2 = 1;
       *o1 = 4;
       *o2 = 1;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_four_two_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.four_two_TypeI_SinglePanel_Restriction;
       *n1 = 4;
       *n2 = 2;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_eight_one_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.eight_one_TypeI_SinglePanel_Restriction;
       *n1 = 8;
       *n2 = 1;
       *o1 = 4;
       *o2 = 1;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_four_three_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.four_three_TypeI_SinglePanel_Restriction;
       *n1 = 4;
       *n2 = 3;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_six_two_TypeI_SinglePanel_Restriction):
-      *n1 = 4;
+      *subset_restriction = &morethantwo->n1_n2.choice.six_two_TypeI_SinglePanel_Restriction;
+      *n1 = 6;
       *n2 = 2;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_twelve_one_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.twelve_one_TypeI_SinglePanel_Restriction;
       *n1 = 12;
       *n2 = 1;
       *o1 = 4;
       *o2 = 1;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_four_four_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.four_four_TypeI_SinglePanel_Restriction;
       *n1 = 4;
       *n2 = 4;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_eight_two_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.eight_two_TypeI_SinglePanel_Restriction;
       *n1 = 8;
       *n2 = 2;
       *o1 = 4;
       *o2 = 4;
       break;
     case (NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts__moreThanTwo__n1_n2_PR_sixteen_one_TypeI_SinglePanel_Restriction):
+      *subset_restriction = &morethantwo->n1_n2.choice.sixteen_one_TypeI_SinglePanel_Restriction;
       *n1 = 16;
       *n2 = 1;
       *o1 = 4;
@@ -4674,24 +4760,24 @@ static void set_bitlen_size_singlepanel(CSI_Meas_bitlen_t *csi_bitlen, int n1, i
     case 1:
       if(n2 > 1) {
         if (codebook_mode == 1) {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
           csi_bitlen->pmi_x2_bitlen[i] = 2;
         }
         else {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1 / 2));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2 / 2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1 / 2);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2 / 2);
           csi_bitlen->pmi_x2_bitlen[i] = 4;
         }
       }
       else{
         if (codebook_mode == 1) {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
           csi_bitlen->pmi_x2_bitlen[i] = 2;
         }
         else {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1 / 2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1 / 2);
           csi_bitlen->pmi_i12_bitlen[i] = 0;
           csi_bitlen->pmi_x2_bitlen[i] = 4;
         }
@@ -4701,12 +4787,12 @@ static void set_bitlen_size_singlepanel(CSI_Meas_bitlen_t *csi_bitlen, int n1, i
     case 2:
       if(n1 * n2 == 2) {
         if (codebook_mode == 1) {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
           csi_bitlen->pmi_x2_bitlen[i] = 1;
         }
         else {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1 / 2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1 / 2);
           csi_bitlen->pmi_i12_bitlen[i] = 0;
           csi_bitlen->pmi_x2_bitlen[i] = 3;
         }
@@ -4715,24 +4801,24 @@ static void set_bitlen_size_singlepanel(CSI_Meas_bitlen_t *csi_bitlen, int n1, i
       else {
         if(n2 > 1) {
           if (codebook_mode == 1) {
-            csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-            csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+            csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+            csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
             csi_bitlen->pmi_x2_bitlen[i] = 1;
           }
           else {
-            csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1 / 2));
-            csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2 / 2));
+            csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1 / 2);
+            csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2 / 2);
             csi_bitlen->pmi_x2_bitlen[i] = 3;
           }
         }
         else{
           if (codebook_mode == 1) {
-            csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-            csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+            csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+            csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
             csi_bitlen->pmi_x2_bitlen[i] = 1;
           }
           else {
-            csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1 / 2));
+            csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1 / 2);
             csi_bitlen->pmi_i12_bitlen[i] = 0;
             csi_bitlen->pmi_x2_bitlen[i] = 3;
           }
@@ -4743,21 +4829,21 @@ static void set_bitlen_size_singlepanel(CSI_Meas_bitlen_t *csi_bitlen, int n1, i
     case 3:
     case 4:
       if(n1*n2 == 2) {
-        csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-        csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+        csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+        csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
         csi_bitlen->pmi_i13_bitlen[i] = 0;
         csi_bitlen->pmi_x2_bitlen[i] = 1;
       }
       else {
         if(n1*n2 >= 8) {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1 / 2));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1 / 2);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
           csi_bitlen->pmi_i13_bitlen[i] = 2;
           csi_bitlen->pmi_x2_bitlen[i] = 1;
         }
         else {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
           csi_bitlen->pmi_i13_bitlen[i] = 2;
           csi_bitlen->pmi_x2_bitlen[i] = 1;
         }
@@ -4765,29 +4851,29 @@ static void set_bitlen_size_singlepanel(CSI_Meas_bitlen_t *csi_bitlen, int n1, i
       break;
     case 5:
     case 6:
-      csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-      csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+      csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+      csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
       csi_bitlen->pmi_i13_bitlen[i] = 0;
       csi_bitlen->pmi_x2_bitlen[i] = 1;
       break;
     case 7:
     case 8:
       if(n1 == 4 && n2 == 1) {
-        csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-        csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2 / 2));
+        csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+        csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2 / 2);
         csi_bitlen->pmi_i13_bitlen[i] = 0;
         csi_bitlen->pmi_x2_bitlen[i] = 1;
       }
       else {
         if(n1 > 2 && n2 == 2) {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2 / 2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2 / 2);
           csi_bitlen->pmi_i13_bitlen[i] = 0;
           csi_bitlen->pmi_x2_bitlen[i] = 1;
         }
         else {
-          csi_bitlen->pmi_i11_bitlen[i] = ceil(log2(n1 * o1));
-          csi_bitlen->pmi_i12_bitlen[i] = ceil(log2(n2 * o2));
+          csi_bitlen->pmi_i11_bitlen[i] = ceil_log2_u32(n1 * o1);
+          csi_bitlen->pmi_i12_bitlen[i] = ceil_log2_u32(n2 * o2);
           csi_bitlen->pmi_i13_bitlen[i] = 0;
           csi_bitlen->pmi_x2_bitlen[i] = 1;
         }
@@ -4799,6 +4885,34 @@ static void set_bitlen_size_singlepanel(CSI_Meas_bitlen_t *csi_bitlen, int n1, i
   csi_bitlen->pmi_x1_bitlen[i] = csi_bitlen->pmi_i11_bitlen[i] + csi_bitlen->pmi_i12_bitlen[i] + csi_bitlen->pmi_i13_bitlen[i];
 }
 
+uint8_t nr_ri_index(uint8_t ri_restriction, int ri)
+{
+  return ri == 0 ? 0 : count_bits64_with_mask(ri_restriction, 0, ri);
+}
+
+int nr_ri_from_index(uint8_t ri_restriction, int ri_index)
+{
+  if (ri_restriction == 0)
+    return ri_index == 0 ? 0 : -1;
+  for (int ri = 0; ri < 8; ri++) {
+    if (!((ri_restriction >> ri) & 1))
+      continue;
+    if (ri_index-- == 0)
+      return ri;
+  }
+  return -1;
+}
+
+uint16_t nr_pack_pmi_x1(const CSI_Meas_bitlen_t *bitlen, int ri, uint8_t i_1_1, uint8_t i_1_2, uint8_t i_1_3)
+{
+  const int bits_11 = bitlen->pmi_i11_bitlen[ri];
+  const int bits_12 = bitlen->pmi_i12_bitlen[ri];
+  const int bits_13 = bitlen->pmi_i13_bitlen[ri];
+  const uint16_t x1_11 = i_1_1 & ((1 << bits_11) - 1);
+  const uint16_t x1_12 = i_1_2 & ((1 << bits_12) - 1);
+  const uint16_t x1_13 = i_1_3 & ((1 << bits_13) - 1);
+  return (x1_11 << (bits_12 + bits_13)) | (x1_12 << bits_13) | x1_13;
+}
 
 static void compute_pmi_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, uint8_t ri_restriction, nr_csi_report_t *csi_report)
 {
@@ -4806,8 +4920,13 @@ static void compute_pmi_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, ui
   for(int i = 0; i < 8; i++) {
     csi_report->csi_meas_bitlen.pmi_x1_bitlen[i] = 0;
     csi_report->csi_meas_bitlen.pmi_x2_bitlen[i] = 0;
-    if (codebookConfig == NULL || ((ri_restriction >> i) & 0x01) == 0)
+    csi_report->csi_meas_bitlen.pmi_i11_bitlen[i] = 0;
+    csi_report->csi_meas_bitlen.pmi_i12_bitlen[i] = 0;
+    csi_report->csi_meas_bitlen.pmi_i13_bitlen[i] = 0;
+    if (codebookConfig == NULL)
       return;
+    if (((ri_restriction >> i) & 0x01) == 0)
+      continue;
     else {
       if(codebookConfig->codebookType.present == NR_CodebookConfig__codebookType_PR_type1) {
         struct NR_CodebookConfig__codebookType__type1 *type1 = codebookConfig->codebookType.choice.type1;
@@ -4817,6 +4936,8 @@ static void compute_pmi_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, ui
              NR_CodebookConfig__codebookType__type1__subType__typeI_SinglePanel__nrOfAntennaPorts_PR_two) {
             csi_report->N1 = 1;
             csi_report->N2 = 1;
+            csi_report->codebook_mode = 1;
+            codebook_subset_from_bit_string(&sp->nrOfAntennaPorts.choice.two->twoTX_CodebookSubsetRestriction, csi_report->codebook_subset);
             if (i == 0)
               csi_report->csi_meas_bitlen.pmi_x2_bitlen[i] = 2;
             if (i == 1)
@@ -4824,11 +4945,13 @@ static void compute_pmi_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, ui
           }
           else {  // more than two
             int n1, n2, o1, o2;
-            get_n1n2_o1o2_singlepanel(&n1, &n2, &o1, &o2, sp->nrOfAntennaPorts.choice.moreThanTwo);
+            const BIT_STRING_t *subset_restriction;
+            get_n1n2_o1o2_singlepanel(&n1, &n2, &o1, &o2, &subset_restriction, sp->nrOfAntennaPorts.choice.moreThanTwo);
             set_bitlen_size_singlepanel(&csi_report->csi_meas_bitlen, n1, n2, o1, o2, i + 1, type1->codebookMode);
             csi_report->N1 = n1;
             csi_report->N2 = n2;
             csi_report->codebook_mode = type1->codebookMode;
+            codebook_subset_from_bit_string(subset_restriction, csi_report->codebook_subset);
           }
         }
         else
@@ -4917,6 +5040,13 @@ void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report
 
     reportQuantity_type = csi_reportconfig->reportQuantity.present;
     csi_report->reportQuantity_type = reportQuantity_type;
+    // set by the compute_*_bitlen() of the report quantity
+    csi_report->csi_meas_bitlen = (CSI_Meas_bitlen_t){0};
+    // set by compute_pmi_bitlen() for reports with PMI only
+    csi_report->codebook_mode = 0;
+    csi_report->N1 = 0;
+    csi_report->N2 = 0;
+    memset(csi_report->codebook_subset, 0, sizeof(csi_report->codebook_subset));
     csi_report->reportConfigId = csi_reportconfig->reportConfigId;
     csi_report->reportQuantity_type_r16 = NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_NOTHING;
     if (csi_reportconfig->ext2 != NULL && csi_reportconfig->ext2->reportQuantity_r16)
@@ -4953,6 +5083,7 @@ void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report
       else AssertFatal(1==0,"Only periodic resource configuration currently supported\n");
     }
     LOG_D(NR_MAC,"nb_resources %d\n",nb_resources);
+    csi_report->nb_resources = nb_resources;
     // computation of bit length depending on the report type
     if (csi_report->reportQuantity_type_r16 != NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_NOTHING) {
       switch (csi_report->reportQuantity_type_r16) {
@@ -4974,18 +5105,18 @@ void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report
           compute_rsrp_or_sinr_bitlen(csi_reportconfig, nb_resources, csi_report, true);
           break;
         case (NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_CQI):
-          csi_report->csi_meas_bitlen.cri_bitlen = ceil(log2(nb_resources));
+          csi_report->csi_meas_bitlen.cri_bitlen = ceil_log2_u32(nb_resources);
           csi_report->csi_meas_bitlen.ri_restriction = compute_ri_bitlen(csi_reportconfig, csi_report);
           compute_cqi_bitlen(csi_reportconfig, csi_report->csi_meas_bitlen.ri_restriction, csi_report);
           break;
         case (NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_PMI_CQI):
-          csi_report->csi_meas_bitlen.cri_bitlen = ceil(log2(nb_resources));
+          csi_report->csi_meas_bitlen.cri_bitlen = ceil_log2_u32(nb_resources);
           csi_report->csi_meas_bitlen.ri_restriction = compute_ri_bitlen(csi_reportconfig, csi_report);
           compute_cqi_bitlen(csi_reportconfig, csi_report->csi_meas_bitlen.ri_restriction, csi_report);
           compute_pmi_bitlen(csi_reportconfig, csi_report->csi_meas_bitlen.ri_restriction, csi_report);
           break;
         case (NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_LI_PMI_CQI):
-          csi_report->csi_meas_bitlen.cri_bitlen = ceil(log2(nb_resources));
+          csi_report->csi_meas_bitlen.cri_bitlen = ceil_log2_u32(nb_resources);
           csi_report->csi_meas_bitlen.ri_restriction = compute_ri_bitlen(csi_reportconfig, csi_report);
           compute_li_bitlen(csi_reportconfig, csi_report->csi_meas_bitlen.ri_restriction, csi_report);
           compute_cqi_bitlen(csi_reportconfig, csi_report->csi_meas_bitlen.ri_restriction, csi_report);
@@ -5034,65 +5165,111 @@ uint16_t nr_get_csi_bitlen(nr_csi_report_t *csi_report)
   return csi_bitlen;
 }
 
-bool supported_bw_comparison(int bw_mhz, NR_SupportedBandwidth_t *supported_BW, long *support_90mhz)
-{
-  if (bw_mhz == 90)
-    return support_90mhz ? true : false;
-  switch (supported_BW->present) {
-    case NR_SupportedBandwidth_PR_fr1 :
-      switch (supported_BW->choice.fr1) {
-        case NR_SupportedBandwidth__fr1_mhz5 :
-          return bw_mhz == 5;
-        case NR_SupportedBandwidth__fr1_mhz10 :
-          return bw_mhz == 10;
-        case NR_SupportedBandwidth__fr1_mhz15 :
-          return bw_mhz == 15;
-        case NR_SupportedBandwidth__fr1_mhz20 :
-          return bw_mhz == 20;
-        case NR_SupportedBandwidth__fr1_mhz25 :
-          return bw_mhz == 25;
-        case NR_SupportedBandwidth__fr1_mhz30 :
-          return bw_mhz == 30;
-        case NR_SupportedBandwidth__fr1_mhz40 :
-          return bw_mhz == 40;
-        case NR_SupportedBandwidth__fr1_mhz50 :
-          return bw_mhz == 50;
-        case NR_SupportedBandwidth__fr1_mhz60 :
-          return bw_mhz == 60;
-        case NR_SupportedBandwidth__fr1_mhz80 :
-          return bw_mhz == 80;
-        case NR_SupportedBandwidth__fr1_mhz100 :
-          return bw_mhz == 100;
-        default :
-          AssertFatal(false, "Invalid FR1 supported band\n");
-      }
-      break;
-    case NR_SupportedBandwidth_PR_fr2 :
-      switch (supported_BW->choice.fr2) {
-        case NR_SupportedBandwidth__fr2_mhz50 :
-          return bw_mhz == 50;
-        case NR_SupportedBandwidth__fr2_mhz100 :
-          return bw_mhz == 100;
-        case NR_SupportedBandwidth__fr2_mhz200 :
-          return bw_mhz == 200;
-        case NR_SupportedBandwidth__fr2_mhz400 :
-          return bw_mhz == 400;
-        default :
-          AssertFatal(false, "Invalid FR2 supported band\n");
-      }
-      break;
-    default :
-      AssertFatal(false, "Invalid BW type\n");
-  }
-  return false;
-}
-
 uint32_t compute_PDU_length(uint32_t num_TLV, uint32_t total_length)
 {
   uint32_t pdu_length = 8; // 2 bytes PDU_Length + 2 bytes PDU_Index + 4 bytes num_TLV
   // For each TLV, add 2 bytes tag + 2 bytes length + value size without padding
   pdu_length += (num_TLV * 4) + total_length;
   return pdu_length;
+}
+
+ssb_ro_preambles_t get_ssb_ro_preambles_4step(struct NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB *config)
+{
+  ssb_ro_preambles_t ret = {0};
+  switch (config->present) {
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_oneEighth:
+      ret.ssb_per_ro = 0.125;
+      ret.preambles_per_ssb = (config->choice.oneEighth + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_oneFourth:
+      ret.ssb_per_ro = 0.25;
+      ret.preambles_per_ssb = (config->choice.oneFourth + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_oneHalf:
+      ret.ssb_per_ro = 0.5;
+      ret.preambles_per_ssb = (config->choice.oneHalf + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_one:
+      ret.ssb_per_ro = 1;
+      ret.preambles_per_ssb = (config->choice.one + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_two:
+      ret.ssb_per_ro = 2;
+      ret.preambles_per_ssb = (config->choice.two + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_four:
+      ret.ssb_per_ro = 4;
+      ret.preambles_per_ssb = config->choice.four;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_eight:
+      ret.ssb_per_ro = 8;
+      ret.preambles_per_ssb = config->choice.eight;
+      break;
+    case NR_RACH_ConfigCommon__ssb_perRACH_OccasionAndCB_PreamblesPerSSB_PR_sixteen:
+      ret.ssb_per_ro = 16;
+      ret.preambles_per_ssb = config->choice.sixteen;
+      break;
+    default:
+      AssertFatal(false, "Invalid ssb_perRACH_OccasionAndCB_PreamblesPerSSB\n");
+  }
+  LOG_D(NR_MAC, "SSB per RO %f preambles per SSB %d\n", ret.ssb_per_ro, ret.preambles_per_ssb);
+  return ret;
+}
+
+ssb_ro_preambles_t get_ssb_ro_preambles_2step(struct NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16 *config)
+{
+  ssb_ro_preambles_t ret = {0};
+  switch (config->present) {
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_oneEighth :
+      ret.ssb_per_ro = 0.125;
+      ret.preambles_per_ssb = (config->choice.oneEighth + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_oneFourth :
+      ret.ssb_per_ro = 0.25;
+      ret.preambles_per_ssb = (config->choice.oneFourth + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_oneHalf :
+      ret.ssb_per_ro = 0.5;
+      ret.preambles_per_ssb = (config->choice.oneHalf + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_one :
+      ret.ssb_per_ro = 1;
+      ret.preambles_per_ssb = (config->choice.one + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_two :
+      ret.ssb_per_ro = 2;
+      ret.preambles_per_ssb = (config->choice.two + 1) << 2;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_four :
+      ret.ssb_per_ro = 4;
+      ret.preambles_per_ssb = config->choice.four;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_eight :
+      ret.ssb_per_ro = 8;
+      ret.preambles_per_ssb = config->choice.eight;
+      break;
+    case NR_RACH_ConfigCommonTwoStepRA_r16__msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16_PR_sixteen :
+      ret.ssb_per_ro = 16;
+      ret.preambles_per_ssb = config->choice.sixteen;
+      break;
+    default :
+      AssertFatal(false, "Invalid msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16\n");
+  }
+  return ret;
+}
+
+void get_config_index_and_ssb_ro(const NR_MsgA_ConfigCommon_r16_t *msgacc,
+                                 const NR_RACH_ConfigCommon_t *rach_ConfigCommon,
+                                 uint8_t *config_index,
+                                 ssb_ro_preambles_t *ssb_ro)
+{
+  if (msgacc) {
+    *config_index = *msgacc->rach_ConfigCommonTwoStepRA_r16.rach_ConfigGenericTwoStepRA_r16.msgA_PRACH_ConfigurationIndex_r16;
+    *ssb_ro = get_ssb_ro_preambles_2step(msgacc->rach_ConfigCommonTwoStepRA_r16.msgA_SSB_PerRACH_OccasionAndCB_PreamblesPerSSB_r16);
+  } else {
+    *config_index = rach_ConfigCommon->rach_ConfigGeneric.prach_ConfigurationIndex;
+    *ssb_ro = get_ssb_ro_preambles_4step(rach_ConfigCommon->ssb_perRACH_OccasionAndCB_PreamblesPerSSB);
+  }
 }
 
 // RA-RNTI computation (associated to PRACH occasion in which the RA Preamble is transmitted)

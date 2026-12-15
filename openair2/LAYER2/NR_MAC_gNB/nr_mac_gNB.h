@@ -21,6 +21,8 @@
 #include "common/utils/nr/nr_common.h"
 #include "common/utils/ds/byte_array.h"
 #include "common/utils/ds/spsc_q.h"
+#include "common/utils/ds/hashtable.h"
+#include "common/utils/ds/id_list.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_configuration.h"
 #include "openair2/LAYER2/NR_MAC_gNB/nr_pos_ue_context.h"
 
@@ -34,12 +36,6 @@
   do {                                                             \
     int rc = pthread_mutex_unlock(lock);                           \
     AssertFatal(rc == 0, "error while locking scheduler mutex, pthread_mutex_unlock() returned %d\n", rc); \
-  } while (0)
-
-#define NR_SCHED_ENSURE_LOCKED(lock)\
-  do {\
-    int rc = pthread_mutex_trylock(lock); \
-    AssertFatal(rc == EBUSY, "this function should be called with the scheduler mutex locked, pthread_mutex_trylock() returned %d\n", rc);\
   } while (0)
 
 /* Commmon */
@@ -69,24 +65,14 @@
 #include "NR_TAG.h"
 
 /* Defs */
-#define MAX_NUM_BWP 5
 #define MAX_NUM_CORESET 12
 /*!\brief Maximum number of random access process */
-#define NR_NB_RA_PROC_MAX 4
+#define NR_NB_RA_PROC_MAX 16 // set to 16 for multiple CFRA at the same time
 #define MAX_NUM_OF_SSB 64
 #define MAX_NUM_NR_PRACH_PREAMBLES 64
 #define NR_MAX_SIB_LENGTH 2976 // 3GPP TS 38.331 section 5.2.1
 
 uint8_t nr_get_rv(int rel_round);
-
-/*! \brief NR_list_t is a "list" (of users, HARQ processes, slices, ...).
- * Especially useful in the scheduler and to keep "classes" of users. */
-typedef struct {
-  int head;
-  int *next;
-  int tail;
-  int len;
-} NR_list_t;
 
 typedef enum {
   nrRA_gNB_IDLE,
@@ -101,6 +87,12 @@ typedef enum {
 
 static const char *const nrra_text[] =
     {"IDLE", "Msg2", "WAIT_MsgA_PUSCH", "WAIT_Msg3", "Msg3_retransmission", "Msg4", "MsgB", "WAIT_Msg4_MsgB_ACK"};
+
+typedef enum nr_periodic_channel_e {
+  CSI_RS,
+  CSI_MEASUREMENTS,
+  SRS
+} nr_periodic_channel_t;
 
 typedef struct {
   int idx;
@@ -127,6 +119,7 @@ typedef struct nr_mac_timers {
   int sr_ProhibitTimer_v1700;
   int t300;
   int t301;
+  int t304;
   int t310;
   int n310;
   int t311;
@@ -177,6 +170,14 @@ typedef struct nr_beam_table {
   double complex **beam_weights;
 } nr_beam_table_t;
 
+/// Physical antenna counts advertised to an Aerial L1 in CONFIG.request
+/// (numTxAnt/numRxAnt), decoupled from the logical antenna ports carried in
+/// numTxPort/numRxPort; 0 = derive from the logical ports as before
+typedef struct nr_aerial_config {
+  int num_tx_ant;
+  int num_rx_ant;
+} nr_aerial_config_t;
+
 typedef struct nr_power_config {
   /// target SNR
   int target_snrx10;
@@ -192,10 +193,35 @@ typedef enum nr_srs_type_e {
   APERIODIC_SRS,
 } nr_srs_type_t;
 
+typedef enum {
+  /// no beamforming, each logical antenna port maps straight onto a physical one
+  BF_METHOD_STRAIGHT_WIRE = 0,
+  /// each beam is one or more logical antenna ports
+  /// OAI-specific, to be removed once the digital beam table is fully supported
+  BF_METHOD_DAS,
+  /// L2 signals beam IDs to L1, resolved through the digital beam table if there is one
+  BF_METHOD_PREDEFINED,
+  /// SRS-based precoding, not implemented yet
+  BF_METHOD_DYNAMIC,
+} nr_bf_method_e;
+
+typedef struct {
+  int beam_duration; // in slots
+  int beams_per_period;
+  nr_bf_method_e bf_method;
+  /// beam IDs are consumed by the RU or the fronthaul rather than resolved by L1
+  bool beam_id_to_ru;
+} NR_beam_config_t;
+
+/// Max number of physical RU antenna ports the gNB can be configured with.
+/// Independent of MAX_NUM_SPATIAL_STREAMS (the NFAPI per-PDU wire limit).
+#define NR_MAC_MAX_RU_ANTENNA_PORTS 64
+
 typedef struct nr_mac_config_s {
   nr_pdsch_AntennaPorts_t pdsch_AntennaPorts;
   int pusch_AntennaPorts;
-  int minRXTXTIME;
+  int min_k1;
+  int min_k2;
   int do_CSIRS;
   nr_srs_type_t do_SRS;
   int do_TCI;
@@ -209,23 +235,27 @@ typedef struct nr_mac_config_s {
   /// SNR threshold needed to put or not a PRB in the black list
   int ul_prbblack_SNR_threshold;
   nr_power_config_t pucch;
+  nr_aerial_config_t aerial;
   nr_mac_timers_t timer_config;
   int num_dlharq;
   int num_ulharq;
   // BWP information
   int num_additional_bwps;
   int first_active_bwp;
-  nr_bwp_config_t bwp_config[4];
-  /// beamforming weight matrix size
-  int nb_bfw[2];
-  int32_t *bw_list;
+  nr_bwp_config_t bwp_config[NR_MAX_NUM_BWP];
+  /// beam IDs statically allocated to SSB/PRACH, one per transmitted SSB
+  int num_ssb_beams;
+  int32_t *ssb_beams;
   int num_agg_level_candidates[NUM_PDCCH_AGG_LEVELS];
   nr_redcap_config_t *redcap;
   nr_ptrs_config_t *ptrs;
   nr_config_report_type_t report_type;
+  NR_beam_config_t beam_config;
   nr_beam_table_t bt;
-  /// Spatial stream indexing for mapping onto RU ports. Needed for MU-MIMO
-  uint16_t spatial_stream_index[MAX_NUM_SPATIAL_STREAMS];
+  /// Spatial stream indexing for mapping onto RU ports. Needed for MU-MIMO.
+  /// Sized to the max number of physical RU antenna ports, NOT to be confused
+  /// with MAX_NUM_SPATIAL_STREAMS, which bounds the per-PDU NFAPI wire field.
+  uint16_t spatial_stream_index[NR_MAC_MAX_RU_ANTENNA_PORTS];
 } nr_mac_config_t;
 
 typedef struct NR_preamble_ue {
@@ -426,6 +456,7 @@ typedef struct NR_sched_pucch {
   uint8_t dai_c;
   uint8_t timing_indicator;
   uint8_t resource_indicator;
+  int resource_id;
   int r_pucch;
   int prb_start;
   int second_hop_prb;
@@ -497,8 +528,8 @@ typedef struct NR_pdsch_dmrs {
 } NR_pdsch_dmrs_t;
 
 struct NR_UE_info;
-struct gNB_MAC_INST_s;
-typedef void (*feedback_action_t)(struct gNB_MAC_INST_s *mac, struct NR_UE_info *ue);
+struct nr_cell_sched_s;
+typedef void (*feedback_action_t)(struct nr_cell_sched_s *cell, struct NR_UE_info *ue);
 
 typedef enum {
   PDSCH_TYPE0 = 0,
@@ -578,7 +609,7 @@ struct CRI_RI_LI_PMI_CQI {
   uint8_t cri;
   uint8_t ri;
   uint8_t li;
-  uint8_t pmi_x1;
+  uint16_t pmi_x1;
   uint8_t pmi_x2;
   uint8_t wb_cqi_1tb;
   uint8_t wb_cqi_2tb;
@@ -614,6 +645,7 @@ typedef struct NR_UE_ul_harq {
   bool is_waiting;
   uint8_t ndi;
   uint8_t round;
+  uint16_t feedback_frame;
   uint16_t feedback_slot;
 
   /// sched_pusch keeps information on MCS etc used for the initial transmission
@@ -644,6 +676,30 @@ typedef struct nr_power_control {
   int rssi_threshold; /// UE-specific RSSI threshld in 0.1dBm/dBFS, range -1280 to 0
   float tpc_in_flight; /// TPCs applied by UE but not yet in average SNR
 } nr_power_control_t;
+
+typedef struct {
+  long *aperiodic_slotOffset;
+  long aperiodic_ResourceTrigger;
+  NR_timer_t aperiodic_srs_timer;
+} NR_sched_aperiodic_srs_t;
+
+typedef struct {
+  int periodic_offset;
+} NR_sched_periodic_srs_t;
+
+typedef struct {
+  long usage;
+  NR_SRS_Resource_t *srs_resource;
+  union {
+    NR_sched_aperiodic_srs_t aperiodic_sched;
+    NR_sched_periodic_srs_t periodic_sched;
+  };
+} NR_sched_srs_t;
+
+typedef struct {
+  int candidate_beam_index; // beam currently being considered for switching (-1 = none)
+  int consecutive_count; // how many consecutive reports have selected candidate_beam_index
+} beam_hysteresis_t;
 
 /*! \brief scheduling control information set through an API */
 typedef struct {
@@ -696,40 +752,42 @@ typedef struct {
   bool ta_apply;
   int pusch_consecutive_dtx_cnt;
   int pucch_consecutive_dtx_cnt;
-  bool ul_failure;
-  int ul_failure_timer;
+  bool link_failure;
+  int link_failure_timer;
+  int rlc_max_retx_cnt;  // count of RLC max RETX events, triggers release at threshold
   int release_timer;
   CSI_report_t CSI_report;
-  bool SR;
+  /// Pending UL grant requests: incremented for a received SR and set to at least one for C-RNTI recovery
+  uint8_t sr_cnt;
+  beam_hysteresis_t beam_hysteresis;
   /// information about every HARQ process
   NR_UE_harq_t harq_processes[NR_MAX_HARQ_PROCESSES];
   /// HARQ processes that are free
-  NR_list_t available_dl_harq;
+  id_list_t available_dl_harq;
   /// HARQ processes that await feedback
-  NR_list_t feedback_dl_harq;
+  id_list_t feedback_dl_harq;
   /// HARQ processes that await retransmission
-  NR_list_t retrans_dl_harq;
+  id_list_t retrans_dl_harq;
   /// information about every UL HARQ process
   NR_UE_ul_harq_t ul_harq_processes[NR_MAX_HARQ_PROCESSES];
   /// UL HARQ processes that are free
-  NR_list_t available_ul_harq;
+  id_list_t available_ul_harq;
   /// UL HARQ processes that await feedback
-  NR_list_t feedback_ul_harq;
+  id_list_t feedback_ul_harq;
   /// UL HARQ processes that await retransmission
-  NR_list_t retrans_ul_harq;
+  id_list_t retrans_ul_harq;
   NR_UE_mac_ce_ctrl_t UE_mac_ce_ctrl; // MAC CE related information
 
   /// Timer for RRC processing procedures and transmission activity
   NR_timer_t transm_interrupt;
   NR_timer_t tci_beam_switch;
 
-  /// Timer for timeout before UE is set to UL failure (e.g.,
+  /// Timer for timeout before UE is set to link failure (e.g.,
   /// "TransmissionActionIndicator" handling
   NR_timer_t transm_timeout;
 
   /// sri, ul_ri and tpmi based on SRS
   nr_srs_feedback_t srs_feedback;
-  NR_timer_t aperiodic_srs_trigger;
 
   /// per-LC configuration
   seq_arr_t lc_config;
@@ -741,21 +799,6 @@ typedef struct {
   nr_power_control_t pusch_pc;
   nr_power_control_t pucch_pc;
 } NR_UE_sched_ctrl_t;
-
-typedef struct NR_mac_dir_stats {
-  uint64_t lc_bytes[64];
-  uint64_t rounds[8];
-  uint64_t errors;
-  uint64_t total_bytes;
-  uint32_t current_bytes;
-  uint64_t total_sdu_bytes;
-  uint32_t total_rbs;
-  uint32_t total_rbs_retx;
-  uint32_t num_mac_sdu;
-  uint32_t current_rbs;
-  uint64_t prev_sdu_bytes;
-  frame_t last_goodput_frame;
-} NR_mac_dir_stats_t;
 
 typedef struct NR_mac_stats {
   NR_mac_dir_stats_t dl;
@@ -831,6 +874,7 @@ typedef struct NR_UE_info {
   /// scheduling control info
   nr_csi_report_t csi_report_template[MAX_CSI_REPORTCONFIG];
   NR_UE_sched_ctrl_t UE_sched_ctrl;
+  NR_sched_srs_t sched_srs;
   NR_UE_DL_BWP_t current_DL_BWP;
   NR_UE_UL_BWP_t current_UL_BWP;
   NR_UE_ServingCell_Info_t sc_info;
@@ -840,6 +884,7 @@ typedef struct NR_UE_info {
   /// in case of reconfiguration, new CellConfig to apply
   NR_CellGroupConfig_t *reconfigCellGroup;
   NR_UE_NR_Capability_t *capability;
+  NR_feature_set_ids_t uecap_fs_ids;
   measgap_config_t measgap_config;
   // UE selected beam index
   uint16_t UE_beam_index;
@@ -855,6 +900,8 @@ typedef struct NR_UE_info {
   long pdsch_HARQ_ACK_Codebook;
   bool is_redcap;
   bool reestablish_rlc;
+  /// set when UE is moved to BWP0 for RA, switch back to first_active_bwp after next RRCReconfigurationComplete
+  bool pending_bwp_restore;
   NR_RA_t *ra;
   // 3GPP mandates that BWPs are enumerated consecutively, but we only send one (dedicated)
   // BWP to the UE (and modify that BWP on reconfiguration); consequently, the BWP ID for a
@@ -862,34 +909,41 @@ typedef struct NR_UE_info {
   // The below ID is the "true" (non-consecutive) BWP ID from the gNB's point of view
   NR_BWP_Id_t local_bwp_id;
   context_modification_info_t cm_info;
+  struct nr_cell_sched_s *pcell; ///< primary serving cell for this UE; used to filter candidates per cell
+  /* if nrdc_mode is true then the DU is an SCG DU */
+  bool nrdc_mode;
 } NR_UE_info_t;
 
 typedef struct {
   /// scheduling control info
-  // last element always NULL
-  NR_UE_info_t *connected_ue_list[MAX_MOBILES_PER_GNB + 1];
-  NR_UE_info_t *access_ue_list[NR_NB_RA_PROC_MAX + 1];
+  seq_arr_t connected_ues_list; // has pointers to NR_UE_info_t
+  hash_table_t connected_ues; // has pointers to NR_UE_info_t
+  seq_arr_t access_ue_list; // has pointers to NR_UE_info_t
   // bitmap of CSI-RS already scheduled in current slot
   int sched_csirs;
   uid_allocator_t uid_allocator;
 } NR_UEs_t;
 
-typedef enum {
-  NO_BEAM_MODE,
-  PRECONFIGURED_BEAM_IDX,
-  LOPHY_BEAM_IDX,
-} nr_beam_mode_t;
-
 typedef struct {
   /// list of allocated beams per period
   int16_t **beam_allocation;
-  int beam_duration; // in slots
-  int beams_per_period;
   int beam_allocation_size;
-  nr_beam_mode_t beam_mode;
+
+  NR_beam_config_t config;
 } NR_beam_info_t;
 
-#define UE_iterator(BaSe, VaR) for (NR_UE_info_t **VaR##pptr = BaSe, *VaR = *VaR##pptr; VaR; VaR = *(++VaR##pptr))
+// We store pointers to NR_UE_info_t in seq_arr, to which the iterator
+// is a pointer (pointer to pointer), so reimplement loop to get the
+// "normal" pointer
+#define FOR_EACH_LIST_INDIR(lIsT, VaR)                            \
+  for (NR_UE_info_t **VaR##pptr = seq_arr_front(lIsT), *VaR; \
+       VaR##pptr != seq_arr_end(lIsT) && (VaR = *VaR##pptr); \
+       VaR##pptr = seq_arr_next(lIsT, VaR##pptr))
+
+#define FOR_EACH_RA_UE(Ue_InFo, VaR) FOR_EACH_LIST_INDIR(&(Ue_InFo)->access_ue_list, VaR)
+
+#define FOR_EACH_CONNECTED_UE(Ue_InFo, VaR) FOR_EACH_LIST_INDIR(&(Ue_InFo)->connected_ues_list, VaR)
+
 #define FOR_EACH_CANDIDATE(VaR, ArR, N) for (__typeof__(*(ArR)) *VaR = (ArR); VaR < (ArR) + (N); VaR++)
 
 typedef struct {
@@ -924,7 +978,7 @@ typedef struct nr_dl_candidate nr_dl_candidate_t;
 typedef struct nr_dl_sched_params nr_dl_sched_params_t;
 struct nr_dl_sched_params {
   struct gNB_MAC_INST_s *mac; ///< MAC instance (for CCE/PUCCH validation)
-  int CC_id;
+  struct nr_cell_sched_s *cell;
   frame_t frame;
   slot_t slot;
   int num_beams; ///< number of beams
@@ -987,20 +1041,21 @@ struct nr_dl_candidate {
 /* forward declaration to use in nr_pp_impl_dl */
 struct gNB_MAC_INST_s;
 typedef struct gNB_MAC_INST_s gNB_MAC_INST;
+typedef struct nr_cell_sched_s nr_cell_sched_t;
 
-typedef void (*nr_pp_impl_dl)(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch);
-typedef void (*nr_pp_impl_ul)(gNB_MAC_INST *nr_mac, post_process_pusch_t *pp_pusch);
+typedef void (*nr_pp_impl_dl)(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pdsch_t *pp_pdsch);
+typedef void (*nr_pp_impl_ul)(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pusch_t *pp_pusch);
 
 /// RI/PMI selection: sets nrOfLayers and pm_index per candidate from CSI feedback.
 /// For retransmissions, nrOfLayers must match the original transmission.
 /// Custom implementations may use SRS reciprocity to override the UE's reported RI/PMI.
-typedef void (*nr_dl_ri_pmi_select_fn)(const gNB_MAC_INST *mac, nr_dl_candidate_t *candidates, int n_candidates);
+typedef void (*nr_dl_ri_pmi_select_fn)(const nr_cell_sched_t *cell, nr_dl_candidate_t *candidates, int n_candidates);
 
 /// MCS adaptation: sets sched_pdsch.mcs from BLER state for every candidate.
 /// Called for all candidates (including those that won't get scheduled) so
 /// BLER-based MCS ramps even for UEs that fail CCE. Also persists the
 /// decision to dl_bler_stats.mcs for continuity across slots.
-typedef void (*nr_dl_mcs_select_fn)(const gNB_MAC_INST *mac, nr_dl_candidate_t *candidates, int n_candidates);
+typedef void (*nr_dl_mcs_select_fn)(const nr_cell_sched_t *cell, nr_dl_candidate_t *candidates, int n_candidates);
 
 /// Beam allocation: assigns beam structure index to each candidate.
 /// beam_index_list maps SSB id -> beam index (same as mac->beam_index_list);
@@ -1016,7 +1071,7 @@ typedef int (*nr_dl_beam_select_fn)(NR_beam_info_t *beam_info,
 /// TDA selection: assigns tda/tda_info/slbitmap per candidate.
 /// Returns the number of candidates with a valid TDA (compacts invalids out).
 typedef int (
-    *nr_dl_tda_select_fn)(const gNB_MAC_INST *mac, nr_dl_candidate_t *candidates, int n_candidates, frame_t frame, slot_t slot);
+    *nr_dl_tda_select_fn)(const gNB_MAC_INST *mac, const nr_cell_sched_t *cell, nr_dl_candidate_t *candidates, int n_candidates, frame_t frame, slot_t slot);
 
 /// Scheduling policy: decides PRB + MCS for candidates across all beams.
 /// The beam loop is inside the policy so it can do cross-beam scheduling (e.g. MU-MIMO).
@@ -1039,7 +1094,7 @@ typedef struct nr_ul_candidate nr_ul_candidate_t;
 
 typedef struct nr_ul_sched_params {
   struct gNB_MAC_INST_s *mac;
-  int CC_id;
+  struct nr_cell_sched_s *cell;
   frame_t dci_frame; ///< DCI slot frame (current DL slot)
   slot_t dci_slot; ///< DCI slot (current DL slot)
   frame_t frame; ///< scheduled PUSCH frame (future UL slot)
@@ -1063,7 +1118,7 @@ struct nr_ul_candidate {
   bool is_retx;
   int8_t retx_harq_pid;
   int retx_rbSize;
-  bool sched_inactive;
+  bool sched_long_inactivity;
   int sched_srs;
   uint32_t pending_bytes;
   float avg_throughput;
@@ -1109,6 +1164,8 @@ struct nr_ul_candidate {
   int alloc_cce_index;
   int alloc_aggregation_level;
   NR_sched_pdcch_t alloc_sched_pdcch;
+  /// Pending UL grant requests, used as scheduling priority
+  uint8_t sr_cnt;
 };
 
 typedef struct {
@@ -1142,12 +1199,12 @@ typedef void (*nr_ul_ri_tpmi_select_fn)(gNB_MAC_INST *mac, nr_ul_candidate_t *ca
 /// Each surviving cand has sched_pusch.time_domain_allocation/tda_info and alloc_slbitmap populated. Retx cands have retx_rbSize
 /// set.
 typedef int (
-    *nr_ul_tda_select_fn)(gNB_MAC_INST *mac, nr_ul_candidate_t *cands, int n_cand, frame_t sched_frame, slot_t sched_slot, int k2);
+    *nr_ul_tda_select_fn)(gNB_MAC_INST *mac, nr_cell_sched_t *cell, nr_ul_candidate_t *cands, int n_cand, frame_t sched_frame, slot_t sched_slot, int k2);
 
 /// MCS selection: sets sched_pusch.mcs from BLER/SINR state for every candidate.
 /// Runs after beam_select so sched_pusch.nrOfLayers (for SINR lookup) and beam info are available.
 /// Also persists the decision to ul_bler_stats.mcs for continuity across slots.
-typedef void (*nr_ul_mcs_select_fn)(const gNB_MAC_INST *mac, nr_ul_candidate_t *candidates, int n_candidates);
+typedef void (*nr_ul_mcs_select_fn)(const nr_cell_sched_t *cell, nr_ul_candidate_t *candidates, int n_candidates);
 
 /// UL scheduling policy: beam loop is inside the policy for cross-beam scheduling.
 /// Sets candidate->scheduled = true for each accepted UE; returns the count.
@@ -1162,6 +1219,7 @@ typedef struct f1_config_t {
 typedef struct {
   char *nvipc_shm_prefix;
   int8_t nvipc_poll_core;
+  uint8_t num_phys;
 } nvipc_params_t;
 
 typedef struct {
@@ -1207,10 +1265,153 @@ typedef struct NR_du_stats {
   uint32_t ss_rsrp_ssb_dist[NR_KPM_NB_SSB][NR_KPM_SS_RSRP_NB_LEVELS];
 } NR_du_stats_t;
 
+typedef struct nr_pucch_radio_res_s {
+  int nb_harq_res;
+  int nb_prb_harq_res;
+  int nb_periodic_res;
+  int nb_prb_periodic_res;
+  int periodicity;
+  int max_served_ues;
+} nr_pucch_radio_res_t;
+
+typedef struct {
+  NR_UE_info_t **list;
+  int max_period; // common multiple of periodicities sharing the table
+  int max_ue_per_slot; // UE capacity per slot instance
+} periodic_ue_sched_t;
+
 typedef struct {
   bool active;
   f1ap_positioning_measurement_req_t meas_req;
 } positioning_measurement_info_t;
+
+/// Maximum number of cells (component carriers) per gNB MAC instance.
+#define NR_MAX_CELLS 4
+
+/*! \brief Per-cell scheduling context.
+ *
+ * One instance lives inside gNB_MAC_INST::cells[] for each active cell.
+ * All fields here are logically owned by a single cell; shared state such as
+ * the UE list and scheduling-policy function pointers lives on gNB_MAC_INST.
+ */
+typedef struct nr_cell_sched_s {
+
+  /// Cell identity: Index in MAC->cell array matches FAPI header->phy_id; CGI used for F1 lookups
+  /// TS 38.473 §9.3.1.12 NR CGI defined by PLMN Identity and NR Cell Identity
+  uint64_t nr_cellid;
+  plmn_id_t plmn;
+
+  /// SSB placement offsets (derived from NFAPI config at init)
+  int ssb_SubcarrierOffset;
+  int ssb_OffsetPointA;
+
+  /// Physical cell description: ServingCellConfigCommon, VRB maps, MIB/SIB1, PRACH
+  NR_COMMON_channels_t common_channels;
+
+  /// Running PDU index for BCH/DLSCH building within one slot
+  uint16_t pdu_index;
+  /// UL PRB blacklist (SNR-based)
+  uint16_t ulprbbl[MAX_BWP_SIZE];
+  /// NFAPI SCF config request sent to the DU/L1
+  nfapi_nr_config_request_scf_t config;
+  /// Pointers into the current DL_req PDCCH PDU, indexed by CORESET
+  nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu_idx[MAX_NUM_CORESET];
+  /// Ring buffer of future UL TTI requests (dynamically allocated; size = UL_tti_req_ahead_size)
+  nfapi_nr_ul_tti_request_t *UL_tti_req_ahead;
+  int UL_tti_req_ahead_size;
+  /// Length of the UL VRB map in slots (derived from frame_structure at init)
+  int vrb_map_UL_size;
+
+  /// Beam management state for this cell
+  NR_beam_info_t beam_info;
+  /// SSB index → beam index mapping
+  int16_t beam_index_list[MAX_NUM_OF_SSB];
+
+  /// TDD/FDD frame structure (slot patterns, numerology)
+  frame_structure_t frame_structure;
+
+  /// Slots of UL inactivity before an autonomous UL grant is issued to a UE
+  uint32_t ulsch_max_frame_inactivity;
+
+  /// Cell-level radio config (antennas, BWPs, timing, SRS/CSI-RS, precoding tables)
+  nr_mac_config_t radio_config;
+
+  /// BLER control thresholds for the default MCS-adaptation policy
+  NR_bler_options_t dl_bler;
+  NR_bler_options_t ul_bler;
+
+  /// Minimum grant size in PRBs
+  uint16_t min_grant_prb;
+  /// Force identity precoding matrix (single-port or debug mode)
+  bool identity_pm;
+  /// Precoding matrix column counts per layer
+  int precoding_matrix_size[NR_MAX_NB_LAYERS];
+
+  /// SIB1 and initial PDCCH scheduling state
+  NR_sched_ctrl_sib1_t *sched_ctrlSIB1;
+  NR_sched_pdcch_t *sched_pdcch_otherSI;
+  uint16_t cset0_bwp_start;
+  uint16_t cset0_bwp_size;
+  NR_Type0_PDCCH_CSS_config_t type0_PDCCH_CSS_config[MAX_NUM_OF_SSB];
+  bool first_MIB;
+  NR_sched_pdsch_t sib1_pdsch[MAX_NUM_OF_SSB];
+  periodic_ue_sched_t periodic_srs_config;
+
+  /// Dedicated UL TDA list, built from frame_structure at config time
+  seq_arr_t ul_tda;
+  /// Next UL slot targeted by the UL preprocessor look-ahead
+  fsn_t ul_next;
+
+  /// Optional opaque state for stateful custom scheduling policies
+  void *sched_stateful_data;
+
+  /// Per-cell KPI statistics
+  NR_du_stats_t du_stats;
+  uint64_t num_scheduled_prach_rx;
+  nr_pucch_radio_res_t pucch_res_bwp[NR_MAX_NUM_BWP + 1]; // including initial BWP
+
+  // Per-cell MAC function execution performance profiler
+  /// processing time of gNB scheduler
+  time_stats_t gNB_scheduler;
+  /// processing time of gNB scheduler for Random access
+  time_stats_t schedule_ra;
+  /// processing time of gNB ULSCH scheduler, including preprocessor
+  time_stats_t schedule_ulsch;
+  /// processing time of gNB DLSCH scheduler, including rlc_data_req + MAC header + preprocessor
+  time_stats_t schedule_dlsch;
+  /// processing time of CSI-RS CSI reporting SR and periodic SRS
+  time_stats_t schedule_periodic;
+  /// processing time of rlc_data_req
+  time_stats_t rlc_data_req;
+  /// processing time of nr_srs_ri_computation
+  time_stats_t nr_srs_ri_computation_timer;
+  /// processing time of nr_srs_tpmi_estimation
+  time_stats_t nr_srs_tpmi_computation_timer;
+  /// processing time of gNB ULSCH reception, including rlc_data_ind
+  time_stats_t rx_ulsch_sdu;
+} nr_cell_sched_t;
+
+#define NR_MAC_MAX_PRS_RESOURCES 64
+
+typedef struct nr_mac_prs_resource_s {
+  uint16_t sequence_id;
+  uint8_t re_offset;
+  uint16_t slot_offset;
+  uint8_t symbol_start;
+  uint8_t num_symbols;
+} nr_mac_prs_resource_t;
+
+typedef struct nr_mac_prs_config_s {
+  uint32_t period;
+  uint32_t offset;
+  uint16_t num_rb;
+  uint16_t rb_offset;
+  uint8_t comb_size;
+  uint8_t repetition;
+  uint8_t time_gap;
+  uint8_t num_prs_resources;
+  nr_mac_prs_resource_t resource[NR_MAC_MAX_PRS_RESOURCES];
+} nr_mac_prs_config_t;
 
 /*! \brief top level gNB MAC structure */
 typedef struct gNB_MAC_INST_s {
@@ -1225,54 +1426,12 @@ typedef struct gNB_MAC_INST_s {
   /// Pointer to IF module instance for PHY
   NR_IF_Module_t                  *if_inst;
   pthread_t                       stats_thread;
-  /// Subcarrier Offset
-  int                             ssb_SubcarrierOffset;
-  int                             ssb_OffsetPointA;
+  volatile bool stats_thread_exit;
 
-  /// Common cell resources
-  NR_COMMON_channels_t common_channels[NFAPI_CC_MAX];
-  /// current PDU index (BCH,DLSCH)
-  uint16_t pdu_index[NFAPI_CC_MAX];
-  /// UL PRBs blacklist
-  uint16_t ulprbbl[MAX_BWP_SIZE];
-  /// NFAPI Config Request Structure
-  nfapi_nr_config_request_scf_t     config[NFAPI_CC_MAX];
-  /// a PDCCH PDU groups DCIs per BWP and CORESET. The following structure
-  /// keeps pointers to PDCCH PDUs within DL_req so that we can easily track
-  /// PDCCH PDUs per CC/BWP/CORESET
-  nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu_idx[NFAPI_CC_MAX][MAX_NUM_CORESET];
-  /// NFAPI UL TTI Request Structure for future TTIs, dynamically allocated
-  /// because length depends on number of slots
-  nfapi_nr_ul_tti_request_t        *UL_tti_req_ahead[NFAPI_CC_MAX];
-  int UL_tti_req_ahead_size;
-  int vrb_map_UL_size;
+  /// Per-cell scheduling contexts (one entry per configured cell, indexed by phy_id)
+  seq_arr_t cells;
 
   NR_UEs_t UE_info;
-
-  // MAC function execution peformance profiler
-  /// processing time of gNB scheduler
-  time_stats_t gNB_scheduler;
-  /// processing time of gNB scheduler for Random access
-  time_stats_t schedule_ra;
-  /// processing time of gNB DLSCH scheduler
-  time_stats_t schedule_ulsch;  // include preprocessor
-  /// processing time of gNB DLSCH scheduler
-  time_stats_t schedule_dlsch;  // include rlc_data_req + MAC header + preprocessor
-  /// processing time of rlc_data_req
-  time_stats_t rlc_data_req;
-  /// processing time of nr_srs_ri_computation
-  time_stats_t nr_srs_ri_computation_timer;
-  /// processing time of nr_srs_tpmi_estimation
-  time_stats_t nr_srs_tpmi_computation_timer;
-  /// processing time of gNB ULSCH reception
-  time_stats_t rx_ulsch_sdu;  // include rlc_data_ind
-
-  NR_beam_info_t beam_info;
-
-  /// maximum number of slots before a UE will be scheduled ULSCH automatically
-  uint32_t ulsch_max_frame_inactivity;
-  /// instance of the frame structure configuration
-  frame_structure_t frame_structure;
 
   /// DL preprocessor for differentiated scheduling
   nr_pp_impl_dl pre_processor_dl;
@@ -1294,31 +1453,7 @@ typedef struct gNB_MAC_INST_s {
   nr_ul_mcs_select_fn ul_mcs_select;
   nr_ul_rb_alloc_fn ul_rb_alloc;
 
-  /// Optional state persistence for scheduling policies.
-  void *sched_stateful_data;
-
-  nr_mac_config_t radio_config;
   nr_rlc_configuration_t rlc_config;
-
-  NR_sched_ctrl_sib1_t *sched_ctrlSIB1;
-  NR_sched_pdcch_t *sched_pdcch_otherSI;
-  uint16_t cset0_bwp_start;
-  uint16_t cset0_bwp_size;
-  NR_Type0_PDCCH_CSS_config_t type0_PDCCH_CSS_config[MAX_NUM_OF_SSB];
-
-  bool first_MIB;
-  NR_bler_options_t dl_bler;
-  NR_bler_options_t ul_bler;
-  uint16_t min_grant_prb;
-  bool identity_pm;
-  int precoding_matrix_size[NR_MAX_NB_LAYERS];
-  int16_t beam_index_list[MAX_NUM_OF_SSB];
-  NR_sched_pdsch_t sib1_pdsch[MAX_NUM_OF_SSB];
-
-  /// dedicate UL TDA, common for all UEs
-  seq_arr_t ul_tda;
-  /// next UL slot to schedule
-  fsn_t ul_next;
 
   nr_mac_rrc_ul_if_t mac_rrc;
   f1_config_t f1_config;
@@ -1332,13 +1467,11 @@ typedef struct gNB_MAC_INST_s {
   pthread_mutex_t sched_lock;
 
   dlul_mac_stats_t mac_stats;
-  uint64_t num_scheduled_prach_rx;
-
-  NR_du_stats_t du_stats;
 
   seq_arr_t pos_act_ue_arr;
   positioning_measurement_info_t pos_meas_info;
   positioning_config_t *positioning_config;
+  nr_mac_prs_config_t *prs_config;
 } gNB_MAC_INST;
 
 #endif /*__LAYER2_NR_MAC_GNB_H__ */

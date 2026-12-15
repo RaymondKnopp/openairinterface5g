@@ -17,7 +17,7 @@
 
 #define MAX_NUM_SUBCARRIER_SPACING 5
 #define NR_MAX_OFDM_SYMBOL_SIZE 8192
-
+#define NR_MAX_BLOCK_LENGTH 8448 // TS 38.212 §5.2.2: the maximum code block size is K_cb = 8448
 #define ONE_OVER_SQRT2_Q15 23170
 
 #define NR_MOD_TABLE_SIZE_SHORT 686
@@ -46,7 +46,7 @@
 #define MAX_NUM_NR_RE (4*14*273*12)
 
 #define MAX_NUM_NR_SRS_SYMBOLS 4
-#define MAX_NUM_NR_SRS_AP 4
+#define MAX_NUM_NR_SRS_AP 8
 #define NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX 12
 
 #define MAX_DELAY_COMP 20
@@ -54,6 +54,19 @@
 #define PBCH_MAX_RE_PER_SYMBOL (20 * 12)
 
 #define NR_PUCCH_DMRS_RB 4
+#define MAX_PUCCH0_NID 8
+
+typedef struct {
+  int nb_id;
+  int Nid[MAX_PUCCH0_NID];
+  int lut[MAX_PUCCH0_NID][160][14];
+} NR_PUCCH0_LUT_t;
+
+typedef enum {
+  neither = 0,
+  enable  = 1,
+  disable = 2,
+} pucch_GroupHopping_t;
 
 typedef enum {
   NR_NORMAL = 0,
@@ -77,7 +90,19 @@ typedef enum{
 } nr_ssb_type_e;
 
 typedef struct {
-  uint8_t k_0_p[MAX_NUM_NR_SRS_AP][MAX_NUM_NR_SRS_SYMBOLS];
+  uint16_t Q_dash_ACK; // number of coded HARQ-ACK symbols
+  uint16_t E_uci_ACK; // number of coded HARQ-ACK bits (including reserved ones)
+  uint16_t E_uci_ACK_actual; // actual number of coded HARQ-ACK bits
+  uint16_t Q_dash_CSI1; // number of coded CSI part 1 symbols
+  uint16_t E_uci_CSI1; // number of coded CSI part 1 bits
+  uint16_t Q_dash_CSI2; // number of coded CSI part 2 symbols
+  uint16_t E_uci_CSI2; // number of coded CSI part 2 bits
+  uint32_t G_ulsch; // bit capacity of ULSCH
+  int O_ack;
+} rate_match_info_uci_t;
+
+typedef struct nr_srs_info_s {
+  uint16_t k_0_p[MAX_NUM_NR_SRS_AP][MAX_NUM_NR_SRS_SYMBOLS];
   uint8_t srs_generated_signal_bits;
   int B_SRS;
   int C_SRS;

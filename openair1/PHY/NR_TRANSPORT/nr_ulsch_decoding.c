@@ -13,10 +13,11 @@
 #include "PHY/CODING/lte_interleaver_inline.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/CODING/nrLDPC_extern.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/NR_TRANSPORT/nr_ulsch.h"
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
+#include "PHY/nr_phy_common/inc/nr_phy_meas.h"
 #include "SCHED_NR/sched_nr.h"
 #include "defs.h"
 #include "bits.h"
@@ -34,26 +35,20 @@
 #endif
 
 #ifdef LDPC_CUDA
-#include <cuda_runtime.h>
+#include "PHY/gpu_compat.h"
+#include "PHY/gpu_alloc.h"
 #endif
 
 void free_gNB_ulsch(NR_gNB_ULSCH_t *ulsch, uint16_t N_RB_UL)
 {
-  uint16_t a_segments = MAX_NUM_NR_ULSCH_SEGMENTS; // number of segments to be allocated
-
-  if (N_RB_UL != 273) {
-    a_segments = a_segments * N_RB_UL;
-    a_segments = a_segments / 273 + 1;
-  }
-
   if (ulsch->harq_process) {
     if (ulsch->harq_process->b) {
       free_and_zero(ulsch->harq_process->b);
       ulsch->harq_process->b = NULL;
     }
 #ifdef LDPC_CUDA
-    cudaFreeHost(ulsch->harq_process->c);
-    cudaFreeHost(ulsch->harq_process->d);
+    gpuFreeHost(ulsch->harq_process->c);
+    gpuFreeHost(ulsch->harq_process->d);
 #else
     free_and_zero(ulsch->harq_process->c);
     free_and_zero(ulsch->harq_process->d);
@@ -65,7 +60,7 @@ void free_gNB_ulsch(NR_gNB_ULSCH_t *ulsch, uint16_t N_RB_UL)
 
 NR_gNB_ULSCH_t new_gNB_ulsch(uint8_t max_ldpc_iterations, uint16_t N_RB_UL)
 {
-  uint16_t a_segments = MAX_NUM_NR_ULSCH_SEGMENTS; // number of segments to be allocated
+  uint16_t a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * NR_MAX_NB_LAYERS; // number of segments to be allocated
 
   if (N_RB_UL != 273) {
     a_segments = a_segments * N_RB_UL;
@@ -85,13 +80,10 @@ NR_gNB_ULSCH_t new_gNB_ulsch(uint8_t max_ldpc_iterations, uint16_t N_RB_UL)
   harq->b = malloc16_clear(ulsch_bytes * sizeof(*harq->b));
   // Allocate one contiguous buffer fr all c/d arrays to simplify addressing for GPU LDPC offload
 #ifdef LDPC_CUDA
-  cudaError_t err = cudaHostAlloc((void **)&harq->c, a_segments * 8448 * sizeof(*harq->c), cudaHostAllocMapped);
-  AssertFatal(err == cudaSuccess, "CUDA cudaHostAlloc failed for harq->c: %s\n", cudaGetErrorString(err));
-
-  err = cudaHostAlloc((void **)&harq->d, a_segments * 64 * 384 * sizeof(*harq->d), cudaHostAllocMapped);
-  AssertFatal(err == cudaSuccess, "CUDA cudaHostAlloc failed for harq->d: %s\n", cudaGetErrorString(err));
+  harq->c = gpuHostAlloc_or_fail(a_segments * NR_MAX_BLOCK_LENGTH * sizeof(*harq->c), gpuHostAllocMapped);
+  harq->d = gpuHostAlloc_or_fail(a_segments * 64 * 384 * sizeof(*harq->d), gpuHostAllocMapped);
 #else
-  harq->c = malloc16_clear(a_segments * 8448 * sizeof(*harq->c));
+  harq->c = malloc16_clear(a_segments * NR_MAX_BLOCK_LENGTH * sizeof(*harq->c));
   harq->d = malloc16_clear(a_segments * 68 * 384 * sizeof(*harq->d));
 #endif
   return (ulsch);
@@ -122,6 +114,8 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
     const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq_process->ulsch_pdu;
     uint8_t harq_pid = ulsch->harq_pid;
 
+    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+      continue;
     nrLDPC_TB_decoding_parameters_t *TB_parameters = &TBs[pusch_id];
 
     if (!harq_process) {
@@ -129,16 +123,7 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
       return -1;
     }
 
-    uint8_t number_dmrs_symbols = count_bits64_with_mask(pusch_pdu->ul_dmrs_symb_pos, pusch_pdu->start_symbol_index, pusch_pdu->nr_of_symbols);
-    int factor = pusch_pdu->dmrs_config_type == pusch_dmrs_type1 ? 6 : 4;
-    int nb_re_dmrs = factor * pusch_pdu->num_dmrs_cdm_grps_no_data;
-    uint32_t G = nr_get_G(pusch_pdu->rb_size,
-                          pusch_pdu->nr_of_symbols,
-                          nb_re_dmrs,
-                          number_dmrs_symbols, // number of dmrs symbols irrespective of single or double symbol dmrs
-                          ulsch->unav_res,
-                          pusch_pdu->qam_mod_order,
-                          pusch_pdu->nrOfLayers);
+    uint32_t G = pusch->uci_info.G_ulsch;
     DevAssert(G > 0);
     TB_parameters->G = G;
 
@@ -207,7 +192,7 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
     harq_process->Z = TB_parameters->Z;
     harq_process->F = TB_parameters->F;
 
-    uint16_t a_segments = MAX_NUM_NR_ULSCH_SEGMENTS_PER_LAYER * TB_parameters->nb_layers; // number of segments to be allocated
+    uint16_t a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * TB_parameters->nb_layers; // number of segments to be allocated
     if (TB_parameters->C > a_segments) {
       LOG_E(PHY, "nr_segmentation.c: too many segments %d, A %d\n", harq_process->C, TB_parameters->A);
       return (-1);
@@ -240,10 +225,14 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
     uint8_t ULSCH_id = ULSCH_ids[pusch_id];
     NR_gNB_ULSCH_t *ulsch = &phy_vars_gNB->ulsch[ULSCH_id];
     NR_UL_gNB_HARQ_t *harq_process = ulsch->harq_process;
+    const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq_process->ulsch_pdu;
+    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+      continue;
+
 #ifdef LDPC_CUDA
     int16_t *ulsch_llr = phy_vars_gNB->pusch_vars[ULSCH_id].llr_dev;
 #else
-    int16_t *ulsch_llr = phy_vars_gNB->pusch_vars[ULSCH_id].llr;
+    int16_t *ulsch_llr = phy_vars_gNB->pusch_vars[ULSCH_id].ulsch_llrs;
 #endif
 
     if (!ulsch_llr) {
@@ -270,11 +259,8 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
     for (int r = 0; r < TB_parameters->C; r++)
       TB_parameters->decodeSuccess[r] = false;
     TB_parameters->d_to_be_cleared = harq_process->harq_to_be_cleared;
-    reset_meas(&TB_parameters->ts_deinterleave);
-    reset_meas(&TB_parameters->ts_rate_unmatch);
-    reset_meas(&TB_parameters->ts_seg_prep);
-    reset_meas(&TB_parameters->ts_ldpc_decode);
     for (int r = 0; r < TB_parameters->C; r++) {
+      reset_single_meas(&TB_parameters->ts_ldpc_decode[r]);
       int Etmp = nr_get_E(TB_parameters->G, TB_parameters->C, TB_parameters->Qm, TB_parameters->nb_layers, r);
       if (TB_parameters->E != Etmp) {
         TB_parameters->E2 = Etmp;
@@ -292,11 +278,14 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
 
   int ret_decoder = phy_vars_gNB->nrLDPC_coding_interface.nrLDPC_coding_decoder(&slot_parameters);
   // post decode
+  int slot_type = nr_slot_select(&phy_vars_gNB->gNB_config, frame, nr_tti_rx);
   for (uint8_t pusch_id = 0; pusch_id < nb_pusch; pusch_id++) {
     uint8_t ULSCH_id = ULSCH_ids[pusch_id];
     NR_gNB_ULSCH_t *ulsch = &phy_vars_gNB->ulsch[ULSCH_id];
     NR_UL_gNB_HARQ_t *harq_process = ulsch->harq_process;
-
+    const nfapi_nr_pusch_pdu_t *pusch_pdu = &harq_process->ulsch_pdu;
+    if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA))
+      continue;
     nrLDPC_TB_decoding_parameters_t *TB_parameters = &TBs[pusch_id];
 
     uint32_t offset = 0, r_offset = 0;
@@ -311,14 +300,13 @@ int nr_ulsch_decoding(PHY_VARS_gNB *phy_vars_gNB,
       }
       offset += seg_len;
       r_offset += (harq_process->K >> 3);
+
+      MERGE_SINGLE_MEAS_FULL_SLOT(&phy_vars_gNB->ts_ldpc_decode, &TB_parameters->ts_ldpc_decode[r], slot_type, NR_UPLINK_SLOT);
     }
     bool crcok = (harq_process->processedSegments == TB_parameters->C);
     if (!crcok)
       LOG_D(PHY, "ULSCH %d in error\n", ULSCH_id);
-    merge_meas(&phy_vars_gNB->ts_deinterleave, &TB_parameters->ts_deinterleave);
-    merge_meas(&phy_vars_gNB->ts_rate_unmatch, &TB_parameters->ts_rate_unmatch);
-    merge_meas(&phy_vars_gNB->ts_seg_prep, &TB_parameters->ts_seg_prep);
-    merge_meas(&phy_vars_gNB->ts_ldpc_decode, &TB_parameters->ts_ldpc_decode);
+
     harq_process->harq_to_be_cleared = false;
   }
 

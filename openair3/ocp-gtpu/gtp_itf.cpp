@@ -3,6 +3,7 @@
  */
 
 #include <map>
+#include <time.h>
 using namespace std;
 
 #ifdef __cplusplus
@@ -13,6 +14,7 @@ extern "C" {
 #include <arpa/inet.h>
 #include <sys/types.h>
 #include <netdb.h>
+#include <string.h>
 
 #include "common/platform_types.h"
 #include "common/utils/system.h"
@@ -21,14 +23,19 @@ extern "C" {
 #include <common/utils/ocp_itti/intertask_interface.h>
 #include "sim.h"
 
-// TODO these dependencies should not exist and be removed
-#include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "openair2/LAYER2/RLC/rlc.h"
 
 #include "gtp_itf.h"
 #include "gtpu_extensions.h"
 #include "nrup_common.h"
 #include "nrup_dl_data_delivery_status.h"
+
+/* TS 29.281 clause 5.1 Figure 5.1-1 */
+#define GTPU_HEADER_MANDATORY_OCTETS (8) /* PN, S, E, spare, PT, version, msgType, teid */
+#define GTPU_HEADER_OPTIONAL_OCTETS (4) /* Sequence Number, N-PDU Number, Next Extension Header Type */
+/* TS 29.281 clause 8.1: IE Length field is 2 octets */
+#define GTPU_TLV_LENGTH_OCTETS (2)
+#define GTPU_IE_TYPE_OCTETS 1 /* clause 8.1 */
 
 #pragma pack(1)
 
@@ -43,6 +50,8 @@ typedef struct Gtpv1uMsgHeader {
   uint16_t msgLength;
   teid_t teid;
 } __attribute__((packed)) Gtpv1uMsgHeaderT;
+static_assert(sizeof(Gtpv1uMsgHeaderT) == GTPU_HEADER_MANDATORY_OCTETS,
+              "GTP-U header must be 8 octets (TS 29.281 5.1)");
 
 typedef struct Gtpv1uMsgHeaderOptFields {
   uint8_t seqNum1Oct;
@@ -67,14 +76,6 @@ typedef struct Gtpv1uExtHeader {
   PDUSessionContainerT pdusession_cntr;
   uint8_t NextExtHeaderType;
 } __attribute__((packed)) Gtpv1uExtHeaderT;
-
-  typedef struct Gtpv1Error {
-    Gtpv1uMsgHeaderT h;
-    uint8_t teid_data_i;
-    teid_t teid;
-    uint8_t addr_data_i;
-    uint16_t addr_len;
-  } __attribute__((packed)) Gtpv1uError;
 
 #pragma pack()
 
@@ -131,6 +132,8 @@ typedef struct {
   gtpCallback callBack;
   teid_t outgoing_teid;
   gtpCallbackSDAP callBackSDAP;
+  gtpv1u_error_indication_cb_fn_t errorIndicationCallBack;
+  gtpDddsCallback dddsCallBack;
   /** PDU Session ID (1..255) */
   uint16_t pdusession_id;
 } ueidData_t;
@@ -234,6 +237,9 @@ instance_t legacyInstanceMapping = 0;
   }
 
 #define HDR_MAX 256 // 256 is supposed to be larger than any gtp header
+
+static void fillDlDeliveryStatusReport(gtpu_extension_header_t *ext, uint32_t RLC_buffer_availability);
+
 static int gtpv1uCreateAndSendMsg(gtpv1u_bearer_t *bearer,
                                   int msgType,
                                   uint8_t *Msg,
@@ -319,7 +325,11 @@ static void _gtpv1uSendDirect(instance_t instance,
                               size_t len,
                               bool seqNumFlag,
                               bool npduNumFlag,
-                              int32_t nru_seqnum)
+                              int32_t nru_seqnum,
+                              bool report_polling,
+                              uint32_t pdcp_sn,
+                              bool send_ddds,
+                              uint32_t desired_buffer_size)
 {
   pthread_mutex_lock(&globGtp.gtp_lock);
   getInstRetVoid(compatInst(instance));
@@ -354,7 +364,7 @@ static void _gtpv1uSendDirect(instance_t instance,
   pthread_mutex_unlock(&globGtp.gtp_lock);
 
   int extension_count = 0;
-  gtpu_extension_header_t ext[2];
+  gtpu_extension_header_t ext[3];
   /** Add PDU Session Container extension header if QFI is present (N3-U tunnel)
    * Per TS 29.281 Figure 5.2.1-3 note 4, PDU Session Container must be the first Extension Header
    * Per TS 29.281 §5.2, QFI is carried in UL PDU Session Information IE for N3-U */
@@ -381,14 +391,35 @@ static void _gtpv1uSendDirect(instance_t instance,
   }
 
   if (nru_seqnum != -1) {
+    const uint32_t nru_sn = nru_seqnum;
     ext[extension_count] = {
       .type = GTPU_EXT_DL_USER_DATA,
       .dl_user_data = {
-        .nru_sequence_number = (uint32_t)nru_seqnum,
+        .report_polling = report_polling,
+        .nru_sequence_number = nru_sn,
+        .report_delivered = false,
+        .nr_pdcp_pdu_sn = pdcp_sn,
       }
     };
-    LOG_D(GTPU, "DL USER DATA TX: ue %ld bearer %d nru_sn %u\n", ue_id, bearer_id, (uint32_t)nru_seqnum);
+    LOG_D(GTPU,
+      "DL USER DATA TX: ue %ld bearer %d nru_sn %u report_polling %d pdcp_sn %u\n",
+      ue_id,
+      bearer_id,
+      (uint32_t)nru_seqnum,
+      report_polling,
+      pdcp_sn);
     extension_count++;
+  }
+
+  if (send_ddds) {
+    fillDlDeliveryStatusReport(&ext[extension_count], desired_buffer_size);
+    extension_count++;
+    LOG_D(GTPU,
+          "DL DATA DELIVERY STATUS TX: ue %lx bearer %d desired_buffer_size %u teid 0x%x\n",
+          ue_id,
+          bearer_id,
+          desired_buffer_size,
+          bearer.teid_outgoing);
   }
 
   DevAssert(compatInst(instance) == bearer.sock_fd);
@@ -412,27 +443,45 @@ void gtpv1uSendDirectWithQFI(instance_t instance, ue_id_t ue_id, int bearer_id, 
               "Invalid QFI %d for gtpv1uSendDirectWithQFI (expected 0..%d)\n",
               qfi,
               MAX_QOS_FLOWS - 1);
-  _gtpv1uSendDirect(instance, ue_id, bearer_id, qfi, buf, len, false, false, -1);
+  _gtpv1uSendDirect(instance, ue_id, bearer_id, qfi, buf, len, false, false, -1, false, 0, false, 0);
 }
 
 /** Send GTP-U packet with no QFI marking for F1-U tunnel
- * @note qfi is set to NO_QFI (-1) for F1-U */
+ * @note qfi is set to NO_QFI (-1) for F1-U
+ * @note send_ddds: attach NR-U DDDS on this G-PDU (TS 38.425 clause 5.4.2.1) */
 void gtpv1uSendDirect(instance_t instance,
                       ue_id_t ue_id,
                       int bearer_id,
                       uint8_t *buf,
                       size_t len,
                       bool seqNumFlag,
-                      bool npduNumFlag)
+                      bool npduNumFlag,
+                      bool send_ddds,
+                      uint32_t desired_buffer_size)
 {
-  _gtpv1uSendDirect(instance, ue_id, bearer_id, NO_QFI, buf, len, seqNumFlag, npduNumFlag, -1);
+  _gtpv1uSendDirect(instance,
+                    ue_id,
+                    bearer_id,
+                    NO_QFI,
+                    buf,
+                    len,
+                    seqNumFlag,
+                    npduNumFlag,
+                    -1,
+                    false,
+                    0,
+                    send_ddds,
+                    desired_buffer_size);
 }
 
+/** @brief Send GTP-U G-PDU with NR-U DL USER DATA */
 void gtpv1uSendDirectWithNRUSeqNum(instance_t instance,
                                    ue_id_t ue_id,
                                    int bearer_id,
                                    uint8_t *buf,
-                                   size_t len)
+                                   size_t len,
+                                   bool report_polling,
+                                   uint32_t pdcp_sn)
 {
   pthread_mutex_lock(&globGtp.gtp_lock);
   getInstRetVoid(compatInst(instance));
@@ -451,21 +500,40 @@ void gtpv1uSendDirectWithNRUSeqNum(instance_t instance,
 
   pthread_mutex_unlock(&globGtp.gtp_lock);
 
-  _gtpv1uSendDirect(instance, ue_id, bearer_id, NO_QFI, buf, len, false, false, nru_seqnum);
+  _gtpv1uSendDirect(instance, ue_id, bearer_id, NO_QFI, buf, len, false, false, nru_seqnum, report_polling, pdcp_sn, false, 0);
 }
 
-static void fillDlDeliveryStatusReport(gtpu_extension_header_t *ext,
-                                       uint32_t RLC_buffer_availability,
-                                       uint32_t nr_pdcp_pdu_sn)
+static void fillDlDeliveryStatusReport(gtpu_extension_header_t *ext, uint32_t RLC_buffer_availability)
 {
   *ext = {
     .type = GTPU_EXT_DL_DATA_DELIVERY_STATUS,
     .dl_data_delivery_status = {
       .desired_buffer_size = RLC_buffer_availability,
-      .highest_transmitted_nr_pdcp_sn_present = true,
-      .highest_transmitted_nr_pdcp_sn = nr_pdcp_pdu_sn,
     }
   };
+}
+
+/** @brief GTP-U header length: mandatory octets plus optional E/S/PN fields when present
+ * (TS 29.281 clause 5.1).
+ * @return header length in bytes, or GTPNOK on failure */
+static int gtpv1u_header_len(const Gtpv1uMsgHeaderT *msg_hdr, uint32_t msg_buf_len)
+{
+  DevAssert(msg_hdr != NULL);
+  if (msg_buf_len < sizeof(*msg_hdr))
+    return GTPNOK;
+
+  unsigned int offset = sizeof(*msg_hdr);
+
+  /* if E, S, or PN is set then there are 4 more bytes of header */
+  if (msg_hdr->E || msg_hdr->S || msg_hdr->PN) {
+    if (offset + GTPU_HEADER_OPTIONAL_OCTETS > msg_buf_len) {
+      LOG_E(GTPU, "GTP-U header optional fields truncated (%u bytes available)\n", msg_buf_len);
+      return GTPNOK;
+    }
+    offset += GTPU_HEADER_OPTIONAL_OCTETS;
+  }
+
+  return offset;
 }
 
 static void gtpv1uEndTunnel(instance_t instance, gtpv1u_enb_end_marker_req_t *req)
@@ -668,7 +736,9 @@ teid_t newGtpuCreateTunnel(instance_t instance,
                            teid_t outgoing_teid,
                            transport_layer_addr_t remoteAddr,
                            gtpCallback callBack,
-                           gtpCallbackSDAP callBackSDAP)
+                           gtpCallbackSDAP callBackSDAP,
+                           gtpv1u_error_indication_cb_fn_t errorIndicationCallBack,
+                           gtpDddsCallback dddsCallBack)
 {
   pthread_mutex_lock(&globGtp.gtp_lock);
   getInstRetInt(compatInst(instance));
@@ -691,8 +761,9 @@ teid_t newGtpuCreateTunnel(instance_t instance,
   globGtp.te2ue_mapping[incoming_teid].outgoing_teid = outgoing_teid;
   globGtp.te2ue_mapping[incoming_teid].callBack = callBack;
   globGtp.te2ue_mapping[incoming_teid].callBackSDAP = callBackSDAP;
+  globGtp.te2ue_mapping[incoming_teid].errorIndicationCallBack = errorIndicationCallBack;
+  globGtp.te2ue_mapping[incoming_teid].dddsCallBack = dddsCallBack;
   globGtp.te2ue_mapping[incoming_teid].pdusession_id = (uint8_t)outgoing_bearer_id;
-
   gtpv1u_bearer_t bearer = {
     .sock_fd = (int) compatInst(instance), // avoid warning on narrowing conversion: instance is long, sock_fd is int
     .teid_incoming = incoming_teid,
@@ -767,6 +838,8 @@ int gtpv1u_create_s1u_tunnel(instance_t instance,
                                       create_tunnel_req->sgw_S1u_teid[i],
                                       create_tunnel_req->sgw_addr[i],
                                       callBack,
+                                      NULL,
+                                      NULL,
                                       NULL);
     create_tunnel_resp->status = 0;
     create_tunnel_resp->rnti = create_tunnel_req->rnti;
@@ -826,7 +899,9 @@ int gtpv1u_create_ngu_tunnel(const instance_t instance,
                              const gtpv1u_gnb_create_tunnel_req_t *const create_tunnel_req,
                              gtpv1u_gnb_create_tunnel_resp_t *const create_tunnel_resp,
                              gtpCallback callBack,
-                             gtpCallbackSDAP callBackSDAP)
+                             gtpCallbackSDAP callBackSDAP,
+                             gtpv1u_error_indication_cb_fn_t errorIndicationCallBack,
+                             gtpDddsCallback dddsCallBack)
 {
   LOG_D(GTPU,
         "[%ld] Create tunnel for UE ID %lu, outgoing TEID 0x%x\n",
@@ -846,7 +921,9 @@ int gtpv1u_create_ngu_tunnel(const instance_t instance,
                                     create_tunnel_req->outgoing_teid,
                                     create_tunnel_req->dst_addr,
                                     callBack,
-                                    callBackSDAP);
+                                    callBackSDAP,
+                                    errorIndicationCallBack,
+                                    dddsCallBack);
   /* Fill response */
   create_tunnel_resp->status = 0;
   create_tunnel_resp->ue_id = create_tunnel_req->ue_id;
@@ -1027,26 +1104,271 @@ static int Gtpv1uHandleEchoReq(int h, uint8_t *msgBuf, const struct sockaddr_in 
                                 0);
 }
 
-static int Gtpv1uHandleError(uint8_t *msgBuf, uint32_t msgBufLen)
+/** @brief Skip one TLV IE value from the current Length field offset
+ * @note TS 29.281 clause 8.1: TLV IE, where Length counts Value only */
+static int gtpv1u_skip_gtpu_tlv_ie(const uint8_t *msg_buf, uint32_t msg_buf_len, uint32_t *offset)
 {
-  if (msgBufLen < sizeof(Gtpv1uError))
-    LOG_E(GTPU, "Received GTP error indication with truncated size %u (mini size: %lu)\n", msgBufLen,sizeof(Gtpv1uError)+4);
-  Gtpv1uError *msg = ( Gtpv1uError *)msgBuf;
-  LOG_E(GTPU,
-        "Received GTP error indication: \n"
-        "   TEID 0x%x (must be 0 from TS 29.281)\n"
-        "   TV id for TEID 0x%x (must be 16)\n"
-        "   TEID in error 0x%x (should be a TEID we sent)\n"
-        "   TV id for GTP addr %u (should be 133)\n"
-        "   len for addr of UPF %u (should be IPv4 or IPv6 len)"
-        "   (TS 29.281 Sec 7.3.1 Error Handling not implemented)\n",
-        ntohl(msg->h.teid),
-        msg->teid_data_i,
-        ntohl(msg->teid),
-        msg->addr_data_i,
-        msg->addr_len);
-  int rc = GTPNOK;
+  if (*offset + GTPU_TLV_LENGTH_OCTETS > msg_buf_len)
+    return GTPNOK;
+
+  uint16_t ie_len_be = 0; // TLV length (network byte order)
+  memcpy(&ie_len_be, msg_buf + *offset, sizeof ie_len_be);
+  const uint16_t ie_len = ntohs(ie_len_be);
+  *offset += GTPU_TLV_LENGTH_OCTETS;
+
+  if (*offset + ie_len > msg_buf_len)
+    return GTPNOK;
+
+  *offset += ie_len;
+  return 0;
+}
+
+/** @brief Encode Error Indication IEs (TS 29.281 Table 7.3.1-1)
+ *  @note GTP-U header is built by the caller
+ *  @return IEs length in octets */
+int gtpv1u_encode_error_indication(const gtpv1u_error_indication_t *indication, uint8_t *msg_buf, uint32_t msg_buf_cap)
+{
+  DevAssert(msg_buf);
+  DevAssert(indication);
+
+  if (indication->teid_i == 0)
+    return GTPNOK;
+
+  const uint16_t addr_octets = indication->gtpu_peer_address.length / 8;
+  if (addr_octets != GTPU_PEER_ADDRESS_IPV4_OCTETS && addr_octets != GTPU_PEER_ADDRESS_IPV6_OCTETS)
+    return GTPNOK;
+
+  /* TEID-I TV + Peer Address TLV */
+  const uint32_t ie_len = (GTPU_IE_TYPE_OCTETS + GTPU_TEID_I_VALUE_OCTETS)
+                          + (GTPU_IE_TYPE_OCTETS + GTPU_TLV_LENGTH_OCTETS + addr_octets);
+  if (msg_buf_cap < ie_len)
+    return GTPNOK;
+
+  uint8_t *p = msg_buf;
+
+  /* TEID-I (TV IE: Type + 4-octet value, no Length field) */
+  *p++ = GTPU_TEID_I;
+  const uint32_t teid_be = htonl(indication->teid_i);
+  memcpy(p, &teid_be, GTPU_TEID_I_VALUE_OCTETS);
+  p += GTPU_TEID_I_VALUE_OCTETS;
+
+  /* GTP-U Peer Address (TLV: Type + Length + address octets) */
+  *p++ = GTPU_PEER_ADDRESS;
+  const uint16_t addr_len_be = htons(addr_octets);
+  memcpy(p, &addr_len_be, GTPU_TLV_LENGTH_OCTETS);
+  p += GTPU_TLV_LENGTH_OCTETS;
+  memcpy(p, indication->gtpu_peer_address.buffer, addr_octets);
+
+  return ie_len; /* IEs length in octets */
+}
+
+/** @brief Decode a GTPv1-U Error Indication message (7.3.1, TS 29.281) */
+int gtpv1u_decode_error_indication(const uint8_t *msg_buf, uint32_t msg_buf_len, gtpv1u_error_indication_t *out)
+{
+  DevAssert(msg_buf);
+  DevAssert(out);
+
+  memset(out, 0, sizeof(*out));
+
+  if (msg_buf_len < sizeof(Gtpv1uMsgHeaderT))
+    return GTPNOK;
+
+  const Gtpv1uMsgHeaderT *msg_hdr = (const Gtpv1uMsgHeaderT *)msg_buf;
+
+  /* TS 29.281 clause 5.1: Error Indication should have S=1 and header TEID=0.
+   * Failed tunnel TEID is only in TEID Data I (clause 7.3.1 / 8.3). Some open-source
+   * UPFs deviate, accept with a warning for interoperability. */
+  if (!msg_hdr->S)
+    LOG_W(GTPU, "GTP Error Indication: S=0 (TS 29.281 clause 5.1 requires S=1)\n");
+  const teid_t hdr_teid = ntohl(msg_hdr->teid);
+  if (hdr_teid != 0)
+    LOG_W(GTPU, "GTP Error Indication: header TEID 0x%x non-zero (TS 29.281 clause 5.1 requires 0)\n", hdr_teid);
+
+  const int header_end = gtpv1u_header_len(msg_hdr, msg_buf_len);
+  if (header_end < 0)
+    return GTPNOK;
+
+  uint8_t prev_ie_type = 0;
+  uint32_t offset = header_end;
+
+  /* TS 29.281 clause 5.1: when E=1, extension headers (e.g. UDP Port §5.2.2.1)
+   * sit between the optional GTP-U header and Table 7.3.1-1 IEs. RX skips the chain. */
+  if (msg_hdr->E) {
+    uint8_t next_ext = msg_buf[offset - 1];
+    while (next_ext != NO_MORE_EXT_HDRS) {
+      if (offset >= msg_buf_len)
+        return GTPNOK;
+      const uint8_t ext_len = msg_buf[offset];
+      if (ext_len == 0 || offset + ext_len * EXT_HDR_LNTH_OCTET_UNITS > msg_buf_len)
+        return GTPNOK;
+      offset += ext_len * EXT_HDR_LNTH_OCTET_UNITS;
+      next_ext = msg_buf[offset - 1];
+    }
+  }
+
+  while (offset < msg_buf_len) {
+    const uint8_t ie_type = msg_buf[offset++];
+
+    /* Table 7.3.1-1: IE types increase with prescribed order, rejects duplicates and out-of-order IEs */
+    if (ie_type <= prev_ie_type)
+      return GTPNOK;
+    prev_ie_type = ie_type;
+
+    switch (ie_type) {
+      /* TS 29.281 clause 8.3: TEID-I is TV (Type + 4-octet value, no Length) */
+      case GTPU_TEID_I:
+        if (offset + GTPU_TEID_I_VALUE_OCTETS > msg_buf_len)
+          return GTPNOK;
+        {
+          uint32_t teid_be = 0;
+          memcpy(&teid_be, msg_buf + offset, sizeof teid_be);
+          out->teid_i = ntohl(teid_be);
+        }
+        offset += GTPU_TEID_I_VALUE_OCTETS;
+        break;
+
+      /* TS 29.281 clause 8.4: Peer Address is TLV (Type + 2-octet Length + address) */
+      case GTPU_PEER_ADDRESS: {
+        if (offset + GTPU_TLV_LENGTH_OCTETS > msg_buf_len)
+          return GTPNOK;
+        uint16_t addr_len_be = 0;
+        memcpy(&addr_len_be, msg_buf + offset, sizeof addr_len_be);
+        const uint16_t addr_len = ntohs(addr_len_be);
+        offset += GTPU_TLV_LENGTH_OCTETS;
+        if (addr_len != GTPU_PEER_ADDRESS_IPV4_OCTETS && addr_len != GTPU_PEER_ADDRESS_IPV6_OCTETS)
+          return GTPNOK;
+        if (offset + addr_len > msg_buf_len)
+          return GTPNOK;
+        memcpy(out->gtpu_peer_address.buffer, msg_buf + offset, addr_len);
+        out->gtpu_peer_address.length = addr_len * 8;
+        offset += addr_len;
+        break;
+      }
+
+      case GTPU_RECOVERY_TIME_STAMP:
+      case GTPU_PRIVATE_EXTENSION:
+        if (gtpv1u_skip_gtpu_tlv_ie(msg_buf, msg_buf_len, &offset) != 0)
+          return GTPNOK;
+        break;
+
+      default:
+        LOG_W(GTPU, "GTP Error Indication: unknown IE type %u at offset %u\n", ie_type, offset - 1);
+        return GTPNOK;
+    }
+  }
+
+  /* Table 7.3.1-1: TEID-I (8.3) and Peer Address (8.4) are mandatory */
+  if (out->teid_i == 0 || out->gtpu_peer_address.length == 0)
+    return GTPNOK;
+
+  return 0;
+}
+
+/** @brief Send a GTP-U Error Indication message (7.3.1, TS 29.281) */
+static int gtpv1uSendErrorIndication(int h, const struct sockaddr_in *dst, teid_t teid_in_error)
+{
+  DevAssert(dst);
+
+  transport_layer_addr_t local_addr = {0};
+  pthread_mutex_lock(&globGtp.gtp_lock);
+  getInstRetInt(h);
+  if (inst->ipVersion != 4) {
+    pthread_mutex_unlock(&globGtp.gtp_lock);
+    LOG_W(GTPU, "[%d] Error Indication TX: IPv6 local address not supported\n", h);
+    return GTPNOK;
+  }
+  local_addr.length = GTPU_PEER_ADDRESS_IPV4_OCTETS * 8;
+  memcpy(local_addr.buffer, inst->foundAddr, inst->foundAddrLen);
+  pthread_mutex_unlock(&globGtp.gtp_lock);
+
+  const gtpv1u_error_indication_t indication = {.teid_i = teid_in_error, .gtpu_peer_address = local_addr};
+  uint8_t ie_body[32];
+  const int ie_len = gtpv1u_encode_error_indication(&indication, ie_body, sizeof ie_body);
+  if (ie_len < 0) {
+    LOG_E(GTPU, "[%d] Failed to encode GTP Error Indication TEID-I 0x%x\n", h, teid_in_error);
+    return GTPNOK;
+  }
+
+  gtpv1u_bearer_t bearer = create_bearer(h, dst, 0, 0);
+  const int rc = gtpv1uCreateAndSendMsg(&bearer, GTP_ERROR_INDICATION, ie_body, ie_len, true, false, NULL, 0);
+  if (rc == 0) {
+    LOG_W(GTPU,
+          "[%d] Sent GTP Error Indication TEID-I 0x%x to " IPV4_ADDR ":%u\n",
+          h,
+          teid_in_error,
+          IPV4_ADDR_FORMAT(dst->sin_addr.s_addr),
+          ntohs(dst->sin_port));
+  }
   return rc;
+}
+
+/** @brief Find the te2ue_mapping entry by outgoing_teid */
+static map<uint64_t, ueidData_t>::iterator gtpv1u_find_tunnel_by_outgoing_teid(teid_t outgoing_teid)
+{
+  for (auto it = globGtp.te2ue_mapping.begin(); it != globGtp.te2ue_mapping.end(); ++it) {
+    if (it->second.outgoing_teid == outgoing_teid)
+      return it;
+  }
+  return globGtp.te2ue_mapping.end();
+}
+
+/** @brief Handle incoming GTP-U Error Indication (7.3.1, TS 29.281).
+ * Decodes mandatory IEs (Table 7.3.1-1: TEID-I 8.3, Peer Address 8.4). */
+static int Gtpv1uHandleError(int h, uint8_t *msgBuf, uint32_t msgBufLen, const struct sockaddr_in *addr)
+{
+  Gtpv1uMsgHeaderT *msgHdr = (Gtpv1uMsgHeaderT *)msgBuf;
+
+  if (msgHdr->version != 1 || msgHdr->PT != 1) {
+    LOG_E(GTPU, "[%d] Received a packet that is not GTP header\n", h);
+    return GTPNOK;
+  }
+
+  gtpv1u_error_indication_t indication = {0};
+  if (gtpv1u_decode_error_indication(msgBuf, msgBufLen, &indication) != 0) {
+    LOG_E(GTPU, "[%d] Received malformed GTP Error Indication (%u bytes)\n", h, msgBufLen);
+    return GTPNOK;
+  }
+
+  char peer_str[INET6_ADDRSTRLEN] = {0};
+  const int peer_family = (indication.gtpu_peer_address.length == GTPU_PEER_ADDRESS_IPV6_OCTETS * 8) ? AF_INET6 : AF_INET;
+  inet_ntop(peer_family, indication.gtpu_peer_address.buffer, peer_str, sizeof peer_str);
+  LOG_W(GTPU,
+        "[%d] GTP Error Indication TEID-I 0x%x GTP-U Peer Address %s UDP-from " IPV4_ADDR "\n",
+        h,
+        indication.teid_i,
+        peer_str,
+        IPV4_ADDR_FORMAT(addr->sin_addr.s_addr));
+
+  /* Invoke per-tunnel callback when TEID-I maps to te2ue_mapping
+   * TEID-I is the triggering UL G-PDU TEID (= local outgoing_teid) (TS 23.527 clause 5.3.3.1) */
+  pthread_mutex_lock(&globGtp.gtp_lock);
+  const auto tunnel = gtpv1u_find_tunnel_by_outgoing_teid(indication.teid_i);
+  if (tunnel == globGtp.te2ue_mapping.end()) {
+    pthread_mutex_unlock(&globGtp.gtp_lock);
+    LOG_W(GTPU, "[%d] GTP Error Indication TEID-I 0x%x: no tunnel mapping, drop\n", h, indication.teid_i);
+    return 0;
+  }
+
+  gtpv1u_error_indication_ind_t ind = {
+      .gtp_instance = h,
+      .ue_id = tunnel->second.ue_id,
+      .incoming_rb_id = tunnel->second.incoming_rb_id,
+      .pdusession_id = tunnel->second.pdusession_id,
+      .teid_i = indication.teid_i,
+      .gtpu_peer_address = indication.gtpu_peer_address,
+      .udp_peer = addr->sin_addr.s_addr,
+      .udp_peer_valid = true,
+  };
+  gtpv1u_error_indication_cb_fn_t error_cb = tunnel->second.errorIndicationCallBack;
+  pthread_mutex_unlock(&globGtp.gtp_lock);
+
+  if (error_cb == nullptr) {
+    LOG_E(GTPU, "[%d] GTP Error Indication TEID-I 0x%x: no error indication callback, drop\n", h, indication.teid_i);
+    return -1;
+  }
+  error_cb(&ind);
+
+  return 0;
 }
 
 static int Gtpv1uHandleSupportedExt()
@@ -1056,9 +1378,24 @@ static int Gtpv1uHandleSupportedExt()
   return rc;
 }
 
-// When end marker arrives, we notify the client with buffer size = 0
-// The client will likely call "delete tunnel"
-// nevertheless we don't take the initiative
+/** @brief Rate-limit down-layer refuse logs */
+static void gtp_log_down_layer_refused(void)
+{
+  static unsigned int refused_count = 0;
+  static uint64_t t_log_refused_ms = 0;
+  struct timespec ts;
+  uint64_t now_ms;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  now_ms = ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+  if (refused_count != 0 && now_ms > t_log_refused_ms + 1280) { /* 1280 ms */
+    LOG_W(GTPU, "down layer refused incoming packet (%u times)\n", refused_count);
+    refused_count = 0;
+    t_log_refused_ms = now_ms;
+  }
+  refused_count++;
+}
+
 static int Gtpv1uHandleEndMarker(int h, uint8_t *msgBuf)
 {
   Gtpv1uMsgHeaderT *msgHdr = (Gtpv1uMsgHeaderT *)msgBuf;
@@ -1069,42 +1406,16 @@ static int Gtpv1uHandleEndMarker(int h, uint8_t *msgBuf)
   }
 
   pthread_mutex_lock(&globGtp.gtp_lock);
-  // the socket Linux file handler is the instance id
-  getInstRetInt(h);
+  const bool known_teid = globGtp.te2ue_mapping.find(ntohl(msgHdr->teid)) != globGtp.te2ue_mapping.end();
+  pthread_mutex_unlock(&globGtp.gtp_lock);
 
-  auto tunnel = globGtp.te2ue_mapping.find(ntohl(msgHdr->teid));
-
-  if (tunnel == globGtp.te2ue_mapping.end()) {
+  if (!known_teid) {
     LOG_E(GTPU, "[%d] Received a incoming packet on unknown TEID (0x%x) Dropping!\n", h, msgHdr->teid);
-    pthread_mutex_unlock(&globGtp.gtp_lock);
     return GTPNOK;
   }
 
-  // This context is not good for gtp
-  // frame, ... has no meaning
-  // manyother attributes may come from create tunnel
-  protocol_ctxt_t ctxt;
-  ctxt.module_id = 0;
-  ctxt.enb_flag = 1;
-  ctxt.instance = inst->addr.originInstance;
-  ctxt.rntiMaybeUEid = tunnel->second.ue_id;
-  ctxt.frame = 0;
-  ctxt.subframe = 0;
-  ctxt.eNB_index = 0;
-  ctxt.brOption = 0;
-  const srb_flag_t srb_flag = SRB_FLAG_NO;
-  const rb_id_t rb_id = tunnel->second.incoming_rb_id;
-  const mui_t mui = RLC_MUI_UNDEFINED;
-  const confirm_t confirm = RLC_SDU_CONFIRM_NO;
-  const pdcp_transmission_mode_t mode = PDCP_TRANSMISSION_MODE_DATA;
-  const uint32_t sourceL2Id = 0;
-  const uint32_t destinationL2Id = 0;
-  pthread_mutex_unlock(&globGtp.gtp_lock);
-
-  if (!tunnel->second.callBack(&ctxt, srb_flag, rb_id, mui, confirm, 0, NULL, mode, &sourceL2Id, &destinationL2Id))
-    LOG_E(GTPU, "[%d] down layer refused incoming packet\n", h);
-
-  LOG_D(GTPU, "[%d] Received END marker packet for: TEID:0x%x\n", h, ntohl(msgHdr->teid));
+  /* End Marker is a GTP-U signalling message without T-PDU (TS 29.281 §7.1, §7.3.2.1): nothing to pass to PDCP */
+  LOG_W(GTPU, "[%d] TEID 0x%x: End Marker received but procedure not implemented, dropping\n", h, ntohl(msgHdr->teid));
   return !GTPNOK;
 }
 
@@ -1121,24 +1432,28 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
   auto tunnel = globGtp.te2ue_mapping.find(ntohl(msgHdr->teid));
 
   if (tunnel == globGtp.te2ue_mapping.end()) {
-    LOG_E(GTPU, "[%d] Received a incoming packet on unknown TEID (0x%x) Dropping!\n", h, ntohl(msgHdr->teid));
+    /* TS 29.281 §7.3.1: if no context exists for a received G-PDU, discard it
+     * if the TEID is not all zeros, also return Error Indication to the originator
+     * (see also TS 23.527 §5.2.1). */
+    const teid_t bad_teid = ntohl(msgHdr->teid);
     pthread_mutex_unlock(&globGtp.gtp_lock);
+    if (bad_teid != 0 && gtpv1uSendErrorIndication(h, addr, bad_teid) != 0)
+      LOG_E(GTPU, "[%d] Error Indication TX failed for unknown TEID (0x%x)\n", h, bad_teid);
+    LOG_E(GTPU, "[%d] Received a incoming packet on unknown TEID (0x%x) Dropping!\n", h, bad_teid);
     return GTPNOK;
   }
   ueidData_t uedata = tunnel->second;
   pthread_mutex_unlock(&globGtp.gtp_lock);
 
   /* see TS 29.281 5.1 */
-  // Minimum length of GTP-U header if non of the optional fields are present
-  unsigned int offset = sizeof(Gtpv1uMsgHeaderT);
+  const int header_len = gtpv1u_header_len(msgHdr, msgBufLen);
+  if (header_len < 0)
+    return GTPNOK;
+  unsigned int offset = header_len;
 
   int8_t qfi = -1;
   bool rqi = false;
-  uint32_t NR_PDCP_PDU_SN = 0;
-
-  /* if E, S, or PN is set then there are 4 more bytes of header */
-  if (msgHdr->E || msgHdr->S || msgHdr->PN)
-    offset += 4;
+  bool report_polling = false;
 
   if (msgHdr->E) {
     int next_extension_header_type = msgBuf[offset - 1];
@@ -1146,6 +1461,15 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
 
     while (next_extension_header_type != NO_MORE_EXT_HDRS) {
       extension_header_length = msgBuf[offset];
+      /* TS 29.281 §5.2.1: Extension Header Length is expressed in 4-octet
+       * units and must be >= 1. Reject 0 (would stall offset, causing an
+       * infinite loop) and any length that would run past the received
+       * buffer. */
+      if (extension_header_length == 0
+          || offset + extension_header_length * EXT_HDR_LNTH_OCTET_UNITS > msgBufLen) {
+        LOG_E(GTPU, "gtp-u received header is malformed, ignore gtp packet\n");
+        return GTPNOK;
+      }
       switch (next_extension_header_type) {
         case PDU_SESSION_CONTAINER: {
           if (offset + sizeof(PDUSessionContainerT) > msgBufLen) {
@@ -1178,16 +1502,13 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
               return GTPNOK;
             }
             LOG_D(GTPU,
-                  "DL USER DATA RX: ue %lx drb %u nru_sn %u pdcp_sn %u\n",
+                  "DL USER DATA RX: ue %lx drb %u nru_sn %u pdcp_sn %u report_polling %d\n",
                   uedata.ue_id,
                   uedata.incoming_rb_id,
                   dl_user_data.nru_sequence_number,
-                  dl_user_data.report_delivered ? dl_user_data.nr_pdcp_pdu_sn : 0u);
-            if (dl_user_data.report_delivered) {
-              /* TS 38.425 clause 5.4: store the NR PDCP PDU SN for which a delivery status report
-               * shall be generated when the PDU reaches the lower layers */
-              NR_PDCP_PDU_SN = dl_user_data.nr_pdcp_pdu_sn;
-            }
+                  dl_user_data.report_delivered ? dl_user_data.nr_pdcp_pdu_sn : 0u,
+                  dl_user_data.report_polling);
+            report_polling = dl_user_data.report_polling;
           } else if (PDU_type == NRUP_PDU_DL_DATA_DELIVERY_STATUS) {
             /* TS 38.425 Figure 5.5.2.2-1: NR-UP payload in NR RAN Container (29.281) */
             const int container_len = GTPU_EXT_HDR_CONTENT_LEN(extension_header_length);
@@ -1208,6 +1529,8 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
                   uedata.incoming_rb_id,
                   ddds.desired_buffer_size,
                   ddds.highest_transmitted_nr_pdcp_sn_present ? ddds.highest_transmitted_nr_pdcp_sn : 0u);
+            DevAssert(uedata.dddsCallBack != nullptr);
+            uedata.dddsCallBack(uedata.ue_id, uedata.incoming_rb_id, ddds.desired_buffer_size);
           } else {
             LOG_W(GTPU, "NR-RAN container type: %d not supported \n", PDU_type);
           }
@@ -1219,10 +1542,6 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
       }
 
       offset += extension_header_length * EXT_HDR_LNTH_OCTET_UNITS;
-      if (offset > msgBufLen) {
-        LOG_E(GTPU, "gtp-u received header is malformed, ignore gtp packet\n");
-        return GTPNOK;
-      }
       next_extension_header_type = msgBuf[offset - 1];
     }
   }
@@ -1241,12 +1560,12 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
   const uint32_t sourceL2Id = 0;
   const uint32_t destinationL2Id = 0;
 
-  if (sdu_buffer_size > 0) {
-    // TS 29.281 5.2.2.7 / TS 38.415 require a QFI (PDU Session Container) on every N3 G-PDU,
-    // so a DL PDU with no QFI (e.g. a UPF-generated Router Advertisement) is out-of-spec.
-    // We still forward it through SDAP, by following the TS 37.324 5.2.1, where defined that
-    // an unmapped QoS flow shall map the SDAP SDU to the default DRB.
-    if (uedata.callBackSDAP) {
+  if (uedata.callBackSDAP) {
+    if (sdu_buffer_size > 0) {
+      // TS 29.281 5.2.2.7 / TS 38.415 require a QFI (PDU Session Container) on every N3 G-PDU,
+      // so a DL PDU with no QFI (e.g. a UPF-generated Router Advertisement) is out-of-spec.
+      // We still forward it through SDAP, by following the TS 37.324 5.2.1, where defined that
+      // an unmapped QoS flow shall map the SDAP SDU to the default DRB.
       if (!uedata.callBackSDAP(&ctxt,
                                        uedata.ue_id,
                                        srb_flag,
@@ -1260,45 +1579,29 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
                                        qfi,
                                        rqi,
                                        uedata.pdusession_id))
-        LOG_E(GTPU, "[%d] down layer refused incoming SDAP packet\n", h);
-    } else {
-      /* Non-SDAP callback path: direct TEID-to-incoming_rb_id delivery via callBack.
-       * QFI must be absent on this path */
-      AssertFatal(qfi == NO_QFI,
-                  "[%d] Non-SDAP callback configured but QFI=%d is present (ue=%lu teid=0x%x)\n",
-                  h,
-                  qfi,
-                  uedata.ue_id,
-                  ntohl(msgHdr->teid));
-      if (!uedata.callBack(&ctxt, srb_flag, rb_id, mui, confirm, sdu_buffer_size, sdu_buffer, mode, &sourceL2Id, &destinationL2Id))
-        LOG_E(GTPU, "[%d] down layer refused incoming packet\n", h);
+        gtp_log_down_layer_refused();
     }
-  }
-
-  /* DU TX: DL DATA DELIVERY STATUS when CU set Report Delivered on DL USER DATA (TS 38.425 clause 5.4).
-   * Note: uses DRB-based RLC state, keep it on non-SDAP path only. SN%5 is a temporary rate limit until
-   * F1 congestion control policy is implemented.*/
-  if (!uedata.callBackSDAP && NR_PDCP_PDU_SN > 0 && NR_PDCP_PDU_SN % 5 == 0) {
-    int rlc_tx_buffer_space = nr_rlc_get_available_tx_space(ctxt.rntiMaybeUEid, rb_id + 3);
-    uint32_t teid = globGtp.te2ue_mapping[ntohl(msgHdr->teid)].outgoing_teid;
-    LOG_D(GTPU,
-          "DL DATA DELIVERY STATUS TX: ue %lx drb %u nr_pdcp_pdu_sn %u desired_buffer_size %u teid 0x%x\n",
-          uedata.ue_id,
-          rb_id,
-          NR_PDCP_PDU_SN,
-          rlc_tx_buffer_space,
-          teid);
-    gtpu_extension_header_t ext;
-    fillDlDeliveryStatusReport(&ext, rlc_tx_buffer_space, NR_PDCP_PDU_SN);
-    gtpv1u_bearer_t bearer = create_bearer(h, addr, teid, 0);
-    gtpv1uCreateAndSendMsg(&bearer,
-                           GTP_GPDU,
-                           NULL,
-                           0,
-                           false,
-                           false,
-                           &ext,
-                           1);
+  } else if (uedata.callBack && (sdu_buffer_size > 0 || report_polling)) {
+    /* Non-SDAP: deliver PDU and/or empty Report Polling to nr-up (TS 38.425 §5.4).
+     * QFI must be absent on this path. */
+    AssertFatal(qfi == NO_QFI,
+                "[%d] Non-SDAP callback configured but QFI=%d is present (ue=%lu teid=0x%x)\n",
+                h,
+                qfi,
+                uedata.ue_id,
+                ntohl(msgHdr->teid));
+    if (!uedata.callBack(&ctxt,
+                         srb_flag,
+                         rb_id,
+                         mui,
+                         confirm,
+                         sdu_buffer_size,
+                         sdu_buffer_size > 0 ? sdu_buffer : NULL,
+                         mode,
+                         &sourceL2Id,
+                         &destinationL2Id,
+                         report_polling))
+      gtp_log_down_layer_refused();
   }
 
   LOG_D(GTPU, "[%d] Received a %d bytes packet for: TEID:0x%x\n", h, msgBufLen - offset, ntohl(msgHdr->teid));
@@ -1331,12 +1634,12 @@ static bool gtpv1uReceiveHandleMessage(int h, uint8_t buf[VLEN][BUFSIZE])
     uint8_t *udpData = buf[i];
     if (udpDataLen < (int)sizeof(Gtpv1uMsgHeaderT)) {
       LOG_W(GTPU, "[%d] received malformed gtp packet \n", h);
-      return true;
+      continue;
     }
     Gtpv1uMsgHeaderT *msg = (Gtpv1uMsgHeaderT *)udpData;
     if ((int)(ntohs(msg->msgLength) + sizeof(Gtpv1uMsgHeaderT)) != udpDataLen) {
       LOG_W(GTPU, "[%d] received malformed gtp packet length\n", h);
-      return true;
+      continue;
     }
     LOG_D(GTPU, "[%d] Received GTP data, msg type: %x\n", h, msg->msgType);
     switch (msg->msgType) {
@@ -1348,7 +1651,7 @@ static bool gtpv1uReceiveHandleMessage(int h, uint8_t buf[VLEN][BUFSIZE])
         break;
 
       case GTP_ERROR_INDICATION:
-        Gtpv1uHandleError(udpData, udpDataLen);
+        Gtpv1uHandleError(h, udpData, udpDataLen, &addr[i]);
         break;
 
       case GTP_SUPPORTED_EXTENSION_HEADER_INDICATION:

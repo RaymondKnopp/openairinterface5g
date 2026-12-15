@@ -12,32 +12,30 @@
 #include <string.h>
 #include "common/utils/assertions.h"
 #include "common/utils/nr/nr_common.h"
-#include "common/utils/var_array.h"
 #include "executables/nr-uesoftmodem.h"
 #include "executables/softmodem-common.h"
 #include "LAYER2/NR_MAC_UE/mac_defs.h"
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
+#include "LAYER2/NR_MAC_gNB/nr_mac_cell.h"
 #include "LAYER2/NR_MAC_gNB/mac_rrc_dl_handler.h"
 #include "LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
 #include "LAYER2/NR_MAC_gNB/nr_radio_config.h"
 #include "NR_BCCH-BCH-Message.h"
 #include "NR_BWP-Downlink.h"
 #include "NR_CellGroupConfig.h"
-#include "NR_MAC_COMMON/nr_mac.h"
-#include "NR_MAC_COMMON/nr_mac_common.h"
-#include "NR_PHY_INTERFACE/NR_IF_Module.h"
 #include "NR_ReconfigurationWithSync.h"
 #include "NR_ServingCellConfig.h"
 #include "NR_SetupRelease.h"
 #include "NR_UE_PHY_INTERFACE/NR_IF_Module.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "PHY/INIT/nr_phy_init.h"
-#include "PHY/MODULATION/modulation_common.h"
+#include "PHY/MODULATION/nr_modulation.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_TRANSPORT/nr_dlsch.h"
-#include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
+#include "PHY/MODULATION/phy_ofdm_mod.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "PHY/defs_RU.h"
 #include "PHY/defs_gNB.h"
@@ -56,7 +54,6 @@
 #include "common/ran_context.h"
 #include "common/utils/T/T.h"
 #include "common/utils/nr/nr_common.h"
-#include "common/utils/var_array.h"
 #include "e1ap_messages_types.h"
 #include "fapi_nr_ue_interface.h"
 #include "nfapi_interface.h"
@@ -69,7 +66,7 @@
 #include "thread-pool.h"
 #include "time_meas.h"
 #include "utils.h"
-#define inMicroS(a) (((double)(a))/(get_cpu_freq_GHz()*1000.0))
+#define inMicroS(a) (((double)(a))/(1000.0))
 #include "SIMULATION/LTE_PHY/common_sim.h"
 
 #ifdef CHANNEL_SIM_CUDA
@@ -84,40 +81,26 @@ const char *__asan_default_options()
   return "detect_leaks=0";
 }
 
-PHY_VARS_gNB *gNB;
-PHY_VARS_NR_UE *UE;
 RAN_CONTEXT_t RC;
 int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
-double cpuf;
 char *uecap_file;
 
-//uint8_t nfapi_mode = 0;
 uint64_t downlink_frequency[MAX_NUM_CCs][4];
 THREAD_STRUCT thread_struct;
-nfapi_ue_release_request_body_t release_rntis;
 
 // NTN cellSpecificKoffset-r17, but in slots for DL SCS
-unsigned int NTN_UE_Koffset = 0;
-
-void nr_derive_key_ng_ran_star(uint16_t pci, uint64_t nr_arfcn_dl, const uint8_t key[32], uint8_t *key_ng_ran_star)
-{
-}
 
 /* this is a hack, but necessary for E2 agent. We compile in all of RRC
  * (because of CMakeLists.txt), but we don't need it (only nr_radio_config.c).
  * however, if E2 agent is defined, the following functions are used in
  * rrc_gNB.c, but defined in RAN functions. In order to avoid pulling this in
  * here as well, only provide a prototype (and abort if they are ever called). */
-void signal_rrc_msg(void /*const nr_rrc_class_e nr_channel, const uint32_t rrc_msg_id, const byte_array_t rrc_ba*/ ) { abort(); }
-void signal_rrc_state_changed_to(void /* const gNB_RRC_UE_t *rrc_ue_context, const rrc_state_e2sm_rc_e rrc_state */) { abort(); }
-void signal_ue_id(void /* const gNB_RRC_UE_t *rrc_ue_context, const uint16_t class, const uint32_t msg_id */) { abort(); }
 
 /* Function to set or overwrite PTRS DL RRC parameters */
 static void rrc_config_dl_ptrs_params(NR_BWP_Downlink_t *bwp, long *ptrsNrb, long *ptrsMcs, long *epre_Ratio, long *reOffset)
 {
   int i=0;
   NR_DMRS_DownlinkConfig_t *tmp = bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup;
-  // struct NR_SetupRelease_PTRS_DownlinkConfig *tmp=bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->phaseTrackingRS;
   /* check for memory allocation  */
   if (tmp->phaseTrackingRS == NULL) {
     asn1cCalloc(tmp->phaseTrackingRS, TrackingRS);
@@ -153,18 +136,8 @@ int dummy_nr_ue_ul_indication(nr_uplink_indication_t *ul_info) { return(0);  }
 
 void e1_bearer_context_setup(const e1ap_bearer_setup_req_t *req) { abort(); }
 void e1_bearer_context_modif(const e1ap_bearer_mod_req_t *req) { abort(); }
+void e1_bearer_context_mod_confirm(const e1ap_bearer_mod_confirm_t *conf) { abort(); }
 void e1_bearer_release_cmd(const e1ap_bearer_release_cmd_t *cmd) { abort(); }
-
-int8_t nr_rrc_RA_succeeded(const module_id_t mod_id, const uint8_t gNB_index) {
-  return 0;
-}
-
-void nr_derive_key(int alg_type, uint8_t alg_id, const uint8_t key[32], uint8_t out[16])
-{
-  (void)alg_type;
-}
-
-void processSlotTX(void *arg) {}
 
 // needed for some functions
 openair0_config_t openair0_cfg_g[MAX_CARDS] = {};
@@ -173,6 +146,9 @@ void update_dmrs_config(NR_BWP_Downlink_t *bwp, int8_t *dmrs_arg);
 
 /* specific dlsim DL preprocessor: uses rbStart/rbSize/mcs/nrOfLayers from command line of dlsim */
 int g_mcsIndex = 9, g_mcsTableIdx = 0, g_rbStart = 0, g_rbSize = 0, g_nrOfLayers = 1, g_pmi = 0, g_nb_rb_ranges = 0, N_RB_DL = 106;
+int g_rnti = 0x1234;
+/* PRBs used by retransmissions (0: same as initial), keeping the initial TBS through a reserved MCS index */
+int g_retx_rbSize = 0;
 nr_pdsch_allocation_type_t alloc_type = PDSCH_TYPE1;
 #define MAX_RB_RANGES 16
 typedef struct {
@@ -181,13 +157,15 @@ typedef struct {
 } rb_range_t;
 rb_range_t g_rb_ranges[MAX_RB_RANGES];
 
-void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
+void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pdsch_t *pp_pdsch)
 {
-  NR_UE_info_t *UE_info = nr_mac->UE_info.connected_ue_list[0];
-  AssertFatal(nr_mac->UE_info.connected_ue_list[1] == NULL, "Only single UE allowed in dlsim\n");
+  DevAssert(get_num_connected_ue(&nr_mac->UE_info) == 1);
+  NR_UE_info_t *UE_info = find_connected_nr_ue(&nr_mac->UE_info, g_rnti);
+  DevAssert(UE_info && UE_info->rnti == g_rnti);
+
   NR_UE_sched_ctrl_t *sched_ctrl = &UE_info->UE_sched_ctrl;
   NR_UE_DL_BWP_t *current_BWP = &UE_info->current_DL_BWP;
-  NR_ServingCellConfigCommon_t *scc = nr_mac->common_channels[0].ServingCellConfigCommon;
+  NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
 
   int nr_of_candidates = 0;
   if (g_mcsIndex < 4) {
@@ -197,8 +175,7 @@ void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
     find_aggregation_candidates(&sched_ctrl->aggregation_level, &nr_of_candidates, sched_ctrl->search_space, 4);
   }
   uint32_t Y = get_Y(sched_ctrl->search_space, pp_pdsch->slot, UE_info->rnti);
-  int CCEIndex = find_pdcch_candidate(nr_mac,
-                                      /* CC_id = */ 0,
+  int CCEIndex = find_pdcch_candidate(cell,
                                       sched_ctrl->aggregation_level,
                                       nr_of_candidates,
                                       0,
@@ -217,7 +194,7 @@ void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
       .rbStart = g_rbStart,
       .rbSize = g_rbSize,
       .alloc_type = alloc_type,
-      .bwp_info = get_pdsch_bwp_start_size(nr_mac, UE_info),
+      .bwp_info = get_pdsch_bwp_start_size(cell, UE_info),
       .mcs = g_mcsIndex,
       .nrOfLayers = g_nrOfLayers,
       .pm_index = g_pmi,
@@ -238,7 +215,7 @@ void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
   /* the following might override the table that is mandated by RRC
    * configuration */
   current_BWP->mcsTableIdx = g_mcsTableIdx;
-  sched_pdsch.time_domain_allocation = get_dl_tda(nr_mac, pp_pdsch->slot);
+  sched_pdsch.time_domain_allocation = get_dl_tda(nr_mac, cell, pp_pdsch->slot);
   AssertFatal(sched_pdsch.time_domain_allocation >= 0,"Unable to find PDSCH time domain allocation in list\n");
 
   sched_pdsch.tda_info = get_dl_tda_info(current_BWP,
@@ -266,10 +243,28 @@ void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
                                        0 /* tb_scaling */,
                                        sched_pdsch.nrOfLayers) >> 3;
 
-  const nr_pdsch_AntennaPorts_t *p = &nr_mac->radio_config.pdsch_AntennaPorts;
+  /* retransmission on a smaller allocation: same TBS and code rate, signalled with the reserved MCS index
+   * of the same modulation (38.214 5.1.3.1), as a gNB may do e.g. in a TDD special slot */
+  static uint32_t first_tb_size[NR_MAX_HARQ_PROCESSES];
+  static uint16_t first_R[NR_MAX_HARQ_PROCESSES];
+  const int pid = pp_pdsch->slot;
+  if (sched_ctrl->harq_processes[pid].round == 0) {
+    first_tb_size[pid] = sched_pdsch.tb_size;
+    first_R[pid] = sched_pdsch.R;
+  } else if (g_retx_rbSize > 0) {
+    AssertFatal(alloc_type == PDSCH_TYPE1, "-K only supported with resource allocation type 1\n");
+    sched_pdsch.rbSize = g_retx_rbSize;
+    const int first_reserved = current_BWP->mcsTableIdx == 1 ? 28 : 29; // 256QAM table: 28..31 = Qm 2..8
+    sched_pdsch.mcs = first_reserved + sched_pdsch.Qm / 2 - 1;
+    AssertFatal(nr_get_code_rate_dl(sched_pdsch.mcs, current_BWP->mcsTableIdx) == 0, "MCS %d is not reserved\n", sched_pdsch.mcs);
+    sched_pdsch.tb_size = first_tb_size[pid];
+    sched_pdsch.R = first_R[pid];
+  }
+
+  const nr_pdsch_AntennaPorts_t *p = &cell->radio_config.pdsch_AntennaPorts;
   sched_pdsch.ant_port_idx.numSpatialStreamIndices = p->XP * p->N1 * p->N2;
   for (int i = 0; i < sched_pdsch.ant_port_idx.numSpatialStreamIndices;i++)
-    sched_pdsch.ant_port_idx.spatialStreamIndices[i] = nr_mac->radio_config.spatial_stream_index[i];
+    sched_pdsch.ant_port_idx.spatialStreamIndices[i] = cell->radio_config.spatial_stream_index[i];
 
   /* the simulator assumes the HARQ PID is equal to the slot number */
   sched_pdsch.dl_harq_pid = pp_pdsch->slot;
@@ -282,9 +277,9 @@ void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
    * won't remark that there is no HARQ feedback */
   sched_ctrl->feedback_dl_harq.head = -1; // always overwrite feedback HARQ process
   if (sched_ctrl->harq_processes[pp_pdsch->slot].round == 0) // depending on round set in simulation ...
-    add_front_nr_list(&sched_ctrl->available_dl_harq, pp_pdsch->slot); // ... make PID available
+    id_list_push_front(&sched_ctrl->available_dl_harq, pp_pdsch->slot); // ... make PID available
   else
-    add_front_nr_list(&sched_ctrl->retrans_dl_harq, pp_pdsch->slot);   // ... make PID retransmission
+    id_list_push_front(&sched_ctrl->retrans_dl_harq, pp_pdsch->slot);   // ... make PID retransmission
   sched_ctrl->harq_processes[pp_pdsch->slot].is_waiting = false;
   AssertFatal(sched_pdsch.rbStart >= 0, "invalid rbStart %d\n", sched_pdsch.rbStart);
   AssertFatal(sched_pdsch.rbSize > 0, "invalid rbSize %d\n", sched_pdsch.rbSize);
@@ -306,7 +301,7 @@ void nr_dlsim_preprocessor(gNB_MAC_INST *nr_mac, post_process_pdsch_t *pp_pdsch)
     candidate.pending_bytes_per_lcid[c->lcid] = sched_ctrl->rlc_status[c->lcid].bytes_in_buffer;
   }
 
-  post_process_dlsch(nr_mac, pp_pdsch, UE_info, &sched_pdsch, &candidate);
+  post_process_dlsch(nr_mac, cell, pp_pdsch, UE_info, &sched_pdsch, &candidate);
 }
 
 nrUE_params_t nrUE_params;
@@ -332,6 +327,23 @@ void validate_input_pmi(nfapi_nr_config_request_scf_t *gNB_config,
               num_antenna_ports, pmi_pdu->num_ant_ports, pmi);
 }
 
+static void configure_csirs_for_dlsim_ue(NR_UE_MAC_INST_t *UE_mac,
+                                         int frame,
+                                         int slot,
+                                         int slots_per_frame,
+                                         NR_CSI_RS_ResourceMapping_t resourceMapping)
+{
+  NR_CSI_MeasConfig_t *csi_MeasConfig = calloc(1, sizeof(*csi_MeasConfig));
+  csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList = calloc(1, sizeof(*csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList));
+  NR_NZP_CSI_RS_Resource_t *nzpcsi = calloc(1, sizeof(*nzpcsi));
+  // only need to configure resource mapping and periodicity and offset for rate-matching
+  nzpcsi->resourceMapping = resourceMapping;
+  nzpcsi->periodicityAndOffset = calloc(1,sizeof(*nzpcsi->periodicityAndOffset));
+  nzpcsi->periodicityAndOffset->present = NR_CSI_ResourcePeriodicityAndOffset_PR_slots320;
+  nzpcsi->periodicityAndOffset->choice.slots320 = (frame * slots_per_frame + slot) % 320;
+  asn1cSeqAdd(&csi_MeasConfig->nzp_CSI_RS_ResourceToAddModList->list, nzpcsi);
+  UE_mac->sc_info.csi_MeasConfig = csi_MeasConfig;
+}
 
 configmodule_interface_t *uniqCfg = NULL;
 int main(int argc, char **argv)
@@ -344,72 +356,38 @@ int main(int argc, char **argv)
   char *filename_csv = NULL;
   setbuf(stdout, NULL);
   int c;
-  int i,aa;//,l;
+  int i,aa;
   double SNR, snr0 = -2.0, snr1 = 2.0;
   uint8_t snr1set=0;
   double effRate;
-  //float psnr;
   double eff_tp_check = 0.7;
   uint32_t TBS = 0;
   c16_t **txdata;
   float **s_interleaved, **r_re, **r_im;
-  //double iqim = 0.0;
-  //unsigned char pbch_pdu[6];
-  //  int sync_pos, sync_pos_slot;
-  //  FILE *rx_frame_file;
   FILE *output_fd = NULL;
-  //uint8_t write_output_file=0;
-  //int result;
-  //int freq_offset;
-  //  int subframe_offset;
-  //  char fname[40], vname[40];
   int trial, n_trials = 1, n_false_positive = 0;
-  //int n_errors2, n_alamouti;
   uint8_t n_tx=1,n_rx=1;
   uint8_t round;
   uint8_t num_rounds = 4;
   char gNBthreads[128]="n";
-
   channel_desc_t *gNB2UE;
-  //uint32_t nsymb,tx_lev,tx_lev1 = 0,tx_lev2 = 0;
-  //uint8_t extended_prefix_flag=0;
-  //int8_t interf1=-21,interf2=-21;
-
   FILE *input_fd=NULL,*pbch_file_fd=NULL;
-  //char input_val_str[50],input_val_str2[50];
-
-  //uint8_t frame_mod4,num_pdcch_symbols = 0;
-
   SCM_t channel_model = AWGN; // AWGN Rayleigh1 Rayleigh1_anticorr;
   double DS_TDL = .03;
   int delay = 0;
-
-  //double pbch_sinr;
-  //int pbch_tx_ant;
   int mu = 1;
-
-  //unsigned char frame_type = 0;
-
   int frame=1,slot=1;
   int frame_length_complex_samples;
-  //int frame_length_complex_samples_no_prefix;
   NR_DL_FRAME_PARMS *frame_parms;
   UE_nr_rxtx_proc_t UE_proc;
   NR_Sched_Rsp_t *Sched_INFO;
-  gNB_MAC_INST *gNB_mac;
   NR_UE_MAC_INST_t *UE_mac;
   int cyclic_prefix_type = NFAPI_CP_NORMAL;
   int loglvl=OAILOG_WARNING;
-
-  //float target_error_rate = 0.01;
-  cpuf = get_cpu_freq_GHz();
   int8_t enable_ptrs = 0;
   int8_t modify_dmrs = 0;
-
   int8_t dmrs_arg[3] = {-1,-1,-1};// Invalid values
-  /* L_PTRS = ptrs_arg[0], K_PTRS = ptrs_arg[1] */
   int8_t ptrs_arg[2] = {-1,-1};// Invalid values
-
   uint16_t ptrsRePerSymb = 0;
   uint16_t pdu_bit_map = 0x0;
   uint16_t dlPtrsSymPos = 0;
@@ -417,18 +395,21 @@ int main(int argc, char **argv)
   uint8_t  mcsIndex = 9;
   uint8_t  dlsch_threads = 0;
   int chest_type[2] = {0};
-  uint8_t  max_ldpc_iterations = 5;
+  uint8_t  max_ldpc_iterations = 6;
+  // to schedule CSI-RS for rate-matching test in given symbol (default -1 -> no CSI-RS)
+  int csirs_symbol = -1;
   // number of PDSCH symbols per thread = 0 means do not use thread pool
   int num_pdsch_symbols_per_thread = 0;
   if ((uniqCfg = load_configmodule(argc, argv, CONFIG_ENABLECMDLINEONLY)) == 0) {
-    exit_fun("[NR_DLSIM] Error, configuration module init failed\n");
+    fprintf(stderr, "configuration module init failed\n");
+    return -1;
   }
   int tx_amp = 36;
 
   randominit();
 
   int print_perf = 0;
-  bool do_ml = false;
+  int pdsch_mimo_rx = NR_PDSCH_RX_MMSE;
 
   int use_cuda = 0;
 
@@ -441,13 +422,12 @@ int main(int argc, char **argv)
   void *d_channel_coeffs_gpu = NULL;
 #endif
 
-  while ((c = getopt(argc, argv, "--:O:f:hA:p:g:i:n:s:S:t:v:x:y:z:o:H:M:N:F:GR:d:D:PI:L:a:b:e:m:w:T:U:q:X:Y:Z:Q:E")) != -1) {
+  while ((c = getopt(argc, argv, "--:O:f:hA:p:g:i:n:s:S:t:v:x:y:z:o:H:M:N:F:GR:d:D:PI:L:a:b:c:e:m:w:T:U:q:X:Y:Z:Q:E:K:")) != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
     if (c == 1 || c == '-' || c == 'O')
       continue;
 
-    printf("handling optarg %c\n",c);
     switch (c) {
     case 'f':
 #ifdef CHANNEL_SIM_CUDA
@@ -576,7 +556,12 @@ int main(int argc, char **argv)
       break;
 
     case 'E':
-      do_ml = true;
+      pdsch_mimo_rx = nr_pdsch_mimo_rx_from_str(optarg);
+      AssertFatal(pdsch_mimo_rx >= 0, "-E %s: must be mmse, ml or lbest\n", optarg);
+      break;
+
+    case 'K':
+      g_retx_rbSize = atoi(optarg);
       break;
 
     case 'P':
@@ -598,6 +583,11 @@ int main(int argc, char **argv)
 
     case 'b':
       g_rbSize = atoi(optarg);
+      break;
+
+    case 'c':
+      csirs_symbol = atoi(optarg);
+      AssertFatal(csirs_symbol < NR_SYMBOLS_PER_SLOT, "Invalid CSI-RS symbol %d\n", csirs_symbol);
       break;
 
     case 'd':
@@ -664,49 +654,60 @@ int main(int argc, char **argv)
       tx_amp = atoi(optarg);
       break;
 
-    default:
+    case '?':
+      printf("Unknown option or missing argument: -%c\n", optopt);
     case 'h':
-      printf("%s -h(elp) -p(extended_prefix) -N cell_id -F input_filename -g channel_model -n n_frames -s snr0 -S snr1 -x transmission_mode -y TXant -z RXant -i Intefrence0 -j Interference1 -A interpolation_file -C(alibration offset dB) -N CellId\n",
-             argv[0]);
-      printf("-h This message\n");
-      printf("-L <log level, 0(errors), 1(warning), 2(analysis), 3(info), 4(debug), 5(trace)>\n");
-      printf("-i Change channel estimation technique. Arguments list: Frequency domain {0:Linear interpolation, 1:PRB based averaging}, Time domain {0:Estimates of last DMRS symbol, 1:Average of DMRS symbols}\n");
-      printf("-O oversampling factor (1,2,4,8,16)\n");
-      printf("-A Interpolation_filname Run with Abstraction to generate Scatter plot using interpolation polynomial in file\n");
-      printf("-F Input filename (.txt format) for RX conformance testing\n");
+    default:
+      printf(
+          "%s -h(elp) -p(extended_prefix) -N cell_id -F input_filename -g channel_model -n n_frames -s snr0 -S snr1 -x "
+          "transmission_mode -y TXant -z RXant -i Intefrence0 -j Interference1 -A interpolation_file -C(alibration offset dB) -N "
+          "CellId\n",
+          argv[0]);
       printf("-a Start PRB for PDSCH\n");
+      printf("-A Interpolation_filname Run with Abstraction to generate Scatter plot using interpolation polynomial in file\n");
       printf("-b Number of PRB for PDSCH\n");
       printf("-d number of dlsch threads, 0: no dlsch parallelization\n");
       printf("-e MSC index\n");
-      printf("-E Enable ML-based LLR for 2-layer MIMO (QPSK/16QAM/64QAM). Default: MMSE equalization\n");
+      printf(
+          "-E <mmse|ml|lbest> multi-layer PDSCH receiver: mmse (default), ml (2-layer QPSK..64QAM), lbest (2-layer up to "
+          "256QAM)\n");
       printf("-f <flag> Enable optional feature flag. Available flags:\n");
 #ifdef CHANNEL_SIM_CUDA
       printf("          cuda    Enable CUDA channel simulation\n");
 #else
       printf("          (none)  No optional features were compiled into this executable\n");
 #endif
+      printf("-F Input filename (.txt format) for RX conformance testing\n");
       printf("-g Channel model: [A] TDLA30, [B] TDLB100, [C] TDLC300, e.g. -g A\n");
+      printf("-h This message\n");
       printf("-H Slot number\n");
+      printf(
+          "-i Change channel estimation technique. Arguments list: Frequency domain {0:Linear interpolation, 1:PRB based "
+          "averaging}, Time domain {0:Estimates of last DMRS symbol, 1:Average of DMRS symbols}\n");
+      printf("-I Maximum LDPC decoder iterations\n");
+      printf("-K Number of PRBs for retransmissions, keeping the initial TBS (reserved MCS index). Default: same as initial\n");
+      printf("-L <log level, 0(errors), 1(warning), 2(analysis), 3(info), 4(debug), 5(trace)>\n");
       printf("-m Numerology\n");
       printf("-n Number of frames to simulate\n");
       printf("-o Introduce delay in terms of number of samples\n");
+      printf("-O oversampling factor (1,2,4,8,16)\n");
       printf("-p Precoding matrix index\n");
+      printf("-P Print DLSCH performances\n");
       printf("-q MCS Table index\n");
+      printf("-Q Backoff in dB of the gNB modulation amplitude from full scale (default 36)\n");
+      printf("-R N_RB_DL\n");
       printf("-s Starting SNR, runs from SNR0 to SNR0 + 5 dB.  If n_frames is 1 then just SNR is simulated\n");
       printf("-S Ending SNR, runs from SNR0 to SNR1\n");
       printf("-t Acceptable effective throughput (in percentage)\n");
+      printf("-T Enable PTRS, arguments list L_PTRS{0,1,2} K_PTRS{2,4}, e.g. -T 2 0 2 \n");
+      printf("-U Change DMRS Config, arguments list DMRS TYPE{0=A,1=B} DMRS AddPos{0:2} DMRS ConfType{1:2}, e.g. -U 3 0 2 1 \n");
       printf("-v Maximum number of rounds\n");
       printf("-w Write txdata to binary file (one frame)\n");
       printf("-x Num of layer for PDSCH\n");
-      printf("-y Number of TX antennas used in gNB\n");
-      printf("-z Number of RX antennas used in UE\n");
-      printf("-I Maximum LDPC decoder iterations\n");
-      printf("-P Print DLSCH performances\n");
-      printf("-R N_RB_DL\n");
-      printf("-T Enable PTRS, arguments list L_PTRS{0,1,2} K_PTRS{2,4}, e.g. -T 2 0 2 \n");
-      printf("-U Change DMRS Config, arguments list DMRS TYPE{0=A,1=B} DMRS AddPos{0:2} DMRS ConfType{1:2}, e.g. -U 3 0 2 1 \n");
       printf("-X gNB thread pool configuration, n => no threads\n");
+      printf("-y Number of TX antennas used in gNB\n");
       printf("-Y Number of symbols processed per PDSCH generation thread\n");
+      printf("-z Number of RX antennas used in UE\n");
       printf("-Z Output filename (.csv format) for stats\n");
       exit (-1);
       break;
@@ -736,7 +737,7 @@ int main(int argc, char **argv)
   int num_samples_alloc = 153600;
   const int max_padding_alloc = 256 - 1;
   size_t padded_tx_alloc_bytes = n_tx * (num_samples_alloc + max_padding_alloc) * 2 * sizeof(float);
-  h_tx_sig_pinned = malloc(padded_tx_alloc_bytes);
+  h_tx_sig_pinned = malloc_or_fail(padded_tx_alloc_bytes);
   if (h_tx_sig_pinned == NULL) {
     printf("Error: Failed to allocate host buffer for CPU path\n");
     exit(-1);
@@ -750,11 +751,10 @@ int main(int argc, char **argv)
   if (snr1set==0)
     snr1 = snr0+10;
 
-  RC.gNB = (PHY_VARS_gNB**) malloc(sizeof(PHY_VARS_gNB *));
-  RC.gNB[0] = (PHY_VARS_gNB*) malloc(sizeof(PHY_VARS_gNB ));
-  memset(RC.gNB[0],0,sizeof(PHY_VARS_gNB));
+  RC.gNB = malloc_or_fail(sizeof(PHY_VARS_gNB *));
+  RC.gNB[0] = calloc_or_fail(1, sizeof(PHY_VARS_gNB));
 
-  gNB = RC.gNB[0];
+  PHY_VARS_gNB *gNB = RC.gNB[0];
   gNB->ofdm_offset_divisor = UINT_MAX;
   gNB->phase_comp = true; // we need to perform phase compensation, otherwise everything will fail
   gNB->TX_AMP = (int16_t)(32767.0 / pow(10.0, .05 * (double)(tx_amp)));
@@ -766,9 +766,8 @@ int main(int argc, char **argv)
 
   AssertFatal((gNB->if_inst = NR_IF_Module_init(0)) != NULL, "Cannot register interface");
   gNB->if_inst->NR_PHY_config_req = nr_phy_config_request;
-  gNB->num_pdsch_symbols_per_thread = num_pdsch_symbols_per_thread;
 
-  NR_ServingCellConfigCommon_t *scc = calloc(1,sizeof(*scc));;
+  NR_ServingCellConfigCommon_t *scc = calloc_or_fail(1, sizeof(*scc));
   prepare_scc(scc);
   uint64_t ssb_bitmap = 1; // Enable only first SSB with index ssb_indx=0
   fill_scc_sim(scc, &ssb_bitmap, N_RB_DL, N_RB_DL, mu, mu);
@@ -790,11 +789,13 @@ int main(int argc, char **argv)
   pdsch_AntennaPorts.XP = n_tx > 1 ? 2 : 1;
   const nr_mac_config_t conf = {.pdsch_AntennaPorts = pdsch_AntennaPorts,
                                 .pusch_AntennaPorts = n_tx,
-                                .minRXTXTIME = 6,
+                                .min_k1 = 6,
+                                .min_k2 = 6,
                                 .do_CSIRS = 0,
                                 .do_SRS = 0,
                                 .num_dlharq = 16,
                                 .num_ulharq = 16,
+                                .max_num_rsrp = 1,
                                 .maxMIMO_layers = g_nrOfLayers,
                                 .force_256qam_off = false,
                                 .timer_config.sr_ProhibitTimer = 0,
@@ -802,13 +803,15 @@ int main(int argc, char **argv)
                                 .timer_config.sr_ProhibitTimer_v1700 = 0,
                                 .timer_config.t300 = 400,
                                 .timer_config.t301 = 400,
+                                .timer_config.t304 = 2000,
                                 .timer_config.t310 = 2000,
                                 .timer_config.n310 = 10,
                                 .timer_config.t311 = 3000,
                                 .timer_config.n311 = 1,
                                 .timer_config.t319 = 400,
                                 .num_agg_level_candidates = {0, 0, 1, 1, 0},
-                                .spatial_stream_index = {0, 1, 2, 3}};
+                                .spatial_stream_index = {0, 1, 2, 3},
+                                .beam_config.beams_per_period = 1};
   const nr_rlc_configuration_t rlc_config = {
     .srb = {
       .t_poll_retransmit = 45,
@@ -835,23 +838,28 @@ int main(int argc, char **argv)
   };
 
   RC.nb_nr_macrlc_inst = 1;
-  mac_top_init_gNB(ngran_gNB, scc, &conf, &rlc_config);
-  gNB_mac = RC.nrmac[0];
-  gNB_mac->beam_info = (NR_beam_info_t){.beams_per_period = 1};
-  nr_mac_config_scc(RC.nrmac[0], scc, &conf);
+  gNB_MAC_INST *gNB_mac = mac_top_init_gNB(ngran_gNB, &rlc_config);
+  nr_cell_sched_t *cell = nr_mac_cell_alloc(gNB_mac, scc);
+  nr_mac_cell_config_scc(cell, scc, &conf);
+  nr_mac_send_config_req(gNB_mac, &cell->config, nr_mac_get_cell_phy_id(gNB_mac, cell));
 
-  gNB_mac->dl_bler.harq_round_max = num_rounds;
+  cell->dl_bler.harq_round_max = num_rounds;
 
-  validate_input_pmi(&gNB_mac->config[0], pdsch_AntennaPorts, g_nrOfLayers, g_pmi);
+  validate_input_pmi(&cell->config, pdsch_AntennaPorts, g_nrOfLayers, g_pmi);
 
   NR_UE_NR_Capability_t *UE_Capability_nr = CALLOC(1,sizeof(NR_UE_NR_Capability_t));
   prepare_sim_uecap(UE_Capability_nr, scc, mu, N_RB_DL, g_mcsTableIdx, 0);
-  rnti_t rnti = 0x1234;
   int uid = 0;
   int ssb_index = 0;
-  NR_CellGroupConfig_t *secondaryCellGroup = get_default_secondaryCellGroup(scc, UE_Capability_nr, 0, 1, &conf, uid, ssb_index);
-  secondaryCellGroup->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, uid, scc, frame);
-  NR_BWP_Downlink_t *bwp = secondaryCellGroup->spCellConfig->spCellConfigDedicated->downlinkBWP_ToAddModList->list.array[0];
+  const NR_feature_set_ids_t uecap_fs_ids = {.dl_feature_set_percc_id = 1,
+                                             .ul_feature_set_percc_id = 1};
+  NR_CellGroupConfig_t *scg = get_default_secondaryCellGroup(scc, UE_Capability_nr, &uecap_fs_ids, 0, 1, &conf, cell, uid, ssb_index);
+  // Keep the simulated RRC layer limit consistent with the command-line rank.
+  NR_PDSCH_ServingCellConfig_t *pdsch_serving_cell =
+      scg->spCellConfig->spCellConfigDedicated->pdsch_ServingCellConfig->choice.setup;
+  *pdsch_serving_cell->ext1->maxMIMO_Layers = g_nrOfLayers;
+  scg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(g_rnti, uid, cell, frame);
+  NR_BWP_Downlink_t *bwp = scg->spCellConfig->spCellConfigDedicated->downlinkBWP_ToAddModList->list.array[0];
 
   if (alloc_type == PDSCH_TYPE0) {
     bwp->bwp_Dedicated->pdsch_Config->choice.setup->resourceAllocation = NR_PDSCH_Config__resourceAllocation_resourceAllocationType0;
@@ -877,18 +885,18 @@ int main(int argc, char **argv)
   }
 
   // UE dedicated configuration
-  nr_mac_add_test_ue(RC.nrmac[0], rnti, secondaryCellGroup);
+  nr_mac_add_test_ue(gNB_mac, cell, g_rnti, scg);
   // reset preprocessor to the one of DLSIM after it has been set during
-  // nr_mac_config_scc()
   gNB_mac->pre_processor_dl = nr_dlsim_preprocessor;
   phy_init_nr_gNB(gNB);
+  gNB->num_pdsch_symbols_per_thread = num_pdsch_symbols_per_thread;
   N_RB_DL = gNB->frame_parms.N_RB_DL;
-  NR_UE_info_t *UE_info = RC.nrmac[0]->UE_info.connected_ue_list[0];
+  NR_UE_info_t *UE_info = find_connected_nr_ue(&gNB_mac->UE_info, g_rnti);
+  DevAssert(UE_info && UE_info->rnti == g_rnti);
 
-  configure_UE_BWP(RC.nrmac[0], scc, UE_info, false, NR_SearchSpace__searchSpaceType_PR_ue_Specific, -1, -1);
+  configure_UE_BWP(cell, scc, UE_info, false, NR_SearchSpace__searchSpaceType_PR_ue_Specific, -1, -1);
 
   // stub to configure frame_parms
-  //  nr_phy_config_request_sim(gNB,N_RB_DL,N_RB_DL,mu,Nid_cell,SSB_positions);
   // call MAC to configure common parameters
 
   double fs,txbw,rxbw;
@@ -917,7 +925,7 @@ int main(int argc, char **argv)
   float *h_channel_coeffs = NULL;
   if (use_cuda) {
     int num_links = n_tx * n_rx;
-    h_channel_coeffs = (float *)malloc(num_links * gNB2UE->channel_length * sizeof(float) * 2);
+    h_channel_coeffs = malloc_or_fail(num_links * gNB2UE->channel_length * sizeof(float) * 2);
   }
 #endif
   if (gNB2UE==NULL) {
@@ -926,42 +934,40 @@ int main(int argc, char **argv)
   }
 
   frame_length_complex_samples = frame_parms->samples_per_subframe*NR_NUMBER_OF_SUBFRAMES_PER_FRAME;
-  //frame_length_complex_samples_no_prefix = frame_parms->samples_per_subframe_wCP*NR_NUMBER_OF_SUBFRAMES_PER_FRAME;
   int slot_offset = get_samples_slot_timestamp(frame_parms, slot);
   int slot_length = slot_offset - get_samples_slot_timestamp(frame_parms, slot - 1);
 
-  s_interleaved = malloc(n_tx * sizeof(float *));
-  r_re = malloc(n_rx * sizeof(float *));
-  r_im = malloc(n_rx * sizeof(float *));
-  txdata = malloc(n_tx * sizeof(int *));
+  s_interleaved = malloc_or_fail(n_tx * sizeof(float *));
+  r_re = malloc_or_fail(n_rx * sizeof(float *));
+  r_im = malloc_or_fail(n_rx * sizeof(float *));
+  txdata = malloc_or_fail(n_tx * sizeof(int *));
 
   for (i = 0; i < n_tx; i++) {
-    s_interleaved[i] = malloc(slot_length * 2 * sizeof(float));
+    s_interleaved[i] = malloc_or_fail(slot_length * 2 * sizeof(float));
     printf("Allocating %d samples for txdata\n", frame_length_complex_samples);
-    txdata[i] = calloc(1, frame_length_complex_samples * sizeof(int));
+    txdata[i] = calloc_or_fail(1, frame_length_complex_samples * sizeof(int));
   }
 
   for (i = 0; i < n_rx; i++) {
-    r_re[i] = calloc(1, slot_length * sizeof(float));
-    r_im[i] = calloc(1, slot_length * sizeof(float));
+    r_re[i] = calloc_or_fail(1, slot_length * sizeof(float));
+    r_im[i] = calloc_or_fail(1, slot_length * sizeof(float));
   }
 
   if (pbch_file_fd!=NULL) {
     load_pbch_desc(pbch_file_fd);
   }
 
-
   //configure UE
-  UE = calloc(1, sizeof(PHY_VARS_NR_UE));
-  nrPHY_vars_UE_g = malloc(sizeof(PHY_VARS_NR_UE **));
-  nrPHY_vars_UE_g[0] = malloc(sizeof(PHY_VARS_NR_UE *));
+  PHY_VARS_NR_UE *UE = calloc_or_fail(1, sizeof(PHY_VARS_NR_UE));
+  nrPHY_vars_UE_g = malloc_or_fail(sizeof(PHY_VARS_NR_UE **));
+  nrPHY_vars_UE_g[0] = malloc_or_fail(sizeof(PHY_VARS_NR_UE *));
   nrPHY_vars_UE_g[0][0] = UE;
   memcpy(&UE->frame_parms, frame_parms, sizeof(*frame_parms));
   UE->frame_parms.nb_antennas_rx = n_rx;
   UE->frame_parms.nb_antenna_ports_gNB = n_tx;
   UE->nrLDPC_coding_interface = gNB->nrLDPC_coding_interface;
   UE->max_ldpc_iterations = max_ldpc_iterations;
-  UE->do_ml = do_ml;
+  UE->pdsch_mimo_rx = pdsch_mimo_rx;
   init_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
   UE->is_synchronized = 1;
 
@@ -972,9 +978,10 @@ int main(int argc, char **argv)
   }
 
   init_nr_ue_transport(UE);
-
-  UE_mac = nr_l2_init_ue(0, mu);
-  ue_init_config_request(UE_mac, get_slots_per_frame_from_scs(mu));
+  int capability_rx2tx = 3;
+  UE_mac = nr_l2_init_ue(0, mu, capability_rx2tx);
+  int slot_per_frame = get_slots_per_frame_from_scs(mu);
+  ue_init_config_request(UE_mac, slot_per_frame);
 
   UE->if_inst = nr_ue_if_module_init(0);
   UE->if_inst->scheduled_response = nr_ue_scheduled_response;
@@ -997,7 +1004,7 @@ int main(int argc, char **argv)
   AssertFatal(input_fd==NULL,"Not ready for input signal file\n");
 
   // clone CellGroup to have a separate copy at UE
-  NR_CellGroupConfig_t *UE_CellGroup = clone_CellGroupConfig(secondaryCellGroup);
+  NR_CellGroupConfig_t *UE_CellGroup = clone_CellGroupConfig(scg);
 
   //Configure UE
   NR_BCCH_BCH_Message_t *mib = get_new_MIB_NR(scc);
@@ -1009,32 +1016,36 @@ int main(int argc, char **argv)
   UE_mac->state = UE_CONNECTED;
   UE_mac->ra.ra_state = nrRA_SUCCEEDED;
 
+  NR_CSI_RS_ResourceMapping_t resourceMapping = {0};
+  if (csirs_symbol >= 0) {
+    resourceMapping = configure_csi_resourcemapping(n_tx, N_RB_DL, csirs_symbol);
+    configure_csirs_for_dlsim_ue(UE_mac, frame, slot, slot_per_frame, resourceMapping);
+  }
   nr_phy_data_t phy_data = {0};
   fapi_nr_dl_config_request_t dl_config = {.sfn = frame, .slot = slot};
   nr_scheduled_response_t scheduled_response = {.dl_config = &dl_config, .phy_data = &phy_data, .mac = UE_mac};
 
   nr_ue_phy_config_request(&UE_mac->phy_config);
-  //NR_COMMON_channels_t *cc = RC.nrmac[0]->common_channels;
   int ret = 1;
   initNamedTpool(gNBthreads, &gNB->threadPool, true, "gNB-tpool");
-  initNotifiedFIFO(&gNB->L1_tx_out);
 
   // Buffers to store internal memory of slot process
   int rx_size = (((14 * UE->frame_parms.N_RB_DL * 12 * sizeof(int32_t)) + 15) >> 4) << 4;
-  UE->phy_sim_rxdataF = calloc(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers,
-                               UE->frame_parms.samples_per_slot_wCP * sizeof(int32_t));
-  UE->phy_sim_pdsch_llr = calloc(1, (8 * (3 * 8 * 8448)) * sizeof(int16_t)); // Max length
-  UE->phy_sim_pdsch_rxdataF_ext = calloc(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  UE->phy_sim_pdsch_rxdataF_comp = calloc(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  UE->phy_sim_pdsch_dl_ch_estimates = calloc(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  UE->phy_sim_pdsch_dl_ch_estimates_ext = calloc(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  int a_segments = MAX_NUM_NR_DLSCH_SEGMENTS; // number of segments to be allocated
+  UE->phy_sim_rxdataF = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers,
+                                       UE->frame_parms.samples_per_slot_wCP * sizeof(int32_t));
+  UE->phy_sim_pdsch_llr = calloc_or_fail(1, (8 * (3 * 8 * NR_MAX_BLOCK_LENGTH)) * sizeof(int16_t)); // Max length
+  UE->phy_sim_pdsch_rxdataF_ext = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
+  UE->phy_sim_pdsch_rxdataF_comp = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
+  UE->phy_sim_pdsch_dl_ch_estimates = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
+  UE->phy_sim_pdsch_dl_ch_estimates_ext =
+      calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
+  int a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * g_nrOfLayers; // number of segments to be allocated
   if (g_rbSize != 273) {
-    a_segments = a_segments*g_rbSize;
-    a_segments = (a_segments/273)+1;
+    a_segments = a_segments * g_rbSize;
+    a_segments = (a_segments / 273) + 1;
   }
-  uint32_t dlsch_bytes = a_segments*1056;  // allocated bytes per segment
-  UE->phy_sim_dlsch_b = calloc(1, dlsch_bytes);
+  uint32_t dlsch_bytes = a_segments * 1056;  // allocated bytes per segment
+  UE->phy_sim_dlsch_b = calloc_or_fail(1, dlsch_bytes);
 
   // csv file
   if (filename_csv != NULL) {
@@ -1067,24 +1078,14 @@ int main(int argc, char **argv)
 
   for (SNR = snr0; SNR < snr1 && !stop; SNR += .2) {
 
-    varArray_t *table_tx=initVarArray(1000,sizeof(double));
-    reset_meas(&gNB->phy_proc_tx);
-    reset_meas(&gNB->dlsch_scrambling_stats);
-    reset_meas(&gNB->dlsch_interleaving_stats);
-    reset_meas(&gNB->dlsch_rate_matching_stats);
-    reset_meas(&gNB->dlsch_segmentation_stats);
+    reset_meas(&gNB->gnb_tx_procedures_stats);
+    reset_meas(&gNB->dlsch_layer_clear_stats);
+    reset_meas(&gNB->dlsch_crc_stats);
     reset_meas(&gNB->dlsch_modulation_stats);
     reset_meas(&gNB->dlsch_pdsch_generation_stats);
     reset_meas(&gNB->dlsch_precoding_stats);
-    reset_meas(&gNB->dlsch_layer_mapping_stats);
     reset_meas(&gNB->dlsch_resource_mapping_stats);
     reset_meas(&gNB->dlsch_encoding_stats);
-    reset_meas(&gNB->dci_generation_stats);
-    reset_meas(&gNB->tinput);
-    reset_meas(&gNB->tprep);
-    reset_meas(&gNB->tparity);
-    reset_meas(&gNB->toutput);
-    reset_meas(&gNB->phase_comp_stats);
 
     uint32_t errors_scrambling[16] = {0};
     int n_errors[16] = {0};
@@ -1094,23 +1095,21 @@ int main(int argc, char **argv)
     double berStats[16] = {0};
 
     effRate = 0;
-    //n_errors2 = 0;
-    //n_alamouti = 0;
     n_false_positive = 0;
     if (n_trials== 1) num_rounds = 1;
 
     NR_gNB_DLSCH_t *gNB_dlsch = &gNB->dlsch[0];
     memset(Sched_INFO, 0, sizeof(*Sched_INFO));
     nfapi_nr_dl_tti_request_body_t *dl_req = &Sched_INFO->DL_req.dl_tti_request_body;
-    // scheduler will place PDSCH second (after PDCCH), verification below
-    nfapi_nr_dl_tti_request_pdu_t  *dl_tti_pdsch_pdu = &dl_req->dl_tti_pdu_list[1];
+    // scheduler will place PDSCH after PDCCH and potentially after CSI-RS, verification below
+    int add_csi = csirs_symbol >= 0 ? 1 : 0;
+    nfapi_nr_dl_tti_request_pdu_t  *dl_tti_pdsch_pdu = &dl_req->dl_tti_pdu_list[add_csi + 1];
     nfapi_nr_dl_tti_pdsch_pdu_rel15_t *pdsch_pdu_rel15 = &dl_tti_pdsch_pdu->pdsch_pdu.pdsch_pdu_rel15;
 
     for (trial = 0; trial < n_trials && !stop; trial++) {
 
       errors_bit = 0;
       //multipath channel
-      //multipath_channel(gNB2UE,s_re,s_im,r_re,r_im,frame_length_complex_samples,0);
 
       UE_proc.frame_rx = frame;
       UE_proc.nr_slot_rx = slot;
@@ -1125,16 +1124,31 @@ int main(int argc, char **argv)
       round = 0;
       UE_harq_process->DLround = round;
       UE_harq_process->first_rx = 1;
+      UE_harq_process->activated_frame = UE_proc.frame_rx;
+      UE_harq_process->activated_slot = UE_proc.nr_slot_rx;
 
       while (round < num_rounds && !UE_harq_process->decodeResult && !stop) {
         reset_sched_response(Sched_INFO, frame, slot, 0, 0);
-        clear_nr_nfapi_information(RC.nrmac[0], 0, frame, slot);
+        clear_nr_nfapi_information(cell, frame, slot);
         UE_info->UE_sched_ctrl.harq_processes[harq_pid].ndi = !(trial&1);
         UE_info->UE_sched_ctrl.harq_processes[harq_pid].round = round;
 
+        if (csirs_symbol >= 0) {
+          // configure CSI-RS for rate-matching
+          nfapi_nr_dl_tti_request_body_t *dl_req = &Sched_INFO->DL_req.dl_tti_request_body;
+          nfapi_nr_dl_tti_request_pdu_t *dl_tti_csirs_pdu = &dl_req->dl_tti_pdu_list[dl_req->nPDUs];
+          uint16_t csi_index = get_fapi_csi_index(dl_req, NULL);
+          memset((void*)dl_tti_csirs_pdu, 0, sizeof(nfapi_nr_dl_tti_request_pdu_t));
+          dl_tti_csirs_pdu->PDUType = NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE;
+          dl_tti_csirs_pdu->PDUSize = (uint8_t)(2 + sizeof(nfapi_nr_dl_tti_csi_rs_pdu));
+          nfapi_nr_dl_tti_csi_rs_pdu_rel15_t *csirs_pdu = &dl_tti_csirs_pdu->csi_rs_pdu.csi_rs_pdu_rel15;
+          configure_csi_pdu(csirs_pdu, 1, csi_index, 0, 0, 0, &resourceMapping, &UE_info->current_DL_BWP, 0, 0);
+          dl_req->nPDUs++;
+        }
+
         // nr_schedule_ue_spec() requires the mutex to be locked
         NR_SCHED_LOCK(&gNB_mac->sched_lock);
-        nr_schedule_ue_spec(0, frame, slot, &Sched_INFO->DL_req, &Sched_INFO->TX_req);
+        nr_schedule_ue_spec(gNB_mac, cell, frame, slot, &Sched_INFO->DL_req, &Sched_INFO->TX_req);
         NR_SCHED_UNLOCK(&gNB_mac->sched_lock);
 
         /* check that second message is indeed PDSCH */
@@ -1144,19 +1158,18 @@ int main(int argc, char **argv)
         pdu_bit_map = pdsch_pdu_rel15->pduBitmap;
 	// This is already in DL procedures??
         if(pdu_bit_map & 0x1) {
-          set_ptrs_symb_idx(&dlPtrsSymPos,
-                            pdsch_pdu_rel15->NrOfSymbols,
-                            pdsch_pdu_rel15->StartSymbolIndex,
-                            1<<pdsch_pdu_rel15->PTRSTimeDensity,
-                            pdsch_pdu_rel15->dlDmrsSymbPos);
+          dlPtrsSymPos = get_ptrs_symb_idx(pdsch_pdu_rel15->NrOfSymbols,
+                                           pdsch_pdu_rel15->StartSymbolIndex,
+                                           1 << pdsch_pdu_rel15->PTRSTimeDensity,
+                                           pdsch_pdu_rel15->dlDmrsSymbPos);
           ptrsSymbPerSlot = get_ptrs_symbols_in_slot(dlPtrsSymPos, pdsch_pdu_rel15->StartSymbolIndex, pdsch_pdu_rel15->NrOfSymbols);
           ptrsRePerSymb = ((g_rbSize + pdsch_pdu_rel15->PTRSFreqDensity - 1) / pdsch_pdu_rel15->PTRSFreqDensity);
           LOG_D(PHY,"[DLSIM] PTRS Symbols in a slot: %2u, RE per Symbol: %3u, RE in a slot %4d\n", ptrsSymbPerSlot, ptrsRePerSymb, ptrsSymbPerSlot * ptrsRePerSymb);
         }
 
-        start_meas(&gNB->phy_proc_tx);
+        start_meas(&gNB->gnb_tx_procedures_stats);
         phy_procedures_gNB_TX(gNB, &Sched_INFO->DL_req, &Sched_INFO->TX_req, &Sched_INFO->UL_dci_req, frame, slot);
-        stop_meas(&gNB->phy_proc_tx);
+        stop_meas(&gNB->gnb_tx_procedures_stats);
 
         if (n_trials==1) {
           LOG_M("txsigF0.m",
@@ -1177,41 +1190,27 @@ int main(int argc, char **argv)
           printf("slot_offset %d\n", slot_offset);
 
         //TODO: loop over slots
-        for (aa=0; aa<gNB->frame_parms.nb_antennas_tx; aa++) {
-          c16_t fft_in_buff[frame_parms->ofdm_symbol_size * frame_parms->symbols_per_slot] __attribute__((aligned(64)));
-          memset(fft_in_buff, 0, sizeof(fft_in_buff));
+        for (aa = 0; aa < gNB->frame_parms.nb_antennas_tx; aa++) {
           if (cyclic_prefix_type == 1) {
-            fft_shift(gNB->common_vars.txdataF[aa],
-                      frame_parms->ofdm_symbol_size,
-                      frame_parms->N_RB_DL,
-                      fft_in_buff,
-                      frame_parms->ofdm_symbol_size,
-                      0,
-                      12);
-            PHY_ofdm_mod((int *)fft_in_buff,
-                         (int *)&txdata[aa][slot_offset],
-                         frame_parms->ofdm_symbol_size,
-                         12,
-                         frame_parms->nb_prefix_samples,
-                         CYCLIC_PREFIX);
+            PHY_ofdm_mod_shifted((int *)gNB->common_vars.txdataF[aa],
+                                 (int *)&txdata[aa][slot_offset],
+                                 frame_parms->ofdm_symbol_size,
+                                 12,
+                                 frame_parms->nb_prefix_samples,
+                                 CYCLIC_PREFIX,
+                                 frame_parms->N_RB_DL * NR_NB_SC_PER_RB);
           } else {
             bool was_symbol_used[NR_SYMBOLS_PER_SLOT];
             for (int i = 0; i < 14; i++) {
               was_symbol_used[i] = true;
             }
-            fft_shift(gNB->common_vars.txdataF[aa],
-                      frame_parms->ofdm_symbol_size,
-                      frame_parms->N_RB_DL,
-                      fft_in_buff,
-                      frame_parms->ofdm_symbol_size,
-                      0,
-                      14);
-            nr_normal_prefix_mod(fft_in_buff,
-                                 &txdata[aa][slot_offset],
-                                 14,
-                                 frame_parms,
-                                 slot,
-                                 was_symbol_used);
+            nr_normal_prefix_mod_shifted(gNB->common_vars.txdataF[aa],
+                                         &txdata[aa][slot_offset],
+                                         14,
+                                         frame_parms,
+                                         slot,
+                                         was_symbol_used,
+                                         frame_parms->N_RB_DL * NR_NB_SC_PER_RB);
           }
         }
         if (n_trials==1) {
@@ -1277,12 +1276,15 @@ int main(int argc, char **argv)
 #endif		
           start_meas(&pipeline_stats);
           random_channel(gNB2UE, 0);
-          int num_links = gNB2UE->nb_tx * gNB2UE->nb_rx;
-          for (int link = 0; link < num_links; link++) {
-            for (int l = 0; l < gNB2UE->channel_length; l++) {
-              int idx = link * gNB2UE->channel_length + l;
-              ((float2 *)h_channel_coeffs)[idx].x = (float)gNB2UE->ch[link][l].r;
-              ((float2 *)h_channel_coeffs)[idx].y = (float)gNB2UE->ch[link][l].i;
+          allocCast3D(ch, struct complexd, gNB2UE->ch, gNB2UE->nb_tx, gNB2UE->nb_rx, gNB2UE->channel_length, false);
+          float2 *h = (float2 *)h_channel_coeffs;
+          for (int aatx = 0; aatx < gNB2UE->nb_tx; aatx++) {
+            for (int aarx = 0; aarx < gNB2UE->nb_rx; aarx++) {
+              for (int l = 0; l < gNB2UE->channel_length; l++) {
+                int idx = (aatx * gNB2UE->nb_rx + aarx) * gNB2UE->channel_length + l;
+                h[idx].x = (float)ch[aatx][aarx][l].r;
+                h[idx].y = (float)ch[aatx][aarx][l].i;
+              }
             }
           }
           run_channel_pipeline_cuda(UE->common_vars.rxdata,
@@ -1309,7 +1311,7 @@ int main(int argc, char **argv)
         } else
 #endif
         {
-          float **tx_sig_for_cpu = malloc(n_tx * sizeof(float *));
+          float **tx_sig_for_cpu = malloc_or_fail(n_tx * sizeof(float *));
           float *h_tx_ptr = (float *)h_tx_sig_pinned;
           const int padding_len = gNB2UE->channel_length - 1;
           const int padded_slot_length = slot_length + padding_len;
@@ -1345,14 +1347,16 @@ int main(int argc, char **argv)
 
         dl_config.sfn = frame;
         dl_config.slot = slot;
+
         ue_dci_configuration(UE_mac, &dl_config, frame, slot);
         nr_ue_scheduled_response(&scheduled_response);
 
         pbch_processing(UE, &UE_proc, &phy_data);
-        pdcch_processing(UE, &UE_proc, &phy_data);
-        pdsch_processing(UE,
-                         &UE_proc,
-                         &phy_data);
+        pdcch_processing(UE, &UE_proc, &phy_data, 0);
+        NR_DL_UE_HARQ_t *decode_harq = &UE->dl_harq_processes[0][phy_data.dlsch_config.harq_process_nbr];
+        decode_harq->activated_frame = UE_proc.frame_rx;
+        decode_harq->activated_slot = UE_proc.nr_slot_rx;
+        pdsch_processing(UE, &UE_proc, &phy_data);
         //----------------------------------------------------------
         //---------------------- count errors ----------------------
         //----------------------------------------------------------
@@ -1374,6 +1378,13 @@ int main(int argc, char **argv)
         uint8_t mod_order = phy_data.dlsch_config.cw_info[0].qamModOrder;
         uint8_t nb_symb_sch = phy_data.dlsch_config.number_symbols;
         uint32_t unav_res = ptrsSymbPerSlot * ptrsRePerSymb;
+        freq_alloc_bitmap_t freq_alloc = {0};
+        if (phy_data.dlsch_config.resource_alloc == 0) {
+          int alloc_size = (phy_data.dlsch_config.BWPSize / 8) + (phy_data.dlsch_config.BWPSize % 8 > 0);
+          freq_alloc = set_start_end_from_bitmap(phy_data.dlsch_config.BWPSize, alloc_size, phy_data.dlsch_config.rb_bitmap);
+        } else
+          freq_alloc = set_bitmap_from_start_size(phy_data.dlsch_config.start_rb, phy_data.dlsch_config.number_rbs);
+        unav_res += compute_csi_rm_unav_res(&phy_data.dlsch_config, &freq_alloc);
         available_bits = nr_get_G(nb_rb, nb_symb_sch, nb_re_dmrs, length_dmrs, unav_res, mod_order, pdsch_pdu_rel15->nrOfLayers);
         if (pdu_bit_map & 0x1) {
           if (trial == 0 && round == 0) {
@@ -1391,7 +1402,6 @@ int main(int argc, char **argv)
           }
         }
 
-        //printf("dlsim round %d ends\n",round);
         round++;
       } // round
 
@@ -1463,26 +1473,21 @@ int main(int argc, char **argv)
              g_mcsIndex,
              UE->dl_harq_processes[0][slot].C,
              8 * pdsch_pdu_rel15->TBSize[0]);
-      printDistribution(&gNB->phy_proc_tx,table_tx,"PHY proc tx");
-      printStatIndent2(&gNB->dci_generation_stats, "DCI encoding time");
+      printDistribution(&gNB->gnb_tx_procedures_stats, "PHY proc tx");
       printStatIndent2(&gNB->dlsch_encoding_stats,"DLSCH encoding time");
-      printStatIndent3(&gNB->dlsch_segmentation_stats,"DLSCH segmentation time");
-      printStatIndent3(&gNB->tinput,"DLSCH LDPC input processing time");
-      printStatIndent3(&gNB->tprep,"DLSCH LDPC input preparation time");
-      printStatIndent3(&gNB->tparity,"DLSCH LDPC parity generation time");
-      printStatIndent3(&gNB->toutput,"DLSCH LDPC output generation time");
-      printStatIndent3(&gNB->dlsch_rate_matching_stats,"DLSCH Rate Matching time");
-      printStatIndent3(&gNB->dlsch_interleaving_stats,  "DLSCH Interleaving time");
-      printStatIndent2(&gNB->dlsch_modulation_stats,"DLSCH modulation time");
-      printStatIndent2(&gNB->dlsch_scrambling_stats, "DLSCH scrambling time");
+      printStatIndent3(&gNB->dlsch_ldpc_encode_stats,"LDPC encoding time");
+      printStatIndent3(&gNB->dlsch_crc_stats,"DLSCH Outer CRC time");
       printStatIndent2(&gNB->dlsch_pdsch_generation_stats,"DLSCH PDSCH Generation time");
-      printStatIndent3(&gNB->dlsch_layer_mapping_stats,"DLSCH Layer Mapping time");
-      gNB->dlsch_resource_mapping_stats.trials = gNB->dlsch_layer_mapping_stats.trials;
-      printStatIndent3(&gNB->dlsch_resource_mapping_stats,"DLSCH Resource Mapping time");
-      gNB->dlsch_precoding_stats.trials = gNB->dlsch_layer_mapping_stats.trials;
-      printStatIndent3(&gNB->dlsch_precoding_stats,"DLSCH Precoding time");
-      if (gNB->phase_comp)
-        printStatIndent2(&gNB->phase_comp_stats, "Phase Compensation");
+      printStatIndent3(&gNB->dlsch_layer_clear_stats, "DLSCH tx_layers clear time");
+      printStatIndent3(&gNB->dlsch_modulation_stats, "DLSCH scrambling+mod/lm time");
+      if (num_pdsch_symbols_per_thread == 0) {
+        gNB->dlsch_resource_mapping_stats.trials = gNB->dlsch_modulation_stats.trials;
+        if (gNB->dlsch_precoding_stats.trials > 0)
+          printStatIndent3(&gNB->dlsch_resource_mapping_stats, "DLSCH Resource Mapping time");
+        gNB->dlsch_precoding_stats.trials = gNB->dlsch_modulation_stats.trials;
+        if (gNB->dlsch_precoding_stats.trials > 0)
+          printStatIndent3(&gNB->dlsch_precoding_stats, "DLSCH Precoding time");
+      }
 
       if (use_cuda) {
         printStatIndent(&pipeline_stats, "GPU Channel Pipeline");
@@ -1496,7 +1501,6 @@ int main(int argc, char **argv)
         printStatIndent(&UE->phy_cpu_stats.cpu_time_stats[i], UE->phy_cpu_stats.cpu_time_stats[i].meas_name);
       }
     }
-
     if (n_trials == 1) {
       unsigned int op_format = 1;
       unsigned int dec = 1;
@@ -1556,6 +1560,9 @@ int main(int argc, char **argv)
 
   } // NSR
 
+  abortTpool(&nrUE_params.Tpool);
+  abortTpool(&gNB->threadPool);
+
   free(Sched_INFO);
 
   free_channel_desc_scm(gNB2UE);
@@ -1579,6 +1586,8 @@ int main(int argc, char **argv)
                           &h_final_output_pinned,
                           &h_channel_coeffs,
                           &d_channel_coeffs_gpu);
+#else
+  free_and_zero(h_tx_sig_pinned);
 #endif
 
   free(s_interleaved);
@@ -1594,11 +1603,17 @@ int main(int argc, char **argv)
   free(UE->phy_sim_pdsch_dl_ch_estimates);
   free(UE->phy_sim_pdsch_dl_ch_estimates_ext);
   free(UE->phy_sim_dlsch_b);
+  term_nr_ue_transport(UE);
+  free_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
+  term_nr_ue_signal(UE);
   free(UE);
   free(nrPHY_vars_UE_g[0]);
   free(nrPHY_vars_UE_g);
 
+  free_MIB_NR(mib);
+  ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, UE_Capability_nr);
   free_nrLDPC_coding_interface(&gNB->nrLDPC_coding_interface);
+  end_configmodule(uniqCfg);
 
   if (output_fd)
     fclose(output_fd);
@@ -1614,7 +1629,6 @@ int main(int argc, char **argv)
 
   return ret;
 }
-
 
 void update_ptrs_config(NR_BWP_Downlink_t *bwp, int *rbSize, uint8_t *mcsIndex, int8_t *ptrs_arg)
 {
@@ -1685,47 +1699,26 @@ void update_dmrs_config(NR_BWP_Downlink_t *bwp, int8_t* dmrs_arg)
 
   AssertFatal((bwp->bwp_Dedicated->pdsch_Config != NULL && bwp->bwp_Dedicated->pdsch_Config->choice.setup != NULL), "Base RRC reconfig structures are not allocated.\n");
 
-  if(mapping_type == typeA) {
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA = calloc(1,sizeof(*bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA));
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->present= NR_SetupRelease_DMRS_DownlinkConfig_PR_setup;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup = calloc(1,sizeof(*bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup));
-    if (dmrs_config_type == NFAPI_NR_DMRS_TYPE2)
-      bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->dmrs_Type = calloc(1,sizeof(*bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->dmrs_Type));
-    else
-      bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->dmrs_Type = NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->maxLength=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->scramblingID0=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->scramblingID1=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->phaseTrackingRS=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA->choice.setup->dmrs_AdditionalPosition = NULL;
-    printf("DLSIM: Allocated Mapping TypeA in RRC reconfig message\n");
+  NR_PDSCH_Config_t *pdsch_config = bwp->bwp_Dedicated->pdsch_Config->choice.setup;
+  NR_SetupRelease_DMRS_DownlinkConfig_t **dmrs =
+      mapping_type == typeA ? &pdsch_config->dmrs_DownlinkForPDSCH_MappingTypeA : &pdsch_config->dmrs_DownlinkForPDSCH_MappingTypeB;
+  if (*dmrs == NULL) {
+    *dmrs = calloc_or_fail(1, sizeof(**dmrs));
+    (*dmrs)->present = NR_SetupRelease_DMRS_DownlinkConfig_PR_setup;
+    (*dmrs)->choice.setup = calloc_or_fail(1, sizeof(*(*dmrs)->choice.setup));
   }
-
-  if(mapping_type == typeB) {
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB = calloc(1,sizeof(*bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB));
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->present= NR_SetupRelease_DMRS_DownlinkConfig_PR_setup;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup = calloc(1,sizeof(*bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup));
-    if (dmrs_config_type == NFAPI_NR_DMRS_TYPE2)
-      bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->dmrs_Type = calloc(1,sizeof(*bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->dmrs_Type));
-    else
-      bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->dmrs_Type = NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->maxLength=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->scramblingID0=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->scramblingID1=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->phaseTrackingRS=NULL;
-    bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB->choice.setup->dmrs_AdditionalPosition = NULL;
-    printf("DLSIM: Allocated Mapping TypeB in RRC reconfig message\n");
+  NR_DMRS_DownlinkConfig_t *dmrs_config = (*dmrs)->choice.setup;
+  if (dmrs_config_type == NFAPI_NR_DMRS_TYPE2) {
+    if (dmrs_config->dmrs_Type == NULL)
+      dmrs_config->dmrs_Type = calloc_or_fail(1, sizeof(*dmrs_config->dmrs_Type));
+  } else {
+    free(dmrs_config->dmrs_Type);
+    dmrs_config->dmrs_Type = NULL;
   }
-
-  struct NR_SetupRelease_DMRS_DownlinkConfig	*dmrs_MappingtypeA = bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeA;
-  struct NR_SetupRelease_DMRS_DownlinkConfig	*dmrs_MappingtypeB = bwp->bwp_Dedicated->pdsch_Config->choice.setup->dmrs_DownlinkForPDSCH_MappingTypeB;
-
-
-  NR_DMRS_DownlinkConfig_t *dmrs_config = (mapping_type == typeA) ? dmrs_MappingtypeA->choice.setup : dmrs_MappingtypeB->choice.setup;
 
   if (add_pos != 2) { // pos0,pos1,pos3
     if (dmrs_config->dmrs_AdditionalPosition == NULL) {
-      dmrs_config->dmrs_AdditionalPosition = calloc(1,sizeof(*dmrs_MappingtypeA->choice.setup->dmrs_AdditionalPosition));
+      dmrs_config->dmrs_AdditionalPosition = calloc_or_fail(1, sizeof(*dmrs_config->dmrs_AdditionalPosition));
     }
     switch (add_pos) {
       case 0:

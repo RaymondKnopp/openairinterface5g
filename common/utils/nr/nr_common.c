@@ -386,13 +386,11 @@ int get_supported_bw_mhz(frequency_range_t frequency_range, int bw_index)
 {
   if (frequency_range == FR1) {
     int bandwidth_index_to_mhz[] = {5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100};
-    AssertFatal(bw_index >= 0 && bw_index <= sizeofArray(bandwidth_index_to_mhz), "Bandwidth index %d is invalid\n", bw_index);
+    AssertFatal(bw_index >= 0 && bw_index < sizeofArray(bandwidth_index_to_mhz), "Bandwidth index %d is invalid\n", bw_index);
     return bandwidth_index_to_mhz[bw_index];
   } else {
     int bandwidth_index_to_mhz[] = {50, 100, 200, 400};
-    AssertFatal(bw_index >= 0 && bw_index <= sizeofArray(bandwidth_index_to_mhz),
-                "Bandwidth index %d is invalid\n",
-                bw_index);
+    AssertFatal(bw_index >= 0 && bw_index < sizeofArray(bandwidth_index_to_mhz), "Bandwidth index %d is invalid\n", bw_index);
     return bandwidth_index_to_mhz[bw_index];
   }
 }
@@ -997,6 +995,13 @@ int get_ssb_subcarrier_offset(uint32_t absoluteFrequencySSB, uint32_t absoluteFr
     scaling = 3;
   if (scs > 2) // FR2
     scaling <<= (scs - 2);
+  // k_SSB grid, see TS 38.211 7.4.3.1
+  AssertFatal(absolute_diff % scaling == 0,
+              "Invalid absoluteFrequencySSB %u with absoluteFrequencyPointA %u: the SSB-to-pointA "
+              "frequency offset is not on the k_SSB grid (ARFCN difference %u is not a multiple of %d). "
+              "No valid k_SSB exists; the SSB cannot be transmitted at the configured raster position. "
+              "Choose an SSB ARFCN whose distance to point A is a multiple of 15 kHz (FR1)\n",
+              absoluteFrequencySSB, absoluteFrequencyPointA, absolute_diff, scaling);
   int sco_limit = scs == 1 ? 24 : 12;
   int subcarrier_offset = (absolute_diff / scaling) % sco_limit;
   // 30kHz is the only case where k_SSB is expressed in terms of a different SCS (15kHz)
@@ -1015,6 +1020,11 @@ uint32_t get_ssb_offset_to_pointA(uint32_t absoluteFrequencySSB,
   // only difference wrt NR-ARFCN is delta frequency 5kHz if f < 3 GHz for ARFCN
   uint32_t absolute_diff = (absoluteFrequencySSB - absoluteFrequencyPointA);
   const int scaling_5khz = absoluteFrequencyPointA < 600000 ? 3 : 1;
+  // k_SSB grid, see TS 38.211 7.4.3.1
+  AssertFatal(absolute_diff % scaling_5khz == 0,
+              "Invalid absoluteFrequencySSB %u with absoluteFrequencyPointA %u: the SSB-to-pointA "
+              "frequency offset is not on the k_SSB grid (ARFCN difference %u is not a multiple of %d)\n",
+              absoluteFrequencySSB, absoluteFrequencyPointA, absolute_diff, scaling_5khz);
   const int scaling = (absoluteFrequencyPointA >= 2016667) ? 1 << (ssbSubcarrierSpacing - 2) : 1 << ssbSubcarrierSpacing;
   const int scaled_abs_diff = absolute_diff / (scaling_5khz * scaling);
   // absoluteFrequencySSB is the central frequency of SSB which is made by 20RBs in total
@@ -1242,9 +1252,9 @@ void nr_timer_stop(NR_timer_t *timer)
   timer->counter = 0;
 }
 
-void nr_timer_suspension(NR_timer_t *timer)
+void nr_timer_suspension(NR_timer_t *timer, bool suspended)
 {
-  timer->suspended = !timer->suspended;
+  timer->suspended = suspended;
 }
 
 bool nr_timer_is_active(const NR_timer_t *timer)
@@ -1455,4 +1465,33 @@ void nr_deconstruct_5g_s_tmsi(const uint64_t fiveg_s_tmsi, uint16_t *amf_set_id,
   *amf_set_id = fiveg_s_tmsi >> 38;
   *amf_pointer = (fiveg_s_tmsi >> 32) & 0x3F;
   *m_tmsi = fiveg_s_tmsi;
+}
+
+#define MAX_EL_213_9_3_2 19
+const float tab38_213_9_3_2[MAX_EL_213_9_3_2] = {1.125,1.250,1.375,1.625,1.750,2.000,2.250,2.500,2.875,3.125,3.500,4.000,5.000,6.250,8.000,10.000,12.625,15.875,20.000};
+
+int get_NREsci2(const int sci2_alpha,
+                const int sci2_payload_len,
+                const int sci2_beta_offset,
+                const int pssch_numsym,
+                const int pscch_numsym,
+                const int pscch_numrbs,
+                const int l_subch,
+                const int subchannel_size,
+                const int target_coderate) {
+
+  float Osci2 = (float)sci2_payload_len;
+  AssertFatal(sci2_beta_offset < MAX_EL_213_9_3_2, "illegal sci2_beta_offset %d\n",sci2_beta_offset);
+  float beta_offset_sci2 = tab38_213_9_3_2[sci2_beta_offset];
+
+  uint32_t R10240 = target_coderate;
+  uint32_t tmp  = (uint32_t)ceil((Osci2 + 24)*beta_offset_sci2/((float)R10240/5120));
+  float tmp2 = 12.0*pssch_numsym;
+  int N_REsci1  = 12*pscch_numrbs*pscch_numsym;
+  tmp2 *= l_subch*subchannel_size;
+  tmp2 -= N_REsci1;
+  tmp2 *= ((float)sci2_alpha/100.0);
+  int min_val = min(tmp,(int)ceil(tmp2));
+  uint8_t gamma = 12 - (min_val % 12);
+  return min_val + (gamma % 12);
 }
