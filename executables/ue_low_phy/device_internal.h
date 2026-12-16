@@ -74,7 +74,8 @@ struct ue_low_phy_device {
   uint64_t rx_size;
   int rx_chunk; ///< samples per radio read
   ue_low_phy_progress_t rx_time; ///< end of the last read: the RX ring holds samples up to here
-  c16_t *rx_sym[UE_LOW_PHY_MAX_ANT]; ///< one symbol with its CP, per antenna
+  c16_t *rx_sym[UE_LOW_PHY_MAX_ANT]; ///< one symbol with its CP, per antenna (software back end)
+  ue_low_phy_rx_backend_t rx_backend; ///< demodulates the DL symbols (software unless configured)
 
   // Timeline: written by set_anchor() and by the RX thread (timing steering).
   pthread_mutex_t tb_mutex;

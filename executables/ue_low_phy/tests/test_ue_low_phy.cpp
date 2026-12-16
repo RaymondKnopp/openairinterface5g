@@ -26,7 +26,17 @@
 extern "C" {
 #include "executables/ue_low_phy/device.h"
 #include "executables/ue_low_phy/device_internal.h"
+// nr_modulation.h uses C variably sized array parameters, not valid C++
+void apply_nr_rotation_symbol_fftshifted_RX(const int symbols_per_slot,
+                                            const int slots_per_subframe,
+                                            const c16_t *shift_rot,
+                                            c16_t *rxdataF,
+                                            const c16_t *rot,
+                                            const int nb_rb,
+                                            const int slot,
+                                            const int symbol);
 }
+#include <mutex>
 #include "test_ref.h"
 
 namespace {
@@ -1405,6 +1415,225 @@ TEST_F(UeLowPhyDevice, LockstepMember)
   EXPECT_EQ(ue_low_phy_device_stats(dev).tx_late_writes, 0u) << "late writes counted on a lockstep radio";
   ue_low_phy_client_close(&a.c);
   ue_low_phy_device_destroy(dev);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Hardware RX back end (FPGA, LA9310 VSPA): the device's side of the contract */
+/* ------------------------------------------------------------------------- */
+
+// A stand-in for a front end that demodulates in its own pipeline: symbol k is
+// "received" once k < ready, a chosen symbol is dropped, and a timing shift can only
+// take effect shift_lead slots after the symbol the host is about to ask for.
+struct FakeHwBackend {
+  std::mutex m;
+  uint64_t ready = 0;
+  uint64_t lost = UINT64_MAX;
+  uint64_t shift_lead = 20;
+  struct Change {
+    uint64_t first_symbol;
+    ue_low_phy_timebase_t tb;
+  };
+  std::vector<Change> changes;
+  std::vector<uint64_t> shift_asked_at; ///< next_symbol given to earliest_shift_slot()
+  bool started = false, stopped = false;
+
+  // The raw bins the "hardware" delivers for symbol k, antenna a (before rotation).
+  static void bins(uint64_t k, int a, c16_t *dst, int n)
+  {
+    for (int i = 0; i < n; i++)
+      dst[i] = c16_t{(int16_t)((k * 37 + i * 11 + a * 5) % 2000 - 1000), (int16_t)((k * 13 + i * 7) % 1800 - 900)};
+  }
+
+  static int start(void *ctx)
+  {
+    auto *f = static_cast<FakeHwBackend *>(ctx);
+    std::lock_guard<std::mutex> l(f->m);
+    f->started = true;
+    return 0;
+  }
+  static void stop(void *ctx)
+  {
+    auto *f = static_cast<FakeHwBackend *>(ctx);
+    std::lock_guard<std::mutex> l(f->m);
+    f->stopped = true;
+  }
+  static void timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, uint64_t first_symbol)
+  {
+    auto *f = static_cast<FakeHwBackend *>(ctx);
+    std::lock_guard<std::mutex> l(f->m);
+    f->changes.push_back({first_symbol, *tb});
+  }
+  static uint64_t earliest_shift_slot(void *ctx, uint64_t next_symbol)
+  {
+    auto *f = static_cast<FakeHwBackend *>(ctx);
+    std::lock_guard<std::mutex> l(f->m);
+    f->shift_asked_at.push_back(next_symbol);
+    return next_symbol / fp.symbols_per_slot + f->shift_lead;
+  }
+  static ue_low_phy_demod_status_t demod(void *ctx, uint64_t k, int, int, int64_t ts, int len, c16_t *const *dst)
+  {
+    auto *f = static_cast<FakeHwBackend *>(ctx);
+    // Like real hardware, nothing is delivered before it was on air.
+    pthread_mutex_lock(&fake.mutex);
+    const bool on_air = ts + len <= fake.clock;
+    pthread_mutex_unlock(&fake.mutex);
+    if (!on_air)
+      return UE_LOW_PHY_DEMOD_NOT_YET;
+    std::lock_guard<std::mutex> l(f->m);
+    if (k >= f->ready)
+      return UE_LOW_PHY_DEMOD_NOT_YET;
+    if (k == f->lost)
+      return UE_LOW_PHY_DEMOD_LOST;
+    for (int a = 0; a < fp.nb_antennas_rx; a++)
+      bins(k, a, dst[a], fp.N_RB_DL * 12);
+    return UE_LOW_PHY_DEMOD_OK;
+  }
+  void set_ready(uint64_t k)
+  {
+    std::lock_guard<std::mutex> l(m);
+    ready = k;
+  }
+};
+
+class UeLowPhyHwBackend : public ::testing::Test {
+ protected:
+  FakeHwBackend hw;
+  ue_low_phy_rx_backend_t be{};
+  ue_low_phy_device_t *dev = nullptr;
+  ue_low_phy_port_t *port = nullptr;
+
+  void SetUp() override
+  {
+    be.name = "fake-hw";
+    be.start = FakeHwBackend::start;
+    be.stop = FakeHwBackend::stop;
+    be.timebase_changed = FakeHwBackend::timebase_changed;
+    be.earliest_shift_slot = FakeHwBackend::earliest_shift_slot;
+    be.demod = FakeHwBackend::demod;
+    be.ctx = &hw;
+    fake_reset(0);
+    ue_low_phy_device_cfg_t cfg{};
+    cfg.fp = &fp;
+    cfg.rx_link = link_type_dl;
+    cfg.tx_link = link_type_ul;
+    cfg.radio = &fake_dev;
+    cfg.max_clients = 8;
+    cfg.rx_backend = &be;
+    dev = ue_low_phy_device_create(&cfg);
+    ASSERT_EQ(ue_low_phy_device_start(dev), 0);
+    ue_low_phy_device_set_anchor(dev, 0, 0, NULL);
+    port = ue_low_phy_device_port(dev);
+  }
+
+  void TearDown() override
+  {
+    fake_stop();
+  }
+
+  // What a client must read for symbol k: the back end's bins after the device's rotation.
+  void expected(uint64_t k, c16_t *out)
+  {
+    const int sps = fp.symbols_per_slot;
+    FakeHwBackend::bins(k, 0, out, fp.N_RB_DL * 12);
+    apply_nr_rotation_symbol_fftshifted_RX(fp.symbols_per_slot,
+                                           fp.slots_per_subframe,
+                                           fp.timeshift_symbol_rotation,
+                                           out,
+                                           fp.symbol_rotation[link_type_dl],
+                                           fp.N_RB_DL,
+                                           (k / sps) % fp.slots_per_frame,
+                                           k % sps);
+  }
+};
+
+// The anchor is forwarded before any symbol is asked for, symbols are published as the
+// back end delivers them (rotated by the device), NOT_YET holds publication back, LOST
+// publishes zeros and counts an overrun.
+TEST_F(UeLowPhyHwBackend, AnchorDemodAndGating)
+{
+  const int sps = fp.symbols_per_slot;
+  const int fft = fp.ofdm_symbol_size;
+  const int n_re = fp.N_RB_DL * 12;
+  {
+    std::lock_guard<std::mutex> l(hw.m);
+    EXPECT_TRUE(hw.started);
+    ASSERT_EQ(hw.changes.size(), 1u) << "anchor not forwarded";
+    EXPECT_EQ(hw.changes[0].first_symbol, 0u);
+    EXPECT_EQ(hw.changes[0].tb.anchor_ts, 0);
+    EXPECT_EQ(hw.changes[0].tb.num_shifts, 0);
+    hw.lost = 4 * sps + 5;
+  }
+  ue_low_phy_client_t a;
+  ue_low_phy_client_open(port, &a);
+
+  // The radio runs ahead, the "hardware" has delivered slots 0..5 only.
+  hw.set_ready(6 * sps);
+  run_clock_to(slot_ts(10));
+  ASSERT_EQ(ue_low_phy_client_wait_slot(&a, 5, 1000000), 0) << "slot 5 not published";
+  EXPECT_NE(ue_low_phy_client_wait_slot(&a, 6, 50000), 0) << "slot 6 published before the back end delivered it";
+
+  Buf out = buf(fft);
+  for (int s = 0; s < sps; s++) {
+    const uint64_t k = 3 * sps + s;
+    expected(k, out.get());
+    EXPECT_EQ(memcmp(out.get(), a.rx_ring[0] + k * fft, n_re * sizeof(c16_t)), 0) << "DL symbol " << s << " of slot 3";
+  }
+  const c16_t *lost = a.rx_ring[0] + (4 * sps + 5) * fft;
+  EXPECT_TRUE(std::all_of(lost, lost + n_re, [](c16_t c) { return c.r == 0 && c.i == 0; })) << "lost symbol not zeroed";
+  EXPECT_GE(ue_low_phy_device_stats(dev).rx_overruns, 1u);
+
+  // Delivery resumes with the next radio read.
+  hw.set_ready(9 * sps);
+  run_clock_to(slot_ts(12));
+  EXPECT_EQ(ue_low_phy_client_wait_slot(&a, 8, 1000000), 0) << "slot 8 not published after delivery";
+
+  fake_stop();
+  ue_low_phy_client_close(&a);
+  ue_low_phy_device_destroy(dev);
+  std::lock_guard<std::mutex> l(hw.m);
+  EXPECT_TRUE(hw.stopped);
+}
+
+// A timing shift takes effect no earlier than the back end allows, and the back end is
+// told the new timeline from exactly that slot on.
+TEST_F(UeLowPhyHwBackend, ShiftHonoursHardwareLead)
+{
+  const int sps = fp.symbols_per_slot;
+  hw.set_ready(UINT64_MAX);
+  ue_low_phy_client_t a;
+  ue_low_phy_client_open(port, &a);
+  run_clock_to(slot_ts(8));
+  ASSERT_EQ(ue_low_phy_client_wait_slot(&a, 3, 1000000), 0);
+  ue_low_phy_client_join(&a, 14, 0);
+  ASSERT_TRUE(wait_state(&a, UE_LOW_PHY_CLIENT_MEMBER));
+  for (int s = 14; s <= 18; s++)
+    ue_low_phy_client_slot_done(&a, s, 0, -1, 0);
+  usleep(5000);
+  ue_low_phy_client_adjust_timing(&a, 7);
+  run_clock_to(slot_ts(12));
+  ASSERT_EQ(ue_low_phy_client_wait_slot(&a, 10, 1000000), 0);
+
+  pthread_mutex_lock(&dev->tb_mutex);
+  const ue_low_phy_timebase_t tb = dev->tb;
+  pthread_mutex_unlock(&dev->tb_mutex);
+  fake_stop();
+  ue_low_phy_client_close(&a);
+  ue_low_phy_device_destroy(dev);
+
+  ASSERT_EQ(tb.num_shifts, 1);
+  EXPECT_EQ(tb.shift[0].samples, 7);
+  const uint64_t from_slot = tb.shift[0].from_slot;
+
+  std::lock_guard<std::mutex> l(hw.m);
+  ASSERT_EQ(hw.shift_asked_at.size(), 1u) << "earliest_shift_slot() not asked";
+  const uint64_t hw_earliest = hw.shift_asked_at[0] / sps + hw.shift_lead;
+  EXPECT_GE(from_slot, hw_earliest) << "shift placed inside the hardware pipeline";
+  EXPECT_GE(from_slot, 19u) << "shift moved a slot a member already completed";
+  ASSERT_EQ(hw.changes.size(), 2u) << "shift not forwarded";
+  EXPECT_EQ(hw.changes[1].first_symbol, from_slot * sps);
+  EXPECT_EQ(hw.changes[1].tb.num_shifts, 1);
+  EXPECT_EQ(hw.changes[1].tb.shift[0].from_slot, from_slot);
+  EXPECT_EQ(hw.changes[1].tb.shift[0].samples, 7);
 }
 
 } // namespace

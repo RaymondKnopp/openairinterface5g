@@ -24,6 +24,7 @@
 #include "common_lib.h"
 #include "port.h"
 #include "timebase.h"
+#include "rx_backend.h"
 #include "PHY/defs_nr_common.h"
 
 typedef struct {
@@ -37,6 +38,8 @@ typedef struct {
   /// so the peers never wait for samples nobody will write.
   bool lockstep;
   int max_clients; ///< client slots in the port (ue_low_phy_geometry_t.max_clients)
+  /// Where demodulated DL symbols come from (rx_backend.h); copied. NULL: DFT on the host.
+  const ue_low_phy_rx_backend_t *rx_backend;
 } ue_low_phy_device_cfg_t;
 
 typedef struct ue_low_phy_device ue_low_phy_device_t;

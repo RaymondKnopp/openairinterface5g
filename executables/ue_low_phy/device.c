@@ -93,6 +93,45 @@ bool ue_low_phy_device_rx_copy(ue_low_phy_device_t *dev, int ant, int64_t ts, in
   return (int64_t)ue_low_phy_progress_get_after_reads(&dev->rx_time) + dev->rx_chunk - ts <= (int64_t)dev->rx_size;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Software RX back end: DFT on the host, from the time-domain RX ring         */
+/* ------------------------------------------------------------------------- */
+
+static ue_low_phy_demod_status_t sw_demod(void *ctx, uint64_t k, int slot, int symbol, int64_t ts, int len, c16_t *const *dst)
+{
+  (void)k;
+  (void)slot;
+  (void)symbol;
+  ue_low_phy_device_t *dev = ctx;
+  const NR_DL_FRAME_PARMS *fp = &dev->fp;
+  // DFT window 1/ofdm_offset_divisor of a normal CP before the end of the CP, as nr_slot_fep()
+  const int window = len - fp->ofdm_symbol_size - fp->nb_prefix_samples / fp->ofdm_offset_divisor;
+  const int nbins = (dev->rx_link == link_type_sl ? fp->N_RB_SL : fp->N_RB_DL) * NR_NB_SC_PER_RB;
+  const dft_size_idx_t dftsize = get_dft(fp->ofdm_symbol_size);
+  for (int a = 0; a < fp->nb_antennas_rx; a++)
+    if (!ue_low_phy_device_rx_copy(dev, a, ts, len, dev->rx_sym[a]))
+      return UE_LOW_PHY_DEMOD_LOST;
+  for (int a = 0; a < fp->nb_antennas_rx; a++)
+    dft_pruned(dftsize,
+               (int16_t *)(dev->rx_sym[a] + window),
+               (int16_t *)dst[a],
+               fp->ofdm_symbol_size - nbins / 2,
+               nbins,
+               DFT_PRUNE_PACKED);
+  return UE_LOW_PHY_DEMOD_OK;
+}
+
+static ue_low_phy_rx_backend_t sw_backend(ue_low_phy_device_t *dev)
+{
+  return (ue_low_phy_rx_backend_t){.name = "software", .demod = sw_demod, .ctx = dev};
+}
+
+static void backend_timebase_changed(ue_low_phy_device_t *dev, const ue_low_phy_timebase_t *tb, uint64_t first_symbol)
+{
+  if (dev->rx_backend.timebase_changed)
+    dev->rx_backend.timebase_changed(dev->rx_backend.ctx, tb, first_symbol);
+}
+
 void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, uint64_t abs_frame, const ue_low_phy_cell_t *cell)
 {
   const NR_DL_FRAME_PARMS *fp = &dev->fp;
@@ -105,7 +144,10 @@ void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, u
   dev->next_demod = sym > 0 ? (sym - 1) / fp->symbols_per_slot * fp->symbols_per_slot : 0;
   c.first_slot = dev->next_demod / fp->symbols_per_slot;
   const uint64_t first_symbol = dev->next_demod;
+  const ue_low_phy_timebase_t tb = dev->tb;
   mutexunlock(dev->tb_mutex);
+  // Before the port: no client reads a symbol the back end was not told about.
+  backend_timebase_changed(dev, &tb, first_symbol);
   ue_low_phy_port_anchor(dev->port, &c, first_symbol);
   LOG_I(PHY,
         "[ue-low-phy] anchored: frame %lu at sample %ld, first slot %lu (frame %lu.%lu)\n",
@@ -125,6 +167,8 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
   ue_low_phy_port_mem_t *s = dev->mem;
   const NR_DL_FRAME_PARMS *fp = &dev->fp;
   const int sps = fp->symbols_per_slot;
+  const int nb_rb = dev->rx_link == link_type_sl ? fp->N_RB_SL : fp->N_RB_DL;
+  const ue_low_phy_rx_backend_t *be = &dev->rx_backend;
   const int64_t now = ue_low_phy_device_rx_time(dev);
 
   mutexlock(dev->tb_mutex);
@@ -138,13 +182,18 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
       if (shift) {
         // Only slots no member has completed are moved, and not the first of them, whose
         // start already bounds what the host may transmit: RX and TX then place every
-        // slot with the same shift.
+        // slot with the same shift. A hardware back end may need a later slot still.
         mutexlock(dev->tb_mutex);
         const uint64_t pending = dev->max_done + 1;
-        const uint64_t from = k / sps > pending ? k / sps : pending;
+        uint64_t from = k / sps > pending ? k / sps : pending;
+        if (be->earliest_shift_slot) {
+          const uint64_t hw = be->earliest_shift_slot(be->ctx, k);
+          from = hw > from ? hw : from;
+        }
         ue_low_phy_timebase_shift(&dev->tb, from, shift);
         tb = dev->tb;
         mutexunlock(dev->tb_mutex);
+        backend_timebase_changed(dev, &tb, from * sps);
       }
     }
     const int slot = (k / sps) % fp->slots_per_frame;
@@ -152,21 +201,26 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
     const int64_t t = ue_low_phy_symbol_ts(&tb, fp, k);
     const int len = get_samples_symbol_duration(fp, slot, symbol, 1);
     if (t + len > now)
-      break;
+      break; // not on air yet: no back end can have it
     c16_t *dst_base = (c16_t *)((uint8_t *)s + s->rx_off);
     const uint64_t ring_idx = k % s->geo.ring_symbols;
-    // DFT window 1/ofdm_offset_divisor of a normal CP before the end of the CP, as nr_slot_fep()
-    const int window = len - fp->ofdm_symbol_size - fp->nb_prefix_samples / fp->ofdm_offset_divisor;
-    c16_t *src[fp->nb_antennas_rx];
     c16_t *dst[fp->nb_antennas_rx];
-    bool copied = true;
-    for (int a = 0; a < fp->nb_antennas_rx; a++) {
+    for (int a = 0; a < fp->nb_antennas_rx; a++)
       dst[a] = dst_base + ((uint64_t)a * s->geo.ring_symbols + ring_idx) * fp->ofdm_symbol_size;
-      src[a] = dev->rx_sym[a] + window;
-      copied = copied && ue_low_phy_device_rx_copy(dev, a, t, len, dev->rx_sym[a]);
-    }
-    if (copied) {
-      nr_symbol_fep(fp, slot, symbol, dev->rx_link, src, dst, NULL);
+    const ue_low_phy_demod_status_t st = be->demod(be->ctx, k, slot, symbol, t, len, dst);
+    if (st == UE_LOW_PHY_DEMOD_NOT_YET)
+      break;
+    if (st == UE_LOW_PHY_DEMOD_OK) {
+      // Phase compensation, as nr_symbol_fep(): back ends deliver the bins before it
+      for (int a = 0; a < fp->nb_antennas_rx; a++)
+        apply_nr_rotation_symbol_fftshifted_RX(fp->symbols_per_slot,
+                                               fp->slots_per_subframe,
+                                               fp->timeshift_symbol_rotation,
+                                               dst[a],
+                                               fp->symbol_rotation[dev->rx_link],
+                                               nb_rb,
+                                               slot,
+                                               symbol);
     } else {
       mutexlock(dev->state_mutex);
       dev->stats.rx_overruns++;
@@ -994,11 +1048,18 @@ ue_low_phy_device_t *ue_low_phy_device_create(const ue_low_phy_device_cfg_t *cfg
   dev->group.clip = malloc16_clear_or_fail(R * sizeof(int64_t));
   dev->group.holder = malloc16_clear_or_fail(R * sizeof(*dev->group.holder));
   dev->served_req = 0;
+  dev->rx_backend = cfg->rx_backend ? *cfg->rx_backend : sw_backend(dev);
+  AssertFatal(dev->rx_backend.demod, "[ue-low-phy] RX back end %s has no demod()\n", dev->rx_backend.name);
+  LOG_I(PHY, "[ue-low-phy] RX back end: %s\n", dev->rx_backend.name);
   return dev;
 }
 
 int ue_low_phy_device_start(ue_low_phy_device_t *dev)
 {
+  if (dev->rx_backend.start && dev->rx_backend.start(dev->rx_backend.ctx) < 0) {
+    LOG_E(PHY, "[ue-low-phy] failed to start the RX back end %s\n", dev->rx_backend.name);
+    return -1;
+  }
   if (dev->radio->trx_start_func && dev->radio->trx_start_func(dev->radio) < 0) {
     LOG_E(PHY, "[ue-low-phy] failed to start the radio\n");
     return -1;
@@ -1031,6 +1092,8 @@ void ue_low_phy_device_destroy(ue_low_phy_device_t *dev)
       join_thread(dev->service_thread);
     if (dev->radio->trx_stop_func)
       dev->radio->trx_stop_func(dev->radio);
+    if (dev->rx_backend.stop)
+      dev->rx_backend.stop(dev->rx_backend.ctx);
   }
   if (dev->radio == &dev->own_radio && dev->radio->trx_end_func)
     dev->radio->trx_end_func(dev->radio);
