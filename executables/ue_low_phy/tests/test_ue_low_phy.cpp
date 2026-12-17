@@ -942,6 +942,39 @@ TEST_F(UeLowPhyDevice, JoinLeave)
   ue_low_phy_device_destroy(dev);
 }
 
+// A UE stopped during cell search: before the anchor, a joining client's leave is
+// confirmed and a closing one is let go (no timeline needed for either).
+TEST_F(UeLowPhyDevice, CloseBeforeAnchor)
+{
+  start(2 * fp.samples_per_frame, 0, false);
+  ue_low_phy_client_t a, b;
+  ASSERT_EQ(ue_low_phy_client_open(port, &a), 0);
+  ASSERT_EQ(ue_low_phy_client_open(port, &b), 0);
+  ue_low_phy_client_join(&a, 8, 0);
+  ue_low_phy_client_join(&b, 8, 0);
+  EXPECT_TRUE(ue_low_phy_client_leave(&a, 7, 1000000)) << "leave before the anchor not confirmed";
+  EXPECT_EQ(client_state(&a), UE_LOW_PHY_CLIENT_OPEN);
+
+  // b closes while still joining, on its own thread: a regression fails instead of hanging
+  ue_low_phy_progress_t closed;
+  ue_low_phy_progress_init(&closed, 0);
+  auto close_b = [&] {
+    ue_low_phy_client_close(&b);
+    ue_low_phy_progress_raise(&closed, 1);
+  };
+  pthread_t t = spawn(&close_b);
+  if (ue_low_phy_progress_wait(&closed, 1, 1000000) != UE_LOW_PHY_REACHED) {
+    pthread_detach(t);
+    FAIL() << "close before the anchor never returned";
+  }
+  pthread_join(t, NULL);
+  ue_low_phy_progress_destroy(&closed);
+
+  fake_stop();
+  ue_low_phy_client_close(&a);
+  ue_low_phy_device_destroy(dev);
+}
+
 // Completes slot on its own thread; finished is raised to 1 once that returned.
 struct Ahead {
   ue_low_phy_client_t *c;
