@@ -37,6 +37,7 @@
 #include "executables/softmodem-common.h"
 #include "executables/nr-ue-ru.h"
 #include "executables/nr-ue-fd.h"
+#include "executables/ue_low_phy/rx_backend_hwfd.h"
 #include "executables/ue_low_phy/device.h"
 #include "common/utils/LOG/log.h"
 #include "common/utils/actor/actor.h"
@@ -480,6 +481,10 @@ static void *UE_fd_thread(void *arg)
   return NULL;
 }
 
+// --ue-fd-hw-rx: the radio demodulates the DL symbols
+static ue_low_phy_hwfd_backend_t hwfd_backend;
+static ue_low_phy_rx_backend_t hwfd_rx_backend;
+
 static void fd_start_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
 {
   ue_low_phy_device_cfg_t cfg = {
@@ -493,7 +498,13 @@ static void fd_start_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
       .max_clients = num_ues,
   };
 
+  if (get_nrUE_params()->ue_fd_hw_rx) {
+    hwfd_backend = (ue_low_phy_hwfd_backend_t){.input_shift = get_nrUE_params()->ue_fd_hw_rx_shift};
+    hwfd_rx_backend = ue_low_phy_hwfd_backend(&hwfd_backend);
+    cfg.rx_backend = &hwfd_rx_backend;
+  }
   fd_device = ue_low_phy_device_create(&cfg);
+  hwfd_backend.dev = fd_device;
   // As a monolithic initial sync: the band's GSCNs with --ue-scan-carrier, else the configured SSB.
   const int scan_band = get_nrUE_params()->UE_scan_carrier ? nrue_get_band(UE) : 0;
   ue_low_phy_device_enable_cell_search(fd_device, scan_band, UE->frame_parms.ssb_start_subcarrier);

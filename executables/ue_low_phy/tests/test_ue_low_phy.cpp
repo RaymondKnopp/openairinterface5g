@@ -26,6 +26,8 @@
 extern "C" {
 #include "executables/ue_low_phy/device.h"
 #include "executables/ue_low_phy/device_internal.h"
+#include "executables/ue_low_phy/rx_backend_hwfd.h"
+#include "PHY/TOOLS/tools_defs.h"
 // nr_modulation.h uses C variably sized array parameters, not valid C++
 void apply_nr_rotation_symbol_fftshifted_RX(const int symbols_per_slot,
                                             const int slots_per_subframe,
@@ -1667,6 +1669,239 @@ TEST_F(UeLowPhyHwBackend, ShiftHonoursHardwareLead)
   EXPECT_EQ(hw.changes[1].tb.num_shifts, 1);
   EXPECT_EQ(hw.changes[1].tb.shift[0].from_slot, from_slot);
   EXPECT_EQ(hw.changes[1].tb.shift[0].samples, 7);
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* hw-fd back end (rx_backend_hwfd.c) over a radio's hw_fd_rx.h receiver       */
+/* ------------------------------------------------------------------------- */
+
+// A radio that demodulates as hw_fd_rx.h specifies (the LA9310 VSPA firmware's model): its own symbol timeline from
+// the anchor, the CP pattern and the shifts it was given; bins = unitary DFT of the device's RX samples of the window
+// x 2^input_shift. With dev NULL it only checks timelines (zero bins).
+struct FakeHwFdRx {
+  hw_fd_rx_t h{};
+  ue_low_phy_device_t *dev = nullptr;
+  hw_fd_rx_config_t cfg{};
+  std::vector<std::pair<uint64_t, int32_t>> shifts;
+  int starts = 0, stops = 0;
+  bool refuse_shifts = false; ///< as when a shift arrives too late
+  uint64_t next = 0; ///< what next_symbol() reports
+  std::vector<c16_t> win;
+
+  FakeHwFdRx()
+  {
+    h.name = "fake";
+    h.start = [](hw_fd_rx_t *h, const hw_fd_rx_config_t *c) {
+      auto *f = static_cast<FakeHwFdRx *>(h->priv);
+      f->cfg = *c;
+      f->shifts.clear();
+      f->starts++;
+      return 0;
+    };
+    h.shift = [](hw_fd_rx_t *h, uint64_t from, int32_t delta) {
+      auto *f = static_cast<FakeHwFdRx *>(h->priv);
+      if (f->refuse_shifts)
+        return -1;
+      f->shifts.push_back({from, delta});
+      return 0;
+    };
+    h.stop = [](hw_fd_rx_t *h) { static_cast<FakeHwFdRx *>(h->priv)->stops++; };
+    h.read = [](hw_fd_rx_t *h, uint64_t k, c16_t *bins, int64_t *ts) {
+      return static_cast<FakeHwFdRx *>(h->priv)->read(k, bins, ts);
+    };
+    h.next_symbol = [](hw_fd_rx_t *h, uint64_t *k) {
+      *k = static_cast<FakeHwFdRx *>(h->priv)->next;
+      return 0;
+    };
+    h.priv = this;
+  }
+  uint32_t cp(uint64_t k) const { return k % cfg.long_cp_period == 0 ? cfg.cp_long : cfg.cp_short; }
+  int64_t ts_of(uint64_t k) const
+  {
+    int64_t t = cfg.anchor_ts;
+    for (uint64_t j = cfg.anchor_symbol; j < k; j++)
+      t += cfg.fft_size + cp(j);
+    for (auto &s : shifts)
+      if (k >= s.first)
+        t += s.second;
+    return t;
+  }
+  hw_fd_rx_result_t read(uint64_t k, c16_t *bins, int64_t *ts)
+  {
+    if (k < cfg.anchor_symbol)
+      return HW_FD_RX_LOST;
+    const int64_t t = ts_of(k);
+    if (ts)
+      *ts = t;
+    const int n = cfg.fft_size;
+    if (!dev) {
+      memset(bins, 0, cfg.active_bins * sizeof(c16_t));
+      return HW_FD_RX_READY;
+    }
+    win.resize(n);
+    if (!ue_low_phy_device_rx_copy(dev, 0, t + cp(k) - cfg.window_backoff, n, win.data()))
+      return HW_FD_RX_LOST;
+    dft_pruned(get_dft(n), (int16_t *)win.data(), (int16_t *)bins, n - cfg.active_bins / 2, cfg.active_bins, DFT_PRUNE_PACKED);
+    int16_t *b = (int16_t *)bins;
+    for (uint32_t i = 0; i < 2 * cfg.active_bins; i++)
+      b[i] = (int16_t)std::max(-32768, std::min(32767, (int)b[i] * (1 << cfg.input_shift)));
+    return HW_FD_RX_READY;
+  }
+};
+
+// Through the radio's receiver, the device publishes exactly what the software back end does: the radio's timeline
+// (anchor, CP pattern, window) is the device's, and the 2^input_shift scaling is undone exactly.
+TEST(UeLowPhyHwFd, MatchesSoftware)
+{
+  const int fft = fp.ofdm_symbol_size;
+  const int n_re = fp.N_RB_DL * 12;
+  for (int shift : {0, 2, 4}) {
+    FakeHwFdRx hw;
+    ue_low_phy_hwfd_backend_t ctx{};
+    ctx.input_shift = shift;
+    ctx.hw = &hw.h;
+    ue_low_phy_rx_backend_t be = ue_low_phy_hwfd_backend(&ctx);
+    fake_reset(0);
+    const int64_t len = 2 * fp.samples_per_frame;
+    Buf signal = buf(len + 2 * fft);
+    Buf x = buf(fft);
+    unsigned seed = 5 + shift;
+    for (int slot = 0; slot < 2 * fp.slots_per_frame; slot++) {
+      int64_t off = slot_ts(slot);
+      for (int s = 0; s < fp.symbols_per_slot; s++) {
+        for (int i = 0; i < n_re; i++)
+          x[i] = c16_t{(int16_t)(rand_r(&seed) & 1 ? 300 : -300), (int16_t)(rand_r(&seed) & 1 ? 300 : -300)};
+        ue_low_phy_test_mod_symbol(&fp, link_type_dl, slot % fp.slots_per_frame, s, x.get(), signal.get() + off);
+        off += get_samples_symbol_duration(&fp, slot % fp.slots_per_frame, s, 1);
+      }
+    }
+    fake.rx_signal = signal.get();
+    fake.rx_signal_len = len;
+    ue_low_phy_device_cfg_t cfg{};
+    cfg.fp = &fp;
+    cfg.rx_link = link_type_dl;
+    cfg.tx_link = link_type_ul;
+    cfg.radio = &fake_dev;
+    cfg.max_clients = 8;
+    cfg.rx_backend = &be;
+    ue_low_phy_device_t *dev = ue_low_phy_device_create(&cfg);
+    ctx.dev = dev;
+    hw.dev = dev;
+    ASSERT_EQ(ue_low_phy_device_start(dev), 0);
+    ue_low_phy_device_set_anchor(dev, 0, 0, NULL);
+    EXPECT_EQ(hw.starts, 1);
+    ue_low_phy_port_t *port = ue_low_phy_device_port(dev);
+    ue_low_phy_client_t a;
+    ue_low_phy_client_open(port, &a);
+    const int last = 6;
+    run_clock_to(slot_ts(last + 3));
+    ASSERT_EQ(ue_low_phy_client_wait_slot(&a, last, 20000000), 0) << "slot " << last << " not published, shift " << shift;
+    Buf ref = buf(fft);
+    int diff = 0;
+    for (int slot = 1; slot <= last; slot++)
+      for (int s = 0; s < fp.symbols_per_slot; s++) {
+        ue_low_phy_test_demod_symbol(&fp, slot, s, signal.get() + slot_ts(slot) + get_samples_symbol_timestamp(&fp, slot, s), ref.get());
+        const c16_t *got = a.rx_ring[0] + (slot * fp.symbols_per_slot + s) * fft;
+        for (int i = 0; i < n_re; i++)
+          diff += got[i].r != ref[i].r || got[i].i != ref[i].i;
+      }
+    EXPECT_EQ(diff, 0) << "input shift " << shift;
+    EXPECT_EQ(ctx.ts_mismatches, 0u);
+    EXPECT_GT(ctx.symbols, (uint64_t)(last * fp.symbols_per_slot));
+    fake_stop();
+    ue_low_phy_client_close(&a);
+    ue_low_phy_device_destroy(dev);
+    EXPECT_EQ(hw.stops, 1);
+  }
+}
+
+// The radio's timeline follows the device's through anchors and timing shifts (either sign), symbol for symbol:
+// the CP pattern and the shift arithmetic agree. A timing shift is placed after what the radio may be working on.
+// Shifts stay shifts when the timebase folds its oldest one into the anchor; a refused one restarts the radio.
+TEST(UeLowPhyHwFd, TimelineAndShifts)
+{
+  const int sps = fp.symbols_per_slot;
+  fake_reset(0);
+  ue_low_phy_device_t *dev = make_device(); // only its frame parameters are used here
+  FakeHwFdRx hw; // dev NULL: timelines only
+  ue_low_phy_hwfd_backend_t ctx{};
+  ctx.input_shift = 2;
+  ctx.hw = &hw.h;
+  ctx.dev = dev;
+  ue_low_phy_rx_backend_t be = ue_low_phy_hwfd_backend(&ctx);
+  ASSERT_EQ(be.start(be.ctx), 0);
+  Buf dstbuf = buf(fp.ofdm_symbol_size);
+  c16_t *dst[1] = {dstbuf.get()};
+
+  ue_low_phy_timebase_t tb = {.anchor_ts = 123457, .anchor_frame = 3};
+  uint64_t first = ue_low_phy_abs_symbol(&fp, 3, 1, 5);
+  be.timebase_changed(be.ctx, &tb, first);
+  EXPECT_EQ(hw.starts, 1);
+  EXPECT_EQ(hw.cfg.anchor_symbol, first);
+  EXPECT_EQ(hw.cfg.anchor_ts, ue_low_phy_symbol_ts(&tb, &fp, first));
+  auto check = [&](uint64_t from, uint64_t to) {
+    for (uint64_t k = from; k < to; k++) {
+      const int slot = (k / sps) % fp.slots_per_frame, sym = k % sps;
+      EXPECT_EQ(be.demod(be.ctx, k, slot, sym, ue_low_phy_symbol_ts(&tb, &fp, k), get_samples_symbol_duration(&fp, slot, sym, 1), dst),
+                UE_LOW_PHY_DEMOD_OK)
+          << "symbol " << k;
+    }
+  };
+  check(first, first + 3 * fp.slots_per_frame * sps); // more than a frame: every long CP position
+  // more shifts than the timebase keeps versions of: it folds the oldest ones into its anchor
+  for (int i = 0; i < 2 * UE_LOW_PHY_TIMEBASE_VERSIONS + 3; i++) {
+    const int32_t shift = i == 0 ? 7 : i == 1 ? -5 : (i % 2 ? -1 : 2);
+    const uint64_t from_slot = (first / sps) + 9;
+    const int64_t before = ue_low_phy_symbol_ts(&tb, &fp, from_slot * sps);
+    ue_low_phy_timebase_shift(&tb, from_slot, shift);
+    be.timebase_changed(be.ctx, &tb, from_slot * sps);
+    ASSERT_FALSE(hw.shifts.empty());
+    EXPECT_EQ(hw.shifts.back().first, from_slot * sps);
+    EXPECT_EQ(hw.shifts.back().second, ue_low_phy_symbol_ts(&tb, &fp, from_slot * sps) - before);
+    check(from_slot * sps - 2 * sps, from_slot * sps + 2 * sps);
+    first = from_slot * sps;
+  }
+  EXPECT_EQ(hw.starts, 1) << "a shift restarted the radio";
+  EXPECT_EQ(ctx.ts_mismatches, 0u);
+  EXPECT_EQ(ctx.lost, 0u);
+
+  // A refused shift restarts the radio's timeline at the shifted symbol; the symbols before it are lost, not awaited
+  hw.refuse_shifts = true;
+  {
+    const uint64_t from_slot = (first / sps) + 9;
+    ue_low_phy_timebase_shift(&tb, from_slot, 3);
+    be.timebase_changed(be.ctx, &tb, from_slot * sps);
+    EXPECT_EQ(hw.starts, 2);
+    EXPECT_EQ(hw.cfg.anchor_symbol, from_slot * sps);
+    const uint64_t k = from_slot * sps - 1;
+    EXPECT_EQ(be.demod(be.ctx, k, (k / sps) % fp.slots_per_frame, k % sps, ue_low_phy_symbol_ts(&tb, &fp, k), 0, dst),
+              UE_LOW_PHY_DEMOD_LOST);
+    check(from_slot * sps, from_slot * sps + 2 * sps);
+    first = from_slot * sps;
+  }
+  hw.refuse_shifts = false;
+  const int starts = hw.starts;
+
+  // A new anchor restarts the radio's timeline
+  tb = {.anchor_ts = 999, .anchor_frame = 7};
+  first = ue_low_phy_abs_symbol(&fp, 7, 0, 0);
+  be.timebase_changed(be.ctx, &tb, first);
+  EXPECT_EQ(hw.starts, starts + 1);
+  EXPECT_TRUE(hw.shifts.empty());
+  check(first, first + 2 * sps);
+  // A symbol from another timeline is never handed over
+  EXPECT_EQ(be.demod(be.ctx, first, 0, 0, ue_low_phy_symbol_ts(&tb, &fp, first) + 1, 0, dst), UE_LOW_PHY_DEMOD_LOST);
+  EXPECT_EQ(ctx.ts_mismatches, 1u);
+
+  // Shifts go after the radio's progress plus a margin
+  hw.next = first + 5 * sps + 3;
+  EXPECT_GE(be.earliest_shift_slot(be.ctx, first) * sps, hw.next + 3);
+
+  be.stop(be.ctx);
+  EXPECT_EQ(hw.stops, 1);
+  fake_stop();
+  ue_low_phy_device_destroy(dev);
 }
 
 } // namespace
