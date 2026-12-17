@@ -97,6 +97,9 @@ private:
     config_t state;
 };
 
+/// rx_only = 1 in the rf-config-file: no TX channel is ever configured, TX writes are dropped.
+static bool rx_only = false;
+
 int trx_lms7002m_set_gains(openair0_device *device, openair0_config_t *openair0_cfg)
 {
   LOG_D(HW, "trx_lms7002m_set_gain, Tx:%f Rx:%f:\n", openair0_cfg[0].tx_gain[0], openair0_cfg[0].rx_gain[0]);
@@ -109,6 +112,8 @@ int trx_lms7002m_set_gains(openair0_device *device, openair0_config_t *openair0_
     return -1;
   }
 
+  if (rx_only)
+    return 0;
   status = context->txChannels[0].parent->device->SetGain(0, TRXDir::Tx, 0, lime::eGainTypes::GENERIC, openair0_cfg[0].tx_gain[0]);
   if (status != OpStatus::Success)
   {
@@ -133,6 +138,8 @@ static int trx_lms7002m_stop(openair0_device *device) {
 
 static void trx_lms7002m_end(openair0_device *device) {
   LimePluginContext *context = static_cast<LimePluginContext*>(device->priv);
+  if (context == hw_context)
+    hw_context = nullptr;
   LimePlugin_Destroy(context);
   delete context;
 }
@@ -142,6 +149,8 @@ static int trx_lms7002m_write(openair0_device *device, openair0_timestamp_t time
 {
   if (!buff) // Nothing to transmit
     return 0;
+  if (rx_only) // no TX channel exists: drop
+    return nsamps;
 
   StreamTxMeta meta;
   timestamp -= device->openair0_cfg->command_line_sample_advance + device->openair0_cfg->tx_sample_advance;
@@ -195,6 +204,8 @@ static int trx_lms7002m_set_freq(openair0_device *device, openair0_config_t *ope
     return -1;
   }
 
+  if (rx_only)
+    return 0;
   status = context->txChannels[0].parent->device->SetFrequency(0, TRXDir::Tx, 0, openair0_cfg[0].tx_freq[0]);
   if (status != OpStatus::Success)
   {
@@ -251,6 +262,12 @@ int device_init(openair0_device *device,
 
   int rxCount = openair0_cfg->rx_num_channels;
   int txCount = openair0_cfg->tx_num_channels;
+  double rxOnlyVal = 0;
+  rx_only = configProvider.GetDouble(rxOnlyVal, "rx_only") && rxOnlyVal != 0;
+  if (rx_only) {
+    LOG_W(HW, "rx_only: no TX channel configured, TX writes dropped (%d TX channels requested)\n", txCount);
+    txCount = 0;
+  }
 
   params.rf_ports.clear();
   LimeRuntimeParameters::PortParams port;
