@@ -591,6 +591,36 @@ static void group_start(ue_low_phy_device_t *dev, const ue_low_phy_timebase_t *t
   g->ta_max[(slot - 1) % dev->mem->ring_slots] = ta;
 }
 
+// Lets a closing client go, and a leaving one that was never accepted. Needs no
+// timeline: also done before the port is anchored, where a UE stopped during cell
+// search would otherwise wait forever in ue_low_phy_client_close().
+static bool release_departed(ue_low_phy_device_t *dev, int c, ue_low_phy_client_state_t state)
+{
+  const ue_low_phy_member_t *m = &dev->members[c];
+  if (state == UE_LOW_PHY_CLIENT_CLOSING) {
+    if (m->member)
+      LOG_W(PHY, "[ue-low-phy] client %d closed without leaving: dropped at slot %lu\n", c, m->done);
+    member_drop(dev, c);
+    return true;
+  }
+  if (state == UE_LOW_PHY_CLIENT_LEAVING && !m->member) {
+    member_drop(dev, c); // left before being accepted
+    return true;
+  }
+  return false;
+}
+
+static void release_all_departed(ue_low_phy_device_t *dev)
+{
+  for (int c = 0; c < dev->mem->geo.max_clients; c++) {
+    ue_low_phy_client_info_t *cs = &dev->mem->clients[c];
+    ue_low_phy_monitor_lock(&cs->monitor);
+    const ue_low_phy_client_state_t state = cs->state;
+    ue_low_phy_monitor_unlock(&cs->monitor);
+    release_departed(dev, c, state);
+  }
+}
+
 // Membership events: joins are accepted at the first requested slot the group can
 // still take; leaving and closing clients are let go.
 static void update_membership(ue_low_phy_device_t *dev, const ue_low_phy_timebase_t *tb)
@@ -607,18 +637,10 @@ static void update_membership(ue_low_phy_device_t *dev, const ue_low_phy_timebas
     const uint64_t asked = cs->join_slot;
     const int64_t join_ta = cs->join_ta;
     ue_low_phy_monitor_unlock(&cs->monitor);
-    if (state == UE_LOW_PHY_CLIENT_CLOSING) {
-      if (m->member)
-        LOG_W(PHY, "[ue-low-phy] client %d closed without leaving: dropped at slot %lu\n", c, m->done);
-      member_drop(dev, c);
+    if (release_departed(dev, c, state))
       continue;
-    }
     if (m->member && state == UE_LOW_PHY_CLIENT_LEAVING && m->leave_slot == UINT64_MAX)
       m->leave_slot = leave_slot;
-    if (!m->member && state == UE_LOW_PHY_CLIENT_LEAVING) {
-      member_drop(dev, c); // left before being accepted
-      continue;
-    }
     if (state != UE_LOW_PHY_CLIENT_JOINING)
       continue;
     const uint64_t slot = join_slot_for(dev, tb, asked, join_ta);
@@ -889,6 +911,8 @@ static void *tx_thread(void *arg)
     // Anything posted from here on wakes the wait at the end of the pass.
     const uint64_t seen = ue_low_phy_progress_get(&s->host_work);
     const bool anchored = ue_low_phy_port_anchored(dev->port);
+    if (!anchored)
+      release_all_departed(dev); // the timeline-bound part waits for the anchor below
     // A lockstep radio needs TX from its first read on: its peers wait for it.
     const int64_t now = radio_now(dev);
     if (!(anchored || dev->lockstep) || (!started && dev->lockstep && !now)) {
