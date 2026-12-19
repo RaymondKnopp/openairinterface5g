@@ -29,10 +29,6 @@ static int hwfd_start(void *ctx)
     LOG_E(PHY, "[ue-low-phy] hw-fd back end: one RX antenna only, not %d\n", fp->nb_antennas_rx);
     return -1;
   }
-  if (c->input_shift < 0 || c->input_shift > 4) {
-    LOG_E(PHY, "[ue-low-phy] hw-fd back end: input shift %d, 0..4\n", c->input_shift);
-    return -1;
-  }
   if (!c->hw) {
     openair0_device_t *radio = c->dev->radio;
     c->hw = radio->get_internal_parameter ? radio->get_internal_parameter(HW_FD_RX_PARAMETER) : NULL;
@@ -45,7 +41,7 @@ static int hwfd_start(void *ctx)
   }
   c->bins = malloc16_clear(fp->ofdm_symbol_size * sizeof(c16_t));
   c->anchored = false;
-  LOG_I(PHY, "[ue-low-phy] hw-fd back end: %s, input shift %d\n", c->hw->name, c->input_shift);
+  LOG_I(PHY, "[ue-low-phy] hw-fd back end: %s\n", c->hw->name);
   return 0;
 }
 
@@ -94,7 +90,6 @@ static void hwfd_timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, ui
       // as nr_slot_fep() (rx_backend.h): the window starts 1/ofdm_offset_divisor of a normal CP before the CP's end
       .window_backoff = fp->nb_prefix_samples / fp->ofdm_offset_divisor,
       .ring_symbols = HWFD_RING_SYMBOLS,
-      .input_shift = c->input_shift,
       .anchor_ts = ts,
       .anchor_symbol = first_symbol,
   };
@@ -149,16 +144,8 @@ static ue_low_phy_demod_status_t hwfd_demod(void *ctx, uint64_t k, int slot, int
     c->lost++;
     return UE_LOW_PHY_DEMOD_LOST;
   }
-  // Back to the scale of the RX samples (rx_backend.h: unitary DFT of them), rounded
-  const int nbins = nbins_of(c->dev);
-  const int s = c->input_shift;
-  const int16_t *in = (const int16_t *)c->bins;
-  int16_t *out = (int16_t *)dst[0];
-  if (s == 0)
-    memcpy(out, in, nbins * sizeof(c16_t));
-  else
-    for (int i = 0; i < 2 * nbins; i++)
-      out[i] = (int16_t)((in[i] + (1 << (s - 1))) >> s);
+  // the radio's bins are at the RX samples' scale (hw_fd_rx.h), as the software back end's (rx_backend.h)
+  memcpy(dst[0], c->bins, nbins_of(c->dev) * sizeof(c16_t));
   c->symbols++;
   return UE_LOW_PHY_DEMOD_OK;
 }

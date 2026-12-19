@@ -14,7 +14,7 @@
  * samples from window_backoff before the end of its CP) the radio received, it keeps
  * the active bins until read() takes them (ring_symbols of them at most).
  *
- * Bins: unitary FFT (DFT / sqrt(N)) of the RX samples scaled by 2^input_shift, before any
+ * Bins: unitary FFT (DFT / sqrt(N)) of the RX samples, at their scale, before any
  * phase compensation, in the packed fftshifted layout: bins[j] is FFT bin
  * (fft_size - active_bins / 2 + j) % fft_size.
  */
@@ -35,7 +35,6 @@ typedef struct {
   uint32_t long_cp_period; ///< symbol k has the long CP when k % long_cp_period == 0
   uint32_t window_backoff; ///< the FFT window starts this many samples before the end of the CP
   uint32_t ring_symbols; ///< power of 2: how far behind read() can be
-  uint32_t input_shift; ///< 0..4, the FFT input is the RX samples x 2^input_shift
   int64_t anchor_ts; ///< radio RX timestamp of the CP start of anchor_symbol
   uint64_t anchor_symbol; ///< absolute symbol index
 } hw_fd_rx_config_t;

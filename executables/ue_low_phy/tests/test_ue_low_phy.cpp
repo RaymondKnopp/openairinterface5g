@@ -1677,8 +1677,8 @@ TEST_F(UeLowPhyHwBackend, ShiftHonoursHardwareLead)
 /* ------------------------------------------------------------------------- */
 
 // A radio that demodulates as hw_fd_rx.h specifies (the LA9310 VSPA firmware's model): its own symbol timeline from
-// the anchor, the CP pattern and the shifts it was given; bins = unitary DFT of the device's RX samples of the window
-// x 2^input_shift. With dev NULL it only checks timelines (zero bins).
+// the anchor, the CP pattern and the shifts it was given; bins = unitary DFT of the device's RX samples of the window.
+// With dev NULL it only checks timelines (zero bins).
 struct FakeHwFdRx {
   hw_fd_rx_t h{};
   ue_low_phy_device_t *dev = nullptr;
@@ -1743,30 +1743,26 @@ struct FakeHwFdRx {
     if (!ue_low_phy_device_rx_copy(dev, 0, t + cp(k) - cfg.window_backoff, n, win.data()))
       return HW_FD_RX_LOST;
     dft_pruned(get_dft(n), (int16_t *)win.data(), (int16_t *)bins, n - cfg.active_bins / 2, cfg.active_bins, DFT_PRUNE_PACKED);
-    int16_t *b = (int16_t *)bins;
-    for (uint32_t i = 0; i < 2 * cfg.active_bins; i++)
-      b[i] = (int16_t)std::max(-32768, std::min(32767, (int)b[i] * (1 << cfg.input_shift)));
     return HW_FD_RX_READY;
   }
 };
 
 // Through the radio's receiver, the device publishes exactly what the software back end does: the radio's timeline
-// (anchor, CP pattern, window) is the device's, and the 2^input_shift scaling is undone exactly.
+// (anchor, CP pattern, window) is the device's.
 TEST(UeLowPhyHwFd, MatchesSoftware)
 {
   const int fft = fp.ofdm_symbol_size;
   const int n_re = fp.N_RB_DL * 12;
-  for (int shift : {0, 2, 4}) {
+  {
     FakeHwFdRx hw;
     ue_low_phy_hwfd_backend_t ctx{};
-    ctx.input_shift = shift;
     ctx.hw = &hw.h;
     ue_low_phy_rx_backend_t be = ue_low_phy_hwfd_backend(&ctx);
     fake_reset(0);
     const int64_t len = 2 * fp.samples_per_frame;
     Buf signal = buf(len + 2 * fft);
     Buf x = buf(fft);
-    unsigned seed = 5 + shift;
+    unsigned seed = 5;
     for (int slot = 0; slot < 2 * fp.slots_per_frame; slot++) {
       int64_t off = slot_ts(slot);
       for (int s = 0; s < fp.symbols_per_slot; s++) {
@@ -1796,7 +1792,7 @@ TEST(UeLowPhyHwFd, MatchesSoftware)
     ue_low_phy_client_open(port, &a);
     const int last = 6;
     run_clock_to(slot_ts(last + 3));
-    ASSERT_EQ(ue_low_phy_client_wait_slot(&a, last, 20000000), 0) << "slot " << last << " not published, shift " << shift;
+    ASSERT_EQ(ue_low_phy_client_wait_slot(&a, last, 20000000), 0) << "slot " << last << " not published";
     Buf ref = buf(fft);
     int diff = 0;
     for (int slot = 1; slot <= last; slot++)
@@ -1806,7 +1802,7 @@ TEST(UeLowPhyHwFd, MatchesSoftware)
         for (int i = 0; i < n_re; i++)
           diff += got[i].r != ref[i].r || got[i].i != ref[i].i;
       }
-    EXPECT_EQ(diff, 0) << "input shift " << shift;
+    EXPECT_EQ(diff, 0);
     EXPECT_EQ(ctx.ts_mismatches, 0u);
     EXPECT_GT(ctx.symbols, (uint64_t)(last * fp.symbols_per_slot));
     fake_stop();
@@ -1826,7 +1822,6 @@ TEST(UeLowPhyHwFd, TimelineAndShifts)
   ue_low_phy_device_t *dev = make_device(); // only its frame parameters are used here
   FakeHwFdRx hw; // dev NULL: timelines only
   ue_low_phy_hwfd_backend_t ctx{};
-  ctx.input_shift = 2;
   ctx.hw = &hw.h;
   ctx.dev = dev;
   ue_low_phy_rx_backend_t be = ue_low_phy_hwfd_backend(&ctx);

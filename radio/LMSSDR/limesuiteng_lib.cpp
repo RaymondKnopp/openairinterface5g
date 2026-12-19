@@ -15,6 +15,9 @@
 
 #include <sys/resource.h>
 
+#include <algorithm>
+#include <vector>
+
 #ifdef __SSE4_1__
   #include <smmintrin.h>
 #endif
@@ -166,9 +169,24 @@ static int trx_lms7002m_write(openair0_device *device, openair0_timestamp_t time
   // samples format conversion is done internally
   LimePluginContext* context = static_cast<LimePluginContext*>(device->priv);
 
-  // OAI stores samples as 16bit I + 16bit Q, but actually uses only 12bit LSB
-  lime::complex12_t** samples = reinterpret_cast<lime::complex12_t**>(buff);
-  return LimePlugin_Write_complex12(context, samples, nsamps, DEFAULT_PORT, meta);
+  // OAI generates TX samples at 12-bit scale (as for the USRP B2xx), the stream is I16 (samplesFormat): up by 4
+  // bits, saturated
+  constexpr int max_channels = 4;
+  if (channelCount > max_channels) {
+    LOG_E(HW, "%d TX channels, at most %d\n", channelCount, max_channels);
+    return -1;
+  }
+  static thread_local std::vector<lime::complex16_t> tx16[max_channels];
+  lime::complex16_t* samples[max_channels] = {};
+  for (int c = 0; c < channelCount; c++) {
+    tx16[c].resize(nsamps);
+    const int16_t* src = static_cast<const int16_t*>(buff[c]);
+    int16_t* dst = reinterpret_cast<int16_t*>(tx16[c].data());
+    for (int i = 0; i < 2 * nsamps; i++)
+      dst[i] = static_cast<int16_t>(std::clamp(src[i] * 16, -32768, 32767));
+    samples[c] = tx16[c].data();
+  }
+  return LimePlugin_Write_complex16(context, samples, nsamps, DEFAULT_PORT, meta);
 }
 
 static int trx_lms7002m_read(openair0_device *device, openair0_timestamp_t *ptimestamp,
@@ -176,12 +194,12 @@ static int trx_lms7002m_read(openair0_device *device, openair0_timestamp_t *ptim
 {
   LimePluginContext *context = (LimePluginContext*)device->priv;
 
-  // OAI stores samples as 16bit I + 16bit Q, but actually uses only 12bit LSB
-  lime::complex12_t** samples = reinterpret_cast<lime::complex12_t**>(buff);
+  // 16-bit full scale (samplesFormat I16): the radio's FFT (hw_fd_rx) runs on these samples at full precision
+  lime::complex16_t** samples = reinterpret_cast<lime::complex16_t**>(buff);
 
   StreamRxMeta meta;
 
-  int samplesGot = LimePlugin_Read_complex12(context, samples, nsamps, DEFAULT_PORT, meta);
+  int samplesGot = LimePlugin_Read_complex16(context, samples, nsamps, DEFAULT_PORT, meta);
   if (samplesGot <= 0)
     return samplesGot;
 
@@ -250,7 +268,6 @@ static int hw_start(hw_fd_rx_t* h, const hw_fd_rx_config_t* c)
   cfg.longCPPeriod = c->long_cp_period;
   cfg.windowBackoff = c->window_backoff;
   cfg.ringSymbols = c->ring_symbols;
-  cfg.inputShift = c->input_shift;
   cfg.anchorTimestamp = c->anchor_ts;
   cfg.anchorSymbol = c->anchor_symbol;
   const OpStatus st = r->Start(cfg);
@@ -350,7 +367,9 @@ int device_init(openair0_device *device,
 
   LimePluginContext* context = new LimePluginContext();
   context->currentWorkingDirectory = cwd;
-  context->samplesFormat = DataFormat::I12;
+  // I16 both ways: on the LimeSDR-Micro the VSPA produces the RX samples in this format, and its OFDM receiver
+  // (hw_fd_rx) works at their scale; TX is scaled up from OAI's 12 bits in trx_lms7002m_write()
+  context->samplesFormat = DataFormat::I16;
 
   int status = LimePlugin_Init(context, LogCallback, &configProvider);
   if (status != 0)

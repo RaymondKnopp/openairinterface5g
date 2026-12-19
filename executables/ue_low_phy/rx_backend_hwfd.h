@@ -19,7 +19,6 @@
 
 typedef struct {
   ue_low_phy_device_t *dev; ///< set before ue_low_phy_device_start()
-  int input_shift; ///< 0..4: the radio's FFT input is the RX samples x 2^input_shift (hw_fd_rx.h)
   /// Optional: the receiver to use (tests). NULL: the device's radio's (get_internal_parameter()).
   hw_fd_rx_t *hw;
   // state

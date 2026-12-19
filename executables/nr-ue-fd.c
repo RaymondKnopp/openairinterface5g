@@ -499,7 +499,7 @@ static void fd_start_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
   };
 
   if (get_nrUE_params()->ue_fd_hw_rx) {
-    hwfd_backend = (ue_low_phy_hwfd_backend_t){.input_shift = get_nrUE_params()->ue_fd_hw_rx_shift};
+    hwfd_backend = (ue_low_phy_hwfd_backend_t){0};
     hwfd_rx_backend = ue_low_phy_hwfd_backend(&hwfd_backend);
     cfg.rx_backend = &hwfd_rx_backend;
   }

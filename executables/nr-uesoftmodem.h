@@ -92,7 +92,6 @@ extern uint16_t ue_id_g;
   {"ue-fd",                    "Frequency-domain I/O through the UE Low-PHY (executables/ue_fd)",  PARAMFLAG_BOOL,  .iptr=&nrUE_params.use_ue_fd, .defintval=0, TYPE_INT, 0}, \
   {"ue-fd-sync-timeout",       "FD-UE sync search timeout in ms (default 5000)", 0, .iptr=&nrUE_params.ue_fd_sync_timeout_ms, .defintval=5000, TYPE_INT, 0}, \
   {"ue-fd-hw-rx",              "FD-UE: the radio demodulates the DL symbols (LimeSDR-Micro: VSPA firmware limesdr-micro-iqplayer-ofdm)", PARAMFLAG_BOOL, .iptr=&nrUE_params.ue_fd_hw_rx, .defintval=0, TYPE_INT, 0}, \
-  {"ue-fd-hw-rx-shift",        "FD-UE --ue-fd-hw-rx: the radio FFT runs on the RX samples x 2^shift, 0..4 (precision against headroom)", 0, .iptr=&nrUE_params.ue_fd_hw_rx_shift, .defintval=2, TYPE_INT, 0}, \
   {"sync-ref",                     CONFIG_HLP_SL_SYNCSOURCEUE, 0,               .uptr=&(nrUE_params.sync_ref),               .defuintval=0,     TYPE_UINT32,   0}, \
   {"ue-start-spacing",             CONFIG_HLP_UE_START_SPACING, 0,              .iptr=&nrUE_params.ue_start_spacing_ms,      .defintval=0,      TYPE_INT,      0}, \
   {"pdsch-mimo-receiver",          CONFIG_HLP_PDSCH_MIMO_RX,   0,               .strptr=&nrUE_params.pdsch_mimo_receiver,    .defstrval="mmse", TYPE_STRING,   0}, \
@@ -144,7 +143,6 @@ typedef struct {
   int use_ue_fd; // frequency-domain UE threads on the UE Low-PHY
   int ue_fd_sync_timeout_ms;  // sync search timeout of the UE Low-PHY
   int ue_fd_hw_rx; // FD-UE: DL symbols demodulated by the radio (radio/COMMON/hw_fd_rx.h)
-  int ue_fd_hw_rx_shift; // FD-UE: the radio's FFT input scaling, 2^shift
   uint32_t sync_ref;
   int ue_start_spacing_ms;
 } nrUE_params_t;
