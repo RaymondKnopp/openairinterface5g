@@ -92,6 +92,17 @@ void ue_low_phy_port_anchor(ue_low_phy_port_t *port, const ue_low_phy_cell_t *ce
   ue_low_phy_progress_add(&s->host_work, 1);
 }
 
+bool ue_low_phy_port_cell(ue_low_phy_port_t *port, ue_low_phy_cell_t *cell)
+{
+  ue_low_phy_port_mem_t *s = port->mem;
+  ue_low_phy_monitor_lock(&s->monitor);
+  const bool anchored = s->anchored;
+  if (anchored)
+    *cell = s->cell;
+  ue_low_phy_monitor_unlock(&s->monitor);
+  return anchored;
+}
+
 bool ue_low_phy_port_anchored(ue_low_phy_port_t *port)
 {
   ue_low_phy_port_mem_t *s = port->mem;

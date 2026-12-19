@@ -115,7 +115,7 @@ static ue_low_phy_demod_status_t sw_demod(void *ctx, uint64_t k, int slot, int s
     dft_pruned(dftsize,
                (int16_t *)(dev->rx_sym[a] + window),
                (int16_t *)dst[a],
-               fp->ofdm_symbol_size - nbins / 2,
+               (fp->ofdm_symbol_size - nbins / 2 + dev->demod_bin_shift) % fp->ofdm_symbol_size,
                nbins,
                DFT_PRUNE_PACKED);
   return UE_LOW_PHY_DEMOD_OK;
@@ -138,7 +138,7 @@ void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, u
   ue_low_phy_cell_t c = cell ? *cell : (ue_low_phy_cell_t){0};
   const int64_t now = ue_low_phy_device_rx_time(dev);
   mutexlock(dev->tb_mutex);
-  dev->tb = (ue_low_phy_timebase_t){.anchor_ts = anchor_ts, .anchor_frame = abs_frame};
+  dev->tb = (ue_low_phy_timebase_t){.anchor_ts = anchor_ts, .anchor_frame = abs_frame, .bin_shift = c.grid_shift};
   // Start with the slot being received now: nothing older is worth demodulating.
   const uint64_t sym = ue_low_phy_symbol_at(&dev->tb, fp, now);
   dev->next_demod = sym > 0 ? (sym - 1) / fp->symbols_per_slot * fp->symbols_per_slot : 0;
@@ -156,6 +156,23 @@ void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, u
         c.first_slot,
         c.first_slot / fp->slots_per_frame,
         c.first_slot % fp->slots_per_frame);
+}
+
+bool ue_low_phy_device_move_band(ue_low_phy_device_t *dev, int grid_shift)
+{
+  ue_low_phy_cell_t cell;
+  if (!ue_low_phy_port_cell(dev->port, &cell))
+    return false;
+  const NR_DL_FRAME_PARMS *fp = &dev->fp;
+  cell.ssb_start_subcarrier -= grid_shift - cell.grid_shift;
+  cell.grid_shift = grid_shift;
+  const uint64_t frame_symbols = (uint64_t)fp->slots_per_frame * fp->symbols_per_slot;
+  mutexlock(dev->tb_mutex);
+  const uint64_t frame = ue_low_phy_symbol_at(&dev->tb, fp, ue_low_phy_device_rx_time(dev)) / frame_symbols;
+  const int64_t ts = ue_low_phy_symbol_ts(&dev->tb, fp, frame * frame_symbols);
+  mutexunlock(dev->tb_mutex);
+  ue_low_phy_device_set_anchor(dev, ts, frame, &cell);
+  return true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -207,6 +224,9 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
     c16_t *dst[fp->nb_antennas_rx];
     for (int a = 0; a < fp->nb_antennas_rx; a++)
       dst[a] = dst_base + ((uint64_t)a * s->geo.ring_symbols + ring_idx) * fp->ofdm_symbol_size;
+    dev->demod_bin_shift = tb.bin_shift;
+    // The rotation below is the LO's: with the band moved by whole subcarriers it still is the right one
+    // (the per-bin window rotation is then off by a phase that is the same for every symbol)
     const ue_low_phy_demod_status_t st = be->demod(be->ctx, k, slot, symbol, t, len, dst);
     if (st == UE_LOW_PHY_DEMOD_NOT_YET)
       break;

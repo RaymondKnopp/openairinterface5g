@@ -26,6 +26,9 @@ typedef struct {
     uint64_t from_slot;
     int64_t samples; ///< accumulated, subtracted from timestamps
   } shift[UE_LOW_PHY_TIMEBASE_VERSIONS];
+  /// The DL band is bin_shift bins above the band centred on the LO: band bin j is FFT bin
+  /// (N - nbins / 2 + bin_shift + j) % N. Set with the anchor (ue_low_phy_cell_t.grid_shift).
+  int32_t bin_shift;
 } ue_low_phy_timebase_t;
 
 static inline uint64_t ue_low_phy_abs_symbol(const NR_DL_FRAME_PARMS *fp, uint64_t abs_frame, int slot, int symbol)

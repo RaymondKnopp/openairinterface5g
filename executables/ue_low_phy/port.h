@@ -50,7 +50,10 @@ typedef struct {
 
 typedef struct {
   uint16_t pci;
-  uint16_t ssb_start_subcarrier;
+  uint16_t ssb_start_subcarrier; ///< in the UE's carrier, grid_shift included
+  /// The UE's carrier is grid_shift subcarriers above the configured one (its RF centre): the anchor
+  /// service puts its resource blocks on the cell's common RB grid (kSSB, TS 38.211 §7.4.3.1)
+  int16_t grid_shift;
   uint8_t ssb_index;
   uint8_t mib[3];
   uint8_t mib_xtra;
@@ -198,6 +201,8 @@ static inline ue_low_phy_slot_record_t *ue_low_phy_port_record(const ue_low_phy_
 /// Publishes the cell (once) and the first RX symbol, and answers pending sync requests.
 void ue_low_phy_port_anchor(ue_low_phy_port_t *port, const ue_low_phy_cell_t *cell, uint64_t first_symbol);
 bool ue_low_phy_port_anchored(ue_low_phy_port_t *port);
+/// The anchored cell; false when not anchored.
+bool ue_low_phy_port_cell(ue_low_phy_port_t *port, ue_low_phy_cell_t *cell);
 /// The newest sync request if it differs from *served (then updated), else false.
 bool ue_low_phy_port_take_sync_request(ue_low_phy_port_t *port, uint32_t *served, int *expected_pci, uint32_t *timeout_ms);
 /// Answers sync request req: status 0 anchored, < 0 failed.

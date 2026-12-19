@@ -164,7 +164,7 @@ void init_nr_ue_vars(PHY_VARS_NR_UE *ue, uint8_t UE_id)
   ue->Mod_id      = UE_id;
   ue->if_inst     = nr_ue_if_module_init(UE_id);
   ue->dci_thres   = 0;
-  ue->target_Nid_cell = -1;
+  ue->target_Nid_cell = get_nrUE_params()->ue_target_pci;
 
   // initialize all signal buffers
   init_nr_ue_signal(ue, nb_connected_gNB);

@@ -26,6 +26,7 @@ typedef struct {
   uint64_t first_symbol; ///< the radio's anchor symbol: it never posts an earlier one
   ue_low_phy_timebase_t tb; ///< the timeline the radio follows
   c16_t *bins;
+  int bin_offset; ///< the DL band's first bin in bins: the radio posts a window widened by |bin_shift| each side
   uint64_t symbols, lost, not_yet, ts_mismatches;
 } ue_low_phy_hwfd_backend_t;
 

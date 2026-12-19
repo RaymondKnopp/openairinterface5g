@@ -15,8 +15,9 @@
  *
  * Output contract of demod(), per RX antenna, identical for every back end:
  *  - the DL band only: nbins = N_RB * 12 bins, in the "packed" fftshifted layout of
- *    dft_pruned(DFT_PRUNE_PACKED): index j holds bin (N - nbins/2 + j) % N. Entries
- *    nbins .. N-1 are don't care;
+ *    dft_pruned(DFT_PRUNE_PACKED): index j holds bin (N - nbins/2 + s + j) % N, s being
+ *    the timebase's bin_shift (0 unless the carrier grid was moved to the cell's).
+ *    Entries nbins .. N-1 are don't care;
  *  - the DFT window starts len - N - nb_prefix_samples / ofdm_offset_divisor samples
  *    after the start of the symbol's CP (ts), as nr_slot_fep();
  *  - unitary scaling (DFT / sqrt(N)), int16 I/Q, as OAI's dft(). Note for VSPA/FPGA

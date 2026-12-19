@@ -81,6 +81,7 @@ struct ue_low_phy_device {
   pthread_mutex_t tb_mutex;
   ue_low_phy_timebase_t tb;
   uint64_t next_demod;
+  int demod_bin_shift; ///< RX thread: bin_shift of the symbol being demodulated (software back end)
   uint64_t max_done; ///< first slot no member has completed (timing shifts start after it)
 
   // Radio clock estimate: last read and its wall time, rate measured over seconds.

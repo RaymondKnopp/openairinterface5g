@@ -91,6 +91,8 @@ extern uint16_t ue_id_g;
   {"ue-capability-rx2tx",          CONFIG_HLP_RX2TX,           0,               .iptr=&nrUE_params.ue_capability_rx2tx,      .defintval=3,      TYPE_INT,      0}, \
   {"ue-fd",                    "Frequency-domain I/O through the UE Low-PHY (executables/ue_fd)",  PARAMFLAG_BOOL,  .iptr=&nrUE_params.use_ue_fd, .defintval=0, TYPE_INT, 0}, \
   {"ue-fd-sync-timeout",       "FD-UE sync search timeout in ms (default 5000)", 0, .iptr=&nrUE_params.ue_fd_sync_timeout_ms, .defintval=5000, TYPE_INT, 0}, \
+  {"ue-camp-only",             "Receive only: camp on the cell and read its system information, never start random access", PARAMFLAG_BOOL, .iptr=&nrUE_params.ue_camp_only, .defintval=0, TYPE_INT, 0}, \
+  {"ue-target-pci",            "PCI the initial cell search looks for (default -1: any)", 0, .iptr=&nrUE_params.ue_target_pci, .defintval=-1, TYPE_INT, 0}, \
   {"ue-fd-hw-rx",              "FD-UE: the radio demodulates the DL symbols (LimeSDR-Micro: VSPA firmware limesdr-micro-iqplayer-ofdm)", PARAMFLAG_BOOL, .iptr=&nrUE_params.ue_fd_hw_rx, .defintval=0, TYPE_INT, 0}, \
   {"sync-ref",                     CONFIG_HLP_SL_SYNCSOURCEUE, 0,               .uptr=&(nrUE_params.sync_ref),               .defuintval=0,     TYPE_UINT32,   0}, \
   {"ue-start-spacing",             CONFIG_HLP_UE_START_SPACING, 0,              .iptr=&nrUE_params.ue_start_spacing_ms,      .defintval=0,      TYPE_INT,      0}, \
@@ -143,6 +145,8 @@ typedef struct {
   int use_ue_fd; // frequency-domain UE threads on the UE Low-PHY
   int ue_fd_sync_timeout_ms;  // sync search timeout of the UE Low-PHY
   int ue_fd_hw_rx; // FD-UE: DL symbols demodulated by the radio (radio/COMMON/hw_fd_rx.h)
+  int ue_camp_only; // receive only: no random access
+  int ue_target_pci; // initial cell search target, -1: any
   uint32_t sync_ref;
   int ue_start_spacing_ms;
 } nrUE_params_t;

@@ -16,6 +16,7 @@
  */
 
 #define _GNU_SOURCE
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -23,6 +24,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "PHY/defs_nr_UE.h"
 #include "PHY/INIT/nr_phy_init.h"
@@ -87,10 +89,13 @@ typedef struct {
   ue_low_phy_progress_t tx_completed; // highest TX slot completed (or given up)
   ue_low_phy_progress_t tx_jobs; // UL jobs finished, to tell when the TX chain has stopped
   uint64_t rrc_next_frame; // next frame to tick RRC with: absolute frame in sync, radio frame out of sync
+  int grid_shift; // the anchored cell's carrier grid shift (ue_low_phy_cell_t)
+  bool carrier_checked; // the carrier was compared with SIB1's since the last sync
 } fd_ue_t;
 
 // The Low-PHY every instance is a client of.
 static ue_low_phy_device_t *fd_device;
+static int fd_num_ues;
 
 // The IQ-sample time source follows the radio, once for all instances.
 static pthread_mutex_t fd_time_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -240,10 +245,59 @@ static void fd_set_mib_sfn(fapiPbch_t *pbch, int sfn)
     pbch->xtra_byte |= ((sfn >> (3 - i)) & 1) << i;
 }
 
+// After SIB1: the sync only put the UE's resource blocks on the cell's common RB grid (kSSB), enough for SIB1
+// (CORESET#0, DMRS from its first subcarrier). The PDSCH DMRS of the other SI is referenced to common RB 0 (TS 38.211
+// §7.4.1.1.2) and the BWPs are placed from point A, both taken as the UE's first RB: the UE's carrier must be SIB1's
+// (offsetToPointA, offsetToCarrier, carrierBandwidth).
+// True, with *band_shift, when the DL band can be moved to SIB1's carrier: same size, within the sampled band.
+static bool fd_check_carrier(const PHY_VARS_NR_UE *UE, int grid_shift, int *band_shift)
+{
+  const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+  const fapi_nr_config_request_t *cfg = &UE->nrUE_config;
+  const int mu = fp->numerology_index;
+  const int cell_rbs = cfg->carrier_config.dl_grid_size[mu];
+  if (!cell_rbs)
+    return false;
+  const int ssb_from_carrier = nr_get_ssb_start_sc(mu, cfg->ssb_table.ssb_offset_point_a, cfg->ssb_table.ssb_subcarrier_offset, fp->freq_range)
+                               - NR_NB_SC_PER_RB * cfg->carrier_config.dl_k0[mu];
+  // UE subcarrier of the cell carrier's first one
+  const int cell_start = fp->ssb_start_subcarrier - ssb_from_carrier;
+  if (!cell_start && cell_rbs == fp->N_RB_DL) {
+    LOG_I(NR_PHY, "[fd-ue] UE %d: the carrier is the cell's (SIB1)\n", UE->Mod_id);
+    return false;
+  }
+  // A single instance only: the band is the Low-PHY's, shared by every member
+  *band_shift = grid_shift + cell_start;
+  const int margin = fp->ofdm_symbol_size / 16;
+  if (fd_num_ues == 1 && cell_rbs == fp->N_RB_DL
+      && abs(*band_shift) <= (fp->ofdm_symbol_size - fp->N_RB_DL * NR_NB_SC_PER_RB) / 2 - margin) {
+    LOG_A(NR_PHY,
+          "[fd-ue] UE %d: moving the carrier by %+d subcarriers onto the cell's (SIB1), %+d from the LO\n",
+          UE->Mod_id,
+          cell_start,
+          *band_shift);
+    return true;
+  }
+  // The UE's carrier is centred grid_shift subcarriers above the LO (dl_CarrierFreq)
+  const int64_t scs = 15000 << mu;
+  const int64_t centre = (int64_t)fp->dl_CarrierFreq + (grid_shift + cell_start + (cell_rbs - fp->N_RB_DL) * NR_NB_SC_PER_RB / 2) * scs;
+  LOG_W(NR_PHY,
+        "[fd-ue] UE %d: the cell's carrier (SIB1: %d RBs) starts %d subcarriers from the UE's (%d RBs): fine to camp, "
+        "connected mode needs -r %d -C %" PRId64 "\n",
+        UE->Mod_id,
+        cell_rbs,
+        cell_start,
+        fp->N_RB_DL,
+        cell_rbs,
+        centre);
+  return false;
+}
+
 // Hands the anchored cell's MIB to the MAC, as a monolithic initial sync does. The
 // MIB was decoded when the Low-PHY anchored, maybe long before this instance
-// joined: its SFN is moved to the frame this instance starts with.
-static void fd_apply_cell(PHY_VARS_NR_UE *UE, const ue_low_phy_cell_t *cell, uint64_t first_slot)
+// joined: its SFN is moved to the frame this instance starts with. False when the
+// MAC refuses the cell (a barred one: nr_ue_decode_mib() asks for a new search).
+static bool fd_apply_cell(PHY_VARS_NR_UE *UE, const ue_low_phy_cell_t *cell, uint64_t first_slot)
 {
   NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
   // nr_fill_rx_indication()'s SSB case reads these from frame_parms.
@@ -270,12 +324,20 @@ static void fd_apply_cell(PHY_VARS_NR_UE *UE, const ue_low_phy_cell_t *cell, uin
   AssertFatal(elt, "[fd-ue] FIFO error waiting for the MIB (UE %d)\n", UE->Mod_id);
   process_msg_rcc_to_mac(NotifiedFifoData(elt), UE->Mod_id);
   delNotifiedFIFO_elt(elt);
+  if (UE->synch_request.received_synch_request) {
+    LOG_W(NR_PHY, "[fd-ue] UE %d: the MAC refused PCI %u\n", UE->Mod_id, cell->pci);
+    UE->is_synchronized = 0;
+    return false;
+  }
   AssertFatal(mac->mib_frame == sfn,
               "[fd-ue] UE %d: MAC decoded SFN %d from a MIB carrying SFN %d\n",
               UE->Mod_id,
               mac->mib_frame,
               sfn);
+  // CORESET#0 is placed from the SSB: recompute it also after SIB1, the band may have moved since
+  mac->update_pdcch_config = true;
   LOG_A(NR_PHY, "[fd-ue] UE %d synchronized: PCI %u, SFN %d\n", UE->Mod_id, cell->pci, mac->mib_frame);
+  return true;
 }
 
 static void *UE_fd_thread(void *arg)
@@ -330,7 +392,13 @@ static void *UE_fd_thread(void *arg)
       next_slot = ue_low_phy_client_next_published_slot(c);
       if (next_slot < cell.first_slot)
         next_slot = cell.first_slot;
-      fd_apply_cell(UE, &cell, next_slot);
+      if (!fd_apply_cell(UE, &cell, next_slot)) {
+        // The Low-PHY leaves barred cells out of its searches: this one was asked for. Do not spin on it.
+        usleep(200000);
+        continue;
+      }
+      f->grid_shift = cell.grid_shift;
+      f->carrier_checked = false;
       f->rrc_next_frame = next_slot / nb_slot_frame;
       stream_status = STREAM_STATUS_UNSYNC;
       memset(tx_wait_for_dlsch, 0, sizeof(tx_wait_for_dlsch));
@@ -420,6 +488,22 @@ static void *UE_fd_thread(void *arg)
     curMsg.proc.frame_tx = abs_frame_tx % MAX_FRAME_NUMBER;
     curMsg.proc.hfn_rx = abs_frame_rx / MAX_FRAME_NUMBER;
     curMsg.proc.hfn_tx = abs_frame_tx / MAX_FRAME_NUMBER;
+    if (UE->received_config_request && !f->carrier_checked) {
+      f->carrier_checked = true;
+      int band_shift;
+      if (fd_check_carrier(UE, f->grid_shift, &band_shift)) {
+        // Leave as for a MAC re-sync, move the band, then sync again on the same cell
+        fd_restart_tx(f, tx_wait_for_dlsch, &stream_status);
+        if (!ue_low_phy_client_leave(c, f->last_tx_slot, 1000000))
+          LOG_E(NR_PHY, "[fd-ue] UE %d: Low-PHY did not confirm leaving\n", UE->Mod_id);
+        clean_UE_harq(UE);
+        UE->is_synchronized = 0;
+        f->rrc_next_frame = fd_radio_frame(fp);
+        if (!ue_low_phy_device_move_band(fd_device, band_shift))
+          LOG_E(NR_PHY, "[fd-ue] UE %d: the Low-PHY lost its anchor before the carrier could move\n", UE->Mod_id);
+        continue;
+      }
+    }
     if (UE->received_config_request) {
       curMsg.proc.rx_slot_type = nr_ue_slot_select(&UE->nrUE_config, curMsg.proc.nr_slot_rx);
       curMsg.proc.tx_slot_type = nr_ue_slot_select(&UE->nrUE_config, curMsg.proc.nr_slot_tx);
@@ -516,6 +600,7 @@ void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
   AssertFatal(UE_list[0]->sl_mode == 0, "[fd-ue] sidelink is not supported in FD-UE mode\n");
   AssertFatal(usrp_tx_thread == 0,
               "[fd-ue] --usrp-tx-thread-config is not supported in FD-UE mode (the Low-PHY has its own TX thread)\n");
+  fd_num_ues = num_ues;
   fd_start_lowphy(UE_list[0], num_ues);
 
   for (int u = 0; u < num_ues; u++) {

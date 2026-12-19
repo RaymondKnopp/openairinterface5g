@@ -133,6 +133,10 @@ static void nr_rrc_send_msg_to_mac(NR_UE_RRC_INST_t *rrc, nr_mac_rrc_message_t *
  * @param cause Why RA is started (setup, T300, post-SIB, re-establishment) */
 static void nr_rrc_trigger_mac_ra(NR_UE_RRC_INST_t *rrc, nr_mac_ra_start_cause_t cause)
 {
+  if (get_nrUE_params()->ue_camp_only) {
+    RRCLOG_I("--ue-camp-only: not starting random access (cause %d)\n", cause);
+    return;
+  }
   nr_mac_rrc_message_t rrc_msg = {0};
   rrc_msg.payload_type = NR_MAC_RRC_START_RA;
   rrc_msg.payload.start_ra.cause = cause;
@@ -289,6 +293,8 @@ static void nr_rrc_process_ntnconfig(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *S
 
 static void nr_decode_SI(NR_UE_RRC_SI_INFO *SI_info, NR_SystemInformation_t *si, NR_UE_RRC_INST_t *rrc, int hfn, int frame)
 {
+  if (g_log->log_component[NR_RRC].level >= OAILOG_DEBUG)
+    xer_fprint(stdout, &asn_DEF_NR_SystemInformation, (const void *)si);
   if (si->criticalExtensions.present != NR_SystemInformation__criticalExtensions_PR_systemInformation) {
     LOG_W(NR_RRC, "Not implemented SystemInformation criticalExtension version\n");
     return;
@@ -370,7 +376,7 @@ static void nr_decode_SI(NR_UE_RRC_SI_INFO *SI_info, NR_SystemInformation_t *si,
     asn_copy(&asn_DEF_NR_SIB19_r17, (void **)&sib19_msg->sib19, sib19);
     sib19_msg->hfn = hfn;
     sib19_msg->frame = frame;
-    sib19_msg->can_start_ra = rrc->is_NTN_UE;
+    sib19_msg->can_start_ra = rrc->is_NTN_UE && !get_nrUE_params()->ue_camp_only;
     nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
   }
 }
@@ -567,7 +573,7 @@ static bool nr_rrc_process_sib1(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *SI_inf
   const int copy_result = asn_copy(&asn_DEF_NR_SIB1, (void **)&SI_info->sib1, sib1);
   AssertFatal(copy_result == 0, "unable to copy NR_SIB1_t\n");
 
-  nr_rrc_send_sib1_to_mac(rrc, sib1, !rrc->is_NTN_UE, is_dedicatedSIB1);
+  nr_rrc_send_sib1_to_mac(rrc, sib1, !rrc->is_NTN_UE && !get_nrUE_params()->ue_camp_only, is_dedicatedSIB1);
   return true;
 }
 

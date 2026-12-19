@@ -57,6 +57,10 @@ void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, u
 
 /// Latest radio timestamp received (end of the last read).
 int64_t ue_low_phy_device_rx_time(ue_low_phy_device_t *dev);
+/// Moves the anchored cell's DL band to grid_shift subcarriers above the LO (ue_low_phy_cell_t.grid_shift), e.g.
+/// once SIB1 told where the cell's carrier is: re-anchors at the frame being received, on the current timeline.
+/// Every member must have left: the symbols published around the move are not worth reading. False if not anchored.
+bool ue_low_phy_device_move_band(ue_low_phy_device_t *dev, int grid_shift);
 /// Copies num_samples of antenna ant starting at ts out of the RX ring; false if no longer there.
 bool ue_low_phy_device_rx_copy(ue_low_phy_device_t *dev, int ant, int64_t ts, int num_samples, c16_t *dst);
 

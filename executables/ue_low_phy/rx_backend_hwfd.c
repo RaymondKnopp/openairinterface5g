@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include <stdlib.h>
 #include "rx_backend_hwfd.h"
 
 #include <inttypes.h>
@@ -67,7 +68,7 @@ static void hwfd_timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, ui
   const int64_t ts = ue_low_phy_symbol_ts(tb, fp, first_symbol);
   // A timing shift leaves the symbols before first_symbol where they were, also when the timebase folds its oldest
   // shift into the anchor (its anchor_ts then changes): only a new anchor moves them
-  if (c->anchored && first_symbol > c->first_symbol
+  if (c->anchored && first_symbol > c->first_symbol && tb->bin_shift == c->tb.bin_shift
       && ue_low_phy_symbol_ts(tb, fp, first_symbol - 1) == ue_low_phy_symbol_ts(&c->tb, fp, first_symbol - 1)) {
     // every symbol from first_symbol on moves by the same amount
     const int64_t delta = ts - ue_low_phy_symbol_ts(&c->tb, fp, first_symbol);
@@ -83,7 +84,8 @@ static void hwfd_timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, ui
   // A new anchor (or a refused shift): restart the radio's timeline at first_symbol
   const hw_fd_rx_config_t cfg = {
       .fft_size = fp->ofdm_symbol_size,
-      .active_bins = nbins_of(c->dev),
+      // the radio posts bins centred on the LO: widen them to hold the band moved by bin_shift
+      .active_bins = nbins_of(c->dev) + 2 * abs(tb->bin_shift),
       .cp_short = fp->nb_prefix_samples,
       .cp_long = fp->nb_prefix_samples0,
       .long_cp_period = 7 << fp->numerology_index,
@@ -93,6 +95,7 @@ static void hwfd_timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, ui
       .anchor_ts = ts,
       .anchor_symbol = first_symbol,
   };
+  c->bin_offset = abs(tb->bin_shift) + tb->bin_shift;
   c->anchored = c->hw->start(c->hw, &cfg) == 0;
   c->first_symbol = first_symbol;
   if (!c->anchored)
@@ -145,7 +148,7 @@ static ue_low_phy_demod_status_t hwfd_demod(void *ctx, uint64_t k, int slot, int
     return UE_LOW_PHY_DEMOD_LOST;
   }
   // the radio's bins are at the RX samples' scale (hw_fd_rx.h), as the software back end's (rx_backend.h)
-  memcpy(dst[0], c->bins, nbins_of(c->dev) * sizeof(c16_t));
+  memcpy(dst[0], c->bins + c->bin_offset, nbins_of(c->dev) * sizeof(c16_t));
   c->symbols++;
   return UE_LOW_PHY_DEMOD_OK;
 }
