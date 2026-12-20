@@ -35,9 +35,9 @@ static const uint8_t nr_polar_subblock_interleaver_pattern[32] = {0,  1,  2,  4,
 
 #define uint128_t __uint128_t
 
-#define POLAR_OP_CODE_LEFT 0
-#define POLAR_OP_CODE_RIGHT 1
-#define POLAR_OP_CODE_BETA 2
+// Fast-SSC node classes: a subtree whose bits are all frozen (rate 0), all information (rate 1), all frozen but the
+// last (repetition) or all information but the first (single parity check) is decoded at its root, without the subtree
+typedef enum { POLAR_NODE_INTERNAL = 0, POLAR_NODE_RATE0, POLAR_NODE_RATE1, POLAR_NODE_REP, POLAR_NODE_SPC } polar_node_class_t;
 
 typedef struct decoder_node_t_s {
   struct decoder_node_t_s *left;
@@ -46,10 +46,33 @@ typedef struct decoder_node_t_s {
   uint64_t leaf: 16;
   uint64_t first_leaf_index: 16;
   uint64_t all_frozen: 1;
-  uint64_t betaInit: 1;
+  uint64_t type: 3; // polar_node_class_t
   uint32_t alpha;
   uint32_t beta;
 } decoder_node_t;
+
+// decoder schedule: the tree walk unrolled once into operations on the node buffers
+typedef enum {
+  POLAR_OP_F, // child LLRs of the left child (min-sum)
+  POLAR_OP_G, // child LLRs of the right child, from the left child's bits
+  POLAR_OP_G0, // same, the left child being rate 0
+  POLAR_OP_COMBINE, // node bits from the children's bits
+  POLAR_OP_COMBINE0, // same, the left child being rate 0
+  POLAR_OP_RATE1, // node decoded at once: hard decisions
+  POLAR_OP_REP, // node decoded at once: the decision on the sum of its LLRs
+  POLAR_OP_SPC, // node decoded at once: hard decisions, the least reliable flipped on odd parity
+} polar_op_code_t;
+
+typedef struct {
+  uint8_t code; // polar_op_code_t
+  uint8_t level; // the node's level: F/G/COMBINE work on the two halves of 1 << level, the node decodes on 1 << level
+  uint16_t first; // the node's first bit index (node decodes)
+  int16_t *alpha; // the node's LLRs
+  int16_t *alpha_out; // F, G: the child's LLRs
+  int8_t *beta; // COMBINE, node decodes: the node's bits (+1 for 1, -1 for 0), NULL when no one reads them
+  int8_t *beta_l; // G, COMBINE: the left child's bits
+  int8_t *beta_r; // COMBINE: the right child's bits
+} polar_dec_op_t;
 
 typedef struct decoder_tree_t_s {
   decoder_node_t *root;
@@ -93,15 +116,15 @@ typedef struct nrPolar_params {
   uint64_t cprime_tab0[16][256];
   uint64_t cprime_tab1[16][256];
   decoder_tree_t decoder;
-  struct {
-    int iter;
-    bool is_initialized;
-    struct {
-      int op_code;
-      decoder_node_t *node;
-    } op_list[600];
-  } tree_linearization;
+  int n_dec_ops;
+  polar_dec_op_t *dec_ops;
+  // RX tables, built with the decoder tree
+  uint16_t *rm_gather; // E < N: d[j] = input[rm_gather[j]] (bit deinterleaving included), RM_GATHER_FILL: not transmitted
+  int16_t rm_fill; // E < N: the LLR of the positions not transmitted, 0 punctured, INT16_MAX shortened
+  uint16_t *info_src; // bit t of the decoded word (t = 0..K-1) is u[info_src[t]]
 } t_nrPolar_params;
+
+#define RM_GATHER_FILL 0xffff
 
 void polar_encoder(uint32_t *input, uint32_t *output, int8_t messageType, uint16_t messageLength, uint8_t aggregation_level);
 
@@ -160,7 +183,7 @@ int8_t polar_decoder_dci(double *input,
                          uint16_t messageLength,
                          uint8_t aggregation_level);
 
-void generic_polar_decoder(t_nrPolar_params *pp, decoder_node_t *node, uint8_t *nr_polar_U);
+void generic_polar_decoder(const t_nrPolar_params *pp, uint8_t *nr_polar_U);
 
 static inline int16_t *treeAlpha(decoder_node_t *node)
 {
