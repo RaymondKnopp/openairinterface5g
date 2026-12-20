@@ -132,13 +132,17 @@ static void backend_timebase_changed(ue_low_phy_device_t *dev, const ue_low_phy_
     dev->rx_backend.timebase_changed(dev->rx_backend.ctx, tb, first_symbol);
 }
 
-void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, uint64_t abs_frame, const ue_low_phy_cell_t *cell)
+// With backend_mutex held. new_tb: the timeline from now on (its bin_shift is the cell's grid_shift).
+static void set_anchor_locked(ue_low_phy_device_t *dev, const ue_low_phy_timebase_t *new_tb, const ue_low_phy_cell_t *cell)
 {
   const NR_DL_FRAME_PARMS *fp = &dev->fp;
   ue_low_phy_cell_t c = cell ? *cell : (ue_low_phy_cell_t){0};
+  const uint64_t abs_frame = new_tb->anchor_frame;
+  const int64_t anchor_ts = new_tb->anchor_ts;
   const int64_t now = ue_low_phy_device_rx_time(dev);
   mutexlock(dev->tb_mutex);
-  dev->tb = (ue_low_phy_timebase_t){.anchor_ts = anchor_ts, .anchor_frame = abs_frame, .bin_shift = c.grid_shift};
+  dev->tb = *new_tb;
+  dev->tb.bin_shift = c.grid_shift;
   // Start with the slot being received now: nothing older is worth demodulating.
   const uint64_t sym = ue_low_phy_symbol_at(&dev->tb, fp, now);
   dev->next_demod = sym > 0 ? (sym - 1) / fp->symbols_per_slot * fp->symbols_per_slot : 0;
@@ -158,20 +162,29 @@ void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, u
         c.first_slot % fp->slots_per_frame);
 }
 
+void ue_low_phy_device_set_anchor(ue_low_phy_device_t *dev, int64_t anchor_ts, uint64_t abs_frame, const ue_low_phy_cell_t *cell)
+{
+  const ue_low_phy_timebase_t tb = {.anchor_ts = anchor_ts, .anchor_frame = abs_frame};
+  mutexlock(dev->backend_mutex);
+  set_anchor_locked(dev, &tb, cell);
+  mutexunlock(dev->backend_mutex);
+}
+
 bool ue_low_phy_device_move_band(ue_low_phy_device_t *dev, int grid_shift)
 {
   ue_low_phy_cell_t cell;
   if (!ue_low_phy_port_cell(dev->port, &cell))
     return false;
-  const NR_DL_FRAME_PARMS *fp = &dev->fp;
   cell.ssb_start_subcarrier -= grid_shift - cell.grid_shift;
   cell.grid_shift = grid_shift;
-  const uint64_t frame_symbols = (uint64_t)fp->slots_per_frame * fp->symbols_per_slot;
+  // Only the band moves: the timeline goes on as it is, its timing shifts included (re-anchored on a frame start, a
+  // shift earlier in that frame was dropped: the symbols after it moved by it, a sample at a time)
+  mutexlock(dev->backend_mutex);
   mutexlock(dev->tb_mutex);
-  const uint64_t frame = ue_low_phy_symbol_at(&dev->tb, fp, ue_low_phy_device_rx_time(dev)) / frame_symbols;
-  const int64_t ts = ue_low_phy_symbol_ts(&dev->tb, fp, frame * frame_symbols);
+  const ue_low_phy_timebase_t tb = dev->tb;
   mutexunlock(dev->tb_mutex);
-  ue_low_phy_device_set_anchor(dev, ts, frame, &cell);
+  set_anchor_locked(dev, &tb, &cell);
+  mutexunlock(dev->backend_mutex);
   return true;
 }
 
@@ -188,6 +201,7 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
   const ue_low_phy_rx_backend_t *be = &dev->rx_backend;
   const int64_t now = ue_low_phy_device_rx_time(dev);
 
+  mutexlock(dev->backend_mutex);
   mutexlock(dev->tb_mutex);
   ue_low_phy_timebase_t tb = dev->tb;
   uint64_t k = dev->next_demod;
@@ -258,6 +272,7 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
   mutexlock(dev->tb_mutex);
   dev->next_demod = k;
   mutexunlock(dev->tb_mutex);
+  mutexunlock(dev->backend_mutex);
 }
 
 static void *anchor_service_thread(void *arg)
@@ -1031,6 +1046,7 @@ ue_low_phy_device_t *ue_low_phy_device_create(const ue_low_phy_device_cfg_t *cfg
   const NR_DL_FRAME_PARMS *fp = &dev->fp;
   dev->lockstep = cfg->lockstep;
   AssertFatal(dev->fp.nb_antennas_rx <= UE_LOW_PHY_MAX_ANT && dev->fp.nb_antennas_tx <= UE_LOW_PHY_MAX_ANT, "too many antennas\n");
+  mutexinit(dev->backend_mutex);
   mutexinit(dev->tb_mutex);
   mutexinit(dev->state_mutex);
   ue_low_phy_progress_init(&dev->tx_sent, 0);
@@ -1181,6 +1197,7 @@ void ue_low_phy_device_destroy(ue_low_phy_device_t *dev)
   free(dev->prach_scratch);
   free(dev->prach_buf);
   mutexdestroy(dev->tb_mutex);
+  mutexdestroy(dev->backend_mutex);
   mutexdestroy(dev->clk_mutex);
   mutexdestroy(dev->state_mutex);
   ue_low_phy_progress_destroy(&dev->tx_sent);

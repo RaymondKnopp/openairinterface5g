@@ -1899,6 +1899,57 @@ TEST(UeLowPhyHwFd, TimelineAndShifts)
   ue_low_phy_device_destroy(dev);
 }
 
+// A band move keeps the timeline, timing shifts included, with another bin_shift: the radio restarts at the first
+// symbol with the shift in force there, and the shifts the timebase holds for later slots follow as shifts. (They
+// were not sent: after a band move with a shift pending, every symbol from it on was a sample off and dropped.)
+TEST(UeLowPhyHwFd, BandMoveKeepsShifts)
+{
+  const int sps = fp.symbols_per_slot;
+  fake_reset(0);
+  ue_low_phy_device_t *dev = make_device();
+  FakeHwFdRx hw;
+  ue_low_phy_hwfd_backend_t ctx{};
+  ctx.hw = &hw.h;
+  ctx.dev = dev;
+  ue_low_phy_rx_backend_t be = ue_low_phy_hwfd_backend(&ctx);
+  ASSERT_EQ(be.start(be.ctx), 0);
+  Buf dstbuf = buf(fp.ofdm_symbol_size);
+  c16_t *dst[1] = {dstbuf.get()};
+  auto check = [&](const ue_low_phy_timebase_t &tb, uint64_t from, uint64_t to) {
+    for (uint64_t k = from; k < to; k++) {
+      const int slot = (k / sps) % fp.slots_per_frame, sym = k % sps;
+      EXPECT_EQ(be.demod(be.ctx, k, slot, sym, ue_low_phy_symbol_ts(&tb, &fp, k), get_samples_symbol_duration(&fp, slot, sym, 1), dst),
+                UE_LOW_PHY_DEMOD_OK)
+          << "symbol " << k;
+    }
+  };
+
+  ue_low_phy_timebase_t tb = {.anchor_ts = 5000, .anchor_frame = 2};
+  const uint64_t first = ue_low_phy_abs_symbol(&fp, 2, 0, 0);
+  be.timebase_changed(be.ctx, &tb, first);
+  ue_low_phy_timebase_shift(&tb, first / sps + 3, -1); // in force before the move
+  be.timebase_changed(be.ctx, &tb, (first / sps + 3) * sps);
+  ue_low_phy_timebase_shift(&tb, first / sps + 12, 2); // scheduled after the move's first symbol
+  be.timebase_changed(be.ctx, &tb, (first / sps + 12) * sps);
+  ASSERT_EQ(hw.starts, 1);
+
+  ue_low_phy_timebase_t moved = tb;
+  moved.bin_shift = 24;
+  const uint64_t move = (first / sps + 6) * sps;
+  be.timebase_changed(be.ctx, &moved, move);
+  EXPECT_EQ(hw.starts, 2);
+  EXPECT_EQ(hw.cfg.anchor_symbol, move);
+  EXPECT_EQ(hw.cfg.anchor_ts, ue_low_phy_symbol_ts(&moved, &fp, move));
+  ASSERT_EQ(hw.shifts.size(), 1u);
+  EXPECT_EQ(hw.shifts[0].first, (first / sps + 12) * sps);
+  check(moved, move, move + 10 * sps); // across the later shift
+  EXPECT_EQ(ctx.ts_mismatches, 0u);
+
+  be.stop(be.ctx);
+  fake_stop();
+  ue_low_phy_device_destroy(dev);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

@@ -77,6 +77,11 @@ struct ue_low_phy_device {
   c16_t *rx_sym[UE_LOW_PHY_MAX_ANT]; ///< one symbol with its CP, per antenna (software back end)
   ue_low_phy_rx_backend_t rx_backend; ///< demodulates the DL symbols (software unless configured)
 
+  // Back end: held by the RX thread through a demodulation pass, and by set_anchor() / move_band() through the
+  // timeline change and the back end's timebase_changed(). Else the RX thread demodulated with the new timeline from a
+  // hardware back end still on the old one (a symbol a sample off, dropped), or read the radio's ring while
+  // timebase_changed() restarted the radio. Taken before tb_mutex.
+  pthread_mutex_t backend_mutex;
   // Timeline: written by set_anchor() and by the RX thread (timing steering).
   pthread_mutex_t tb_mutex;
   ue_low_phy_timebase_t tb;

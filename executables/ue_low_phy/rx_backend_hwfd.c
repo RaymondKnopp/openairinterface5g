@@ -95,6 +95,24 @@ static void hwfd_timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, ui
   c->bin_offset = abs(tb->bin_shift) + tb->bin_shift;
   c->anchored = c->hw->start(c->hw, &cfg) == 0;
   c->first_symbol = first_symbol;
+  // The radio's timeline starts with the shift in force at first_symbol (in anchor_ts): the timebase's later shifts
+  // (scheduled ahead, as hardware needs) follow as shifts. Else, after a re-anchor that kept them (a band move),
+  // every symbol from the first of them on was off by it.
+  const uint64_t first_slot = first_symbol / fp->symbols_per_slot;
+  int64_t in_force = 0;
+  for (int i = 0; c->anchored && i < tb->num_shifts; i++) {
+    if (tb->shift[i].from_slot <= first_slot) {
+      in_force = tb->shift[i].samples;
+      continue;
+    }
+    // timestamps are anchor-based minus the accumulated shift: a shift growing by d moves CP starts d earlier
+    const int32_t delta = (int32_t)(in_force - tb->shift[i].samples);
+    if (delta && c->hw->shift(c->hw, tb->shift[i].from_slot * fp->symbols_per_slot, delta) != 0) {
+      LOG_E(PHY, "[ue-low-phy] hw-fd back end: the radio refused a shift of the new timeline\n");
+      c->anchored = false;
+    }
+    in_force = tb->shift[i].samples;
+  }
   if (!c->anchored)
     LOG_E(PHY,
           "[ue-low-phy] hw-fd back end: the radio refused the timeline (symbol %" PRIu64 " at %" PRId64 ", %d RX antenna(s))\n",
