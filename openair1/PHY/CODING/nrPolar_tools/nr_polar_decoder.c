@@ -582,62 +582,48 @@ int8_t polar_decoder_dci(double *input,
   return 0;
 }
 
-static inline void nr_polar_rate_matching_int16(const int16_t *input,
-                                                int16_t *output,
-                                                const uint16_t *rmp,
-                                                const uint16_t K,
-                                                const uint16_t N,
-                                                const uint16_t E,
-                                                const uint8_t i_bil)
+// Rate recovery (38.212 5.4.1, inverted) of the E received LLRs into the N LLRs of the code word
+static inline void nr_polar_rate_recovery_int16(const t_nrPolar_params *pp, const int16_t *input, int16_t *d)
 {
-  if (E >= N) { // repetition
-    memset(output, 0, N * sizeof(*output));
-    for (int i = 0; i <= E - 1; i++)
-      output[rmp[i]] += input[i];
-  } else {
-    if ((K / (double)E) <= (7.0 / 16))
-      memset(output, 0, N * sizeof(*output)); // puncturing
-    else { // shortening
-      for (int i = 0; i <= N - 1; i++)
-        output[i] = INT16_MAX;
+  const int N = pp->N, E = pp->encoderLength;
+  if (E < N) { // puncturing or shortening: one gather, bit deinterleaving included
+    const uint16_t *g = pp->rm_gather;
+    const int16_t fill = pp->rm_fill;
+    for (int j = 0; j < N; j++)
+      d[j] = g[j] == RM_GATHER_FILL ? fill : input[g[j]];
+    return;
+  }
+  const int16_t *x = input;
+  int16_t xbil[pp->i_bil ? E : 1];
+  if (pp->i_bil) {
+    for (int i = 0; i < E; i++)
+      xbil[i] = input[pp->i_bil_pattern[i]];
+    x = xbil;
+  }
+  // repetition: received LLR i is coded bit J[i mod N], J moving the 32 sub-blocks of N/32 bits (38.212 5.4.1.1),
+  // so each sub-block's repetitions are summed into its place (wrapping int16 sums, as before)
+  const int B = N >> 5;
+  for (int s = 0; s < 32; s++) {
+    int16_t *dst = d + nr_polar_subblock_interleaver_pattern[s] * B;
+    memcpy(dst, x + s * B, B * sizeof(*dst));
+    for (int off = N + s * B; off < E; off += N) {
+      const int lim = E - off < B ? E - off : B;
+      for (int i = 0; i < lim; i++)
+        dst[i] = (int16_t)(dst[i] + x[off + i]);
     }
-
-    for (int i = 0; i <= E - 1; i++)
-      output[rmp[i]] = input[i];
   }
 }
 
-static inline void nr_polar_info_extraction_from_u(uint64_t *Cprime,
-                                                   const uint8_t *u,
-                                                   const uint8_t *information_bit_pattern,
-                                                   const uint8_t *parity_check_bit_pattern,
-                                                   const uint16_t *interleaving_pattern,
-                                                   uint16_t N,
-                                                   uint8_t n_pc,
-                                                   int K)
+// Information bits (û to ĉ): bit t of the word is u[info_src[t]]
+static inline void nr_polar_info_extraction_from_u(uint64_t *Cprime, const uint8_t *u, const uint16_t *info_src, const int K)
 {
-  int k = 0;
-
-  if (n_pc > 0) {
-    for (int n = 0; n < N; n++) {
-      if (information_bit_pattern[n] == 1 && parity_check_bit_pattern[n] == 0) {
-        int targetBit = K - 1 - interleaving_pattern[k];
-        int k1 = targetBit >> 6;
-        int k2 = targetBit & 63;
-        Cprime[k1] |= (uint64_t)u[n] << k2;
-        k++;
-      }
-    }
-  } else {
-    for (int n = 0; n < N; n++) {
-      if (information_bit_pattern[n] == 1) {
-        int targetBit = K - 1 - interleaving_pattern[k];
-        int k1 = targetBit >> 6;
-        int k2 = targetBit & 63;
-        Cprime[k1] |= (uint64_t)u[n] << k2;
-        k++;
-      }
-    }
+  for (int w = 0; w * 64 < K; w++) {
+    const uint16_t *src = info_src + w * 64;
+    const int lim = K - w * 64 < 64 ? K - w * 64 : 64;
+    uint64_t acc = 0;
+    for (int t = 0; t < lim; t++)
+      acc |= (uint64_t)u[src[t]] << t;
+    Cprime[w] = acc;
   }
 }
 
@@ -662,25 +648,8 @@ uint32_t polar_decoder_int16(const int16_t *input,
   printf("\n");
 #endif
 
-  int16_t d_tilde[N];
-  const uint E = polarParams->encoderLength;
-  int16_t inbis[E];
-  const int16_t *input_deinterleaved;
-  if (polarParams->i_bil) {
-    for (int i = 0; i < E; i++)
-      inbis[i] = input[polarParams->i_bil_pattern[i]];
-    input_deinterleaved = inbis;
-  } else {
-    input_deinterleaved = input;
-  }
-
-  nr_polar_rate_matching_int16(input_deinterleaved,
-                               d_tilde,
-                               polarParams->rate_matching_pattern,
-                               polarParams->K,
-                               N,
-                               E,
-                               polarParams->i_bil);
+  int16_t *d_tilde = treeAlpha(polarParams->decoder.root);
+  nr_polar_rate_recovery_int16(polarParams, input, d_tilde);
 #ifdef POLAR_CODING_DEBUG
   printf("d: ");
   for (int i = 0; i < N; i++) {
@@ -693,8 +662,7 @@ uint32_t polar_decoder_int16(const int16_t *input,
 #endif
   uint8_t nr_polar_U[N];
   memset(nr_polar_U, 0, sizeof(nr_polar_U));
-  memcpy(treeAlpha(polarParams->decoder.root), d_tilde, sizeof(d_tilde));
-  generic_polar_decoder(polarParams, polarParams->decoder.root, nr_polar_U);
+  generic_polar_decoder(polarParams, nr_polar_U);
 #ifdef POLAR_CODING_DEBUG
   printf("u: ");
   for (int i = 0; i < N; i++) {
@@ -708,14 +676,7 @@ uint32_t polar_decoder_int16(const int16_t *input,
 
   // Extract the information bits (û to ĉ)
   uint64_t B[4] = {0};
-  nr_polar_info_extraction_from_u(B,
-                                  nr_polar_U,
-                                  polarParams->information_bit_pattern,
-                                  polarParams->parity_check_bit_pattern,
-                                  polarParams->interleaving_pattern,
-                                  N,
-                                  polarParams->n_pc,
-                                  polarParams->K);
+  nr_polar_info_extraction_from_u(B, nr_polar_U, polarParams->info_src, polarParams->K);
 
 #ifdef POLAR_CODING_DEBUG
   printf("c: ");

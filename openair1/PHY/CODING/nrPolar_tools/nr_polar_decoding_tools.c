@@ -113,11 +113,14 @@ void updatePathMetric2(double *pathMetric,
     pathMetric[i] = tempPM[(i - listSize)] + log(1 + exp(multiplier * llr[row][0][(i - listSize)])); // eq. (11b)
 }
 
-static inline decoder_node_t *new_decoder_node(simde__m256i **buffer,
-                                               const int level,
-                                               const int first_leaf_index,
-                                               const bool leaf,
-                                               const bool frozen)
+// SC decoder of polar_decoder_int16, in its Fast-SSC form: subtrees that are rate 0, rate 1, repetition or single
+// parity check are decoded at their root instead of bit by bit, and the tree walk is unrolled once, when the tree is
+// built, into a list of operations on the node buffers (only the operations that do something, with their sizes and
+// buffers resolved). The rate-0 and repetition nodes give the SC decisions; rate 1 gives them too unless an LLR is 0;
+// the single parity check node is decoded ML (SC is not).
+// LLRs (alpha) are int16, positive for bit 0. Bits (beta) are int8, +1 for bit 1, -1 for bit 0.
+
+static decoder_node_t *new_decoder_node(simde__m256i **buffer, const int level, const int first_leaf_index, const int type)
 {
   int leaf_sz = 1 << level;
   // we will use SIMD128 minimum
@@ -131,43 +134,97 @@ static inline decoder_node_t *new_decoder_node(simde__m256i **buffer,
   *buffer = (simde__m256i *)(tmp + tree_sz + leaf_sz * sizeof(int16_t) + leaf_sz);
   *node = (decoder_node_t){.first_leaf_index = first_leaf_index,
                            .level = level,
-                           .leaf = leaf,
-                           .all_frozen = frozen,
+                           .leaf = type != POLAR_NODE_INTERNAL,
+                           .all_frozen = type == POLAR_NODE_RATE0,
+                           .type = type,
                            .alpha = tree_sz,
-                           .beta = tree_sz + leaf_sz * sizeof(int16_t),
-                           .betaInit = false};
-  return (node);
+                           .beta = tree_sz + leaf_sz * sizeof(int16_t)};
+  if (type == POLAR_NODE_RATE0) // its bits are 0, read by the parent's COMBINE when it is a right child
+    memset(treeBeta(node), -1, leaf_sz);
+  return node;
 }
 
-static inline decoder_node_t *add_nodes(decoder_tree_t *tree,
-                                        int level,
-                                        int first_leaf_index,
-                                        const uint8_t *information_bit_pattern,
-                                        simde__m256i **buffer)
+static int polar_node_class(const uint8_t *information_bit_pattern, int first_leaf_index, int level)
 {
-  if (level == 0) {
-#ifdef DEBUG_NEW_IMPL
-    printf("leaf %d (%s)\n", first_leaf_index, information_bit_pattern[first_leaf_index] == 1 ? "information or crc" : "frozen");
-#endif
-    return new_decoder_node(buffer, level, first_leaf_index, true, information_bit_pattern[first_leaf_index] == 0);
-  }
+  const int n = 1 << level;
+  const uint8_t *ibp = information_bit_pattern + first_leaf_index;
+  int info = 0;
+  for (int i = 0; i < n; i++)
+    info += ibp[i] != 0;
+  if (info == 0)
+    return POLAR_NODE_RATE0;
+  if (info == n)
+    return POLAR_NODE_RATE1;
+  if (info == 1 && ibp[n - 1])
+    return POLAR_NODE_REP;
+  if (n >= 4 && info == n - 1 && !ibp[0])
+    return POLAR_NODE_SPC;
+  return POLAR_NODE_INTERNAL;
+}
 
-  int Nv = 1 << level;
-  const uint8_t *ptr = information_bit_pattern + first_leaf_index;
-  const uint8_t *end = ptr + Nv;
-  bool all_frozen_below = true;
-  while (ptr < end && all_frozen_below) {
-    all_frozen_below = *ptr++ <= 0;
+static decoder_node_t *add_nodes(int level, int first_leaf_index, const uint8_t *information_bit_pattern, simde__m256i **buffer)
+{
+  const int type = polar_node_class(information_bit_pattern, first_leaf_index, level);
+  decoder_node_t *node = new_decoder_node(buffer, level, first_leaf_index, type);
+  if (type == POLAR_NODE_INTERNAL) {
+    node->left = add_nodes(level - 1, first_leaf_index, information_bit_pattern, buffer);
+    node->right = add_nodes(level - 1, first_leaf_index + (1 << (level - 1)), information_bit_pattern, buffer);
   }
+  return node;
+}
 
-  if (all_frozen_below) {
-    return new_decoder_node(buffer, level, first_leaf_index, true, true);
+static void add_op(polar_dec_op_t *ops, int *n, polar_dec_op_t op)
+{
+  if (ops)
+    ops[*n] = op;
+  (*n)++;
+}
+
+// the operations of the subtree at node; need_beta: someone reads the node's bits (its parent's G or COMBINE)
+static void schedule_node(decoder_node_t *node, bool need_beta, polar_dec_op_t *ops, int *n)
+{
+  switch (node->type) {
+    case POLAR_NODE_RATE0:
+      return;
+    case POLAR_NODE_RATE1:
+    case POLAR_NODE_REP:
+    case POLAR_NODE_SPC: {
+      const int code = node->type == POLAR_NODE_RATE1 ? POLAR_OP_RATE1 : node->type == POLAR_NODE_REP ? POLAR_OP_REP : POLAR_OP_SPC;
+      add_op(ops,
+             n,
+             (polar_dec_op_t){.code = code,
+                              .level = node->level,
+                              .first = node->first_leaf_index,
+                              .alpha = treeAlpha(node),
+                              .beta = need_beta ? treeBeta(node) : NULL});
+      return;
+    }
   }
-
-  decoder_node_t *new_node = new_decoder_node(buffer, level, first_leaf_index, false, false);
-  new_node->left = add_nodes(tree, level - 1, first_leaf_index, information_bit_pattern, buffer);
-  new_node->right = add_nodes(tree, level - 1, first_leaf_index + (Nv / 2), information_bit_pattern, buffer);
-  return (new_node);
+  decoder_node_t *l = node->left, *r = node->right;
+  const bool l0 = l->type == POLAR_NODE_RATE0, r0 = r->type == POLAR_NODE_RATE0;
+  if (!l0) {
+    add_op(ops, n, (polar_dec_op_t){.code = POLAR_OP_F, .level = node->level, .alpha = treeAlpha(node), .alpha_out = treeAlpha(l)});
+    // the left child's bits feed this node's G, and its COMBINE if this node's bits are read
+    schedule_node(l, !r0 || need_beta, ops, n);
+  }
+  if (!r0) {
+    add_op(ops,
+           n,
+           (polar_dec_op_t){.code = l0 ? POLAR_OP_G0 : POLAR_OP_G,
+                            .level = node->level,
+                            .alpha = treeAlpha(node),
+                            .alpha_out = treeAlpha(r),
+                            .beta_l = l0 ? NULL : treeBeta(l)});
+    schedule_node(r, need_beta, ops, n);
+  }
+  if (need_beta)
+    add_op(ops,
+           n,
+           (polar_dec_op_t){.code = l0 ? POLAR_OP_COMBINE0 : POLAR_OP_COMBINE,
+                            .level = node->level,
+                            .beta = treeBeta(node),
+                            .beta_l = treeBeta(l),
+                            .beta_r = treeBeta(r)});
 }
 
 void build_decoder_tree(t_nrPolar_params *pp)
@@ -175,279 +232,207 @@ void build_decoder_tree(t_nrPolar_params *pp)
   uintptr_t tmp = (uintptr_t)pp->decoder.buffer;
   tmp = (tmp + sizeof(*pp->decoder.buffer) - 1) & ~(sizeof(*pp->decoder.buffer) - 1);
   simde__m256i *buffer = (simde__m256i *)tmp;
-  pp->decoder.root = add_nodes(&pp->decoder, pp->n, 0, pp->information_bit_pattern, &buffer);
+  pp->decoder.root = add_nodes(pp->n, 0, pp->information_bit_pattern, &buffer);
   AssertFatal(buffer < pp->decoder.buffer + sizeofArray(pp->decoder.buffer),
               "Arbitrary size too small (also check arbitrary max size of the entire polar decoder) %ld instead of max %ld\n",
               buffer - pp->decoder.buffer,
               sizeofArray(pp->decoder.buffer));
-}
+  int n = 0;
+  schedule_node(pp->decoder.root, false, NULL, &n);
+  pp->dec_ops = malloc_or_fail(sizeof(*pp->dec_ops) * max(n, 1));
+  pp->n_dec_ops = 0;
+  schedule_node(pp->decoder.root, false, pp->dec_ops, &pp->n_dec_ops);
 
-static inline void applyFtoleft(const t_nrPolar_params *pp, decoder_node_t *node, uint8_t *output)
-{
-  int16_t *alpha_v = treeAlpha(node);
-  int16_t *alpha_l = treeAlpha(node->left);
-  int8_t *betal = treeBeta(node->left);
-
-#ifdef DEBUG_NEW_IMPL
-  printf("applyFtoleft %d, Nv %d (level %d,node->left (leaf %d, AF %d))\n",
-         node->first_leaf_index,
-         node->Nv,
-         node->level,
-         node->left->leaf,
-         node->left->all_frozen);
-
-  for (int i = 0; i < node->Nv; i++)
-    printf("i%d (frozen %d): alpha_v[i] = %d\n", i, 1 - pp->information_bit_pattern[node->first_leaf_index + i], alpha_v[i]);
-#endif
-  assert(node->level);
-  const int sz = 1 << (node->level - 1);
-  if (node->left->all_frozen == 0) {
-    int avx2mod = sz & 15;
-    if (avx2mod == 0) {
-#ifdef __AVX2__
-      int avx2len = sz / 16;
-
-      //      printf("avx2len %d\n",avx2len);
-      for (int i = 0; i < avx2len; i++) {
-        simde__m256i a256 = ((simde__m256i *)alpha_v)[i];
-        simde__m256i b256 = ((simde__m256i *)alpha_v)[i + avx2len];
-        simde__m256i absa256 = simde_mm256_abs_epi16(a256);
-        simde__m256i absb256 = simde_mm256_abs_epi16(b256);
-        simde__m256i minabs256 = simde_mm256_min_epi16(absa256, absb256);
-        ((simde__m256i *)alpha_l)[i] = simde_mm256_sign_epi16(minabs256, simde_mm256_sign_epi16(a256, b256));
-      }
-#else
-      // Without AVX2, simde_mm256_sign_epi16() is a C loop, which clang doesn't vectorize
-      int len128 = sz / 8;
-      for (int i = 0; i < len128; i++) {
-        simde__m128i a128 = ((simde__m128i *)alpha_v)[i];
-        simde__m128i b128 = ((simde__m128i *)alpha_v)[i + len128];
-        simde__m128i minabs128 = simde_mm_min_epi16(simde_mm_abs_epi16(a128), simde_mm_abs_epi16(b128));
-        ((simde__m128i *)alpha_l)[i] = simde_mm_sign_epi16(minabs128, simde_mm_sign_epi16(a128, b128));
-      }
-#endif
-    } else if (avx2mod == 8) {
-      simde__m128i a128 = *((simde__m128i *)alpha_v);
-      simde__m128i b128 = ((simde__m128i *)alpha_v)[1];
-      simde__m128i absa128 = simde_mm_abs_epi16(a128);
-      simde__m128i absb128 = simde_mm_abs_epi16(b128);
-      simde__m128i minabs128 = simde_mm_min_epi16(absa128, absb128);
-      *((simde__m128i *)alpha_l) = simde_mm_sign_epi16(minabs128, simde_mm_sign_epi16(a128, b128));
-    } else if (avx2mod == 4) {
-      // this uses __m64, but only with SSE instructions, so we can disable MMX even with this piece of code
-      simde__m64 a64 = *((simde__m64 *)alpha_v);
-      simde__m64 b64 = ((simde__m64 *)alpha_v)[1];
-      simde__m64 absa64 = simde_mm_abs_pi16(a64);
-      simde__m64 absb64 = simde_mm_abs_pi16(b64);
-      simde__m64 minabs64 = simde_mm_min_pi16(absa64, absb64);
-      *((simde__m64 *)alpha_l) = simde_mm_sign_pi16(minabs64, simde_mm_sign_pi16(a64, b64));
-    } else { // equivalent scalar code to above, activated only on non x86/ARM architectures
-      for (int i = 0; i < sz; i++) {
-        int16_t a = alpha_v[i];
-        int16_t b = alpha_v[i + sz];
-        int16_t maska = a >> 15;
-        int16_t maskb = b >> 15;
-        int16_t absa = (a + maska) ^ maska;
-        int16_t absb = (b + maskb) ^ maskb;
-        int16_t minabs = absa < absb ? absa : absb;
-        alpha_l[i] = (maska ^ maskb) == 0 ? minabs : -minabs;
-        //	printf("alphal[%d] %d (%d,%d)\n",i,alpha_l[i],a,b);
-      }
-    }
-    if (sz == 1) { // apply hard decision on left node
-      const int tmp = alpha_l[0] <= 0;
-      betal[0] = tmp * 2 - 1;
-      node->left->betaInit = true;
-#ifdef DEBUG_NEW_IMPL
-      printf("betal[0] %d (%p)\n", betal[0], &betal[0]);
-#endif
-      output[node->first_leaf_index] = tmp;
-#ifdef DEBUG_NEW_IMPL
-      printf("Setting bit %d to %d (LLR %d)\n", node->first_leaf_index, (betal[0] + 1) >> 1, alpha_l[0]);
-#endif
-    }
+  const int N = pp->N, E = pp->encoderLength, K = pp->K;
+  // Rate recovery for E < N (puncturing or shortening): one gather from the received LLRs.
+  // With E >= N (repetition), the decoder folds the repetitions and moves the sub-blocks, no table.
+  if (E < N) {
+    pp->rm_fill = (K / (double)E) <= (7.0 / 16) ? 0 : INT16_MAX;
+    pp->rm_gather = malloc_or_fail(sizeof(*pp->rm_gather) * N);
+    for (int j = 0; j < N; j++)
+      pp->rm_gather[j] = RM_GATHER_FILL;
+    for (int i = 0; i < E; i++)
+      pp->rm_gather[pp->rate_matching_pattern[i]] = pp->i_bil ? pp->i_bil_pattern[i] : i;
   }
+  // Information bits: the k-th information bit of u (in order, parity-check bits skipped) is bit K-1-interleaving_pattern[k]
+  pp->info_src = malloc_or_fail(sizeof(*pp->info_src) * K);
+  int k = 0;
+  for (int i = 0; i < N; i++)
+    if (pp->information_bit_pattern[i] == 1 && (pp->n_pc == 0 || pp->parity_check_bit_pattern[i] == 0)) {
+      AssertFatal(k < K, "more than K = %d information bits\n", K);
+      pp->info_src[K - 1 - pp->interleaving_pattern[k++]] = i;
+    }
+  AssertFatal(k == K, "%d information bits found, %d expected\n", k, K);
 }
 
-static inline void applyGtoright(const t_nrPolar_params *pp, decoder_node_t *node, uint8_t *output)
+// f(a, b) = sign(a) sign(b) min(|a|, |b|), 0 when a or b is 0
+static inline void polar_f(const int16_t *restrict av, int16_t *restrict out, const int sz)
 {
-  int16_t *alpha_v = treeAlpha(node);
-  int16_t *alpha_r = treeAlpha(node->right);
-  int8_t *betal = treeBeta(node->left);
-  int8_t *betar = treeBeta(node->right);
-
-#ifdef DEBUG_NEW_IMPL
-  printf("applyGtoright %d, Nv %d (level %d), (leaf %d, AF %d)\n",
-         node->first_leaf_index,
-         node->Nv,
-         node->level,
-         node->right->leaf,
-         node->right->all_frozen);
-#endif
-  assert(node->level);
-  const int sz = 1 << (node->level - 1);
-  if (node->right->all_frozen == 0) {
-    if (!node->left->betaInit) {
-      int avx2mod = sz & 15;
-      if (avx2mod == 0) {
-        int avx2len = sz / 16;
-        for (int i = 0; i < avx2len; i++) {
-          ((simde__m256i *)alpha_r)[i] =
-              simde_mm256_adds_epi16(((simde__m256i *)alpha_v)[i + avx2len], ((simde__m256i *)alpha_v)[i]);
-        }
-      } else if (avx2mod == 8) {
-        ((simde__m128i *)alpha_r)[0] = simde_mm_adds_epi16(((simde__m128i *)alpha_v)[1], ((simde__m128i *)alpha_v)[0]);
-      } else {
-        for (int i = 0; i < sz; i++) {
-          int temp_alpha_r = alpha_v[i + sz] + alpha_v[i];
-          if (temp_alpha_r > SHRT_MAX) {
-            alpha_r[i] = SHRT_MAX;
-          } else if (temp_alpha_r < -SHRT_MAX) {
-            alpha_r[i] = -SHRT_MAX;
-          } else {
-            alpha_r[i] = temp_alpha_r;
-          }
-        }
-      }
-    } else {
-      int avx2mod = sz & 15;
-      if (avx2mod == 0) {
-#ifdef __AVX2__
-        int avx2len = sz / 16;
-
-        for (int i = 0; i < avx2len; i++) {
-          simde__m256i tmp =
-              simde_mm256_sign_epi16(((simde__m256i *)alpha_v)[i], simde_mm256_cvtepi8_epi16(((simde__m128i *)betal)[i]));
-          ((simde__m256i *)alpha_r)[i] = simde_mm256_subs_epi16(((simde__m256i *)alpha_v)[i + avx2len], tmp);
-        }
-#else
-        // Without AVX2, simde_mm256_sign_epi16() is a C loop, which clang doesn't vectorize
-        int len128 = sz / 8;
-        for (int i = 0; i < len128; i++) {
-          simde__m128i beta128 = simde_mm_cvtepi8_epi16(simde_mm_loadl_epi64((simde__m128i *)(betal + 8 * i)));
-          simde__m128i tmp = simde_mm_sign_epi16(((simde__m128i *)alpha_v)[i], beta128);
-          ((simde__m128i *)alpha_r)[i] = simde_mm_subs_epi16(((simde__m128i *)alpha_v)[i + len128], tmp);
-        }
-#endif
-      } else if (avx2mod == 8) {
-        simde__m128i tmp = simde_mm_sign_epi16(((simde__m128i *)alpha_v)[0], simde_mm_cvtepi8_epi16(((simde__m128i *)betal)[0]));
-        ((simde__m128i *)alpha_r)[0] = simde_mm_subs_epi16(((simde__m128i *)alpha_v)[1], tmp);
-      } else {
-        simde__m128i tmp = simde_mm_sign_epi16(*(simde__m128i *)alpha_v, simde_mm_cvtepi8_epi16(*(simde__m128i *)betal));
-        simde__m128i tmp2 = simde_mm_loadu_si128((simde__m128i *)(alpha_v + sz));
-        simde__m128i res = simde_mm_subs_epi16(tmp2, tmp);
-        simde_mm_storeu_si128(alpha_r, res);
-      }
-    }
-    if (sz == 1) { // apply hard decision on right node
-      int tmp = alpha_r[0] <= 0;
-      betar[0] = tmp * 2 - 1;
-      node->right->betaInit = true;
-      output[node->first_leaf_index + 1] = tmp;
-
-#ifdef DEBUG_NEW_IMPL
-      printf("Setting bit %d to %d (LLR %d)\n", node->first_leaf_index + 1, (betar[0] + 1) >> 1, alpha_r[0]);
-#endif
-    }
-  }
-}
-
-static const int64_t all11[4] = {-1, -1, -1, -1};
-
-static inline void computeBeta(decoder_node_t *node)
-{
-  int8_t *betav = treeBeta(node);
-  int8_t *betal = treeBeta(node->left);
-  int8_t *betar = treeBeta(node->right);
-#ifdef DEBUG_NEW_IMPL
-  printf("Computing beta @ level %d first_leaf_index %d (all_frozen %d)\n",
-         node->level,
-         node->first_leaf_index,
-         node->left->all_frozen);
-#endif
-  assert(node->level);
-  const int sz = 1 << (node->level - 1);
-  if (node->left->all_frozen == 0) { // if left node is not aggregation of frozen bits
-    if (!node->left->betaInit) {
-      memset(betal, -1, sz);
-      node->left->betaInit = true;
-    }
-    if (!node->right->betaInit) {
-      memset(betar, -1, sz);
-      node->right->betaInit = true;
-    }
-    int avx2mod = sz & 31;
-    if (avx2mod == 0) {
-      int avx2len = sz / 16;
-      for (int i = 0; i < avx2len; i++) {
-        ((simde__m256i *)betav)[i] =
-            simde_mm256_xor_si256(simde_mm256_xor_si256(((simde__m256i *)betar)[i], ((simde__m256i *)betal)[i]),
-                                  *(simde__m256i *)all11);
-      }
-    } else {
-      ((simde__m128i *)betav)[0] =
-          simde_mm_xor_si128(simde_mm_xor_si128(((simde__m128i *)betar)[0], ((simde__m128i *)betal)[0]), *((simde__m128i *)all11));
+  if (sz >= 8) {
+    for (int i = 0; i < sz; i += 8) {
+      const simde__m128i a = simde_mm_load_si128((const simde__m128i *)(av + i));
+      const simde__m128i b = simde_mm_load_si128((const simde__m128i *)(av + sz + i));
+      const simde__m128i m = simde_mm_min_epi16(simde_mm_abs_epi16(a), simde_mm_abs_epi16(b));
+      const simde__m128i s = simde_mm_srai_epi16(simde_mm_xor_si128(a, b), 15);
+      simde_mm_store_si128((simde__m128i *)(out + i), simde_mm_sub_epi16(simde_mm_xor_si128(m, s), s));
     }
   } else {
-    assert(node->right->betaInit);
-    memcpy(betav, betar, sz * sizeof(*betav));
-    node->betaInit = true;
+    for (int i = 0; i < sz; i++) {
+      const int16_t a = av[i], b = av[i + sz];
+      const int16_t maska = a >> 15, maskb = b >> 15;
+      const int16_t absa = (a + maska) ^ maska, absb = (b + maskb) ^ maskb;
+      const int16_t minabs = absa < absb ? absa : absb;
+      out[i] = (maska ^ maskb) == 0 ? minabs : -minabs;
+    }
   }
-  assert(node->right->betaInit);
-  memcpy(&betav[sz], betar, sz * sizeof(*betav));
-  node->betaInit = true;
 }
 
-void generic_polar_decoder_recursive(t_nrPolar_params *pp, decoder_node_t *node, uint8_t *nr_polar_U)
+// g(a, b, u) = b + a (u = 0) or b - a (u = 1), saturated
+static inline void polar_g(const int16_t *restrict av, const int8_t *restrict beta, int16_t *restrict out, const int sz)
 {
-  // Apply F to left
-  applyFtoleft(pp, node, nr_polar_U);
-  int iter = pp->tree_linearization.iter++;
-  pp->tree_linearization.op_list[iter].op_code = POLAR_OP_CODE_LEFT;
-  pp->tree_linearization.op_list[iter].node = node;
-
-  // if left is not a leaf recurse down to the left
-  if (node->left->leaf == 0)
-    generic_polar_decoder_recursive(pp, node->left, nr_polar_U);
-
-  applyGtoright(pp, node, nr_polar_U);
-  iter = pp->tree_linearization.iter++;
-  pp->tree_linearization.op_list[iter].op_code = POLAR_OP_CODE_RIGHT;
-  pp->tree_linearization.op_list[iter].node = node;
-
-  if (node->right->leaf == 0)
-    generic_polar_decoder_recursive(pp, node->right, nr_polar_U);
-
-  computeBeta(node);
-
-  iter = pp->tree_linearization.iter++;
-  pp->tree_linearization.op_list[iter].op_code = POLAR_OP_CODE_BETA;
-  pp->tree_linearization.op_list[iter].node = node;
-}
-
-void generic_polar_decoder(t_nrPolar_params *pp, decoder_node_t *node, uint8_t *nr_polar_U)
-{
-  if (pp->tree_linearization.is_initialized == false) {
-    pp->tree_linearization.iter = 0;
-    generic_polar_decoder_recursive(pp, node, nr_polar_U);
-    pp->tree_linearization.is_initialized = true;
-    AssertFatal(pp->tree_linearization.iter < sizeofArray(pp->tree_linearization.op_list),
-                "Arbitrary size %lu is too small, number of operations is %d",
-                sizeofArray(pp->tree_linearization.op_list),
-                pp->tree_linearization.iter);
+  if (sz >= 8) {
+    for (int i = 0; i < sz; i += 8) {
+      const simde__m128i a = simde_mm_load_si128((const simde__m128i *)(av + i));
+      const simde__m128i b = simde_mm_load_si128((const simde__m128i *)(av + sz + i));
+      const simde__m128i m = simde_mm_srai_epi16(simde_mm_cvtepi8_epi16(simde_mm_loadl_epi64((const simde__m128i *)(beta + i))), 15);
+      const simde__m128i t = simde_mm_sub_epi16(simde_mm_xor_si128(a, m), m); // a for bit 1, -a for bit 0
+      simde_mm_store_si128((simde__m128i *)(out + i), simde_mm_subs_epi16(b, t));
+    }
   } else {
-    for (int i = 0; i < pp->tree_linearization.iter; i++) {
-      decoder_node_t *n = pp->tree_linearization.op_list[i].node;
-      switch (pp->tree_linearization.op_list[i].op_code) {
-        case POLAR_OP_CODE_LEFT:
-          applyFtoleft(pp, n, nr_polar_U);
-          break;
-        case POLAR_OP_CODE_RIGHT:
-          applyGtoright(pp, n, nr_polar_U);
-          break;
-        case POLAR_OP_CODE_BETA:
-          computeBeta(n);
-      }
+    for (int i = 0; i < sz; i++) {
+      const int16_t a = av[i];
+      const int t = beta[i] > 0 ? a : (int16_t)-a;
+      const int r = av[i + sz] - t;
+      out[i] = r > INT16_MAX ? INT16_MAX : r < INT16_MIN ? INT16_MIN : r;
+    }
+  }
+}
+
+// g with the left bits 0: b + a, saturated (to +-INT16_MAX on the scalar path, as the SC decoder always did); out may be av
+static inline void polar_g0(const int16_t *av, int16_t *out, const int sz)
+{
+  if (sz >= 8) {
+    for (int i = 0; i < sz; i += 8)
+      simde_mm_store_si128((simde__m128i *)(out + i),
+                           simde_mm_adds_epi16(simde_mm_load_si128((const simde__m128i *)(av + sz + i)),
+                                               simde_mm_load_si128((const simde__m128i *)(av + i))));
+  } else {
+    for (int i = 0; i < sz; i++) {
+      const int r = av[i + sz] + av[i];
+      out[i] = r > INT16_MAX ? INT16_MAX : r < -INT16_MAX ? -INT16_MAX : r;
+    }
+  }
+}
+
+// node bits: left half l xor r, right half r (in +-1: -1 when equal, +1 when different)
+static inline void polar_combine(const int8_t *restrict bl, const int8_t *restrict br, int8_t *restrict bv, const int sz)
+{
+  if (sz >= 8) {
+    for (int i = 0; i < sz; i += 8) {
+      uint64_t l, r;
+      memcpy(&l, bl + i, 8);
+      memcpy(&r, br + i, 8);
+      const uint64_t v = ~(l ^ r);
+      memcpy(bv + i, &v, 8);
+    }
+  } else {
+    for (int i = 0; i < sz; i++)
+      bv[i] = ~(bl[i] ^ br[i]);
+  }
+  memcpy(bv + sz, br, sz);
+}
+
+// u of a node from its bits x (in place, x in u): u = x G (G is its own inverse)
+static inline void polar_x_to_u(uint8_t *u, const int n)
+{
+  for (int s = 1; s < n; s <<= 1)
+    for (int j = 0; j < n; j += 2 * s)
+      for (int i = j; i < j + s; i++)
+        u[i] ^= u[i + s];
+}
+
+static inline void polar_bits_to_beta(const uint8_t *x, int8_t *beta, const int n)
+{
+  for (int i = 0; i < n; i++)
+    beta[i] = 2 * x[i] - 1;
+}
+
+static inline void polar_rate1(const polar_dec_op_t *op, uint8_t *U)
+{
+  const int n = 1 << op->level;
+  const int16_t *a = op->alpha;
+  uint8_t *u = U + op->first;
+  for (int i = 0; i < n; i++)
+    u[i] = a[i] <= 0;
+  if (op->beta)
+    polar_bits_to_beta(u, op->beta, n);
+  polar_x_to_u(u, n);
+}
+
+static inline void polar_rep(const polar_dec_op_t *op, uint8_t *U)
+{
+  const int n = 1 << op->level;
+  int16_t *a = op->alpha; // reduced in place: the node's LLRs are not used after this
+  for (int h = n >> 1; h > 0; h >>= 1)
+    polar_g0(a, a, h);
+  const uint8_t bit = a[0] <= 0;
+  U[op->first + n - 1] = bit;
+  if (op->beta)
+    memset(op->beta, bit ? 1 : -1, n);
+}
+
+static inline void polar_spc(const polar_dec_op_t *op, uint8_t *U)
+{
+  const int n = 1 << op->level;
+  const int16_t *a = op->alpha;
+  uint8_t *u = U + op->first;
+  int parity = 0, imin = 0, amin = INT32_MAX;
+  for (int i = 0; i < n; i++) {
+    u[i] = a[i] <= 0;
+    parity ^= u[i];
+    const int abs_a = a[i] < 0 ? -a[i] : a[i];
+    if (abs_a < amin) {
+      amin = abs_a;
+      imin = i;
+    }
+  }
+  u[imin] ^= parity;
+  if (op->beta)
+    polar_bits_to_beta(u, op->beta, n);
+  polar_x_to_u(u, n);
+}
+
+void generic_polar_decoder(const t_nrPolar_params *pp, uint8_t *nr_polar_U)
+{
+  const polar_dec_op_t *op = pp->dec_ops;
+  for (const polar_dec_op_t *end = op + pp->n_dec_ops; op < end; op++) {
+    const int sz = (1 << op->level) >> 1; // F, G, COMBINE: half the node (their level is >= 1)
+    switch (op->code) {
+      case POLAR_OP_F:
+        polar_f(op->alpha, op->alpha_out, sz);
+        break;
+      case POLAR_OP_G:
+        polar_g(op->alpha, op->beta_l, op->alpha_out, sz);
+        break;
+      case POLAR_OP_G0:
+        polar_g0(op->alpha, op->alpha_out, sz);
+        break;
+      case POLAR_OP_COMBINE:
+        polar_combine(op->beta_l, op->beta_r, op->beta, sz);
+        break;
+      case POLAR_OP_COMBINE0:
+        memcpy(op->beta, op->beta_r, sz);
+        memcpy(op->beta + sz, op->beta_r, sz);
+        break;
+      case POLAR_OP_RATE1:
+        polar_rate1(op, nr_polar_U);
+        break;
+      case POLAR_OP_REP:
+        polar_rep(op, nr_polar_U);
+        break;
+      case POLAR_OP_SPC:
+        polar_spc(op, nr_polar_U);
+        break;
     }
   }
 }
