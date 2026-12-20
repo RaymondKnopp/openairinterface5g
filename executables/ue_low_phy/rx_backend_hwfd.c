@@ -26,10 +26,6 @@ static int hwfd_start(void *ctx)
   ue_low_phy_hwfd_backend_t *c = ctx;
   AssertFatal(c->dev, "[ue-low-phy] hw-fd back end: set .dev before starting the device\n");
   const NR_DL_FRAME_PARMS *fp = &c->dev->fp;
-  if (fp->nb_antennas_rx != 1) {
-    LOG_E(PHY, "[ue-low-phy] hw-fd back end: one RX antenna only, not %d\n", fp->nb_antennas_rx);
-    return -1;
-  }
   if (!c->hw) {
     openair0_device_t *radio = c->dev->radio;
     c->hw = radio->get_internal_parameter ? radio->get_internal_parameter(HW_FD_RX_PARAMETER) : NULL;
@@ -37,12 +33,12 @@ static int hwfd_start(void *ctx)
   if (!c->hw) {
     LOG_E(PHY,
           "[ue-low-phy] hw-fd back end: the radio has no frequency-domain receiver (LimeSDR-Micro: load the VSPA "
-          "firmware limesdr-micro-iqplayer-ofdm)\n");
+          "firmware limesdr-micro-iqplayer-ofdm, -ofdm-rx2 for 2 RX antennas)\n");
     return -1;
   }
   c->bins = malloc16_clear(fp->ofdm_symbol_size * sizeof(c16_t));
   c->anchored = false;
-  LOG_I(PHY, "[ue-low-phy] hw-fd back end: %s\n", c->hw->name);
+  LOG_I(PHY, "[ue-low-phy] hw-fd back end: %s, %d RX antenna(s)\n", c->hw->name, fp->nb_antennas_rx);
   return 0;
 }
 
@@ -94,12 +90,17 @@ static void hwfd_timebase_changed(void *ctx, const ue_low_phy_timebase_t *tb, ui
       .ring_symbols = HWFD_RING_SYMBOLS,
       .anchor_ts = ts,
       .anchor_symbol = first_symbol,
+      .channels = fp->nb_antennas_rx,
   };
   c->bin_offset = abs(tb->bin_shift) + tb->bin_shift;
   c->anchored = c->hw->start(c->hw, &cfg) == 0;
   c->first_symbol = first_symbol;
   if (!c->anchored)
-    LOG_E(PHY, "[ue-low-phy] hw-fd back end: the radio refused the timeline (symbol %" PRIu64 " at %" PRId64 ")\n", first_symbol, ts);
+    LOG_E(PHY,
+          "[ue-low-phy] hw-fd back end: the radio refused the timeline (symbol %" PRIu64 " at %" PRId64 ", %d RX antenna(s))\n",
+          first_symbol,
+          ts,
+          fp->nb_antennas_rx);
   c->tb = *tb;
 }
 
@@ -125,30 +126,35 @@ static ue_low_phy_demod_status_t hwfd_demod(void *ctx, uint64_t k, int slot, int
     c->lost++;
     return UE_LOW_PHY_DEMOD_LOST;
   }
-  int64_t hw_ts = 0;
-  switch (c->hw->read(c->hw, k, c->bins, &hw_ts)) {
-    case HW_FD_RX_NOT_YET:
-      c->not_yet++;
-      return UE_LOW_PHY_DEMOD_NOT_YET;
-    case HW_FD_RX_LOST:
+  // The antennas' records come from separate pipelines of the radio: a symbol is ready once every antenna's is (one not
+  // there yet is asked for again, the ones read already are still in the radio's ring)
+  for (int a = 0; a < c->dev->fp.nb_antennas_rx; a++) {
+    int64_t hw_ts = 0;
+    switch (c->hw->read(c->hw, k, a, c->bins, &hw_ts)) {
+      case HW_FD_RX_NOT_YET:
+        c->not_yet++;
+        return UE_LOW_PHY_DEMOD_NOT_YET;
+      case HW_FD_RX_LOST:
+        c->lost++;
+        return UE_LOW_PHY_DEMOD_LOST;
+      case HW_FD_RX_READY:
+        break;
+    }
+    if (hw_ts != ts) {
+      // The radio's timeline and the device's disagree: never hand over a symbol from the wrong window
+      if (c->ts_mismatches++ < 10)
+        LOG_E(PHY,
+              "[ue-low-phy] hw-fd back end: symbol %" PRIu64 " antenna %d at %" PRId64 " from the radio, %" PRId64 " expected\n",
+              k,
+              a,
+              hw_ts,
+              ts);
       c->lost++;
       return UE_LOW_PHY_DEMOD_LOST;
-    case HW_FD_RX_READY:
-      break;
+    }
+    // the radio's bins are at the RX samples' scale (hw_fd_rx.h), as the software back end's (rx_backend.h)
+    memcpy(dst[a], c->bins + c->bin_offset, nbins_of(c->dev) * sizeof(c16_t));
   }
-  if (hw_ts != ts) {
-    // The radio's timeline and the device's disagree: never hand over a symbol from the wrong window
-    if (c->ts_mismatches++ < 10)
-      LOG_E(PHY,
-            "[ue-low-phy] hw-fd back end: symbol %" PRIu64 " at %" PRId64 " from the radio, %" PRId64 " expected\n",
-            k,
-            hw_ts,
-            ts);
-    c->lost++;
-    return UE_LOW_PHY_DEMOD_LOST;
-  }
-  // the radio's bins are at the RX samples' scale (hw_fd_rx.h), as the software back end's (rx_backend.h)
-  memcpy(dst[0], c->bins + c->bin_offset, nbins_of(c->dev) * sizeof(c16_t));
   c->symbols++;
   return UE_LOW_PHY_DEMOD_OK;
 }

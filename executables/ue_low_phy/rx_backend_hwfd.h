@@ -6,7 +6,7 @@
  * UE Low-PHY RX back end for radios that demodulate DL symbols themselves
  * (radio/COMMON/hw_fd_rx.h, e.g. the LimeSDR-Micro's LA9310 VSPA): the device's
  * timeline is forwarded to the radio, demod() takes the symbols it posted.
- * One RX antenna (the radio's RX channel 0).
+ * RX antennas: the radio's RX channels 0 .. nb_antennas_rx - 1 (as many as it demodulates).
  */
 
 #ifndef UE_LOW_PHY_RX_BACKEND_HWFD_H

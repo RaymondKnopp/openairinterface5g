@@ -1707,8 +1707,8 @@ struct FakeHwFdRx {
       return 0;
     };
     h.stop = [](hw_fd_rx_t *h) { static_cast<FakeHwFdRx *>(h->priv)->stops++; };
-    h.read = [](hw_fd_rx_t *h, uint64_t k, c16_t *bins, int64_t *ts) {
-      return static_cast<FakeHwFdRx *>(h->priv)->read(k, bins, ts);
+    h.read = [](hw_fd_rx_t *h, uint64_t k, int channel, c16_t *bins, int64_t *ts) {
+      return static_cast<FakeHwFdRx *>(h->priv)->read(k, channel, bins, ts);
     };
     h.next_symbol = [](hw_fd_rx_t *h, uint64_t *k) {
       *k = static_cast<FakeHwFdRx *>(h->priv)->next;
@@ -1727,9 +1727,9 @@ struct FakeHwFdRx {
         t += s.second;
     return t;
   }
-  hw_fd_rx_result_t read(uint64_t k, c16_t *bins, int64_t *ts)
+  hw_fd_rx_result_t read(uint64_t k, int channel, c16_t *bins, int64_t *ts)
   {
-    if (k < cfg.anchor_symbol)
+    if (k < cfg.anchor_symbol || channel >= (int)(cfg.channels ? cfg.channels : 1))
       return HW_FD_RX_LOST;
     const int64_t t = ts_of(k);
     if (ts)
@@ -1740,7 +1740,7 @@ struct FakeHwFdRx {
       return HW_FD_RX_READY;
     }
     win.resize(n);
-    if (!ue_low_phy_device_rx_copy(dev, 0, t + cp(k) - cfg.window_backoff, n, win.data()))
+    if (!ue_low_phy_device_rx_copy(dev, channel, t + cp(k) - cfg.window_backoff, n, win.data()))
       return HW_FD_RX_LOST;
     dft_pruned(get_dft(n), (int16_t *)win.data(), (int16_t *)bins, n - cfg.active_bins / 2, cfg.active_bins, DFT_PRUNE_PACKED);
     return HW_FD_RX_READY;

@@ -270,6 +270,7 @@ static int hw_start(hw_fd_rx_t* h, const hw_fd_rx_config_t* c)
   cfg.ringSymbols = c->ring_symbols;
   cfg.anchorTimestamp = c->anchor_ts;
   cfg.anchorSymbol = c->anchor_symbol;
+  cfg.channels = c->channels ? c->channels : 1;
   const OpStatus st = r->Start(cfg);
   if (st != OpStatus::Success) {
     LOG_E(HW, "hw_fd_rx: start failed (%d)\n", (int)st);
@@ -288,11 +289,11 @@ static void hw_stop(hw_fd_rx_t* h)
   static_cast<IOFDMReceiver*>(h->priv)->Stop();
 }
 
-static hw_fd_rx_result_t hw_read(hw_fd_rx_t* h, uint64_t symbol, c16_t* bins, int64_t* ts)
+static hw_fd_rx_result_t hw_read(hw_fd_rx_t* h, uint64_t symbol, int channel, c16_t* bins, int64_t* ts)
 {
   IOFDMReceiver* r = static_cast<IOFDMReceiver*>(h->priv);
   uint64_t t = 0;
-  switch (r->Read(symbol, reinterpret_cast<complex16_t*>(bins), &t)) {
+  switch (r->ReadChannel(symbol, (uint8_t)channel, reinterpret_cast<complex16_t*>(bins), &t)) {
     case IOFDMReceiver::ReadResult::Ready:
       if (ts)
         *ts = (int64_t)t;
@@ -330,7 +331,8 @@ static void* trx_lms7002m_get_internal_parameter(char* id)
 {
   if (strcmp(id, HW_FD_RX_PARAMETER) != 0)
     return nullptr;
-  // Only with firmware that demodulates (LimeSDR-Micro: limesdr-micro-iqplayer-ofdm loaded in the VSPA)
+  // Only with firmware that demodulates (LimeSDR-Micro: limesdr-micro-iqplayer-ofdm loaded in the VSPA, or
+  // limesdr-micro-iqplayer-ofdm-rx2 for two RX channels)
   hw_fd_rx.priv = hw_receiver();
   return hw_fd_rx.priv ? &hw_fd_rx : nullptr;
 }

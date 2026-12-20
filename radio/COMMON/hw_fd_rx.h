@@ -3,7 +3,7 @@
  */
 
 /*
- * Hardware frequency-domain receiver of a radio: CP removal + FFT of RX channel 0 in the
+ * Hardware frequency-domain receiver of a radio: CP removal + FFT of its first RX channels in the
  * radio's own pipeline (e.g. the LimeSDR-Micro's LA9310 VSPA), next to its time-domain
  * stream, which keeps running. A radio library that has one returns it from
  * openair0_device.get_internal_parameter(HW_FD_RX_PARAMETER), NULL otherwise.
@@ -12,7 +12,8 @@
  * anchor_symbol's CP starts at anchor_ts, the following ones follow back to back with
  * the CP pattern of the configuration. For every symbol whose FFT window (fft_size
  * samples from window_backoff before the end of its CP) the radio received, it keeps
- * the active bins until read() takes them (ring_symbols of them at most).
+ * the active bins of each channel until read() takes them (ring_symbols of them at most).
+ * The channels share the timeline (and the shifts).
  *
  * Bins: unitary FFT (DFT / sqrt(N)) of the RX samples, at their scale, before any
  * phase compensation, in the packed fftshifted layout: bins[j] is FFT bin
@@ -37,6 +38,7 @@ typedef struct {
   uint32_t ring_symbols; ///< power of 2: how far behind read() can be
   int64_t anchor_ts; ///< radio RX timestamp of the CP start of anchor_symbol
   uint64_t anchor_symbol; ///< absolute symbol index
+  uint32_t channels; ///< RX channels demodulated: the radio's 0 .. channels - 1 (0: channel 0 only)
 } hw_fd_rx_config_t;
 
 typedef enum {
@@ -54,8 +56,8 @@ struct hw_fd_rx_s {
   /// demodulated from_symbol (see next_symbol()). 0 on success.
   int (*shift)(hw_fd_rx_t *h, uint64_t from_symbol, int32_t delta);
   void (*stop)(hw_fd_rx_t *h);
-  /// Takes symbol's bins (active_bins of them); ts (optional) receives its CP start timestamp.
-  hw_fd_rx_result_t (*read)(hw_fd_rx_t *h, uint64_t symbol, c16_t *bins, int64_t *ts);
+  /// Takes symbol's bins (active_bins of them) of RX channel channel; ts (optional) receives its CP start timestamp.
+  hw_fd_rx_result_t (*read)(hw_fd_rx_t *h, uint64_t symbol, int channel, c16_t *bins, int64_t *ts);
   /// The next symbol the radio will demodulate (every earlier one is done). 0 on success.
   int (*next_symbol)(hw_fd_rx_t *h, uint64_t *symbol);
   void *priv;
