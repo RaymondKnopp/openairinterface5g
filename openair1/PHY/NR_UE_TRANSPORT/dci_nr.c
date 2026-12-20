@@ -51,116 +51,86 @@
 // after removing the 3 DMRS RE, the RB contains 9 RE with PDCCH
 #define RE_PER_RB_OUT_DMRS 9
 
-static void nr_pdcch_demapping_deinterleaving(uint32_t coreset_nbr_rb,
-                                              c16_t *llr,
-                                              c16_t *e_rx,
-                                              uint8_t coreset_time_dur,
-                                              uint8_t reg_bundle_size_L_in,
-                                              uint8_t coreset_interleaver_size_R,
-                                              uint16_t n_shift,
-                                              uint8_t number_of_candidates,
-                                              uint16_t *CCE,
-                                              uint8_t *L,
-                                              int llr_stride_per_symbol,
-					      int pscch_processing)
+/* REG bundle interleaver of a CORESET (38.211 7.3.2.2): bundle j (CCE j / bundles_per_cce) is at position f[j], in
+ * units of REG bundles of the first CORESET symbol. Returns the number of bundles. */
+static int nr_pdcch_bundle_interleaver(int coreset_nbr_rb,
+                                       int coreset_time_dur,
+                                       int reg_bundle_size_L_in,
+                                       int coreset_interleaver_size_R,
+                                       int n_shift,
+                                       int *B_rb,
+                                       int *bundles_per_cce,
+                                       int f[])
 {
-  /*
-   * This function will do demapping and deinterleaving from llr containing demodulated symbols
-   * Demapping will regroup in REG and bundles
-   * Deinterleaving will order the bundles
-   *
-   * In the following example we can see the process. The llr contains the demodulated IQs, but they are not ordered from
-   REG 0,1,2,..
-   * In e_rx (z) we will order the REG ids and group them into bundles.
-   * Then we will put the bundles in the correct order as indicated in subclause 7.3.2.2
-   *
-   llr --------------------------> e_rx (z) ----> e_rx (z)
-   |   ...
-   |   ...
-   |   REG 26
-   symbol 2    |   ...
-   |   ...
-   |   REG 5
-   |   REG 2
-
-   |   ...
-   |   ...
-   |   REG 25
-   symbol 1    |   ...
-   |   ...
-   |   REG 4
-   |   REG 1
-
-   |   ...
-   |   ...                           ...              ...
-   |   REG 24 (bundle 7)             ...              ...
-   symbol 0    |   ...                           bundle 3         bundle 6
-   |   ...                           bundle 2         bundle 1
-   |   REG 3                         bundle 1         bundle 7
-   |   REG 0  (bundle 0)             bundle 0         bundle 0
-
-  */
   const int N_regs = coreset_nbr_rb * coreset_time_dur;
   /* interleaving will be done only if reg_bundle_size_L != 0 */
-  const int coreset_C = (reg_bundle_size_L_in != 0) ? (uint32_t)(N_regs / (coreset_interleaver_size_R * reg_bundle_size_L_in)) : 0;
-  const int coreset_interleaved = (reg_bundle_size_L_in != 0) ? 1 : 0;
-  const int reg_bundle_size_L = (reg_bundle_size_L_in != 0) ? reg_bundle_size_L_in : 6;
-
-  int B_rb = reg_bundle_size_L / coreset_time_dur; // nb of RBs occupied by each REG bundle
-  int num_bundles_per_cce = 6 / reg_bundle_size_L;
-  int n_cce = N_regs / 6;
-  int max_bundles = n_cce * num_bundles_per_cce;
-  int f_bundle_j_list[max_bundles];
-  // for each bundle
-  int c = 0, r = 0, f_bundle_j = 0;
-  for (int nb = 0; nb < max_bundles && pscch_processing == 0; nb++) {
-    if (coreset_interleaved == 0)
-      f_bundle_j = nb;
-    else {
+  const int interleaved = reg_bundle_size_L_in != 0;
+  const int reg_bundle_size_L = interleaved ? reg_bundle_size_L_in : 6;
+  const int coreset_C = interleaved ? N_regs / (coreset_interleaver_size_R * reg_bundle_size_L) : 0;
+  *B_rb = reg_bundle_size_L / coreset_time_dur; // nb of RBs occupied by each REG bundle
+  *bundles_per_cce = NR_NB_REG_PER_CCE / reg_bundle_size_L;
+  const int n_bundles = N_regs / NR_NB_REG_PER_CCE * *bundles_per_cce;
+  for (int j = 0, r = 0, c = 0; j < n_bundles; j++) {
+    if (!interleaved) {
+      f[j] = j;
+    } else {
       if (r == coreset_interleaver_size_R) {
         r = 0;
         c++;
       }
-      f_bundle_j = ((r * coreset_C) + c + n_shift) % (N_regs / reg_bundle_size_L);
+      f[j] = (r * coreset_C + c + n_shift) % (N_regs / reg_bundle_size_L);
       r++;
     }
-    f_bundle_j_list[nb] = f_bundle_j;
   }
+  return n_bundles;
+}
 
-  // Get cce_list indices by bundle index in ascending order
-  int f_bundle_j_list_ord[number_of_candidates][max_bundles];
-  for (int c_id = 0; c_id < number_of_candidates && pscch_processing == 0; c_id++) {
-    int start_bund_cand = CCE[c_id] * num_bundles_per_cce;
-    int max_bund_per_cand = L[c_id] * num_bundles_per_cce;
-    int f_bundle_j_list_id = 0;
-    for (int nb = 0; nb < max_bundles; nb++) {
-      for (int bund_cand = start_bund_cand; bund_cand < start_bund_cand + max_bund_per_cand; bund_cand++) {
-        if (f_bundle_j_list[bund_cand] == nb) {
-          f_bundle_j_list_ord[c_id][f_bundle_j_list_id] = nb;
-          f_bundle_j_list_id++;
-        }
-      }
+/* The E = L * 108 rate-matched LLRs of one PDCCH candidate, in one pass over its REs: demapping (the candidate's REG
+ * bundles in increasing frequency, one CORESET symbol after the other, 38.211 7.3.2.5), clipping to [-32, 31] and
+ * unscrambling (38.211 7.3.2.3, seq = the candidate's scrambling sequence).
+ * llr: the compensated REs of the CORESET (9 per RB), llr_stride REs per symbol. */
+static void nr_pdcch_candidate_llr(const c16_t *llr,
+                                   int llr_stride,
+                                   int coreset_time_dur,
+                                   int B_rb,
+                                   int bundles_per_cce,
+                                   const int f[],
+                                   int cce,
+                                   int L,
+                                   const uint32_t *seq,
+                                   int16_t *z)
+{
+  const int nb = L * bundles_per_cce;
+  int pos[nb];
+  for (int b = 0; b < nb; b++) { // the candidate's bundle positions in increasing order
+    const int v = f[cce * bundles_per_cce + b];
+    int i = b;
+    for (; i > 0 && pos[i - 1] > v; i--)
+      pos[i] = pos[i - 1];
+    pos[i] = v;
+  }
+  const int chunk = B_rb * RE_PER_RB_OUT_DMRS;
+  c16_t *e = (c16_t *)z;
+  for (int s = 0; s < coreset_time_dur; s++) {
+    for (int b = 0; b < nb; b++) {
+      memcpy(e, llr + pos[b] * chunk + s * llr_stride, chunk * sizeof(*e));
+      e += chunk;
     }
   }
-
-  int rb_count = 0;
-  for (int c_id = 0; c_id < number_of_candidates; c_id++) {
-    for (int symbol_idx = 0; symbol_idx < coreset_time_dur; symbol_idx++) {
-      if (pscch_processing == 0) {
-        for (int cce_count = 0; cce_count < L[c_id]; cce_count++) {
-          for (int k = 0; k < NR_NB_REG_PER_CCE / reg_bundle_size_L; k++) { // loop over REG bundles
-            int f = f_bundle_j_list_ord[c_id][k + NR_NB_REG_PER_CCE * cce_count / reg_bundle_size_L];
-            c16_t *in = llr + f * B_rb * RE_PER_RB_OUT_DMRS + symbol_idx * llr_stride_per_symbol;
-            // loop over the RBs of the bundle
-            memcpy(e_rx + RE_PER_RB_OUT_DMRS * rb_count, in, B_rb * RE_PER_RB_OUT_DMRS * sizeof(*e_rx));
-            rb_count += B_rb;
-          }
-	}
-      } // pscch_processing == 0
-      else { //this will need to be changed a bit when we scan for multiple SCI
-        memcpy(e_rx,llr,coreset_nbr_rb*coreset_time_dur*RE_PER_RB_OUT_DMRS*sizeof(uint32_t)); // DIAG: was llr+9*nrb (skipped sym0, read OOB)
-      }
-    }
+  const int E = L * 108;
+  const simde__m128i bits = simde_mm_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128);
+  const simde__m128i lo = simde_mm_set1_epi16(-32), hi = simde_mm_set1_epi16(31);
+  int i = 0;
+  for (; i + 8 <= E; i += 8) {
+    const simde__m128i m =
+        simde_mm_cmpeq_epi16(simde_mm_and_si128(simde_mm_set1_epi16((seq[i >> 5] >> (i & 31)) & 0xff), bits), bits);
+    simde__m128i x = simde_mm_loadu_si128((simde__m128i *)(z + i));
+    x = simde_mm_min_epi16(simde_mm_max_epi16(x, lo), hi);
+    simde_mm_storeu_si128((simde__m128i *)(z + i), simde_mm_sub_epi16(simde_mm_xor_si128(x, m), m));
+  }
+  for (; i < E; i++) {
+    const int16_t x = max(-32, min(z[i], 31));
+    z[i] = (seq[i >> 5] >> (i & 31)) & 1 ? -x : x;
   }
 }
 
@@ -360,7 +330,10 @@ static void nr_rx_pdcch_symbol(PHY_VARS_NR_UE *ue,
     nr_pdcch_detection_mrc(fp->nb_antennas_rx, rx_comp_sz, rxdataF_comp);
   }
   UEscopeCopy(ue, pdcchRxdataF_comp, rxdataF_comp[0], sizeof(c16_t), 1, llr_size_symbol, 0);
-  nr_pdcch_llr(llr_size_symbol, rxdataF_comp[0], llr);
+  if (pscch_processing)
+    nr_pdcch_llr(llr_size_symbol, rxdataF_comp[0], llr);
+  else
+    memcpy(llr, rxdataF_comp[0], llr_size_symbol * sizeof(*llr));
 }
 
 static bool is_start_symbol_in_ss(const fapi_nr_dl_config_dci_dl_pdu_rel15_t *ss, const int symbol, const int nb_symb_slot)
@@ -486,11 +459,26 @@ static uint32_t nr_pdcch_decode_candidate(c16_t *e_rx,
 }
 
 static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
-                                      c16_t *pdcch_e_rx,
+                                      const c16_t *llr,
+                                      int llr_stride,
+                                      int n_rb,
                                       fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15,
                                       fapi_nr_dci_indication_t *dci_ind)
 {
-  int e_rx_cand_idx = 0;
+  const int dur = rel15->coreset.duration;
+  int f[n_rb * dur / NR_NB_REG_PER_CCE * NR_NB_REG_PER_CCE];
+  int B_rb, bundles_per_cce;
+  nr_pdcch_bundle_interleaver(n_rb,
+                              dur,
+                              rel15->coreset.RegBundleSize,
+                              rel15->coreset.InterleaverSize,
+                              rel15->coreset.ShiftIndex,
+                              &B_rb,
+                              &bundles_per_cce,
+                              f);
+  // c_init in 38.211 7.3.2.3, the same for all the candidates
+  const uint32_t *seq = gold_cache((((uint32_t)rel15->coreset.scrambling_rnti << 16) + rel15->coreset.pdcch_dmrs_scrambling_id) % (1U << 31),
+                                   (16 * 108 + 31) / 32);
   // if DCI for SIB we don't break after finding 1st DCI with that RNTI
   // there might be SIB1 and otherSIB in the same slot with the same length
   bool is_SI = rel15->rnti == SI_RNTI;
@@ -498,9 +486,10 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
   for (int j = 0; j < rel15->number_of_candidates; j++) {
     int CCEind = rel15->CCE[j];
     int L = rel15->L[j];
+    __attribute__((aligned(16))) int16_t e[16 * 108];
+    bool have_e = false;
 
     // Loop over possible DCI lengths
-    
     for (int k = 0; k < rel15->num_dci_options; k++) {
       // skip this candidate if we've already found one with the
       // same rnti and size at a different aggregation level
@@ -515,24 +504,21 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
         continue;
       uint64_t dci_estimation[2] = {0};
       LOG_D(NR_PHY_DCI,
-            "%4i.%2i Trying DCI candidate %d of %d number of candidates, CCE %d (%d), L %d, length %d, format %d\n",
+            "%4i.%2i Trying DCI candidate %d of %d number of candidates, CCE %d, L %d, length %d, format %d\n",
             proc->frame_rx,
             proc->nr_slot_rx,
             j,
             rel15->number_of_candidates,
             CCEind,
-            e_rx_cand_idx,
             L,
             dci_length,
             rel15->dci_format_options[k]);
 
-      const uint32_t crc = nr_pdcch_decode_candidate(&pdcch_e_rx[e_rx_cand_idx],
-                                                     rel15,
-                                                     L,
-                                                     dci_length,
-                                                     L * 108,
-                                                     NR_POLAR_DCI_MESSAGE_TYPE,
-                                                     dci_estimation);
+      if (!have_e) {
+        nr_pdcch_candidate_llr(llr, llr_stride, dur, B_rb, bundles_per_cce, f, CCEind, L, seq, e);
+        have_e = true;
+      }
+      const uint32_t crc = polar_decoder_int16(e, dci_estimation, 1, NR_POLAR_DCI_MESSAGE_TYPE, dci_length, L);
 
       rnti_t n_rnti = rel15->rnti;
       if (crc == n_rnti) {
@@ -575,7 +561,6 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
               rel15->dci_format_options[k]);
       }
     }
-    e_rx_cand_idx += RE_PER_RB_OUT_DMRS * L * 6; // e_rx index for next candidate (L CCEs, 6 REGs per CCE and 9 REs per REG )
   }
 }
 
@@ -679,26 +664,13 @@ void nr_pdcch_dci_indication(const UE_nr_rxtx_proc_t *proc,
       n_rb = rel15->coreset.frequency_domain_resource[1];
     }
     for (int m = 0; m < num_monitoring_occ; m++) {
-      /// PDCCH/DCI e-sequence (input to rate matching).
-      c16_t pdcch_e_rx[NR_MAX_PDCCH_SIZE];
-
-      nr_pdcch_demapping_deinterleaving(n_rb,
-                                        llr[ss_idx][m],
-                                        pdcch_e_rx,
-                                        rel15->coreset.duration,
-                                        rel15->coreset.RegBundleSize,
-                                        rel15->coreset.InterleaverSize,
-                                        rel15->coreset.ShiftIndex,
-                                        rel15->number_of_candidates,
-                                        rel15->CCE,
-                                        rel15->L,
-                                        llr_stride,
-                                        sci_indication);
-
-      if (sci_indication)
+      if (sci_indication) { // the whole CORESET, one PSCCH candidate for now
+        c16_t pdcch_e_rx[NR_MAX_PDCCH_SIZE];
+        memcpy(pdcch_e_rx, llr[ss_idx][m], n_rb * rel15->coreset.duration * RE_PER_RB_OUT_DMRS * sizeof(*pdcch_e_rx));
         nr_sci_decoding_procedure(proc, pdcch_e_rx, rel15, &sci_ind, ss_idx);
-      else
-        nr_dci_decoding_procedure(proc, pdcch_e_rx, rel15, &dci_ind);
+      } else {
+        nr_dci_decoding_procedure(proc, llr[ss_idx][m], llr_stride, n_rb, rel15, &dci_ind);
+      }
     }
   }
 
