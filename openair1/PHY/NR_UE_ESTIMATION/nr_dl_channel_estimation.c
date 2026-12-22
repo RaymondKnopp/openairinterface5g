@@ -676,23 +676,6 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
   return(0);
 }
 
-/* Accumulates the DMRS statistics of one RB from its 3 least-squares estimates (see nr_pdcch_dmrs_rb_stats_t).
- * The lag-1 correlation keeps the phase rotation between DMRS REs due to delay, which is the same for all
- * antennas and REG bundles, so it can be summed coherently over antennas, symbols and bundles (even with a
- * different precoder per bundle). Where the expected DMRS is absent (empty REGs, other UE's PDCCH with a
- * different scrambling ID), the estimates have random phases and the correlation averages out. */
-static inline void pdcch_dmrs_rb_stats(nr_pdcch_dmrs_rb_stats_t *st, const c16_t h[3])
-{
-  const float e0 = (float)h[0].r * h[0].r + (float)h[0].i * h[0].i;
-  const float e1 = (float)h[1].r * h[1].r + (float)h[1].i * h[1].i;
-  const float e2 = (float)h[2].r * h[2].r + (float)h[2].i * h[2].i;
-  // h0 h1* + h1 h2*
-  st->c_re += (float)h[0].r * h[1].r + (float)h[0].i * h[1].i + (float)h[1].r * h[2].r + (float)h[1].i * h[2].i;
-  st->c_im += (float)h[0].i * h[1].r - (float)h[0].r * h[1].i + (float)h[1].i * h[2].r - (float)h[1].r * h[2].i;
-  st->ep += 0.5f * e0 + e1 + 0.5f * e2;
-  st->e += e0 + e1 + e2;
-}
-
 void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
                                  int nb_rb_coreset,
                                  int coreset_start_rb,
@@ -751,7 +734,7 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
     h[2] = c16mulShift(*pil++, rxF[k], 15);
     multadd_real_vector_complex_scalar(fr, h[2], dl_ch, 16);
     if (dmrs_stats)
-      pdcch_dmrs_rb_stats(&dmrs_stats[0], h);
+      nr_pdcch_dmrs_rb_stats_add(&dmrs_stats[0], h);
     dl_ch += 12;
     k += 4;
 
@@ -767,7 +750,7 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
       h[2] = c16mulShift(*pil++, rxF[k], 15);
       multadd_real_vector_complex_scalar(fr, h[2], dl_ch, 16);
       if (dmrs_stats)
-        pdcch_dmrs_rb_stats(&dmrs_stats[pilot_cnt / 3], h);
+        nr_pdcch_dmrs_rb_stats_add(&dmrs_stats[pilot_cnt / 3], h);
       dl_ch += 12;
       k += 4;
     }
@@ -784,7 +767,7 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
       if (pilot_cnt % 3 == 2) {
         if (dmrs_stats)
-          pdcch_dmrs_rb_stats(&dmrs_stats[pilot_cnt / 3], h);
+          nr_pdcch_dmrs_rb_stats_add(&dmrs_stats[pilot_cnt / 3], h);
         ch.r = ch_sum.r / 3;
         ch.i = ch_sum.i / 3;
         // Replicate the RB average exactly, without the unity filter's fixed-point truncation.

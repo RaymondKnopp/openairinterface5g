@@ -33,6 +33,23 @@ typedef struct {
   float e; ///< DMRS energy |h0|^2 + |h1|^2 + |h2|^2
 } nr_pdcch_dmrs_rb_stats_t;
 
+/* Accumulates the DMRS statistics of one RB from its 3 least-squares estimates (see nr_pdcch_dmrs_rb_stats_t).
+ * The lag-1 correlation keeps the phase rotation between DMRS REs due to delay, which is the same for all
+ * antennas and REG bundles, so it can be summed coherently over antennas, symbols and bundles (even with a
+ * different precoder per bundle). Where the expected DMRS is absent (empty REGs, other UE's PDCCH with a
+ * different scrambling ID), the estimates have random phases and the correlation averages out. */
+static inline void nr_pdcch_dmrs_rb_stats_add(nr_pdcch_dmrs_rb_stats_t *st, const c16_t h[3])
+{
+  const float e0 = (float)h[0].r * h[0].r + (float)h[0].i * h[0].i;
+  const float e1 = (float)h[1].r * h[1].r + (float)h[1].i * h[1].i;
+  const float e2 = (float)h[2].r * h[2].r + (float)h[2].i * h[2].i;
+  // h0 h1* + h1 h2*
+  st->c_re += (float)h[0].r * h[1].r + (float)h[0].i * h[1].i + (float)h[1].r * h[2].r + (float)h[1].i * h[2].i;
+  st->c_im += (float)h[0].i * h[1].r - (float)h[0].r * h[1].i + (float)h[1].i * h[2].r - (float)h[1].r * h[2].i;
+  st->ep += 0.5f * e0 + e1 + 0.5f * e2;
+  st->e += e0 + e1 + e2;
+}
+
 /*!
 \brief This function performs channel estimation including frequency and temporal interpolation
 \param dmrs_stats if not NULL, filled with nb_rb DMRS statistics (see nr_pdcch_dmrs_rb_stats_t)

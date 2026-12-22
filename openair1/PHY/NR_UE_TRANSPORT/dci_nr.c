@@ -327,6 +327,97 @@ static void nr_pdcch_detection_mrc(int nb_ant, int sz, c16_t rxdataF_comp[][sz])
   }
 }
 
+/* One CORESET symbol of PDCCH, from the received REs to the compensated REs (9 per RB, increasing frequency), in two
+ * passes over the CORESET RBs. The channel estimate is constant over an RB: the average of its 3 DMRS (38.211
+ * 7.4.1.3.2), as in nr_pdcch_channel_estimation() without CH_INTERP. Pass 1 estimates and measures the channel level,
+ * pass 2 compensates the RB's REs with the conjugate estimate, combines the RX antennas and keeps the data REs.
+ * The RBs are those of the CORESET bitmap: bit g is RB rb_offset + 6 g of the BWP (38.331 frequencyDomainResources).
+ * If dmrs_stats is not NULL, it receives the DMRS statistics of each RB, summed over the RX antennas.
+ * Returns the number of REs written. */
+static int nr_pdcch_symbol_comp(int nb_rx,
+                                int symb_sz,
+                                const c16_t rxdataF[][symb_sz],
+                                const uint32_t *gold,
+                                const uint8_t *freq_dom,
+                                int rb_offset,
+                                int bwp_start,
+                                int dmrs_ref,
+                                c16_t *out,
+                                nr_pdcch_dmrs_rb_stats_t *dmrs_stats)
+{
+  int rbs[45 * 6]; // 45 groups of 6 RBs at most
+  int n = 0;
+  for (int g = 0; g < 45; g++)
+    if (freq_dom[g / 8] & (1 << (7 - (g & 7))))
+      for (int rb = 0; rb < 6; rb++)
+        rbs[n++] = rb_offset + 6 * g + rb;
+  if (n == 0)
+    return 0;
+
+  // pass 1: per RB, its 3 DMRS (subcarriers 1, 5, 9; the conjugate QPSK of 38.211 7.4.1.3.1, as get_modulated()),
+  // then per antenna the 3 least-squares estimates (c16mulShift() by 15) and their average
+  c16_t h[nb_rx][n];
+  uint64_t energy[nb_rx];
+  memset(energy, 0, sizeof(energy));
+  const uint8_t *g8 = (const uint8_t *)gold;
+  for (int k = 0; k < n; k++) {
+    int pr[3], pi[3];
+    for (int m = 0; m < 3; m++) {
+      const int idx = (dmrs_ref + rbs[k]) * 3 + m;
+      const int b = g8[idx >> 2] >> ((idx * 2) & 7);
+      pr[m] = b & 1 ? -23170 : 23170;
+      pi[m] = b & 2 ? 23170 : -23170;
+    }
+    if (dmrs_stats)
+      dmrs_stats[k] = (nr_pdcch_dmrs_rb_stats_t){0};
+    for (int a = 0; a < nb_rx; a++) {
+      const c16_t *y = rxdataF[a] + (bwp_start + rbs[k]) * NR_NB_SC_PER_RB;
+      c16_t ls[3];
+      int sr = 0, si = 0;
+      for (int m = 0; m < 3; m++) {
+        const c16_t ym = y[1 + 4 * m];
+        ls[m] = (c16_t){.r = (int16_t)((pr[m] * ym.r - pi[m] * ym.i) >> 15), .i = (int16_t)((pr[m] * ym.i + pi[m] * ym.r) >> 15)};
+        sr += ls[m].r;
+        si += ls[m].i;
+      }
+      if (dmrs_stats)
+        nr_pdcch_dmrs_rb_stats_add(&dmrs_stats[k], ls);
+      const c16_t hk = {.r = sr / 3, .i = si / 3};
+      h[a][k] = hk;
+      energy[a] += (uint64_t)RE_PER_RB_OUT_DMRS * ((int32_t)hk.r * hk.r + (int32_t)hk.i * hk.i);
+    }
+  }
+  int log2_maxh = 0;
+  uint64_t max_energy = 0;
+  for (int a = 0; a < nb_rx; a++)
+    max_energy = max(max_energy, energy[a]);
+  // the mean squared estimate over the data REs, the largest over the antennas (nr_channel_level())
+  const uint32_t avg = (max_energy + n * RE_PER_RB_OUT_DMRS / 2) / (n * RE_PER_RB_OUT_DMRS);
+  log2_maxh = log2_approx(avg) / 2 + 5;
+
+  // pass 2: compensation of all the RB's REs, MRC, then the 9 data REs kept (all but 1, 5, 9)
+  for (int k = 0; k < n; k++) {
+    simde__m128i c[3] = {simde_mm_setzero_si128(), simde_mm_setzero_si128(), simde_mm_setzero_si128()};
+    for (int a = 0; a < nb_rx; a++) {
+      const simde__m128i hv = simde_mm_set1_epi32(*(const int32_t *)&h[a][k]);
+      const c16_t *y = rxdataF[a] + (bwp_start + rbs[k]) * NR_NB_SC_PER_RB;
+      for (int j = 0; j < 3; j++) {
+        const simde__m128i p = oai_mm_cpx_mult_conj(hv, simde_mm_loadu_si128((const simde__m128i *)(y + 4 * j)), log2_maxh);
+        c[j] = a == 0 ? p : simde_mm_adds_epi16(simde_mm_srai_epi16(c[j], 1), simde_mm_srai_epi16(p, 1));
+      }
+    }
+    // REs 0 2 3 4 | 6 7 8 10 | 11
+    c16_t *o = out + k * RE_PER_RB_OUT_DMRS;
+    const simde__m128i o0 = simde_mm_insert_epi32(simde_mm_shuffle_epi32(c[0], SIMDE_MM_SHUFFLE(0, 3, 2, 0)), simde_mm_cvtsi128_si32(c[1]), 3);
+    const simde__m128i o1 = simde_mm_unpacklo_epi64(simde_mm_unpackhi_epi64(c[1], c[1]), simde_mm_shuffle_epi32(c[2], SIMDE_MM_SHUFFLE(0, 0, 2, 0)));
+    simde_mm_storeu_si128((simde__m128i *)o, o0);
+    simde_mm_storeu_si128((simde__m128i *)(o + 4), o1);
+    const int32_t o2 = simde_mm_extract_epi32(c[2], 3);
+    memcpy(o + 8, &o2, sizeof(o2));
+  }
+  return n * RE_PER_RB_OUT_DMRS;
+}
+
 /* Produce LLRs from received PDCCH signal */
 static void nr_rx_pdcch_symbol(PHY_VARS_NR_UE *ue,
                                const UE_nr_rxtx_proc_t *proc,
@@ -356,10 +447,24 @@ static void nr_rx_pdcch_symbol(PHY_VARS_NR_UE *ue,
   int dmrs_ref = 0;
   if (coreset->CoreSetType == NFAPI_NR_CSET_CONFIG_PDCCH_CONFIG)
     dmrs_ref = phy_pdcch_config->pdcch_config[ss_idx].BWPStart;
+  const uint32_t *gold = nr_gold_pdcch(fp->N_RB_DL, fp->symbols_per_slot, scrambling_id, proc->nr_slot_rx, symbol);
+  if (!pscch_processing) {
+    const int n_re = nr_pdcch_symbol_comp(fp->nb_antennas_rx,
+                                          fp->ofdm_symbol_size,
+                                          rxdataF,
+                                          gold,
+                                          coreset->frequency_domain_resource,
+                                          coreset->rb_offset,
+                                          phy_pdcch_config->pdcch_config[ss_idx].BWPStart,
+                                          dmrs_ref,
+                                          llr,
+                                          dmrs_stats);
+    UEscopeCopy(ue, pdcchRxdataF_comp, llr, sizeof(c16_t), 1, n_re, 0);
+    return;
+  }
   // generate pilot
   c16_t pilot[(n_rb + rb_offset + dmrs_ref) * 3] __attribute__((aligned(16)));
   // Note: pilot returned by the following function is already the complex conjugate of the transmitted DMRS
-  const uint32_t *gold = nr_gold_pdcch(fp->N_RB_DL, fp->symbols_per_slot, scrambling_id, proc->nr_slot_rx, symbol);
   const int pilot_rb_offset = pscch_processing ? rb_offset + dmrs_ref : 0;
   const int pilot_n_rb = pscch_processing ? n_rb : n_rb + rb_offset + dmrs_ref;
   nr_pdcch_dmrs_ref(gold, pilot + pilot_rb_offset * 3, pilot_n_rb);
@@ -414,10 +519,7 @@ static void nr_rx_pdcch_symbol(PHY_VARS_NR_UE *ue,
     nr_pdcch_detection_mrc(fp->nb_antennas_rx, rx_comp_sz, rxdataF_comp);
   }
   UEscopeCopy(ue, pdcchRxdataF_comp, rxdataF_comp[0], sizeof(c16_t), 1, llr_size_symbol, 0);
-  if (pscch_processing)
-    nr_pdcch_llr(llr_size_symbol, rxdataF_comp[0], llr);
-  else // clipped with the demapping of each candidate
-    memcpy(llr, rxdataF_comp[0], llr_size_symbol * sizeof(*llr));
+  nr_pdcch_llr(llr_size_symbol, rxdataF_comp[0], llr);
 }
 
 static bool is_start_symbol_in_ss(const fapi_nr_dl_config_dci_dl_pdu_rel15_t *ss, const int symbol, const int nb_symb_slot)
@@ -465,6 +567,47 @@ void set_first_last_pdcch_symb(const NR_UE_PDCCH_CONFIG *phy_pdcch_config, int n
   }
 }
 
+/* The REs of a CORESET symbol, and their DMRS statistics, depend only on the CORESET (RBs, DMRS, precoder granularity)
+ * and the BWP: copies them from an earlier search space of the slot that has them, if any. */
+static bool nr_pdcch_copy_coreset_symbol(const NR_UE_PDCCH_CONFIG *cfg,
+                                         int ss_idx,
+                                         int symbol,
+                                         int nb_symb_slot,
+                                         int num_monitoring_occ,
+                                         int max_symb,
+                                         int llr_size_symbol,
+                                         c16_t pdcch_llr[cfg->nb_search_space][num_monitoring_occ][max_symb * llr_size_symbol],
+                                         c16_t *llr,
+                                         const nr_pdcch_dmrs_rb_stats_t *dmrs_stats_all,
+                                         nr_pdcch_dmrs_rb_stats_t *dmrs_stats)
+{
+  const int max_rb = llr_size_symbol / RE_PER_RB_OUT_DMRS;
+  const fapi_nr_dl_config_dci_dl_pdu_rel15_t *ss = &cfg->pdcch_config[ss_idx];
+  for (int s = 0; s < ss_idx; s++) {
+    const fapi_nr_dl_config_dci_dl_pdu_rel15_t *o = &cfg->pdcch_config[s];
+    if (memcmp(o->coreset.frequency_domain_resource, ss->coreset.frequency_domain_resource, sizeof(ss->coreset.frequency_domain_resource))
+        || o->coreset.rb_offset != ss->coreset.rb_offset || o->coreset.pdcch_dmrs_scrambling_id != ss->coreset.pdcch_dmrs_scrambling_id
+        || o->coreset.CoreSetType != ss->coreset.CoreSetType || o->coreset.precoder_granularity != ss->coreset.precoder_granularity
+        || o->BWPStart != ss->BWPStart)
+      continue;
+    uint8_t start_symb[NR_SYMBOLS_PER_SLOT] = {0};
+    const int num_occ = get_pdcch_mon_occasions_slot(o, nb_symb_slot, start_symb);
+    for (int occ = 0; occ < num_occ; occ++) {
+      if (symbol >= start_symb[occ] && symbol < start_symb[occ] + o->coreset.duration) {
+        const int rel_symb = symbol - start_symb[occ];
+        int n_rb, cset_start;
+        get_coreset_rballoc(ss->coreset.frequency_domain_resource, &n_rb, &cset_start);
+        memcpy(llr, &pdcch_llr[s][occ][rel_symb * llr_size_symbol], n_rb * RE_PER_RB_OUT_DMRS * sizeof(*llr));
+        // same precoder granularity: the earlier search space has the statistics if this one needs them
+        if (dmrs_stats)
+          memcpy(dmrs_stats, dmrs_stats_all + ((s * num_monitoring_occ + occ) * max_symb + rel_symb) * max_rb, n_rb * sizeof(*dmrs_stats));
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /* Generates PDCCH LLRs from received symbol for each Search-Space */
 void nr_pdcch_generate_llr(PHY_VARS_NR_UE *ue,
                            const UE_nr_rxtx_proc_t *proc,
@@ -497,16 +640,22 @@ void nr_pdcch_generate_llr(PHY_VARS_NR_UE *ue,
         nr_pdcch_dmrs_rb_stats_t *st = NULL;
         if (dmrs_stats && nr_pdcch_dmrs_stats_enabled(&phy_pdcch_config->pdcch_config[ss_idx], pscch_processing))
           st = dmrs_stats + ((ss_idx * num_monitoring_occ + occ) * max_symb + rel_symb_monOcc) * max_rb;
-        nr_rx_pdcch_symbol(ue,
-                           proc,
-                           symbol,
-                           ss_idx,
-                           phy_data,
-                           llr_size_symbol,
-                           rxdataF,
-                           &pdcch_llr[ss_idx][occ][rel_symb_monOcc * llr_size_symbol],
-			   pscch_processing,
-                           st);
+        c16_t *llr = &pdcch_llr[ss_idx][occ][rel_symb_monOcc * llr_size_symbol];
+        // a search space on a CORESET symbol already processed reuses its REs
+        if (!pscch_processing
+            && nr_pdcch_copy_coreset_symbol(phy_pdcch_config,
+                                            ss_idx,
+                                            symbol,
+                                            ue->frame_parms.symbols_per_slot,
+                                            num_monitoring_occ,
+                                            max_symb,
+                                            llr_size_symbol,
+                                            pdcch_llr,
+                                            llr,
+                                            dmrs_stats,
+                                            st))
+          continue;
+        nr_rx_pdcch_symbol(ue, proc, symbol, ss_idx, phy_data, llr_size_symbol, rxdataF, llr, pscch_processing, st);
       }
     }
   }
