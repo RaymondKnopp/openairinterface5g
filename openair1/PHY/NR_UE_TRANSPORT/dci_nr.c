@@ -166,49 +166,54 @@ static bool nr_pdcch_dmrs_stats_enabled(const fapi_nr_dl_config_dci_dl_pdu_rel15
   return !pscch_processing && rel15->coreset.precoder_granularity == 0;
 }
 
-/** @param cand_bundles REG bundles of each candidate (from nr_pdcch_candidate_bundles()), unused for PSCCH
- *  @param B_rb number of RBs of a REG bundle in each CORESET symbol */
-static void nr_pdcch_demapping_deinterleaving(uint32_t coreset_nbr_rb,
-                                              c16_t *llr,
-                                              c16_t *e_rx,
-                                              uint8_t coreset_time_dur,
-                                              uint8_t number_of_candidates,
-                                              const nr_pdcch_cand_bundles_t *cand_bundles,
-                                              int B_rb,
-                                              int llr_stride_per_symbol,
-                                              int pscch_processing)
+/** @brief The E = L * 108 rate-matched LLRs of one PDCCH candidate, in one pass over its REs (TS 38.211 7.3.2.2,
+ * 7.3.2.3, 7.3.2.5): demapping, clipping to [-32, 31] and unscrambling
+ *
+ * llr holds, for each CORESET symbol (stride llr_stride_per_symbol), the compensated REs of the CORESET RBs in
+ * frequency order, 9 per RB (DMRS REs removed). REGs are numbered time first: REG n is RB n / D in symbol n % D, with
+ * D the CORESET duration. A REG bundle spans B_rb = L / D consecutive RBs in all D symbols (L: REG bundle size).
+ * The candidate's LLRs follow the PDCCH mapping (frequency first, then time): for symbol 0, the RBs of its bundles in
+ * ascending bundle order, then symbol 1, ...
+ *
+ * Example: D = 2, L = 6 (B_rb = 3), candidate with bundles 1 and 4
+ *   z = [sym 0: RBs 3-5, RBs 12-14][sym 1: RBs 3-5, RBs 12-14]
+ *
+ * @param cb REG bundles of the candidate, from nr_pdcch_candidate_bundles()
+ * @param seq scrambling sequence (c_init of 38.211 7.3.2.3), at least E bits
+ * @param z output: E LLRs
+ * @return E */
+static int nr_pdcch_candidate_llr(const c16_t *llr,
+                                  int llr_stride_per_symbol,
+                                  int coreset_time_dur,
+                                  int B_rb,
+                                  const nr_pdcch_cand_bundles_t *cb,
+                                  const uint32_t *seq,
+                                  int16_t *z)
 {
-  /*
-   * Demapping of the PDCCH candidates from the LLRs of the CORESET (TS 38.211 7.3.2.2, 7.3.2.5)
-   *
-   * llr holds, for each CORESET symbol (stride llr_stride_per_symbol), the LLRs of the CORESET RBs in
-   * frequency order, 9 per RB (DMRS REs removed). REGs are numbered time first: REG n is RB n / D in
-   * symbol n % D, with D the CORESET duration. A REG bundle spans B_rb = L / D consecutive RBs in all
-   * D symbols (L: REG bundle size); the bundles of a candidate are given by nr_pdcch_candidate_bundles().
-   *
-   * e_rx receives, for each candidate, its LLRs in the order of the PDCCH mapping (frequency first, then
-   * time): for symbol 0, the RBs of the candidate's bundles in ascending bundle order, then symbol 1, ...
-   *
-   * Example: D = 2, L = 6 (B_rb = 3), candidate with bundles 1 and 4
-   *   e_rx = [sym 0: RBs 3-5, RBs 12-14][sym 1: RBs 3-5, RBs 12-14]
-   */
-  int rb_count = 0;
-  for (int c_id = 0; c_id < number_of_candidates; c_id++) {
-    for (int symbol_idx = 0; symbol_idx < coreset_time_dur; symbol_idx++) {
-      if (pscch_processing == 0) {
-        const nr_pdcch_cand_bundles_t *cb = &cand_bundles[c_id];
-        for (int b = 0; b < cb->nb; b++) { // loop over REG bundles
-          c16_t *in = llr + cb->idx[b] * B_rb * RE_PER_RB_OUT_DMRS + symbol_idx * llr_stride_per_symbol;
-          // loop over the RBs of the bundle
-          memcpy(e_rx + RE_PER_RB_OUT_DMRS * rb_count, in, B_rb * RE_PER_RB_OUT_DMRS * sizeof(*e_rx));
-          rb_count += B_rb;
-        }
-      } else { //this will need to be changed a bit when we scan for multiple SCI
-        // DIAG: was llr+9*nrb (skipped sym0, read OOB)
-        memcpy(e_rx, llr, coreset_nbr_rb * coreset_time_dur * RE_PER_RB_OUT_DMRS * sizeof(uint32_t));
-      }
+  const int chunk = B_rb * RE_PER_RB_OUT_DMRS;
+  c16_t *e = (c16_t *)z;
+  for (int symbol_idx = 0; symbol_idx < coreset_time_dur; symbol_idx++) {
+    for (int b = 0; b < cb->nb; b++) {
+      memcpy(e, llr + cb->idx[b] * chunk + symbol_idx * llr_stride_per_symbol, chunk * sizeof(*e));
+      e += chunk;
     }
   }
+  const int E = 2 * chunk * coreset_time_dur * cb->nb;
+  const simde__m128i bits = simde_mm_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128);
+  const simde__m128i lo = simde_mm_set1_epi16(-32), hi = simde_mm_set1_epi16(31);
+  int i = 0;
+  for (; i + 8 <= E; i += 8) {
+    const simde__m128i m =
+        simde_mm_cmpeq_epi16(simde_mm_and_si128(simde_mm_set1_epi16((seq[i >> 5] >> (i & 31)) & 0xff), bits), bits);
+    simde__m128i x = simde_mm_loadu_si128((simde__m128i *)(z + i));
+    x = simde_mm_min_epi16(simde_mm_max_epi16(x, lo), hi);
+    simde_mm_storeu_si128((simde__m128i *)(z + i), simde_mm_sub_epi16(simde_mm_xor_si128(x, m), m));
+  }
+  for (; i < E; i++) {
+    const int16_t x = max(-32, min(z[i], 31));
+    z[i] = (seq[i >> 5] >> (i & 31)) & 1 ? -x : x;
+  }
+  return E;
 }
 
 static void nr_pdcch_llr(uint32_t sz, c16_t *rxF, c16_t *llr)
@@ -409,7 +414,10 @@ static void nr_rx_pdcch_symbol(PHY_VARS_NR_UE *ue,
     nr_pdcch_detection_mrc(fp->nb_antennas_rx, rx_comp_sz, rxdataF_comp);
   }
   UEscopeCopy(ue, pdcchRxdataF_comp, rxdataF_comp[0], sizeof(c16_t), 1, llr_size_symbol, 0);
-  nr_pdcch_llr(llr_size_symbol, rxdataF_comp[0], llr);
+  if (pscch_processing)
+    nr_pdcch_llr(llr_size_symbol, rxdataF_comp[0], llr);
+  else // clipped with the demapping of each candidate
+    memcpy(llr, rxdataF_comp[0], llr_size_symbol * sizeof(*llr));
 }
 
 static bool is_start_symbol_in_ss(const fapi_nr_dl_config_dci_dl_pdu_rel15_t *ss, const int symbol, const int nb_symb_slot)
@@ -552,12 +560,12 @@ static uint32_t nr_pdcch_decode_candidate(c16_t *e_rx,
  * max 7% near the decoding limit, none at 20 dB); up to ~20% zeros, words decoded from noise fit the LLRs no better. */
 #define PDCCH_MAX_ZERO_LLR_PERCENT 20
 
-/// @return number of zero LLRs among the n_re REs (2 LLRs each) of a candidate
-static int nr_pdcch_zero_llrs(const c16_t *e_rx, int n_re)
+/// @return number of zero LLRs among the n LLRs of a candidate
+static int nr_pdcch_zero_llrs(const int16_t *z, int n)
 {
   int zeros = 0;
-  for (int i = 0; i < n_re; i++)
-    zeros += (e_rx[i].r == 0) + (e_rx[i].i == 0);
+  for (int i = 0; i < n; i++)
+    zeros += z[i] == 0;
   return zeros;
 }
 
@@ -641,7 +649,8 @@ static void nr_pdcch_dmrs_hist_update(nr_ue_pdcch_dmrs_check_t *chk, const nr_pd
 }
 
 static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
-                                      c16_t *pdcch_e_rx,
+                                      const c16_t *llr,
+                                      int llr_stride_per_symbol,
                                       fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15,
                                       const nr_pdcch_cand_bundles_t *cand_bundles,
                                       int B_rb,
@@ -651,7 +660,9 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
                                       nr_ue_pdcch_dmrs_check_t *chk,
                                       fapi_nr_dci_indication_t *dci_ind)
 {
-  int e_rx_cand_idx = 0;
+  // c_init in 38.211 7.3.2.3, the same for all the candidates
+  const uint32_t *seq = gold_cache((((uint32_t)rel15->coreset.scrambling_rnti << 16) + rel15->coreset.pdcch_dmrs_scrambling_id) % (1U << 31),
+                                   (NR_MAX_PDCCH_AGG_LEVEL * 108 + 31) / 32);
   // if DCI for SIB we don't break after finding 1st DCI with that RNTI
   // there might be SIB1 and otherSIB in the same slot with the same length
   bool is_SI = rel15->rnti == SI_RNTI;
@@ -694,12 +705,23 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
             dmrs_thr,
             dmrs_absent ? (audit ? " -> no DMRS, audit" : " -> no DMRS, skipped") : "");
     }
-    if (dmrs_absent && !audit) {
-      e_rx_cand_idx += RE_PER_RB_OUT_DMRS * L * 6;
+    if (dmrs_absent && !audit)
       continue;
+    // nothing to decode if a DCI of each size was already found for this RNTI at another aggregation level
+    bool to_decode = false;
+    for (int k = 0; k < rel15->num_dci_options && !to_decode; k++) {
+      int ind = 0;
+      while (ind < dci_ind->number_of_dcis
+             && (is_SI || rel15->rnti != dci_ind->dci_list[ind].rnti || rel15->dci_length_options[k] != dci_ind->dci_list[ind].payloadSize))
+        ind++;
+      to_decode = ind == dci_ind->number_of_dcis;
     }
-    const int n_llr = L * 108;
-    const int zero_llrs = nr_pdcch_zero_llrs(&pdcch_e_rx[e_rx_cand_idx], n_llr / 2);
+    if (!to_decode)
+      continue;
+    __attribute__((aligned(16))) int16_t e[NR_MAX_PDCCH_AGG_LEVEL * 108];
+    const int n_llr = nr_pdcch_candidate_llr(llr, llr_stride_per_symbol, rel15->coreset.duration, B_rb, &cand_bundles[j], seq, e);
+    AssertFatal(n_llr == L * 108, "candidate %d: %d LLRs for L %d\n", j, n_llr, L);
+    const int zero_llrs = nr_pdcch_zero_llrs(e, n_llr);
     if (100 * zero_llrs > PDCCH_MAX_ZERO_LLR_PERCENT * n_llr) {
       LOG_D(NR_PHY_DCI,
             "%4i.%2i PDCCH candidate %d CCE %d L %d not decoded: %d zero LLRs out of %d\n",
@@ -710,7 +732,6 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
             L,
             zero_llrs,
             n_llr);
-      e_rx_cand_idx += RE_PER_RB_OUT_DMRS * L * 6;
       continue;
     }
 
@@ -730,27 +751,19 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
         continue;
       uint64_t dci_estimation[2] = {0};
       LOG_D(NR_PHY_DCI,
-            "%4i.%2i Trying DCI candidate %d of %d number of candidates, CCE %d (%d), L %d, length %d, format %d\n",
+            "%4i.%2i Trying DCI candidate %d of %d number of candidates, CCE %d, L %d, length %d, format %d\n",
             proc->frame_rx,
             proc->nr_slot_rx,
             j,
             rel15->number_of_candidates,
             CCEind,
-            e_rx_cand_idx,
             L,
             dci_length,
             rel15->dci_format_options[k]);
 
       rnti_t n_rnti = rel15->rnti;
       polar_decoder_rel_t rel = {.crc_ref = n_rnti};
-      const uint32_t crc = nr_pdcch_decode_candidate(&pdcch_e_rx[e_rx_cand_idx],
-                                                     rel15,
-                                                     L,
-                                                     dci_length,
-                                                     L * 108,
-                                                     NR_POLAR_DCI_MESSAGE_TYPE,
-                                                     dci_estimation,
-                                                     &rel);
+      const uint32_t crc = polar_decoder_int16_rel(e, dci_estimation, 1, NR_POLAR_DCI_MESSAGE_TYPE, dci_length, L, &rel);
 
       float rho_thr = 0;
       bool from_noise = false;
@@ -842,7 +855,6 @@ static void nr_dci_decoding_procedure(const UE_nr_rxtx_proc_t *proc,
               rel15->dci_format_options[k]);
       }
     }
-    e_rx_cand_idx += RE_PER_RB_OUT_DMRS * L * 6; // e_rx index for next candidate (L CCEs, 6 REGs per CCE and 9 REs per REG )
   }
 }
 
@@ -941,7 +953,7 @@ void nr_pdcch_dci_indication(const UE_nr_rxtx_proc_t *proc,
     fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15 = &phy_pdcch_config->pdcch_config[ss_idx];
     uint8_t unused_start_symb[NR_SYMBOLS_PER_SLOT] = {0};
     const int num_monitoring_occ = get_pdcch_mon_occasions_slot(rel15, ue->frame_parms.symbols_per_slot, unused_start_symb);
-    const int llr_stride = llr_size / rel15->coreset.duration;
+    const int llr_stride = llr_size / max_symb; // per CORESET symbol, as written by nr_pdcch_generate_llr()
     int n_rb, cset_start;
     if (!sci_indication) {
       get_coreset_rballoc(rel15->coreset.frequency_domain_resource, &n_rb, &cset_start);
@@ -963,27 +975,17 @@ void nr_pdcch_dci_indication(const UE_nr_rxtx_proc_t *proc,
                                                       cand_bundles[c].idx,
                                                       &B_rb);
     for (int m = 0; m < num_monitoring_occ; m++) {
-      /// PDCCH/DCI e-sequence (input to rate matching).
-      c16_t pdcch_e_rx[NR_MAX_PDCCH_SIZE];
-
-      nr_pdcch_demapping_deinterleaving(n_rb,
-                                        llr[ss_idx][m],
-                                        pdcch_e_rx,
-                                        rel15->coreset.duration,
-                                        rel15->number_of_candidates,
-                                        cand_bundles,
-                                        B_rb,
-                                        llr_stride,
-                                        sci_indication);
-
-      if (sci_indication) {
+      if (sci_indication) { // the whole CORESET, one PSCCH candidate for now
+        c16_t pdcch_e_rx[NR_MAX_PDCCH_SIZE];
+        memcpy(pdcch_e_rx, llr[ss_idx][m], n_rb * rel15->coreset.duration * RE_PER_RB_OUT_DMRS * sizeof(*pdcch_e_rx));
         nr_sci_decoding_procedure(proc, pdcch_e_rx, rel15, &sci_ind, ss_idx);
       } else {
         const nr_pdcch_dmrs_rb_stats_t *st = NULL;
         if (dmrs_stats && nr_pdcch_dmrs_stats_enabled(rel15, sci_indication))
           st = dmrs_stats + (ss_idx * max_monOcc + m) * max_symb * max_rb;
         nr_dci_decoding_procedure(proc,
-                                  pdcch_e_rx,
+                                  llr[ss_idx][m],
+                                  llr_stride,
                                   rel15,
                                   cand_bundles,
                                   B_rb,
