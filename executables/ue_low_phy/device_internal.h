@@ -50,6 +50,7 @@ typedef struct {
 } ue_low_phy_burst_t;
 
 struct ue_low_phy_device {
+  ue_low_phy_host_t host;
   NR_DL_FRAME_PARMS fp;
   enum nr_Link rx_link;
   enum nr_Link tx_link;
