@@ -28,7 +28,7 @@ typedef struct {
   bool finding;
   int64_t find_start_ms, find_sent_ms;
   // Downlink: the symbol being received
-  ue_low_phy_pkt_t *pkt;
+  const ue_low_phy_pkt_t *pkt; ///< received last
   uint64_t cur_sym;
   uint32_t cur_bytes;
   c16_t *row[UE_LOW_PHY_MAX_ANT];
@@ -48,7 +48,8 @@ static int64_t now_ms(void)
 static bool remote_recv(remote_t *r, int timeout_us)
 {
   struct sockaddr_in from;
-  if (!ue_low_phy_link_recv(&r->link, r->pkt, &from, timeout_us) || r->pkt->hdr.session != r->session)
+  r->pkt = ue_low_phy_link_recv(&r->link, &from, timeout_us);
+  if (!r->pkt || r->pkt->hdr.session != r->session)
     return false;
   ue_low_phy_progress_raise(&r->rx_time, r->pkt->hdr.time);
   return true;
@@ -186,7 +187,6 @@ static void remote_destroy(ue_low_phy_frontend_t *fe)
   ue_low_phy_progress_destroy(&r->rx_time);
   for (int a = 0; a < r->nb_rx; a++)
     free(r->row[a]);
-  free(r->pkt);
   free(r);
 }
 
@@ -214,7 +214,6 @@ ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, con
   ue_low_phy_progress_init(&r->rx_time, 0);
   r->find = ue_low_phy_link_params(fp);
   r->cur_sym = NO_SYMBOL;
-  r->pkt = malloc16_clear_or_fail(sizeof(*r->pkt));
   for (int a = 0; a < r->nb_rx; a++)
     r->row[a] = malloc16_clear_or_fail(fp->ofdm_symbol_size * sizeof(c16_t));
   r->fe = (ue_low_phy_frontend_t){.start = remote_start,

@@ -22,6 +22,7 @@
 
 extern "C" {
 #include "executables/ue_low_phy/external.h"
+#include "executables/ue_low_phy/link.h"
 #include "executables/ue_low_phy/remote.h"
 #include "executables/ue_low_phy/serve.h"
 }
@@ -418,6 +419,61 @@ TEST_F(UeLowPhyRemote, LateUplink)
   EXPECT_EQ(stats.ul_slots, 2u);
   EXPECT_EQ(stats.ul_slots_missed, 1u);
   EXPECT_EQ(stats.ul_slots_late, 1u);
+}
+
+// The slot's record overtakes its symbols on the way; a symbol that never comes is left out.
+TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
+{
+  ue_low_phy_link_t link;
+  struct sockaddr_in to, from;
+  ASSERT_TRUE(ue_low_phy_link_parse(address.c_str(), &to));
+  ASSERT_EQ(ue_low_phy_link_open(&link, nullptr), 0);
+  ue_low_phy_pkt_hdr_t hdr{};
+  hdr.session = 77;
+  ue_low_phy_pkt_find_cell_t find = ue_low_phy_link_params(&fp);
+  find.request = 1;
+  find.expected_pci = -1;
+  find.timeout_ms = 1000;
+  bool found = false;
+  for (int i = 0; i < 500 && !found; i++) {
+    hdr.type = UE_LOW_PHY_PKT_FIND_CELL;
+    ue_low_phy_link_send(&link, &to, hdr, &find, sizeof(find));
+    run_to_slot(fake_slot() + 1);
+    while (const ue_low_phy_pkt_t *pkt = ue_low_phy_link_recv(&link, &from, 1000))
+      found |= pkt->hdr.type == UE_LOW_PHY_PKT_DL;
+  }
+  ASSERT_TRUE(found);
+  const uint64_t slot = fake_slot() + 4;
+  Row row;
+  auto send = [&](uint64_t s, uint32_t listed, uint32_t sent) {
+    ue_low_phy_pkt_ul_slot_t r{};
+    r.used_symbols = listed;
+    hdr.slot = s;
+    hdr.type = UE_LOW_PHY_PKT_UL_SLOT;
+    ue_low_phy_link_send(&link, &to, hdr, &r, sizeof(r));
+    usleep(2000);
+    hdr.type = UE_LOW_PHY_PKT_UL;
+    for (int sym = 0; sym < fp.symbols_per_slot; sym++)
+      for (int a = 0; a < NB_ANT && (sent & (1u << sym)); a++) {
+        make_row(row.p, s * fp.symbols_per_slot + sym, a, 1);
+        const c16_t rot = fp.symbol_rotation[link_type_ul][(s % fp.slots_per_subframe) * fp.symbols_per_slot + sym];
+        rotate_cpx_vector(row.p, rot, row.p, n_re(), 15);
+        hdr.symbol = sym;
+        hdr.ant = a;
+        ue_low_phy_link_send(&link, &to, hdr, row.p, n_re() * sizeof(c16_t));
+      }
+    hdr.symbol = hdr.ant = 0;
+  };
+  send(slot, 0x3fff, 0x3fff);
+  send(slot + 1, 0x3fff, 0x3ffe);
+  usleep(5000);
+  run_to_slot(slot + 2);
+  ASSERT_TRUE(wait_ul_slot(slot + 1));
+  expect_ul(slot, 0x3fff);
+  expect_ul(slot + 1, 0x3ffe);
+  EXPECT_EQ(ue_low_phy_serve_stats(server).ul_slots, 2u);
+  EXPECT_EQ(ue_low_phy_serve_stats(server).ul_symbols_lost, 1u);
+  ue_low_phy_link_close(&link);
 }
 
 TEST_F(UeLowPhyRemote, SearchFailsThenSucceeds)

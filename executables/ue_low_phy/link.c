@@ -6,6 +6,7 @@
 #include "link.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,8 @@
 #include "common/utils/LOG/log.h"
 
 #define LINK_BUFFER_BYTES (16 << 20) // several slots of every antenna
+#define RX_BUF_BYTES (64 << 10) // the largest UDP message
+#define MSG_PARTS 40 // parts sent as one message, below that size
 
 bool ue_low_phy_link_parse(const char *s, struct sockaddr_in *addr)
 {
@@ -43,6 +46,9 @@ int ue_low_phy_link_open(ue_low_phy_link_t *l, const struct sockaddr_in *local)
     if (setsockopt(l->fd, SOL_SOCKET, options[i][0], &want, sizeof(want)) < 0)
       setsockopt(l->fd, SOL_SOCKET, options[i][1], &want, sizeof(want));
   }
+  const int on = 1;
+  if (setsockopt(l->fd, SOL_UDP, UDP_GRO, &on, sizeof(on)) < 0)
+    LOG_W(PHY, "[ue-low-phy] no UDP GRO: %s\n", strerror(errno));
   int got = 0;
   socklen_t len = sizeof(got);
   getsockopt(l->fd, SOL_SOCKET, SO_RCVBUF, &got, &len);
@@ -53,12 +59,15 @@ int ue_low_phy_link_open(ue_low_phy_link_t *l, const struct sockaddr_in *local)
     close(l->fd);
     return -1;
   }
+  l->rx_buf = malloc16_clear_or_fail(RX_BUF_BYTES);
+  l->rx_len = l->rx_pos = 0;
   return 0;
 }
 
 void ue_low_phy_link_close(ue_low_phy_link_t *l)
 {
   close(l->fd);
+  free(l->rx_buf);
 }
 
 bool ue_low_phy_link_send(ue_low_phy_link_t *l,
@@ -70,36 +79,94 @@ bool ue_low_phy_link_send(ue_low_phy_link_t *l,
   bool ok = true;
   hdr.magic = UE_LOW_PHY_LINK_MAGIC;
   hdr.total = total;
-  hdr.offset = 0;
+  uint32_t offset = 0;
   do {
-    hdr.len = total - hdr.offset < UE_LOW_PHY_LINK_PART ? total - hdr.offset : UE_LOW_PHY_LINK_PART;
-    struct iovec iov[2] = {{&hdr, sizeof(hdr)}, {(uint8_t *)data + hdr.offset, hdr.len}};
-    const struct msghdr msg = {.msg_name = (void *)to, .msg_namelen = sizeof(*to), .msg_iov = iov, .msg_iovlen = 2};
+    // One message: the kernel cuts it into packets of a header and a part each.
+    ue_low_phy_pkt_hdr_t h[MSG_PARTS];
+    struct iovec iov[2 * MSG_PARTS];
+    int n = 0;
+    do {
+      h[n] = hdr;
+      h[n].offset = offset;
+      h[n].len = total - offset < UE_LOW_PHY_LINK_PART ? total - offset : UE_LOW_PHY_LINK_PART;
+      iov[2 * n] = (struct iovec){&h[n], sizeof(h[n])};
+      iov[2 * n + 1] = (struct iovec){(uint8_t *)data + offset, h[n].len};
+      offset += h[n++].len;
+    } while (offset < total && n < MSG_PARTS);
+    union {
+      struct cmsghdr align;
+      char buf[CMSG_SPACE(sizeof(uint16_t))];
+    } control = {0};
+    struct msghdr msg = {.msg_name = (void *)to, .msg_namelen = sizeof(*to), .msg_iov = iov, .msg_iovlen = 2 * n};
+    if (n > 1) {
+      msg.msg_control = control.buf;
+      msg.msg_controllen = sizeof(control.buf);
+      struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+      c->cmsg_level = SOL_UDP;
+      c->cmsg_type = UDP_SEGMENT;
+      c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+      const uint16_t segment = sizeof(ue_low_phy_pkt_t);
+      memcpy(CMSG_DATA(c), &segment, sizeof(segment));
+    }
     ok &= sendmsg(l->fd, &msg, MSG_DONTWAIT) >= 0;
-    hdr.offset += hdr.len;
-  } while (hdr.offset < total);
+  } while (offset < total);
   return ok;
 }
 
-bool ue_low_phy_link_recv(ue_low_phy_link_t *l, ue_low_phy_pkt_t *pkt, struct sockaddr_in *from, int timeout_us)
+// Fills the buffer with one message: a packet, or several ones of the same size merged by the kernel.
+static bool receive(ue_low_phy_link_t *l)
+{
+  struct iovec iov = {l->rx_buf, RX_BUF_BYTES};
+  union {
+    struct cmsghdr align;
+    char buf[CMSG_SPACE(sizeof(int))];
+  } control;
+  struct msghdr msg = {.msg_name = &l->rx_from,
+                       .msg_namelen = sizeof(l->rx_from),
+                       .msg_iov = &iov,
+                       .msg_iovlen = 1,
+                       .msg_control = control.buf,
+                       .msg_controllen = sizeof(control.buf)};
+  const ssize_t n = recvmsg(l->fd, &msg, MSG_DONTWAIT);
+  if (n < 0)
+    return false;
+  l->rx_pos = 0;
+  l->rx_len = l->rx_seg = n;
+  for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    int segment;
+    if (c->cmsg_level != SOL_UDP || c->cmsg_type != UDP_GRO)
+      continue;
+    memcpy(&segment, CMSG_DATA(c), sizeof(segment));
+    if (segment > 0)
+      l->rx_seg = segment;
+  }
+  return true;
+}
+
+const ue_low_phy_pkt_t *ue_low_phy_link_recv(ue_low_phy_link_t *l, struct sockaddr_in *from, int timeout_us)
 {
   for (bool waited = false;;) {
-    socklen_t from_len = sizeof(*from);
-    const ssize_t n = recvfrom(l->fd, pkt, sizeof(*pkt), MSG_DONTWAIT, (struct sockaddr *)from, &from_len);
-    if (n < 0) {
-      if (waited)
-        return false;
-      struct pollfd p = {.fd = l->fd, .events = POLLIN};
-      const struct timespec t = {.tv_sec = timeout_us / 1000000, .tv_nsec = timeout_us % 1000000 * 1000L};
-      if (ppoll(&p, 1, &t, NULL) <= 0)
-        return false;
-      waited = true;
-      continue;
+    while (l->rx_pos < l->rx_len) {
+      const ue_low_phy_pkt_t *pkt = (const ue_low_phy_pkt_t *)(l->rx_buf + l->rx_pos);
+      const uint32_t n = l->rx_len - l->rx_pos < l->rx_seg ? l->rx_len - l->rx_pos : l->rx_seg;
+      l->rx_pos += n;
+      const ue_low_phy_pkt_hdr_t *h = &pkt->hdr;
+      if (n < sizeof(*h) || n > sizeof(*pkt) || (uintptr_t)pkt % _Alignof(ue_low_phy_pkt_t))
+        continue;
+      if (h->magic != UE_LOW_PHY_LINK_MAGIC || h->len != n - sizeof(*h) || h->offset > h->total || h->len > h->total - h->offset)
+        continue;
+      *from = l->rx_from;
+      return pkt;
     }
-    const ue_low_phy_pkt_hdr_t *h = &pkt->hdr;
-    if (n >= (ssize_t)sizeof(ue_low_phy_pkt_hdr_t) && h->magic == UE_LOW_PHY_LINK_MAGIC
-        && h->len == n - sizeof(ue_low_phy_pkt_hdr_t) && h->offset <= h->total && h->len <= h->total - h->offset)
-      return true;
+    if (receive(l))
+      continue;
+    if (waited)
+      return NULL;
+    struct pollfd p = {.fd = l->fd, .events = POLLIN};
+    const struct timespec t = {.tv_sec = timeout_us / 1000000, .tv_nsec = timeout_us % 1000000 * 1000L};
+    if (ppoll(&p, 1, &t, NULL) <= 0)
+      return NULL;
+    waited = true;
   }
 }
 
