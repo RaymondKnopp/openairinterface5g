@@ -923,6 +923,26 @@ static void *tx_thread(void *arg)
 /* Lifecycle                                                                 */
 /* ------------------------------------------------------------------------- */
 
+static ue_low_phy_device_t *device_of(ue_low_phy_host_t *host)
+{
+  return (ue_low_phy_device_t *)((uint8_t *)host - offsetof(ue_low_phy_device_t, host));
+}
+
+static int host_start(ue_low_phy_host_t *host)
+{
+  return ue_low_phy_device_start(device_of(host));
+}
+
+static int64_t host_rx_time(ue_low_phy_host_t *host)
+{
+  return ue_low_phy_device_rx_time(device_of(host));
+}
+
+static void host_destroy(ue_low_phy_host_t *host)
+{
+  ue_low_phy_device_destroy(device_of(host));
+}
+
 ue_low_phy_device_t *ue_low_phy_device_create(const ue_low_phy_device_cfg_t *cfg)
 {
   ue_low_phy_device_t *dev = malloc16_clear_or_fail(sizeof(*dev));
@@ -993,6 +1013,7 @@ ue_low_phy_device_t *ue_low_phy_device_create(const ue_low_phy_device_cfg_t *cfg
   dev->group.clip = malloc16_clear_or_fail(R * sizeof(int64_t));
   dev->group.holder = malloc16_clear_or_fail(R * sizeof(*dev->group.holder));
   dev->served_req = 0;
+  dev->host = (ue_low_phy_host_t){.port = dev->port, .start = host_start, .rx_time = host_rx_time, .destroy = host_destroy};
   return dev;
 }
 
@@ -1083,6 +1104,11 @@ void ue_low_phy_device_destroy(ue_low_phy_device_t *dev)
 ue_low_phy_port_t *ue_low_phy_device_port(ue_low_phy_device_t *dev)
 {
   return dev->port;
+}
+
+ue_low_phy_host_t *ue_low_phy_device_host(ue_low_phy_device_t *dev)
+{
+  return &dev->host;
 }
 
 const NR_DL_FRAME_PARMS *ue_low_phy_device_fp(const ue_low_phy_device_t *dev)

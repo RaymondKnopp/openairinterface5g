@@ -89,7 +89,7 @@ typedef struct {
 } fd_ue_t;
 
 // The Low-PHY every instance is a client of.
-static ue_low_phy_device_t *fd_device;
+static ue_low_phy_host_t *fd_host;
 
 // The IQ-sample time source follows the radio, once for all instances.
 static pthread_mutex_t fd_time_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -98,7 +98,7 @@ static int64_t fd_time_ticked;
 static void fd_tick_time(const NR_DL_FRAME_PARMS *fp)
 {
   mutexlock(fd_time_mutex);
-  const int64_t now = ue_low_phy_device_rx_time(fd_device);
+  const int64_t now = fd_host->rx_time(fd_host);
   if (now > fd_time_ticked) {
     time_manager_iq_samples(now - fd_time_ticked, fp->samples_per_subframe * 1000);
     fd_time_ticked = now;
@@ -116,7 +116,7 @@ static void fd_tick_rrc(fd_ue_t *f, uint64_t frame)
 
 static uint64_t fd_radio_frame(const NR_DL_FRAME_PARMS *fp)
 {
-  return ue_low_phy_device_rx_time(fd_device) / fp->samples_per_frame;
+  return fd_host->rx_time(fd_host) / fp->samples_per_frame;
 }
 
 static uint64_t abs_slot_of(const NR_DL_FRAME_PARMS *fp, int hfn, int frame, int slot)
@@ -491,7 +491,8 @@ static void *UE_fd_thread(void *arg)
   return NULL;
 }
 
-static void fd_start_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
+// The software Low-PHY: OFDM processing in this process, on the radio's samples.
+static ue_low_phy_host_t *fd_create_software_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
 {
   ue_low_phy_device_cfg_t cfg = {
       .fp = &UE->frame_parms,
@@ -504,11 +505,11 @@ static void fd_start_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
       .max_clients = num_ues,
   };
 
-  fd_device = ue_low_phy_device_create(&cfg);
+  ue_low_phy_device_t *device = ue_low_phy_device_create(&cfg);
   // As a monolithic initial sync: the band's GSCNs with --ue-scan-carrier, else the configured SSB.
   const int scan_band = get_nrUE_params()->UE_scan_carrier ? nrue_get_band(UE) : 0;
-  ue_low_phy_device_enable_cell_search(fd_device, scan_band, UE->frame_parms.ssb_start_subcarrier);
-  AssertFatal(ue_low_phy_device_start(fd_device) == 0, "[fd-ue] failed to start the UE Low-PHY\n");
+  ue_low_phy_device_enable_cell_search(device, scan_band, UE->frame_parms.ssb_start_subcarrier);
+  return ue_low_phy_device_host(device);
 }
 
 void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
@@ -516,7 +517,8 @@ void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
   AssertFatal(UE_list[0]->sl_mode == 0, "[fd-ue] sidelink is not supported in FD-UE mode\n");
   AssertFatal(usrp_tx_thread == 0,
               "[fd-ue] --usrp-tx-thread-config is not supported in FD-UE mode (the Low-PHY has its own TX thread)\n");
-  fd_start_lowphy(UE_list[0], num_ues);
+  fd_host = fd_create_software_lowphy(UE_list[0], num_ues);
+  AssertFatal(fd_host->start(fd_host) == 0, "[fd-ue] failed to start the UE Low-PHY\n");
 
   for (int u = 0; u < num_ues; u++) {
     PHY_VARS_NR_UE *UE = UE_list[u];
@@ -530,7 +532,7 @@ void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
     f->ul_actors = calloc(num_ul_actors > 0 ? num_ul_actors : 1, sizeof(*f->ul_actors));
     AssertFatal(f->dl_actors && f->ul_actors, "OOM\n");
     init_ue_actors(NULL, f->dl_actors, f->ul_actors);
-    AssertFatal(ue_low_phy_client_open(ue_low_phy_device_port(fd_device), &f->client) == 0,
+    AssertFatal(ue_low_phy_client_open(fd_host->port, &f->client) == 0,
                 "[fd-ue] UE Low-PHY port has no free client slot for UE %d\n",
                 u);
     f->dev = (nr_ue_fd_ifdevice_t){
@@ -588,6 +590,6 @@ void term_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
     ue_low_phy_progress_destroy(&f->tx_jobs);
     free(f);
   }
-  ue_low_phy_device_destroy(fd_device);
-  fd_device = NULL;
+  fd_host->destroy(fd_host);
+  fd_host = NULL;
 }

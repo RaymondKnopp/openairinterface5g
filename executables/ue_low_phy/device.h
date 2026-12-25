@@ -22,6 +22,7 @@
 #define UE_LOW_PHY_DEVICE_H
 
 #include "common_lib.h"
+#include "host.h"
 #include "port.h"
 #include "timebase.h"
 #include "PHY/defs_nr_common.h"
@@ -46,6 +47,8 @@ int ue_low_phy_device_start(ue_low_phy_device_t *dev);
 /// Stops the threads and the radio, releases the port. Clients must be closed.
 void ue_low_phy_device_destroy(ue_low_phy_device_t *dev);
 ue_low_phy_port_t *ue_low_phy_device_port(ue_low_phy_device_t *dev);
+/// The device as the host of its port. Its destroy() is ue_low_phy_device_destroy().
+ue_low_phy_host_t *ue_low_phy_device_host(ue_low_phy_device_t *dev);
 const NR_DL_FRAME_PARMS *ue_low_phy_device_fp(const ue_low_phy_device_t *dev);
 
 /// Anchors the timeline: anchor_ts is the sample timestamp of the start of abs_frame.
