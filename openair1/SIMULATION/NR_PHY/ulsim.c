@@ -178,7 +178,8 @@ int main(int argc, char *argv[])
   int params_from_file = 0;
   int threadCnt=0;
   int max_ldpc_iterations = 6;
-  int pusch_mimo_rx = NR_PUSCH_RX_LBEST;
+  int pusch_mimo_rx = NR_MIMO_RX_AUTO;
+  bool pusch_mimo_hires = false;
   double rx_gain_dB = 0; // -K: gain on signal+noise at the gNB input (same SNR, different level)
   int num_antennas_per_thread = 1;
   uint32_t log_format = 0;
@@ -209,7 +210,7 @@ int main(int argc, char *argv[])
   void *d_channel_coeffs_gpu = NULL;
 #endif
 
-  while ((c = getopt(argc, argv, "--:O:a:b:c:d:D:ef:g:h:i:jk:l:m:n:o:p:q:r:s:t:u:v:w:y:z:A:C:F:G:H:I:M:N:PR:S:T:U:L:ZW:E:X:Y:K:"))
+  while ((c = getopt(argc, argv, "--:O:a:b:c:d:D:ef:g:h:i:jk:l:m:n:o:p:q:r:s:t:u:v:w:y:z:A:C:F:G:H:I:M:N:PR:S:T:U:L:ZW:E:X:Y:K:J"))
          != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
@@ -269,6 +270,11 @@ int main(int argc, char *argv[])
           channel_model = TDL_C;
           DS_TDL = 0.300; // 300 ns
           printf("Channel model: TDLC300\n");
+          break;
+        case 'R':
+          // Rayleigh1 itself is a line-of-sight (rank 1) channel: Rayleigh1_800 is the flat i.i.d. Rayleigh one
+          channel_model = Rayleigh1_800;
+          printf("Channel model: flat i.i.d. Rayleigh\n");
           break;
         default:
           printf("Unsupported channel model!\n");
@@ -491,8 +497,12 @@ int main(int argc, char *argv[])
       break;
 
     case 'D':
-      pusch_mimo_rx = nr_pusch_mimo_rx_from_str(optarg);
-      AssertFatal(pusch_mimo_rx >= 0, "-D %s: must be lbest, mmse or ml\n", optarg);
+      pusch_mimo_rx = nr_mimo_rx_from_str(optarg);
+      AssertFatal(pusch_mimo_rx >= 0, "-D %s: must be auto, lbest, mmse or ml\n", optarg);
+      break;
+
+    case 'J':
+      pusch_mimo_hires = true;
       break;
 
     case 'E':
@@ -518,7 +528,8 @@ int main(int argc, char *argv[])
       printf("-c RNTI\n");
       printf("-C Specify the number of threads for the simulation\n");
       printf("-d Introduce delay in terms of number of samples\n");
-      printf("-D 2-layer PUSCH receiver: lbest (default), mmse, ml\n");
+      printf("-D 2-layer PUSCH receiver: auto (default), lbest, mmse, ml\n");
+      printf("-J 256QAM 2-layer L-best with the fp32 metric (pusch_mimo_hires)\n");
       printf("-e To simulate MSG3 configuration\n");
       printf("-E {SRS: [0] Disabled, [1] Enabled} e.g. -E 1\n");
       printf("-f <flag> Enable optional feature flag. Available flags:\n");
@@ -528,7 +539,7 @@ int main(int argc, char *argv[])
       printf("          (none)  No optional features were compiled into this executable\n");
 #endif
       printf("-F Input filename (.txt format) for RX conformance testing\n");
-      printf("-g Channel model configuration. Arguments list: Number of arguments = 3, {Channel model: [A] TDLA30, [B] TDLB100, [C] TDLC300}, {Correlation: [l] Low, [m] Medium, [h] High}, {Maximum Doppler shift} e.g. -g A,l,10\n");
+      printf("-g Channel model configuration. Arguments list: Number of arguments = 3, {Channel model: [A] TDLA30, [B] TDLB100, [C] TDLC300, [R] flat Rayleigh}, {Correlation: [l] Low, [m] Medium, [h] High}, {Maximum Doppler shift} e.g. -g A,l,10\n");
       printf("-G Offset of samples to read from file (0 default)\n");
       printf("-h This message\n");
       printf("-H Slot number\n");
@@ -616,6 +627,7 @@ int main(int argc, char *argv[])
   gNB->max_ldpc_iterations = max_ldpc_iterations;
   gNB->pusch_thres = -20;
   gNB->pusch_mimo_rx = pusch_mimo_rx;
+  gNB->pusch_mimo_hires = pusch_mimo_hires;
   gNB->frame_parms.N_RB_DL = N_RB_DL;
   gNB->frame_parms.N_RB_UL = N_RB_UL;
   gNB->frame_parms.Ncp = extended_prefix_flag ? NR_EXTENDED : NR_NORMAL;
@@ -727,7 +739,7 @@ int main(int argc, char *argv[])
   /* RU handles rxdataF, and gNB just has a pointer. Here, we don't have an RU,
    * so we need to allocate that memory as well. */
   for (i = 0; i < n_rx; i++)
-    gNB->common_vars.rxdataF[i] = malloc16_clear(gNB->frame_parms.samples_per_frame_wCP * sizeof(int32_t));
+    gNB->common_vars.rxdataF[i] = nr_irx_alloc_rx_buffer(gNB->frame_parms.samples_per_frame_wCP * sizeof(int32_t));
   N_RB_DL = gNB->frame_parms.N_RB_DL;
 
   /* no RU: need to have rxdata */
@@ -960,6 +972,7 @@ int main(int argc, char *argv[])
   unsigned int available_bits =
       nr_get_G(nb_rb, nb_symb_sch, nb_re_dmrs, number_dmrs_symbols, unav_res, mod_order, precod_nbr_layers);
   printf("[ULSIM]: VALUE OF G: %u, TBS: %u\n", available_bits, TBS);
+  unsigned int ber_bits = available_bits; // bits of the raw error count: G_ulsch with UCI on PUSCH
 
   int frame_length_complex_samples = gNB->frame_parms.samples_per_subframe * NR_NUMBER_OF_SUBFRAMES_PER_FRAME;
   for (int aatx = 0; aatx < n_tx; aatx++) {
@@ -1052,6 +1065,7 @@ int main(int argc, char *argv[])
     reset_meas(&gNB->rx_pusch_stats);
     reset_meas(&gNB->rx_pusch_init_stats);
     reset_meas(&gNB->rx_pusch_symbol_processing_stats);
+    reset_meas(&gNB->rx_pusch_irx_flush_stats);
     reset_meas(&gNB->pusch_extraction_stats);
     reset_meas(&gNB->ulsch_decoding_stats);
     reset_meas(&gNB->ts_ldpc_decode);
@@ -1266,11 +1280,13 @@ int main(int argc, char *argv[])
         pusch_config_pdu->pusch_data.harq_process_id = harq_pid;
         if (uci_on_pusch) {
           pusch_config_pdu->pusch_uci.harq_ack_bit_length = ack_bits;
-          pusch_config_pdu->pusch_uci.harq_payload = rand() & ((1 << ack_bits) - 1);
+          // UCI payloads from the OAI_RNGSEED generator as the data: libc rand() shares its state with random(), which
+          // the GTP module reseeds at load time
+          pusch_config_pdu->pusch_uci.harq_payload = (uint64_t)(uniformrandom() * 4294967296.0) & ((1 << ack_bits) - 1);
           pusch_config_pdu->pusch_uci.csi_payload.p1_bits = csi1_bits;
-          pusch_config_pdu->pusch_uci.csi_payload.part1_payload = rand() & ((1 << csi1_bits) - 1);
+          pusch_config_pdu->pusch_uci.csi_payload.part1_payload = (uint64_t)(uniformrandom() * 4294967296.0) & ((1 << csi1_bits) - 1);
           pusch_config_pdu->pusch_uci.csi_payload.p2_bits = csi2_bits;
-          pusch_config_pdu->pusch_uci.csi_payload.part2_payload = rand() & ((1 << csi2_bits) - 1);
+          pusch_config_pdu->pusch_uci.csi_payload.part2_payload = (uint64_t)(uniformrandom() * 4294967296.0) & ((1 << csi2_bits) - 1);
           pusch_config_pdu->pusch_uci.alpha_scaling = 3;
           pusch_config_pdu->pusch_uci.beta_offset_harq_ack = 11;
           pusch_config_pdu->pusch_uci.beta_offset_csi1 = 13;
@@ -1570,7 +1586,9 @@ int main(int argc, char *argv[])
                  available_bits, (ptrsSymbPerSlot * ptrsRePerSymb * mod_order * precod_nbr_layers));
         }
 
-        for (i = 0; i < available_bits; i++) {
+        // ulsch_llrs holds the G_ulsch data LLRs only (UCI LLRs go to their own buffers)
+        ber_bits = uci_on_pusch ? pusch_vars->uci_info.G_ulsch : available_bits;
+        for (i = 0; i < ber_bits; i++) {
           const uint8_t current_bit = (UE->ul_harq_processes[harq_pid].f[i / 8] >> (i & 7)) & 1;
           if (((current_bit == 0) && (pusch_vars->ulsch_llrs[i] <= 0)) || ((current_bit == 1) && (pusch_vars->ulsch_llrs[i] >= 0))) {
             errors_scrambling[round]++;
@@ -1629,9 +1647,9 @@ int main(int argc, char *argv[])
     for (int r = 1; r < max_rounds; r++)
       printf(",%d/%d", n_errors[r], round_trials[r]);
     printf(") (negative CRC), false_positive %d/%d, errors_scrambling (%u/%u",
-           n_false_positive, n_trials, errors_scrambling[0], available_bits * round_trials[0]);
+           n_false_positive, n_trials, errors_scrambling[0], ber_bits * round_trials[0]);
     for (int r = 1; r < max_rounds; r++)
-      printf(",%u/%u", errors_scrambling[r], available_bits * round_trials[r]);
+      printf(",%u/%u", errors_scrambling[r], ber_bits * round_trials[r]);
     if (uci_on_pusch)
       printf(") UCI on PUSCH errors: ACK %d CSIp1 %d CSIp2 %d\n", errors_ack, errors_csi1, errors_csi2);
     else
@@ -1640,7 +1658,7 @@ int main(int argc, char *argv[])
 
     for (int r = 0; r < max_rounds; r++) {
       blerStats[r] = (double)n_errors[r] / round_trials[r];
-      berStats[r] = (double)errors_scrambling[r] / available_bits/round_trials[r];
+      berStats[r] = (double)errors_scrambling[r] / ber_bits / round_trials[r];
     }
     effTP = effRate/(double)TBS * (double)100;
     printf("SNR %f: Channel BLER (%e", SNR, blerStats[0]);
@@ -1667,7 +1685,7 @@ int main(int argc, char *argv[])
     if (filename_csv) { // means we are asked to print stats to CSV
       fprintf(csv_file,"%f,%d/%d,",SNR,n_false_positive,n_trials);
       for (int r = 0; r < max_rounds; r++)
-        fprintf(csv_file,"%d/%d,%u/%u,%f,%e,",n_errors[r], round_trials[r], errors_scrambling[r], available_bits * round_trials[r],blerStats[r],berStats[r]);
+        fprintf(csv_file,"%d/%d,%u/%u,%f,%e,",n_errors[r], round_trials[r], errors_scrambling[r], ber_bits * round_trials[r],blerStats[r],berStats[r]);
       fprintf(csv_file,"%.2f,%.4f,%.2f,%u,(%i,%i,%f)\n", roundStats, effRate, effTP, TBS,min_pusch_delay >> 1, max_pusch_delay >> 1, (double)sum_pusch_delay / (2 * delay_pusch_est_count));
     }
     FILE *fd=fopen("nr_ulsim.log","w");
@@ -1693,6 +1711,7 @@ int main(int argc, char *argv[])
       printStatIndent3(&gNB->pusch_channel_estimation_antenna_processing_stats, "Antenna Processing time");
       printStatIndent2(&gNB->rx_pusch_init_stats, "RX PUSCH Initialization time");
       printStatIndent2(&gNB->rx_pusch_symbol_processing_stats, "RX PUSCH Symbol Processing time");
+      printStatIndent2(&gNB->rx_pusch_irx_flush_stats, "RX PUSCH inner-RX offload flush");
       gNB->pusch_extraction_stats.trials = gNB->rx_pusch_symbol_processing_stats.trials;
       printStatIndent3(&gNB->pusch_extraction_stats, "RX PUSCH extraction");
       printStatIndent(&gNB->ulsch_decoding_stats,"ULSCH total decoding time");

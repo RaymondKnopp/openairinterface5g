@@ -318,6 +318,7 @@ void free_nr_ue_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors)
       free_and_zero(buffers[i].llr[c]);
 #endif
     }
+    free_and_zero(buffers[i].scramble);
   }
 }
 
@@ -329,6 +330,7 @@ void term_nr_ue_transport(PHY_VARS_NR_UE *ue)
   free_nr_ue_ul_harq(ue->ul_harq_processes, NR_MAX_HARQ_PROCESSES, N_RB_UL, ue->frame_parms.nb_antennas_tx);
   free_nr_ue_pdsch_buffers(ue->pdsch_scratch, ue->pdsch_num_actors);
   free_and_zero(ue->pdsch_scratch);
+  free_nr_irx_interface(&ue->irx);
 }
 
 void init_nr_ue_sl_transport(PHY_VARS_NR_UE *ue)
@@ -472,6 +474,7 @@ void nr_init_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors, const NR_DL
 #endif
     }
     buffers[i].llr[1] = NULL;
+    buffers[i].scramble = malloc16(ceil_mod(llr_buf_max, 32) * sizeof(int16_t)); // whole words of the Gold sequence
   }
 }
 
@@ -486,6 +489,8 @@ void init_nr_ue_transport(PHY_VARS_NR_UE *ue)
   ue->pdsch_num_actors = num_actors;
   ue->pdsch_scratch = calloc_or_fail(num_actors, sizeof(*ue->pdsch_scratch));
   nr_init_pdsch_buffers(ue->pdsch_scratch, num_actors, &ue->frame_parms);
+  // a context per PDSCH actor: the actors demodulate different slots concurrently
+  load_nr_irx_interface(&ue->irx, ue->frame_parms.N_RB_DL * NR_NB_SC_PER_RB, ue->frame_parms.nb_antennas_rx, num_actors);
 }
 
 void init_phy_nr_measurements(PHY_VARS_NR_UE *ue)

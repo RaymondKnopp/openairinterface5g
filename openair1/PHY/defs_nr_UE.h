@@ -73,6 +73,7 @@
 #include <pthread.h>
 #include <string.h>
 #include "NR_UE_PHY_INTERFACE/NR_IF_Module.h"
+#include "PHY/nr_phy_common/inc/nr_inner_rx_offload.h"
 
 /// Context data structure for gNB subframe processing
 typedef struct {
@@ -298,24 +299,7 @@ struct NR_gNB_ULSCH_s;
 struct NR_gNB_PUSCH_s;
 
 /// Top-level PHY Data Structure for UE
-/// Multi-layer PDSCH detector. MMSE is 0 so an unconfigured UE gets the default.
-typedef enum {
-  NR_PDSCH_RX_MMSE = 0, ///< linear MMSE, all layer counts and modulations
-  NR_PDSCH_RX_ML, ///< 2-layer exact max-log ML for QPSK/16QAM/64QAM; MMSE otherwise
-  NR_PDSCH_RX_LBEST, ///< 2-layer reduced-search near-ML up to 256QAM; MMSE for 3 and 4 layers
-} nr_pdsch_mimo_rx_t;
-
-/// Parses "mmse" | "ml" | "lbest"; returns -1 if unknown.
-static inline int nr_pdsch_mimo_rx_from_str(const char *s)
-{
-  if (!strcmp(s, "mmse"))
-    return NR_PDSCH_RX_MMSE;
-  if (!strcmp(s, "ml"))
-    return NR_PDSCH_RX_ML;
-  if (!strcmp(s, "lbest"))
-    return NR_PDSCH_RX_LBEST;
-  return -1;
-}
+#include "openair1/PHY/nr_phy_common/inc/nr_mimo_rx.h"
 
 typedef struct PHY_VARS_NR_UE_s {
   /// \brief Module ID indicator for this instance
@@ -467,7 +451,9 @@ typedef struct PHY_VARS_NR_UE_s {
   bool no_phase_pre_comp;
 
   /// multi-layer PDSCH receiver (nr-uesoftmodem --pdsch-mimo-receiver, nr_dlsim -E)
-  nr_pdsch_mimo_rx_t pdsch_mimo_rx;
+  nr_mimo_rx_t pdsch_mimo_rx;
+  /// 256QAM L-best with the fp32 metric (nr-uesoftmodem --pdsch-mimo-hires, nr_dlsim -J)
+  bool pdsch_mimo_hires;
 
   void* scopeData;
   // Pointers to hold PDSCH data only for phy simulators
@@ -516,6 +502,7 @@ typedef struct PHY_VARS_NR_UE_s {
     c16_t   *rho_dl;                // [max_layers*max_layers][pdsch_buf_size_max], allocated when more than one layer is possible
     int32_t *pdsch_dl_ch_estimates; // [nb_antennas_rx*NR_MAX_NB_LAYERS][pdsch_est_size]
     int16_t *llr[2];               // [2 codewords][llr_buf_max]
+    int16_t *scramble;             // [llr_buf_max] precomputed +-1 descrambling sequence (per slot)
 #ifdef LDPC_CUDA
     // gpu mapped version (gpuHostGetDevicePointer), typically the same for Jetson/GH/GB
     int16_t *llr_dev[2];
@@ -525,6 +512,8 @@ typedef struct PHY_VARS_NR_UE_s {
     uint32_t llr_buf_max;
   } *pdsch_scratch;
   int pdsch_num_actors;
+  /// inner-RX offload module (loader.inner_rx.shlibversion) of the PDSCH; entry points NULL when none is loaded
+  nr_irx_interface_t irx;
 } PHY_VARS_NR_UE;
 typedef struct pdsch_scratch_s pdsch_scratch_t;
 

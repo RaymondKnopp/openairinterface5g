@@ -16,29 +16,13 @@
 #include "CODING/nrPolar_tools/nr_polar_pbch_defs.h"
 #include "openair2/NR_PHY_INTERFACE/NR_IF_Module.h"
 #include "PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
+#include "PHY/nr_phy_common/inc/nr_inner_rx_offload.h"
 #include "PHY/CODING/nrLDPC_extern.h"
 #include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nfapi_nr_interface_scf.h"
 #include "common/utils/threadPool/task_ans.h"
 
-/// 2-layer PUSCH detector. LBEST is 0 so an unconfigured gNB gets the default.
-typedef enum {
-  NR_PUSCH_RX_LBEST = 0, ///< reduced-search near-ML (QPSK/16QAM: exact ML, same kernel)
-  NR_PUSCH_RX_MMSE, ///< linear MMSE + scalar LLR: cheapest, ~1 dB behind L-best
-  NR_PUSCH_RX_ML, ///< exact max-log ML (64/256QAM full search): most expensive
-} nr_pusch_mimo_rx_t;
-
-/// Parses "lbest" | "mmse" | "ml"; returns -1 if unknown.
-static inline int nr_pusch_mimo_rx_from_str(const char *s)
-{
-  if (!strcmp(s, "lbest"))
-    return NR_PUSCH_RX_LBEST;
-  if (!strcmp(s, "mmse"))
-    return NR_PUSCH_RX_MMSE;
-  if (!strcmp(s, "ml"))
-    return NR_PUSCH_RX_ML;
-  return -1;
-}
+#include "PHY/nr_phy_common/inc/nr_mimo_rx.h"
 #include "openair1/PHY/defs_RU.h"
 #include "common/utils/ds/spsc_q.h"
 
@@ -442,6 +426,18 @@ typedef struct PHY_VARS_gNB_s {
 
   /// NR LDPC coding related
   nrLDPC_coding_interface_t nrLDPC_coding_interface;
+  /// inner-RX offload module (loader.inner_rx.shlibversion); entry points NULL when none is loaded
+  nr_irx_interface_t irx;
+  /// the PUSCHs of the slot whose offloaded symbols wait for nr_pusch_irx_flush (modules with submit / flush)
+  struct {
+    bool defer; ///< set by the slot's RX for its PUSCHs
+    bool cpu_only; ///< no offload (the CPU re-run of a PUSCH whose batch failed)
+    int n;
+    nr_irx_ctx_t *ctx[NR_IRX_MAX_PENDING];
+    NR_gNB_PUSCH *pusch_vars[NR_IRX_MAX_PENDING];
+    const nfapi_nr_pusch_pdu_t *pdu[NR_IRX_MAX_PENDING];
+    uint32_t *unav_res[NR_IRX_MAX_PENDING];
+  } irx_pending;
   int max_ldpc_iterations;
 
   /// indicate the channel estimation technique in time domain
@@ -455,7 +451,9 @@ typedef struct PHY_VARS_gNB_s {
   int pucch0_thres;
   int pusch_thres;
   /// 2-layer PUSCH receiver (L1 "pusch_mimo_receiver", nr_ulsim -D)
-  nr_pusch_mimo_rx_t pusch_mimo_rx;
+  nr_mimo_rx_t pusch_mimo_rx;
+  /// 256QAM L-best with the fp32 metric (L1 "pusch_mimo_hires", nr_ulsim -J)
+  bool pusch_mimo_hires;
   int prach_thres;
   int srs_thres;
   uint64_t bad_pucch;
@@ -484,6 +482,7 @@ typedef struct PHY_VARS_gNB_s {
   time_stats_t rx_pusch_stats;
   time_stats_t rx_pusch_init_stats;
   time_stats_t rx_pusch_symbol_processing_stats;
+  time_stats_t rx_pusch_irx_flush_stats;
   time_stats_t slot_indication_stats;
   time_stats_t ulsch_decoding_stats;
   time_stats_t ts_ldpc_decode;

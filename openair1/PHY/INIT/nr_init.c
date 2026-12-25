@@ -107,7 +107,8 @@ void init_nr_gNB_pusch_llr_pool(PHY_VARS_gNB *gNB)
   gNB->pusch_llr_pool = gpuHostAlloc_or_fail(gNB->pusch_llr_pool_size * sizeof(int16_t), gpuHostAllocMapped);
   gNB->pusch_llr_pool_dev = gpuHostGetDevicePointer_or_fail(gNB->pusch_llr_pool);
 #else
-  gNB->pusch_llr_pool = malloc16(gNB->pusch_llr_pool_size * sizeof(int16_t));
+  // an inner-RX module may write its LLRs there in place (alloc_host)
+  gNB->pusch_llr_pool = nr_irx_alloc_rx_buffer(gNB->pusch_llr_pool_size * sizeof(int16_t));
 #endif
 }
 
@@ -119,7 +120,7 @@ void free_nr_gNB_pusch_llr_pool(PHY_VARS_gNB *gNB)
 #ifdef LDPC_CUDA
   gpuFreeHost(gNB->pusch_llr_pool);
 #else
-  free(gNB->pusch_llr_pool);
+  nr_irx_free_rx_buffer(gNB->pusch_llr_pool);
 #endif
   gNB->pusch_llr_pool = NULL;
 }
@@ -213,6 +214,8 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
     int ret_loader = load_nrLDPC_coding_interface(NULL, &gNB->nrLDPC_coding_interface, 16 * gNB->max_nb_pusch);
     AssertFatal(ret_loader == 0, "error loading LDPC library\n");
   }
+  // optional: one context per PUSCH processed concurrently (up to 8; the others use the CPU)
+  load_nr_irx_interface(&gNB->irx, fp->N_RB_UL * NR_NB_SC_PER_RB, fp->nb_antennas_rx, min(gNB->max_nb_pusch, 8));
 
   init_DLSCH_struct(gNB);
 
@@ -282,6 +285,7 @@ void phy_free_nr_gNB(PHY_VARS_gNB *gNB)
   free_nr_gNB_pusch_llr_pool(gNB);
 
   free_nrLDPC_coding_interface(&gNB->nrLDPC_coding_interface);
+  free_nr_irx_interface(&gNB->irx);
 }
 
 void nr_phy_config_request_sim(PHY_VARS_gNB *gNB,

@@ -253,12 +253,13 @@ if(CMAKE_C_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang
   endif()
 endif()
 
-if (ENABLE_LDPC_CUDA)
-  # The GPU offload is written against PHY/gpu_compat.h, which maps the CUDA
-  # runtime API onto HIP as well, so the backend follows whichever toolchain is
-  # installed rather than needing a flag of its own. Set LDPC_GPU_BACKEND to
-  # CUDA or HIP to force one when both are present.
-  set(LDPC_GPU_BACKEND "AUTO" CACHE STRING "GPU backend for the LDPC offload (AUTO, CUDA or HIP)")
+if (ENABLE_LDPC_CUDA OR ENABLE_PHY_GPU)
+  # The GPU offloads (LDPC, NR inner-RX detectors) are written against
+  # PHY/gpu_compat.h, which maps the CUDA runtime API onto HIP as well, so the
+  # backend follows whichever toolchain is installed rather than needing a flag
+  # of its own. Set LDPC_GPU_BACKEND to CUDA or HIP to force one when both are
+  # present.
+  set(LDPC_GPU_BACKEND "AUTO" CACHE STRING "GPU backend for the GPU offloads (AUTO, CUDA or HIP)")
   set_property(CACHE LDPC_GPU_BACKEND PROPERTY STRINGS AUTO CUDA HIP)
 
   # CheckLanguage reports CMAKE_HIP_COMPILER without committing to the
@@ -294,8 +295,10 @@ if (ENABLE_LDPC_CUDA)
     message(FATAL_ERROR "LDPC_GPU_BACKEND must be AUTO, CUDA or HIP, got \"${LDPC_GPU_BACKEND}\"")
   endif()
 
-  # TODO only on specific targets!!
-  set(commonOpts "${commonOpts} -DLDPC_CUDA")
+  if (ENABLE_LDPC_CUDA)
+    # TODO only on specific targets!!
+    set(commonOpts "${commonOpts} -DLDPC_CUDA")
+  endif()
 endif()
 
 set(CMAKE_C_FLAGS
@@ -1078,6 +1081,13 @@ add_library(PHY_RU ${PHY_SRC_RU})
 target_link_libraries(PHY_RU PRIVATE asn1_lte_rrc_hdrs UTIL)
 
 add_library(NR_PHY_RU ${NR_PHY_SRC_RU})
+# inner-RX offload loader: used by PHY_NR, PHY_NR_UE and NR_PHY_RU (rxdataF), linked after them whatever their order
+add_library(nr_irx_loader ${OPENAIR1_DIR}/PHY/NR_TRANSPORT/nr_inner_rx_offload_load.c)
+target_include_directories(nr_irx_loader PRIVATE ${OPENAIR1_DIR}/PHY/nr_phy_common/inc)
+target_link_libraries(nr_irx_loader PRIVATE UTIL)
+target_link_libraries(NR_PHY_RU PRIVATE nr_irx_loader)
+target_link_libraries(PHY_NR nr_irx_loader)
+target_link_libraries(PHY_NR_UE nr_irx_loader)
 
 #Layer 2 library
 #####################

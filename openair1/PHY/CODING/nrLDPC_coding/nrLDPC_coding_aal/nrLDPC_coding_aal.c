@@ -1175,83 +1175,37 @@ int32_t nrLDPC_coding_shutdown()
   return 0;
 }
 
-static void
-llr_scaling(int16_t *llr, int llr_len, uint8_t *llr_scaled, int8_t llr_size, int8_t llr_decimal, int8_t nb_layers, int8_t Qm)
+/* Fixed-point input of the bbdev LDPC decoder. Unlike the CPU decoder's min-sum, the cards are sensitive to the
+   absolute LLR magnitude, so each code block is scaled so that its median |LLR| lands at a target chosen per card and
+   modulation, rounded after scaling and saturated at +-127. The median ignores the outliers that set the scale with
+   max normalisation (up to ~20x the mean with the 2-layer L-best receivers), which squeezed the rest of the block into
+   a few levels; plain saturation (the former T2 input) clips most 16QAM-256QAM LLRs. Targets tuned with nr_ulsim (AWGN,
+   QPSK-256QAM, 1 and 2 layers, ML / L-best / L=1, 2 and 4 Rx) on VRB1 (also used for ACC100, not tuned) and T2. */
+static float llr_target(bool is_t2, int Qm)
 {
-  const int16_t llr_max = (1 << (llr_size - 1)) - 1;
-  const int16_t llr_min = -llr_max;
+  if (is_t2)
+    return Qm <= 4 ? 24.0f : Qm == 6 ? 16.0f : 40.0f;
+  return Qm == 8 ? 44.0f : 14.0f;
+}
 
-  // Step 1: Find the max absolute LLR
-  int16_t max_abs = 1; // prevent divide-by-zero
-  // SCALAR IMPLEMENTATION
-  // for (int i = 0; i < llr_len; i++) {
-  //     int16_t abs_val = abs(llr[i]);
-  //     if (abs_val > max_abs) max_abs = abs_val;
-  // }
-  // VECTORIZED IMPLEMENTATION
-  simde__m128i max_vec = simde_mm_set1_epi16(1);
+static void llr_scaling(const int16_t *llr, int llr_len, uint8_t *llr_scaled, float target)
+{
+  uint16_t hist[4096] = {0};
+  for (int i = 0; i < llr_len; i++) {
+    const int a = abs(llr[i]);
+    hist[a < 4095 ? a : 4095]++;
+  }
+  int median = 0;
+  for (int c = 0; c + hist[median] < (llr_len + 1) / 2; median++)
+    c += hist[median];
+  const simde__m128 scale = simde_mm_set1_ps(target / (median > 0 ? median : 1));
   for (int i = 0; i < llr_len; i += 8) {
-    simde__m128i llr_vec = simde_mm_loadu_si128((simde__m128i *)&llr[i]);
-    simde__m128i abs_vec = simde_mm_abs_epi16(llr_vec);
-    max_vec = simde_mm_max_epi16(max_vec, abs_vec);
-  }
-  // reduce max_vec to single max_abs
-  int16_t temp[8];
-  simde_mm_storeu_si128((simde__m128i *)temp, max_vec);
-  for (int i = 0; i < 8; i++) {
-    if (temp[i] > max_abs)
-      max_abs = temp[i];
-  }
-
-  // Step 2: Compute dynamic scale factor
-  float fixed_point_range = (float)llr_max / (1 << llr_decimal);
-  float scale = fixed_point_range / (float)max_abs;
-  if (max_abs < fixed_point_range) {
-    scale = 1.0f;
-  }
-
-  // Step 3: Scale and saturate
-  // SCALAR IMPLEMENTATION
-  // for (int i = 0; i < llr_len; i++) {
-  //     float scaled = (float)llr[i] * scale; // map into fixed-point domain
-  //     scaled = (int8_t)roundf(scaled * (1 << llr_decimal));
-  //     // Clamp to [-128, 127]
-  //     if (scaled > llr_max) llr_scaled[i] = llr_max;
-  //     else if (scaled < llr_min) llr_scaled[i] = llr_min;
-  // }
-  // VECTORIZED IMPLEMENTATION
-  simde__m128 scale_vec = simde_mm_set1_ps(scale);
-  simde__m128i llr_max_vec = simde_mm_set1_epi16(llr_max);
-  simde__m128i llr_min_vec = simde_mm_set1_epi16(llr_min);
-  simde__m128i decimal_shift = simde_mm_set1_epi16(1 << llr_decimal);
-  for (int i = 0; i < llr_len; i += 8) {
-    // load LLR values
-    simde__m128i llr_vec = simde_mm_loadu_si128((simde__m128i *)&llr[i]);
-
-    // convert to float for scaling
-    simde__m128i llr_lo = simde_mm_cvtepi16_epi32(llr_vec);
-    simde__m128i llr_hi = simde_mm_cvtepi16_epi32(simde_mm_srli_si128(llr_vec, 8));
-    simde__m128 float_lo = simde_mm_cvtepi32_ps(llr_lo);
-    simde__m128 float_hi = simde_mm_cvtepi32_ps(llr_hi);
-
-    // scale
-    float_lo = simde_mm_mul_ps(float_lo, scale_vec);
-    float_hi = simde_mm_mul_ps(float_hi, scale_vec);
-
-    // convert back to int16 with saturation
-    llr_lo = simde_mm_cvtps_epi32(float_lo);
-    llr_hi = simde_mm_cvtps_epi32(float_hi);
-    simde__m128i scaled_vec = simde_mm_packs_epi32(llr_lo, llr_hi);
-
-    scaled_vec = simde_mm_mullo_epi16(scaled_vec, decimal_shift);
-
-    // clamp to [llr_min, llr_max]
-    scaled_vec = simde_mm_min_epi16(scaled_vec, llr_max_vec);
-    scaled_vec = simde_mm_max_epi16(scaled_vec, llr_min_vec);
-
-    // Pack to int8 and store
-    simde__m128i result = simde_mm_packs_epi16(scaled_vec, simde_mm_setzero_si128());
-    simde_mm_storeu_si128((simde__m128i *)&llr_scaled[i], result);
+    const simde__m128i v = simde_mm_loadu_si128((const simde__m128i *)&llr[i]);
+    const simde__m128 lo = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_cvtepi16_epi32(v)), scale);
+    const simde__m128 hi = simde_mm_mul_ps(simde_mm_cvtepi32_ps(simde_mm_cvtepi16_epi32(simde_mm_srli_si128(v, 8))), scale);
+    simde__m128i w = simde_mm_packs_epi32(simde_mm_cvtps_epi32(lo), simde_mm_cvtps_epi32(hi));
+    w = simde_mm_max_epi16(simde_mm_min_epi16(w, simde_mm_set1_epi16(127)), simde_mm_set1_epi16(-127));
+    simde_mm_storel_epi64((simde__m128i *)&llr_scaled[i], simde_mm_packs_epi16(w, simde_mm_setzero_si128()));
   }
 }
 
@@ -1278,26 +1232,13 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *nrLDPC_slot_dec
   struct rte_bbdev_op_data **queue_ops[DATA_NUM_TYPES] = {&data_buffers.inputs,
                                                           &data_buffers.hard_outputs,
                                                           &data_buffers.harq_outputs};
-  int8_t llr_size = (active_dev.info.drv.capabilities)[RTE_BBDEV_OP_LDPC_DEC].cap.ldpc_dec.llr_size;
-  int8_t llr_decimal = (active_dev.info.drv.capabilities)[RTE_BBDEV_OP_LDPC_DEC].cap.ldpc_dec.llr_decimals;
   int offset = 0;
   for (int h = 0; h < nrLDPC_slot_decoding_parameters->nb_TBs; ++h) {
     nrLDPC_TB_decoding_parameters_t *p = &nrLDPC_slot_decoding_parameters->TBs[h];
     size_t data_off = 0;
     for (int r = 0; r < p->C; r++) {
       uint32_t E = r < p->first_rE2 ? p->E : p->E2;
-      if (active_dev.is_t2) {
-        // For the T2, we simply saturate the LLRs.
-        uint16_t z_ol[LDPC_MAX_CB_SIZE] __attribute__((aligned(16)));
-        memcpy(z_ol, p->llr + data_off, E * sizeof(uint16_t));
-        simde__m128i *pv_ol128 = (simde__m128i *)z_ol;
-        simde__m128i *pl_ol128 = (simde__m128i *)&l_ol[offset];
-        for (int i = 0, j = 0; j < ((E + 15) >> 4); i += 2, j++) {
-          pl_ol128[j] = simde_mm_packs_epi16(pv_ol128[i], pv_ol128[i + 1]);
-        }
-      } else {
-        llr_scaling(p->llr + data_off, E, &l_ol[offset], llr_size, llr_decimal, p->nb_layers, p->Qm);
-      }
+      llr_scaling(p->llr + data_off, E, &l_ol[offset], llr_target(active_dev.is_t2, p->Qm));
       offset += LDPC_MAX_CB_SIZE;
       data_off += E;
     }

@@ -409,7 +409,8 @@ int main(int argc, char **argv)
   randominit();
 
   int print_perf = 0;
-  int pdsch_mimo_rx = NR_PDSCH_RX_MMSE;
+  int pdsch_mimo_rx = NR_MIMO_RX_AUTO;
+  bool pdsch_mimo_hires = false;
 
   int use_cuda = 0;
 
@@ -422,7 +423,7 @@ int main(int argc, char **argv)
   void *d_channel_coeffs_gpu = NULL;
 #endif
 
-  while ((c = getopt(argc, argv, "--:O:f:hA:p:g:i:n:s:S:t:v:x:y:z:o:H:M:N:F:GR:d:D:PI:L:a:b:c:e:m:w:T:U:q:X:Y:Z:Q:E:K:")) != -1) {
+  while ((c = getopt(argc, argv, "--:O:f:hA:p:g:i:n:s:S:t:v:x:y:z:o:H:M:N:F:GR:d:D:PI:L:a:b:c:e:m:w:T:U:q:X:Y:Z:Q:E:K:J")) != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
     if (c == 1 || c == '-' || c == 'O')
@@ -556,8 +557,12 @@ int main(int argc, char **argv)
       break;
 
     case 'E':
-      pdsch_mimo_rx = nr_pdsch_mimo_rx_from_str(optarg);
-      AssertFatal(pdsch_mimo_rx >= 0, "-E %s: must be mmse, ml or lbest\n", optarg);
+      pdsch_mimo_rx = nr_mimo_rx_from_str(optarg);
+      AssertFatal(pdsch_mimo_rx >= 0, "-E %s: must be auto, lbest, mmse or ml\n", optarg);
+      break;
+
+    case 'J':
+      pdsch_mimo_hires = true;
       break;
 
     case 'K':
@@ -669,8 +674,9 @@ int main(int argc, char **argv)
       printf("-d number of dlsch threads, 0: no dlsch parallelization\n");
       printf("-e MSC index\n");
       printf(
-          "-E <mmse|ml|lbest> multi-layer PDSCH receiver: mmse (default), ml (2-layer QPSK..64QAM), lbest (2-layer up to "
-          "256QAM)\n");
+          "-E <auto|mmse|ml|lbest> multi-layer PDSCH receiver: auto (default), mmse, ml (2-layer QPSK..64QAM), lbest (2-layer up "
+          "to 256QAM)\n");
+      printf("-J 256QAM 2-layer L-best with the fp32 metric (--pdsch-mimo-hires)\n");
       printf("-f <flag> Enable optional feature flag. Available flags:\n");
 #ifdef CHANNEL_SIM_CUDA
       printf("          cuda    Enable CUDA channel simulation\n");
@@ -968,6 +974,7 @@ int main(int argc, char **argv)
   UE->nrLDPC_coding_interface = gNB->nrLDPC_coding_interface;
   UE->max_ldpc_iterations = max_ldpc_iterations;
   UE->pdsch_mimo_rx = pdsch_mimo_rx;
+  UE->pdsch_mimo_hires = pdsch_mimo_hires;
   init_nr_ue_phy_cpu_stats(&UE->phy_cpu_stats);
   UE->is_synchronized = 1;
 
@@ -1029,16 +1036,19 @@ int main(int argc, char **argv)
   int ret = 1;
   initNamedTpool(gNBthreads, &gNB->threadPool, true, "gNB-tpool");
 
-  // Buffers to store internal memory of slot process
+  // Buffers to store internal memory of slot process. The LLRs count the bit errors of every trial; the others are only
+  // dumped by single-trial runs, and the PDSCH receiver copies into them on every symbol (megabytes per slot, which
+  // would weigh on its timing), so they are allocated for those runs only.
   int rx_size = (((14 * UE->frame_parms.N_RB_DL * 12 * sizeof(int32_t)) + 15) >> 4) << 4;
-  UE->phy_sim_rxdataF = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers,
-                                       UE->frame_parms.samples_per_slot_wCP * sizeof(int32_t));
   UE->phy_sim_pdsch_llr = calloc_or_fail(1, (8 * (3 * 8 * NR_MAX_BLOCK_LENGTH)) * sizeof(int16_t)); // Max length
-  UE->phy_sim_pdsch_rxdataF_ext = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  UE->phy_sim_pdsch_rxdataF_comp = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  UE->phy_sim_pdsch_dl_ch_estimates = calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
-  UE->phy_sim_pdsch_dl_ch_estimates_ext =
-      calloc_or_fail(sizeof(int32_t *) * UE->frame_parms.nb_antennas_rx * g_nrOfLayers, rx_size);
+  if (n_trials == 1) {
+    const int nb_rx_layers = UE->frame_parms.nb_antennas_rx * g_nrOfLayers;
+    UE->phy_sim_rxdataF = calloc_or_fail(sizeof(int32_t *) * nb_rx_layers, UE->frame_parms.samples_per_slot_wCP * sizeof(int32_t));
+    UE->phy_sim_pdsch_rxdataF_ext = calloc_or_fail(sizeof(int32_t *) * nb_rx_layers, rx_size);
+    UE->phy_sim_pdsch_rxdataF_comp = calloc_or_fail(sizeof(int32_t *) * nb_rx_layers, rx_size);
+    UE->phy_sim_pdsch_dl_ch_estimates = calloc_or_fail(sizeof(int32_t *) * nb_rx_layers, rx_size);
+    UE->phy_sim_pdsch_dl_ch_estimates_ext = calloc_or_fail(sizeof(int32_t *) * nb_rx_layers, rx_size);
+  }
   int a_segments = MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * g_nrOfLayers; // number of segments to be allocated
   if (g_rbSize != 273) {
     a_segments = a_segments * g_rbSize;
