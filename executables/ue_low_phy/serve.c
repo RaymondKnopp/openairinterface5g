@@ -24,6 +24,8 @@ typedef struct {
   bool posted; ///< handed to the port
   uint32_t bytes[MAX_SYMBOLS]; ///< received of each symbol, all antennas
   uint32_t prach_bytes;
+  bool has_record;
+  ue_low_phy_pkt_ul_slot_t record;
   c16_t *row[MAX_SYMBOLS][UE_LOW_PHY_MAX_ANT];
   c16_t *prach;
 } staged_t;
@@ -225,9 +227,37 @@ static staged_t *stage(ue_low_phy_serve_t *s, uint64_t slot)
     g->posted = false;
     g->slot = slot;
     g->prach_bytes = 0;
+    g->has_record = false;
     memset(g->bytes, 0, sizeof(g->bytes));
   }
   return g->posted ? NULL : g;
+}
+
+// Everything the slot's record lists has arrived.
+static bool complete(const ue_low_phy_serve_t *s, const staged_t *g)
+{
+  if (!g->has_record)
+    return false;
+  for (int sym = 0; sym < s->fp.symbols_per_slot; sym++)
+    if ((g->record.used_symbols & (1u << sym)) && g->bytes[sym] < s->ul_bytes * s->fp.nb_antennas_tx)
+      return false;
+  return !g->record.has_prach || g->prach_bytes >= g->record.prach.dftlen * sizeof(c16_t);
+}
+
+// Hands a slot with a record to the port: complete, or at its deadline with what there is.
+static void finish_slot(ue_low_phy_serve_t *s, staged_t *g)
+{
+  const int64_t deadline = (int64_t)(g->slot * s->fp.symbols_per_slot) - s->margin_symbols;
+  const int64_t margin = deadline - (int64_t)ue_low_phy_client_published_symbols(&s->client);
+  const int missing = post_slot(s, g->slot, &g->record);
+  mutexlock(s->mutex);
+  ue_low_phy_serve_stats_t *t = &s->stats;
+  if (!t->ul_slots || margin < t->margin_min)
+    t->margin_min = margin;
+  t->margin_sum += margin;
+  t->ul_slots++;
+  t->ul_symbols_lost += missing;
+  mutexunlock(s->mutex);
 }
 
 static void take_ul_slot(ue_low_phy_serve_t *s, uint64_t slot, const ue_low_phy_pkt_ul_slot_t *r)
@@ -237,22 +267,14 @@ static void take_ul_slot(ue_low_phy_serve_t *s, uint64_t slot, const ue_low_phy_
     ue_low_phy_client_adjust_timing(&s->client, r->shift_total - s->shift_total);
     s->shift_total = r->shift_total;
   }
-  const int64_t deadline = (int64_t)(slot * s->fp.symbols_per_slot) - s->margin_symbols;
-  const int64_t margin = deadline - (int64_t)ue_low_phy_client_published_symbols(&s->client);
   staged_t *g = stage(s, slot);
-  const int missing = g ? post_slot(s, slot, r) : 0;
-  mutexlock(s->mutex);
-  ue_low_phy_serve_stats_t *t = &s->stats;
-  t->ul_slots_missed += s->missed;
   if (g) {
-    if (!t->ul_slots || margin < t->margin_min)
-      t->margin_min = margin;
-    t->margin_sum += margin;
-    t->ul_slots++;
-    t->ul_symbols_lost += missing;
-  } else {
-    t->ul_slots_late++;
+    g->record = *r;
+    g->has_record = true;
   }
+  mutexlock(s->mutex);
+  s->stats.ul_slots_missed += s->missed;
+  s->stats.ul_slots_late += !g;
   mutexunlock(s->mutex);
   s->missed = 0;
   if (!s->ul_seen)
@@ -274,6 +296,8 @@ static void find_cell(ue_low_phy_serve_t *s, const struct sockaddr_in *from, uin
     s->session = session;
     s->streaming = false;
     s->ue = *from;
+    for (int i = 0; i < STAGED_SLOTS; i++) // what the UE before had sent
+      s->staged[i].valid &= s->staged[i].posted;
   }
   mutexunlock(s->mutex);
   if (fresh || f.request != s->request) {
@@ -336,20 +360,21 @@ static void take_packet(ue_low_phy_serve_t *s, const ue_low_phy_pkt_t *pkt, cons
         return;
       memcpy((uint8_t *)g->row[h->symbol][h->ant] + h->offset, pkt->data, h->len);
       g->bytes[h->symbol] += h->len;
-      return;
+      break;
     case UE_LOW_PHY_PKT_PRACH:
       if (h->total > s->prach_max_bytes || !(g = stage(s, h->slot)))
         return;
       memcpy((uint8_t *)g->prach + h->offset, pkt->data, h->len);
       g->prach_bytes += h->len;
-      return;
+      break;
     case UE_LOW_PHY_PKT_UL_SLOT: {
       ue_low_phy_pkt_ul_slot_t r;
       if (h->len != sizeof(r))
         return;
       memcpy(&r, pkt->data, sizeof(r));
       take_ul_slot(s, h->slot, &r);
-      return;
+      g = stage(s, h->slot);
+      break;
     }
     case UE_LOW_PHY_PKT_BYE:
       LOG_I(PHY, "[ue-low-phy] the UE has left\n");
@@ -363,22 +388,28 @@ static void take_packet(ue_low_phy_serve_t *s, const ue_low_phy_pkt_t *pkt, cons
     default:
       return;
   }
+  // The network may deliver a slot's packets in any order.
+  if (g && complete(s, g))
+    finish_slot(s, g);
 }
 
 static void *ul_thread(void *arg)
 {
   ue_low_phy_serve_t *s = arg;
   const int sps = s->fp.symbols_per_slot;
-  ue_low_phy_pkt_t *pkt = malloc16_clear_or_fail(sizeof(*pkt));
   struct sockaddr_in from;
   while (is_running(s)) {
-    if (ue_low_phy_link_recv(&s->link, pkt, &from, 50))
+    const ue_low_phy_pkt_t *pkt = ue_low_phy_link_recv(&s->link, &from, 50);
+    if (pkt)
       take_packet(s, pkt, &from);
     // The deadline follows the radio: symbols received so far.
     while (s->joined && s->next_close * sps <= ue_low_phy_client_published_symbols(&s->client) + s->margin_symbols) {
       const uint64_t slot = s->next_close;
-      const staged_t *g = &s->staged[slot % STAGED_SLOTS];
-      if (!g->valid || g->slot != slot || !g->posted) {
+      staged_t *g = &s->staged[slot % STAGED_SLOTS];
+      const bool here = g->valid && g->slot == slot;
+      if (here && !g->posted && g->has_record) {
+        finish_slot(s, g);
+      } else if (!here || !g->posted) {
         post_slot(s, slot, NULL);
         s->missed += s->ul_seen && slot > s->first_ul_slot;
       }
@@ -387,7 +418,6 @@ static void *ul_thread(void *arg)
         log_stats(s);
     }
   }
-  free(pkt);
   return NULL;
 }
 

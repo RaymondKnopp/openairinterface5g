@@ -29,13 +29,13 @@ void ue_low_phy_serve_stop(ue_low_phy_serve_t *s);
 typedef struct {
   uint64_t dl_symbols;
   uint64_t dl_errors; ///< symbols not sent completely, or gone from the ring before
-  uint64_t ul_slots; ///< completed in time by the UE
-  uint64_t ul_slots_missed; ///< closed before the UE completed them, since its first one
-  uint64_t ul_slots_late; ///< completed by the UE after they were closed
+  uint64_t ul_slots; ///< whose record came in time
+  uint64_t ul_slots_missed; ///< closed without a record, since the UE's first one
+  uint64_t ul_slots_late; ///< whose record came after they were closed
   uint64_t ul_symbols;
   uint64_t ul_symbols_lost; ///< listed in a slot in time, but not received completely
   uint64_t prach;
-  int64_t margin_sum; ///< symbols between a slot's completion and its deadline, over ul_slots
+  int64_t margin_sum; ///< symbols from a slot's completion, or closing, to its deadline, over ul_slots
   int64_t margin_min;
 } ue_low_phy_serve_stats_t;
 ue_low_phy_serve_stats_t ue_low_phy_serve_stats(ue_low_phy_serve_t *s);
