@@ -4,10 +4,10 @@
 
 /*
  * Packets between a UE host (remote.h) and the Low-PHY serving it (serve.h), and their
- * transport, UDP for now. Both ends have the same byte order. A row or PRACH is sent
+ * transport, UDP or DPDK. Both ends have the same byte order. A row or PRACH is sent
  * in parts of at most UE_LOW_PHY_LINK_PART bytes, so that a packet fits an Ethernet
- * frame: IP fragments are costly to reassemble and may overtake other packets. The
- * kernel handles the parts of a row at once (UDP GSO and GRO).
+ * frame: IP fragments are costly to reassemble and may overtake other packets. With
+ * UDP the kernel handles the parts of a row at once (GSO and GRO).
  */
 
 #ifndef UE_LOW_PHY_LINK_H
@@ -79,24 +79,37 @@ typedef struct {
 } ue_low_phy_pkt_t;
 static_assert(offsetof(ue_low_phy_pkt_t, data) == sizeof(ue_low_phy_pkt_hdr_t), "padding between header and payload");
 
-typedef struct {
-  int fd;
-  // Received and not yet returned: packets of seg bytes, the last one maybe shorter.
-  uint8_t *rx_buf;
-  uint32_t rx_len, rx_pos, rx_seg;
-  struct sockaddr_in rx_from;
-} ue_low_phy_link_t;
+typedef union {
+  struct sockaddr_in in; ///< UDP
+  uint8_t mac[6]; ///< DPDK
+} ue_low_phy_addr_t;
 
-/// Parses "address:port" (IPv4). False if malformed.
-bool ue_low_phy_link_parse(const char *s, struct sockaddr_in *addr);
-/// Opens a socket bound to local (NULL: any). Returns 0, or < 0 on failure.
-int ue_low_phy_link_open(ue_low_phy_link_t *l, const struct sockaddr_in *local);
-void ue_low_phy_link_close(ue_low_phy_link_t *l);
-/// Sends hdr and data in parts (offset, total and len are filled in). False if one was not
-/// sent. Any thread.
-bool ue_low_phy_link_send(ue_low_phy_link_t *l, const struct sockaddr_in *to, ue_low_phy_pkt_hdr_t hdr, const void *data, uint32_t total);
-/// Receives a well-formed packet, valid until the next call. NULL after timeout_us without one.
-const ue_low_phy_pkt_t *ue_low_phy_link_recv(ue_low_phy_link_t *l, struct sockaddr_in *from, int timeout_us);
+typedef struct ue_low_phy_link_s ue_low_phy_link_t;
+struct ue_low_phy_link_s {
+  /// Sends hdr and data in parts (offset, total and len are filled in). False if one was
+  /// not sent. Any thread.
+  bool (*send)(ue_low_phy_link_t *l, const ue_low_phy_addr_t *to, ue_low_phy_pkt_hdr_t hdr, const void *data, uint32_t total);
+  /// Receives a well-formed packet, valid until the next call. NULL after timeout_us
+  /// without one. Always the same thread.
+  const ue_low_phy_pkt_t *(*recv)(ue_low_phy_link_t *l, ue_low_phy_addr_t *from, int timeout_us);
+  void (*name)(const ue_low_phy_addr_t *a, char *s, size_t len);
+  void (*close)(ue_low_phy_link_t *l);
+};
+
+/// Opens a link: "address:port" (UDP, IPv4) or "dpdk,<device>[,peer=<MAC>][,core=<n>][,drivers=<path>]",
+/// core being for the receiving thread. peer: filled with the other end's address, which
+/// where gives; NULL for the server, whose own address where gives. NULL on failure.
+ue_low_phy_link_t *ue_low_phy_link_open(const char *where, ue_low_phy_addr_t *peer);
+ue_low_phy_link_t *ue_low_phy_link_open_udp(const char *where, ue_low_phy_addr_t *peer);
+/// where: what follows "dpdk,".
+ue_low_phy_link_t *ue_low_phy_link_open_dpdk(const char *where, ue_low_phy_addr_t *peer);
+/// pkt, of n bytes, is one of ours and in one piece.
+static inline bool ue_low_phy_link_valid(const ue_low_phy_pkt_t *pkt, size_t n)
+{
+  const ue_low_phy_pkt_hdr_t *h = &pkt->hdr;
+  return n >= sizeof(*h) && n <= sizeof(*pkt) && h->magic == UE_LOW_PHY_LINK_MAGIC && h->len == n - sizeof(*h)
+         && h->offset <= h->total && h->len <= h->total - h->offset;
+}
 /// The parameters both ends must agree on; request, expected_pci and timeout_ms are 0.
 ue_low_phy_pkt_find_cell_t ue_low_phy_link_params(const NR_DL_FRAME_PARMS *fp);
 

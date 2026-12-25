@@ -16,8 +16,8 @@
 
 typedef struct {
   ue_low_phy_frontend_t fe; ///< first: the front end handle is the object
-  ue_low_phy_link_t link;
-  struct sockaddr_in server;
+  ue_low_phy_link_t *link;
+  ue_low_phy_addr_t server;
   uint32_t session;
   int nb_rx, nb_tx;
   int symbols_per_slot;
@@ -47,8 +47,8 @@ static int64_t now_ms(void)
 
 static bool remote_recv(remote_t *r, int timeout_us)
 {
-  struct sockaddr_in from;
-  r->pkt = ue_low_phy_link_recv(&r->link, &from, timeout_us);
+  ue_low_phy_addr_t from;
+  r->pkt = r->link->recv(r->link, &from, timeout_us);
   if (!r->pkt || r->pkt->hdr.session != r->session)
     return false;
   ue_low_phy_progress_raise(&r->rx_time, r->pkt->hdr.time);
@@ -81,7 +81,7 @@ static int remote_find_cell(ue_low_phy_frontend_t *fe, int expected_pci, uint32_
   if (now - r->find_sent_ms >= FIND_CELL_PERIOD_MS) {
     r->find_sent_ms = now;
     const ue_low_phy_pkt_hdr_t hdr = {.session = r->session, .type = UE_LOW_PHY_PKT_FIND_CELL};
-    ue_low_phy_link_send(&r->link, &r->server, hdr, &r->find, sizeof(r->find));
+    r->link->send(r->link, &r->server, hdr, &r->find, sizeof(r->find));
   }
   ue_low_phy_pkt_cell_t answer;
   if (!remote_recv(r, 5000) || r->pkt->hdr.type != UE_LOW_PHY_PKT_CELL || r->pkt->hdr.len != sizeof(answer))
@@ -137,7 +137,7 @@ static void remote_adjust_timing(ue_low_phy_frontend_t *fe, int32_t shift_sample
 static void ul_send(remote_t *r, ue_low_phy_pkt_hdr_t hdr, const void *data, uint32_t bytes)
 {
   hdr.session = r->session;
-  if (!ue_low_phy_link_send(&r->link, &r->server, hdr, data, bytes))
+  if (!r->link->send(r->link, &r->server, hdr, data, bytes))
     r->tx_errors++;
 }
 
@@ -170,7 +170,7 @@ static void remote_destroy(ue_low_phy_frontend_t *fe)
   remote_t *r = (remote_t *)fe;
   ul_send(r, (ue_low_phy_pkt_hdr_t){.type = UE_LOW_PHY_PKT_BYE}, NULL, 0);
   LOG_I(PHY, "[ue-low-phy] remote link: %lu incomplete downlink symbols, %lu uplink sends failed\n", r->rx_incomplete, r->tx_errors);
-  ue_low_phy_link_close(&r->link);
+  r->link->close(r->link);
   ue_low_phy_progress_destroy(&r->rx_time);
   for (int a = 0; a < r->nb_rx; a++)
     free(r->row[a]);
@@ -179,13 +179,9 @@ static void remote_destroy(ue_low_phy_frontend_t *fe)
 
 ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server)
 {
-  struct sockaddr_in addr;
-  ue_low_phy_link_t link;
-  if (!ue_low_phy_link_parse(server, &addr)) {
-    LOG_E(PHY, "[ue-low-phy] \"%s\" is not an IPv4 address:port\n", server);
-    return NULL;
-  }
-  if (ue_low_phy_link_open(&link, NULL) < 0)
+  ue_low_phy_addr_t addr;
+  ue_low_phy_link_t *link = ue_low_phy_link_open(server, &addr);
+  if (!link)
     return NULL;
   remote_t *r = calloc_or_fail(1, sizeof(*r));
   r->link = link;

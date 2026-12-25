@@ -91,8 +91,8 @@ extern uint16_t ue_id_g;
   {"ue-capability-rx2tx",          CONFIG_HLP_RX2TX,           0,               .iptr=&nrUE_params.ue_capability_rx2tx,      .defintval=3,      TYPE_INT,      0}, \
   {"ue-fd",                    "Frequency-domain I/O through the UE Low-PHY (executables/ue_fd)",  PARAMFLAG_BOOL,  .iptr=&nrUE_params.use_ue_fd, .defintval=0, TYPE_INT, 0}, \
   {"ue-fd-sync-timeout",       "FD-UE sync search timeout in ms (default 5000)", 0, .iptr=&nrUE_params.ue_fd_sync_timeout_ms, .defintval=5000, TYPE_INT, 0}, \
-  {"ue-fd-remote",             "FD-UE whose Low-PHY is served by another nr-uesoftmodem (--ue-fd-serve): its IPv4 address:port", 0, .strptr=&nrUE_params.ue_fd_remote, .defstrval=NULL, TYPE_STRING, 0}, \
-  {"ue-fd-serve",              "Run only the UE Low-PHY, for the UE connecting to this IPv4 address:port (--ue-fd-remote)", 0, .strptr=&nrUE_params.ue_fd_serve, .defstrval=NULL, TYPE_STRING, 0}, \
+  {"ue-fd-remote",             "FD-UE whose Low-PHY is served by another nr-uesoftmodem (--ue-fd-serve): its IPv4 address:port, or dpdk,<device>,peer=<MAC>[,core=<n>]", 0, .strptr=&nrUE_params.ue_fd_remote, .defstrval=NULL, TYPE_STRING, 0}, \
+  {"ue-fd-serve",              "Run only the UE Low-PHY, for the UE connecting (--ue-fd-remote) to this IPv4 address:port, or dpdk,<device>[,core=<n>]", 0, .strptr=&nrUE_params.ue_fd_serve, .defstrval=NULL, TYPE_STRING, 0}, \
   {"ue-fd-serve-margin",       "With --ue-fd-serve: symbols before its start at which an uplink slot is closed", 0, .iptr=&nrUE_params.ue_fd_serve_margin, .defintval=3, TYPE_INT, 0}, \
   {"sync-ref",                     CONFIG_HLP_SL_SYNCSOURCEUE, 0,               .uptr=&(nrUE_params.sync_ref),               .defuintval=0,     TYPE_UINT32,   0}, \
   {"ue-start-spacing",             CONFIG_HLP_UE_START_SPACING, 0,              .iptr=&nrUE_params.ue_start_spacing_ms,      .defintval=0,      TYPE_INT,      0}, \
@@ -142,8 +142,8 @@ typedef struct {
   char *actor_affinity;
   int disable_blind_search;
   int ue_capability_rx2tx;
-  char *ue_fd_remote; // address:port of the Low-PHY server
-  char *ue_fd_serve; // address:port to serve the Low-PHY on
+  char *ue_fd_remote; // address of the Low-PHY server
+  char *ue_fd_serve; // address to serve the Low-PHY on
   int ue_fd_serve_margin;
   int use_ue_fd; // frequency-domain UE threads on the UE Low-PHY
   int ue_fd_sync_timeout_ms;  // sync search timeout of the UE Low-PHY
