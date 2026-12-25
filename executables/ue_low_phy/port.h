@@ -235,6 +235,8 @@ uint64_t ue_low_phy_client_next_published_slot(const ue_low_phy_client_t *c);
 /// 0 when abs_slot is in the RX ring, 1 on timeout, -1 when it already left the ring,
 /// -2 when the host stopped.
 int ue_low_phy_client_wait_slot(ue_low_phy_client_t *c, uint64_t abs_slot, int timeout_us);
+/// Symbols below this one are published.
+uint64_t ue_low_phy_client_published_symbols(const ue_low_phy_client_t *c);
 /// As ue_low_phy_client_wait_slot(), for a single symbol.
 int ue_low_phy_client_wait_symbol(ue_low_phy_client_t *c, uint64_t abs_sym, int timeout_us);
 /// Copies published symbol abs_sym of each antenna (fft_size REs) to dst[ant]. False when

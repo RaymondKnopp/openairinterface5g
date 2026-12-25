@@ -269,6 +269,11 @@ uint64_t ue_low_phy_client_next_published_slot(const ue_low_phy_client_t *c)
   return ue_low_phy_progress_get(&s->rx_published) / s->geo.symbols_per_slot;
 }
 
+uint64_t ue_low_phy_client_published_symbols(const ue_low_phy_client_t *c)
+{
+  return ue_low_phy_progress_get(&c->port->mem->rx_published);
+}
+
 // Waits until the symbols below end are published; first: the slot they belong to.
 static int wait_published(ue_low_phy_port_mem_t *s, uint64_t first, uint64_t end, int timeout_us)
 {

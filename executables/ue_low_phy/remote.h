@@ -1,0 +1,16 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ */
+
+/* Front end whose Low-PHY runs on another machine (serve.h), reached over a network link. */
+
+#ifndef UE_LOW_PHY_REMOTE_H
+#define UE_LOW_PHY_REMOTE_H
+
+#include "PHY/defs_nr_common.h"
+#include "frontend.h"
+
+/// server: "address:port". NULL on failure.
+ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server);
+
+#endif
