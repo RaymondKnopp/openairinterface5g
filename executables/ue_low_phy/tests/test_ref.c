@@ -106,3 +106,15 @@ void ue_low_phy_test_prach_mod(const c16_t *bins, int dftlen, int ncp, int reps,
   nr_prach_ofdm_mod(bins, dftlen, ncp, reps, scratch, out);
   free(scratch);
 }
+
+void ue_low_phy_test_rx_rotation(const NR_DL_FRAME_PARMS *fp, uint64_t slot, int symbol, c16_t *re)
+{
+  apply_nr_rotation_symbol_fftshifted_RX(fp->symbols_per_slot,
+                                         fp->slots_per_subframe,
+                                         fp->timeshift_symbol_rotation,
+                                         re,
+                                         fp->symbol_rotation[link_type_dl],
+                                         fp->N_RB_DL,
+                                         slot % fp->slots_per_frame,
+                                         symbol);
+}

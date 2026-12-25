@@ -38,6 +38,9 @@
 #include "executables/nr-ue-ru.h"
 #include "executables/nr-ue-fd.h"
 #include "executables/ue_low_phy/device.h"
+#include "executables/ue_low_phy/external.h"
+#include "executables/ue_low_phy/remote.h"
+#include "executables/ue_low_phy/serve.h"
 #include "common/utils/LOG/log.h"
 #include "common/utils/actor/actor.h"
 #include "common/utils/barrier/barrier.h"
@@ -90,6 +93,8 @@ typedef struct {
 
 // The Low-PHY every instance is a client of.
 static ue_low_phy_host_t *fd_host;
+// --ue-fd-serve: the Low-PHY's client is a UE on another machine, there is none here.
+static ue_low_phy_serve_t *fd_serve;
 
 // The IQ-sample time source follows the radio, once for all instances.
 static pthread_mutex_t fd_time_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -481,10 +486,10 @@ static void *UE_fd_thread(void *arg)
 }
 
 // The software Low-PHY: OFDM processing in this process, on the radio's samples.
-static ue_low_phy_host_t *fd_create_software_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
+static ue_low_phy_host_t *fd_create_software_lowphy(const PHY_VARS_NR_UE *UE, const NR_DL_FRAME_PARMS *fp, int num_ues)
 {
   ue_low_phy_device_cfg_t cfg = {
-      .fp = &UE->frame_parms,
+      .fp = fp,
       .rx_link = link_type_dl,
       .tx_link = link_type_ul,
       // As filled by nrue_init_openair0() for the monolithic UE.
@@ -506,7 +511,30 @@ void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
   AssertFatal(UE_list[0]->sl_mode == 0, "[fd-ue] sidelink is not supported in FD-UE mode\n");
   AssertFatal(usrp_tx_thread == 0,
               "[fd-ue] --usrp-tx-thread-config is not supported in FD-UE mode (the Low-PHY has its own TX thread)\n");
-  fd_host = fd_create_software_lowphy(UE_list[0], num_ues);
+  const NR_DL_FRAME_PARMS *fp = &UE_list[0]->frame_parms;
+  const char *remote = get_nrUE_params()->ue_fd_remote, *serve = get_nrUE_params()->ue_fd_serve;
+  AssertFatal(!remote || !serve, "[fd-ue] --ue-fd-remote and --ue-fd-serve exclude each other\n");
+  if (serve) {
+    AssertFatal(!IS_SOFTMODEM_RFSIM, "[fd-ue] --ue-fd-serve needs a real-time radio: rfsimulator waits for the uplink\n");
+    NR_DL_FRAME_PARMS *neutral = malloc16(sizeof(*neutral));
+    AssertFatal(neutral, "OOM\n");
+    *neutral = *fp;
+    ue_low_phy_serve_neutral_rotation(neutral);
+    fd_host = fd_create_software_lowphy(UE_list[0], neutral, 1);
+    free(neutral);
+    AssertFatal(fd_host->start(fd_host) == 0, "[fd-ue] failed to start the UE Low-PHY\n");
+    fd_serve = ue_low_phy_serve_start(fd_host, fp, serve, get_nrUE_params()->ue_fd_serve_margin);
+    AssertFatal(fd_serve, "[fd-ue] cannot serve the UE Low-PHY on %s\n", serve);
+    return;
+  }
+  if (remote) {
+    AssertFatal(num_ues == 1, "[fd-ue] a remote Low-PHY serves one UE\n");
+    ue_low_phy_frontend_t *fe = ue_low_phy_remote_create(fp, remote);
+    AssertFatal(fe, "[fd-ue] cannot use the remote Low-PHY at %s\n", remote);
+    fd_host = ue_low_phy_external_create(fp, fe);
+  } else {
+    fd_host = fd_create_software_lowphy(UE_list[0], fp, num_ues);
+  }
   AssertFatal(fd_host->start(fd_host) == 0, "[fd-ue] failed to start the UE Low-PHY\n");
 
   for (int u = 0; u < num_ues; u++) {
@@ -551,6 +579,13 @@ static void join_thread(pthread_t thread)
 // After oai_exit: every instance's thread and actors stop before the port goes away.
 void term_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
 {
+  if (fd_serve) {
+    ue_low_phy_serve_stop(fd_serve);
+    fd_serve = NULL;
+    fd_host->destroy(fd_host);
+    fd_host = NULL;
+    return;
+  }
   // Every instance's thread is stopped and asks to leave (without waiting) before any
   // instance waits for its leave: the Low-PHY waits for members, so waiting while
   // another instance is still a member would never finish.

@@ -36,6 +36,10 @@ void ue_low_phy_test_mod_symbol(NR_DL_FRAME_PARMS *fp, enum nr_Link link, int sl
 /// @param in first sample of the symbol (start of its CP)
 void ue_low_phy_test_demod_symbol(NR_DL_FRAME_PARMS *fp, int slot, int symbol, const c16_t *in, c16_t *out);
 
+/// The rotation and window compensation of a demodulated DL symbol, in place on
+/// n_rb_dl * 12 REs. slot: absolute.
+void ue_low_phy_test_rx_rotation(const NR_DL_FRAME_PARMS *fp, uint64_t slot, int symbol, c16_t *re);
+
 /// nr_prach_ofdm_mod(): ncp + reps * dftlen samples into out.
 void ue_low_phy_test_prach_mod(const c16_t *bins, int dftlen, int ncp, int reps, c16_t *out);
 

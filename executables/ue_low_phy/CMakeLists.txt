@@ -8,6 +8,10 @@ target_link_libraries(ue_low_phy PUBLIC radio_common)
 add_library(ue_low_phy_sync STATIC sync.c ssb_search.c)
 target_link_libraries(ue_low_phy_sync PUBLIC ue_low_phy)
 
+# UE Low-PHY on another machine: the UE host's side and the server.
+add_library(ue_low_phy_remote STATIC external.c link.c remote.c serve.c)
+target_link_libraries(ue_low_phy_remote PUBLIC ue_low_phy)
+
 if(ENABLE_TESTS)
   add_subdirectory(tests)
 endif()
