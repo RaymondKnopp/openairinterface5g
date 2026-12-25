@@ -390,9 +390,9 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
     }
 
     uint8_t iters[NR_LDPC_MAX_NUM_CB];
-    start_meas(&tb->ts_ldpc_decode);
+    start_single_meas(&tb->ts_ldpc_decode[0]);
     const int rc = ldpc_hex_batch_run(&b, iters);
-    stop_meas(&tb->ts_ldpc_decode);
+    stop_single_meas(&tb->ts_ldpc_decode[0]);
 
     /* ---- OAI_LDPC_BATCH_SHADOW=1: check the batch against the per-segment path
      * ----
