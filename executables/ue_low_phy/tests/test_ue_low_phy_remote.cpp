@@ -424,10 +424,9 @@ TEST_F(UeLowPhyRemote, LateUplink)
 // The slot's record overtakes its symbols on the way; a symbol that never comes is left out.
 TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
 {
-  ue_low_phy_link_t link;
-  struct sockaddr_in to, from;
-  ASSERT_TRUE(ue_low_phy_link_parse(address.c_str(), &to));
-  ASSERT_EQ(ue_low_phy_link_open(&link, nullptr), 0);
+  ue_low_phy_addr_t to, from;
+  ue_low_phy_link_t *link = ue_low_phy_link_open(address.c_str(), &to);
+  ASSERT_NE(link, nullptr);
   ue_low_phy_pkt_hdr_t hdr{};
   hdr.session = 77;
   ue_low_phy_pkt_find_cell_t find = ue_low_phy_link_params(&fp);
@@ -437,9 +436,9 @@ TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
   bool found = false;
   for (int i = 0; i < 500 && !found; i++) {
     hdr.type = UE_LOW_PHY_PKT_FIND_CELL;
-    ue_low_phy_link_send(&link, &to, hdr, &find, sizeof(find));
+    link->send(link, &to, hdr, &find, sizeof(find));
     run_to_slot(fake_slot() + 1);
-    while (const ue_low_phy_pkt_t *pkt = ue_low_phy_link_recv(&link, &from, 1000))
+    while (const ue_low_phy_pkt_t *pkt = link->recv(link, &from, 1000))
       found |= pkt->hdr.type == UE_LOW_PHY_PKT_DL;
   }
   ASSERT_TRUE(found);
@@ -450,7 +449,7 @@ TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
     r.used_symbols = listed;
     hdr.slot = s;
     hdr.type = UE_LOW_PHY_PKT_UL_SLOT;
-    ue_low_phy_link_send(&link, &to, hdr, &r, sizeof(r));
+    link->send(link, &to, hdr, &r, sizeof(r));
     usleep(2000);
     hdr.type = UE_LOW_PHY_PKT_UL;
     for (int sym = 0; sym < fp.symbols_per_slot; sym++)
@@ -460,7 +459,7 @@ TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
         rotate_cpx_vector(row.p, rot, row.p, n_re(), 15);
         hdr.symbol = sym;
         hdr.ant = a;
-        ue_low_phy_link_send(&link, &to, hdr, row.p, n_re() * sizeof(c16_t));
+        link->send(link, &to, hdr, row.p, n_re() * sizeof(c16_t));
       }
     hdr.symbol = hdr.ant = 0;
   };
@@ -473,7 +472,7 @@ TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
   expect_ul(slot + 1, 0x3ffe);
   EXPECT_EQ(ue_low_phy_serve_stats(server).ul_slots, 2u);
   EXPECT_EQ(ue_low_phy_serve_stats(server).ul_symbols_lost, 1u);
-  ue_low_phy_link_close(&link);
+  link->close(link);
 }
 
 TEST_F(UeLowPhyRemote, SearchFailsThenSucceeds)

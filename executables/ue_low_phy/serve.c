@@ -3,7 +3,6 @@
  */
 
 #include "serve.h"
-#include <arpa/inet.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,13 +36,13 @@ struct ue_low_phy_serve {
   int margin_symbols;
   uint32_t dl_bytes, ul_bytes; ///< of one row
   uint32_t prach_max_bytes;
-  ue_low_phy_link_t link;
+  ue_low_phy_link_t *link;
   pthread_t dl_thread, ul_thread;
 
   pthread_mutex_t mutex; ///< guards the next block
   bool running;
   bool streaming; ///< downlink goes to ue
-  struct sockaddr_in ue;
+  ue_low_phy_addr_t ue;
   uint32_t session;
   ue_low_phy_serve_stats_t stats;
 
@@ -123,7 +122,7 @@ static void *dl_thread(void *arg)
   for (;;) {
     mutexlock(s->mutex);
     const bool running = s->running, streaming = s->streaming;
-    const struct sockaddr_in ue = s->ue;
+    const ue_low_phy_addr_t ue = s->ue;
     const bool fresh = session != s->session;
     session = s->session;
     mutexunlock(s->mutex);
@@ -151,7 +150,7 @@ static void *dl_thread(void *arg)
       for (int a = 0; a < fp->nb_antennas_rx; a++) {
         ue_low_phy_pkt_hdr_t h = hdr;
         h.ant = a;
-        ok &= ue_low_phy_link_send(&s->link, &ue, h, row[a], s->dl_bytes);
+        ok &= s->link->send(s->link, &ue, h, row[a], s->dl_bytes);
       }
       k++;
     } else {
@@ -282,13 +281,13 @@ static void take_ul_slot(ue_low_phy_serve_t *s, uint64_t slot, const ue_low_phy_
   s->ul_seen = true;
 }
 
-static void send_answer(ue_low_phy_serve_t *s, const struct sockaddr_in *to, uint32_t session)
+static void send_answer(ue_low_phy_serve_t *s, const ue_low_phy_addr_t *to, uint32_t session)
 {
   const ue_low_phy_pkt_hdr_t hdr = {.session = session, .type = UE_LOW_PHY_PKT_CELL, .time = s->host->rx_time(s->host)};
-  ue_low_phy_link_send(&s->link, to, hdr, &s->answer, sizeof(s->answer));
+  s->link->send(s->link, to, hdr, &s->answer, sizeof(s->answer));
 }
 
-static void find_cell(ue_low_phy_serve_t *s, const struct sockaddr_in *from, uint32_t session, ue_low_phy_pkt_find_cell_t f)
+static void find_cell(ue_low_phy_serve_t *s, const ue_low_phy_addr_t *from, uint32_t session, ue_low_phy_pkt_find_cell_t f)
 {
   mutexlock(s->mutex);
   const bool fresh = session != s->session;
@@ -302,9 +301,9 @@ static void find_cell(ue_low_phy_serve_t *s, const struct sockaddr_in *from, uin
   mutexunlock(s->mutex);
   if (fresh || f.request != s->request) {
     if (fresh) {
-      char ip[INET_ADDRSTRLEN];
-      inet_ntop(AF_INET, &from->sin_addr, ip, sizeof(ip));
-      LOG_I(PHY, "[ue-low-phy] serving the UE at %s:%d\n", ip, ntohs(from->sin_port));
+      char name[64];
+      s->link->name(from, name, sizeof(name));
+      LOG_I(PHY, "[ue-low-phy] serving the UE at %s\n", name);
       s->shift_total = 0;
       s->missed = 0;
       s->ul_seen = false;
@@ -339,7 +338,7 @@ static void find_cell(ue_low_phy_serve_t *s, const struct sockaddr_in *from, uin
   mutexunlock(s->mutex);
 }
 
-static void take_packet(ue_low_phy_serve_t *s, const ue_low_phy_pkt_t *pkt, const struct sockaddr_in *from)
+static void take_packet(ue_low_phy_serve_t *s, const ue_low_phy_pkt_t *pkt, const ue_low_phy_addr_t *from)
 {
   const ue_low_phy_pkt_hdr_t *h = &pkt->hdr;
   if (h->type == UE_LOW_PHY_PKT_FIND_CELL) {
@@ -398,9 +397,9 @@ static void *ul_thread(void *arg)
 {
   ue_low_phy_serve_t *s = arg;
   const int sps = s->fp.symbols_per_slot;
-  struct sockaddr_in from;
+  ue_low_phy_addr_t from;
   while (is_running(s)) {
-    const ue_low_phy_pkt_t *pkt = ue_low_phy_link_recv(&s->link, &from, 50);
+    const ue_low_phy_pkt_t *pkt = s->link->recv(s->link, &from, 50);
     if (pkt)
       take_packet(s, pkt, &from);
     // The deadline follows the radio: symbols received so far.
@@ -427,13 +426,8 @@ ue_low_phy_serve_t *ue_low_phy_serve_start(ue_low_phy_host_t *host,
                                            const char *listen,
                                            int margin_symbols)
 {
-  struct sockaddr_in addr;
-  ue_low_phy_link_t link;
-  if (!ue_low_phy_link_parse(listen, &addr)) {
-    LOG_E(PHY, "[ue-low-phy] \"%s\" is not an IPv4 address:port\n", listen);
-    return NULL;
-  }
-  if (ue_low_phy_link_open(&link, &addr) < 0)
+  ue_low_phy_link_t *link = ue_low_phy_link_open(listen, NULL);
+  if (!link)
     return NULL;
   ue_low_phy_serve_t *s = malloc16_clear_or_fail(sizeof(*s));
   AssertFatal(ue_low_phy_client_open(host->port, &s->client) == 0, "[ue-low-phy] the port has no free client slot\n");
@@ -469,8 +463,9 @@ void ue_low_phy_serve_stop(ue_low_phy_serve_t *s)
   log_stats(s);
   if (s->joined)
     ue_low_phy_client_leave(&s->client, s->next_close - 1, 200000);
+  ue_low_phy_port_stop(s->host->port); // a host without a cell does not let go of its clients
   ue_low_phy_client_close(&s->client);
-  ue_low_phy_link_close(&s->link);
+  s->link->close(s->link);
   for (int i = 0; i < STAGED_SLOTS; i++) {
     free(s->staged[i].prach);
     for (int sym = 0; sym < MAX_SYMBOLS; sym++)

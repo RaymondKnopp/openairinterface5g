@@ -22,11 +22,12 @@ typedef struct ue_low_phy_serve ue_low_phy_serve_t;
 void ue_low_phy_serve_neutral_rotation(NR_DL_FRAME_PARMS *fp);
 
 /// host: started, with a free client slot. fp: the parameters the UE must have too.
-/// listen: "address:port". An uplink slot is closed margin_symbols before it starts. NULL on failure.
+/// listen: as ue_low_phy_link_open() without a peer. An uplink slot is closed margin_symbols before it starts. NULL on failure.
 ue_low_phy_serve_t *ue_low_phy_serve_start(ue_low_phy_host_t *host,
                                            const NR_DL_FRAME_PARMS *fp,
                                            const char *listen,
                                            int margin_symbols);
+/// Also stops the host's port: the host can only be destroyed then.
 void ue_low_phy_serve_stop(ue_low_phy_serve_t *s);
 
 typedef struct {

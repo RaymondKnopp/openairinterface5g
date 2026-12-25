@@ -10,7 +10,7 @@
 #include "PHY/defs_nr_common.h"
 #include "frontend.h"
 
-/// server: "address:port". NULL on failure.
+/// server: as ue_low_phy_link_open() with a peer. NULL on failure.
 ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server);
 
 #endif
