@@ -205,25 +205,85 @@ int32_t nrLDPC_coding_shutdown(void)
   return LDPCshutdown();
 }
 
-/* Share of the code blocks of a transport block decoded on the CPU next to the DSP batch, OAI_LDPC_CPU_PCT in percent
- * (default 0): for transport blocks that arrive faster than the DSPs decode them. The split depends on the number of code
- * blocks only, so a retransmission finds each soft buffer where the previous round left it, `d` for the CPU blocks and the
- * DSP's own for the others. The DSP keeps at least two blocks. */
+/* The batch buffers and the queues to the DSPs exist once per process, while the UE decodes
+ * several slots at a time (one per DL actor): one caller at a time on the DSPs. The code blocks
+ * decoded on the CPU do not need it. Priority inheritance, as the callers are real-time threads. */
+static pthread_mutex_t decoder_lock;
+static pthread_once_t decoder_lock_once = PTHREAD_ONCE_INIT;
+
+static void decoder_lock_init(void)
+{
+  pthread_mutexattr_t attr;
+  pthread_mutexattr_init(&attr);
+  pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+  pthread_mutex_init(&decoder_lock, &attr);
+  pthread_mutexattr_destroy(&attr);
+}
+
+/* Share of the code blocks of a transport block decoded on the CPU next to the DSP batch, for transport blocks that arrive
+ * faster than the DSPs decode them. OAI_LDPC_CPU_PCT: percentage (default 0), or "auto" to make both sides finish together,
+ * from the time per code block measured on each, waiting included: a busy side gets less. The DSP keeps at least two. */
+#define CPU_SHARE_AUTO (-1)
 static int cpu_share_pct(void)
 {
-  static int v = -1;
-  if (v < 0) {
+  static int v = -2;
+  if (v == -2) {
     const char *e = getenv("OAI_LDPC_CPU_PCT");
     const int p = e ? atoi(e) : 0;
-    v = p < 0 ? 0 : p > 90 ? 90 : p;
+    v = e && !strcmp(e, "auto") ? CPU_SHARE_AUTO : p < 0 ? 0 : p > 90 ? 90 : p;
   }
   return v;
 }
 
-static int cpu_share(int C)
+/* The soft buffers stay where the first round was decoded, `d` for the CPU blocks and the DSP's own for the others, so the
+ * retransmissions have to use the split of the first round: it is kept here per HARQ process. */
+static struct {
+  uint32_t pid;
+  uint16_t C;
+  uint16_t n;
+} split[64];
+static unsigned split_next;
+static float cb_us_dsp, cb_us_cpu; /* time per code block of the share, 0 before the first measurement */
+static pthread_mutex_t split_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int cpu_share(const nrLDPC_TB_decoding_parameters_t *tb)
 {
-  const int n = (C * cpu_share_pct() + 50) / 100;
-  return n > C - 2 ? (C > 2 ? C - 2 : 0) : n;
+  const int C = tb->C;
+  if (C <= 2)
+    return 0;
+  const int pct = cpu_share_pct();
+  if (pct != CPU_SHARE_AUTO)
+    return min((C * pct + 50) / 100, C - 2);
+  mutexlock(split_lock);
+  int i = 0;
+  while (i < sizeofArray(split) && (split[i].C == 0 || split[i].pid != tb->harq_unique_pid))
+    i++;
+  if (i == sizeofArray(split)) {
+    i = split_next++ % sizeofArray(split);
+    split[i].C = 0;
+  }
+  if (tb->d_to_be_cleared || split[i].C != C) {
+    const float x = cb_us_dsp > 0 && cb_us_cpu > 0 ? cb_us_dsp / (cb_us_dsp + cb_us_cpu) : 0.25f;
+    split[i].pid = tb->harq_unique_pid;
+    split[i].C = C;
+    split[i].n = max(1, min((int)(C * x + 0.5f), C - 2)); /* at least one, to keep measuring */
+  }
+  const int n = split[i].n;
+  mutexunlock(split_lock);
+  return n;
+}
+
+static float us_since(const struct timespec *a, const struct timespec *b)
+{
+  return (b->tv_sec - a->tv_sec) * 1e6f + (b->tv_nsec - a->tv_nsec) * 1e-3f;
+}
+
+static void cpu_share_update(float dsp, float cpu)
+{
+  mutexlock(split_lock);
+  cb_us_dsp = cb_us_dsp > 0 ? cb_us_dsp + (dsp - cb_us_dsp) / 8 : dsp;
+  cb_us_cpu = cb_us_cpu > 0 ? cb_us_cpu + (cpu - cb_us_cpu) / 8 : cpu;
+  mutexunlock(split_lock);
 }
 
 /* The DSP gets Cd of the C code blocks but has to rate-dematch with Nref = 3 TBS_LBRM / (2 C): the TBS_LBRM giving the same
@@ -240,11 +300,12 @@ typedef struct {
   uint8_t Kc;
   ldpc_ref_dec_t dec;
   task_ans_t *ans;
+  struct timespec end;
 } cpu_seg_t;
 
 static void cpu_segment(void *arg)
 {
-  const cpu_seg_t *s = arg;
+  cpu_seg_t *s = arg;
   nrLDPC_TB_decoding_parameters_t *tb = s->tb;
   /* maximum sizes: see the fallback path in decode_slot */
   int8_t llr[NR_LDPC_MAX_NUM_LLR + 64] __attribute__((aligned(64)));
@@ -268,6 +329,7 @@ static void cpu_segment(void *arg)
   else
     memset(out, 0, tb->K >> 3);
   tb->decodeSuccess[s->r] = ok;
+  clock_gettime(CLOCK_MONOTONIC, &s->end);
   completed_task_ans(s->ans);
 }
 
@@ -399,8 +461,15 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
           dp.Kprime = lenWithCrc(tb->C, tb->A);
           dp.crc_type = crcType(tb->C, tb->A);
           t_nrLDPC_time_stats ts = {0};
-          ok = (cpu_dec ? cpu_dec(&dp, seg, bits, &ts, tb->abort_decode) : LDPCdecoder(&dp, seg, bits, &ts, tb->abort_decode))
-               < dp.numMaxIter;
+          int it;
+          if (cpu_dec) {
+            it = cpu_dec(&dp, seg, bits, &ts, tb->abort_decode);
+          } else {
+            mutexlock(decoder_lock);
+            it = LDPCdecoder(&dp, seg, bits, &ts, tb->abort_decode);
+            mutexunlock(decoder_lock);
+          }
+          ok = it < dp.numMaxIter;
         }
         tb->decodeSuccess[r] = ok;
         if (ok) {
@@ -416,10 +485,12 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
     }
 
     /* ---- the last code blocks on the CPU, in the thread pool, while the DSP decodes the others ---- */
-    ldpc_ref_dec_t share_dec = cpu_share_pct() > 0 && slot->threadPool ? ldpc_hex_cpu_decoder() : NULL;
-    const int Cd = share_dec ? tb->C - cpu_share(tb->C) : tb->C;
+    ldpc_ref_dec_t share_dec = cpu_share_pct() != 0 && slot->threadPool ? ldpc_hex_cpu_decoder() : NULL;
+    const int Cd = share_dec ? tb->C - cpu_share(tb) : tb->C;
     task_ans_t cpu_ans;
     cpu_seg_t cpu_seg[NR_LDPC_MAX_NUM_CB];
+    struct timespec t0, t_dsp;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     if (Cd < (int)tb->C) {
       init_task_ans(&cpu_ans, tb->C - Cd);
       for (int r = Cd; r < tb->C; r++) {
@@ -470,6 +541,7 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
     bool prep_ok[NR_LDPC_MAX_NUM_CB];
     bool prepped_on_dsp = false;
 
+    mutexlock(decoder_lock);
     /* A batch that timed out may still be running and reads the shared input: leave that alone and give this one up. */
     const bool idle = ldpc_hex_batch_idle();
     if (!idle) {
@@ -589,35 +661,24 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
         memset(tb->c + r * (tb->K >> 3), 0, tb->K >> 3);
       }
     }
+    mutexunlock(decoder_lock);
     if (Cd < (int)tb->C) {
+      clock_gettime(CLOCK_MONOTONIC, &t_dsp);
       join_task_ans(&cpu_ans);
-      for (int r = Cd; r < tb->C; r++)
+      float cpu_us = 0;
+      for (int r = Cd; r < tb->C; r++) {
         *tb->processedSegments = *tb->processedSegments + tb->decodeSuccess[r];
+        cpu_us = max(cpu_us, us_since(&t0, &cpu_seg[r].end));
+      }
+      if (rc == 0)
+        cpu_share_update(us_since(&t0, &t_dsp) / Cd, cpu_us / (tb->C - Cd));
     }
   }
   return 0;
 }
 
-/* The batch buffers and the queues to the DSPs exist once per process, while the UE decodes
- * several slots at a time (one per DL actor): one caller at a time. Priority inheritance, as
- * the callers are real-time threads. */
-static pthread_mutex_t decoder_lock;
-static pthread_once_t decoder_lock_once = PTHREAD_ONCE_INIT;
-
-static void decoder_lock_init(void)
-{
-  pthread_mutexattr_t attr;
-  pthread_mutexattr_init(&attr);
-  pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
-  pthread_mutex_init(&decoder_lock, &attr);
-  pthread_mutexattr_destroy(&attr);
-}
-
 int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
 {
   pthread_once(&decoder_lock_once, decoder_lock_init);
-  mutexlock(decoder_lock);
-  const int32_t ret = decode_slot(slot);
-  mutexunlock(decoder_lock);
-  return ret;
+  return decode_slot(slot);
 }
