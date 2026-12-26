@@ -19,6 +19,9 @@
 
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
+#include <dirent.h>
+#include <errno.h>
+#include <sched.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -535,8 +538,36 @@ bool nr_irx_supported(int nb_layers, int nb_rx, int mod_order, int detector)
 
 void nr_irx_release(nr_irx_ctx_t *ctx);
 
+// Real-time priority for the Adreno library's own threads ("AdrenoOsLib"). They start at normal priority, and one that
+// shares a core with a real-time PHY thread otherwise delays the GPU job by up to that thread's whole slot.
+static void raise_driver_threads(void)
+{
+  DIR *d = opendir("/proc/self/task");
+  if (!d)
+    return;
+  for (struct dirent *e; (e = readdir(d));) {
+    char path[64], comm[32] = {0};
+    const int tid = atoi(e->d_name);
+    snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    FILE *f = tid > 0 ? fopen(path, "r") : NULL;
+    if (!f)
+      continue;
+    if (fgets(comm, sizeof(comm), f) && strncmp(comm, "Adreno", 6) == 0) {
+      const struct sched_param sp = {.sched_priority = sched_get_priority_max(SCHED_FIFO) - 1};
+      if (sched_setscheduler(tid, SCHED_FIFO, &sp) != 0)
+        fprintf(stderr, "inner RX: no real-time priority for OpenCL thread %d: %s\n", tid, strerror(errno));
+      else
+        fprintf(stderr, "inner RX: OpenCL thread %d at real-time priority %d\n", tid, sp.sched_priority);
+    }
+    fclose(f);
+  }
+  closedir(d);
+}
+
 nr_irx_ctx_t *nr_irx_acquire(void)
 {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, raise_driver_threads);
   nr_irx_ctx_t *x = NULL;
   pthread_mutex_lock(&g.lock);
   for (int c = 0; c < g.n && !x; c++)

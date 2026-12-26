@@ -6,6 +6,8 @@
  * \brief Top-level routines for demodulating the PDSCH physical channel from 38-211, V15.2 2018-06
  */
 
+#include <stdatomic.h>
+#include <pthread.h>
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "common/platform_constants.h"
@@ -1136,6 +1138,28 @@ static int pdsch_data_re_map(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_co
   return n;
 }
 
+/* Slots allowed in the inner-RX offload module at once, OAI_IRX_MAX_SLOTS (default 0: no limit). A slot arriving while
+ * that many are queued or running there is processed on the CPU, so that a device slower than the slot rate takes the
+ * share it can sustain instead of building up a queue. */
+static atomic_int irx_slots;
+static bool irx_slot_enter(void)
+{
+  static int max_slots = -1;
+  if (max_slots < 0) {
+    const char *e = getenv("OAI_IRX_MAX_SLOTS");
+    max_slots = e ? max(atoi(e), 0) : 0;
+  }
+  if (atomic_fetch_add(&irx_slots, 1) < max_slots || max_slots == 0)
+    return true;
+  atomic_fetch_sub(&irx_slots, 1);
+  return false;
+}
+
+static void irx_slot_leave(void)
+{
+  atomic_fetch_sub(&irx_slots, 1);
+}
+
 /* PDSCH inner RX of the slot on the inner-RX offload module (nr_inner_rx_offload.h), as the CPU path of
  * nr_ue_pdsch_procedures() would run it symbol by symbol with nr_rx_pdsch(): 1 or 2 layers on a contiguous allocation,
  * all data symbols in one batch. The output shift is the CPU path's (the first data symbol's channel level); the RX of
@@ -1165,9 +1189,13 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
   if (!irx->run || nl > 2 || nbRx > NR_IRX_MAX_RX || freq_alloc->last_rb - freq_alloc->first_rb + 1 != nb_rb
       || !irx->supported(nl, nbRx, qm, nr_irx_detector(mimo_rx)))
     return 1;
-  nr_irx_ctx_t *ctx = irx->acquire();
-  if (!ctx)
+  if (!irx_slot_enter())
     return 1;
+  nr_irx_ctx_t *ctx = irx->acquire();
+  if (!ctx) {
+    irx_slot_leave();
+    return 1;
+  }
 
   // the CPU path's output shift: the channel level of the first data symbol's extracted estimates
   const uint32_t rx_size_symbol = ceil_mod(nb_re_alloc, 16);
@@ -1277,8 +1305,13 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
                                .detector = nr_irx_detector(mimo_rx),
                                .output_shift = log2_maxh,
                                .lambda = nl == 2 ? nr_2layer_seed_lambda(nvar, log2_maxh) : 0};
+    // one slot after the other: interleaved on the device, both would finish late
+    static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&run_lock);
     ret = irx->run(ctx, sym, n, &p) == 0 ? 0 : -1;
+    pthread_mutex_unlock(&run_lock);
   }
   irx->release(ctx);
+  irx_slot_leave();
   return ret;
 }
