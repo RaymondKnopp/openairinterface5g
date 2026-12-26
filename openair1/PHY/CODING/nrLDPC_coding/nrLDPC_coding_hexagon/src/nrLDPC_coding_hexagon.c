@@ -205,6 +205,72 @@ int32_t nrLDPC_coding_shutdown(void)
   return LDPCshutdown();
 }
 
+/* Share of the code blocks of a transport block decoded on the CPU next to the DSP batch, OAI_LDPC_CPU_PCT in percent
+ * (default 0): for transport blocks that arrive faster than the DSPs decode them. The split depends on the number of code
+ * blocks only, so a retransmission finds each soft buffer where the previous round left it, `d` for the CPU blocks and the
+ * DSP's own for the others. The DSP keeps at least two blocks. */
+static int cpu_share_pct(void)
+{
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("OAI_LDPC_CPU_PCT");
+    const int p = e ? atoi(e) : 0;
+    v = p < 0 ? 0 : p > 90 ? 90 : p;
+  }
+  return v;
+}
+
+static int cpu_share(int C)
+{
+  const int n = (C * cpu_share_pct() + 50) / 100;
+  return n > C - 2 ? (C > 2 ? C - 2 : 0) : n;
+}
+
+/* The DSP gets Cd of the C code blocks but has to rate-dematch with Nref = 3 TBS_LBRM / (2 C): the TBS_LBRM giving the same
+ * Nref with Cd >= 2. */
+static uint32_t dsp_tbslbrm(const nrLDPC_TB_decoding_parameters_t *tb, int Cd)
+{
+  const uint32_t Nref = 3 * tb->tbslbrm / (2 * tb->C);
+  return (2 * Cd * Nref + 2) / 3;
+}
+
+typedef struct {
+  nrLDPC_TB_decoding_parameters_t *tb;
+  int r;
+  uint8_t Kc;
+  ldpc_ref_dec_t dec;
+  task_ans_t *ans;
+} cpu_seg_t;
+
+static void cpu_segment(void *arg)
+{
+  const cpu_seg_t *s = arg;
+  nrLDPC_TB_decoding_parameters_t *tb = s->tb;
+  /* maximum sizes: see the fallback path in decode_slot */
+  int8_t llr[NR_LDPC_MAX_NUM_LLR + 64] __attribute__((aligned(64)));
+  uint8_t bits[(NR_LDPC_MAX_NUM_LLR >> 3) + 64] __attribute__((aligned(64)));
+  bool ok = prep_segment(tb, s->r, s->Kc, llr);
+  if (ok) {
+    t_nrLDPC_dec_params dp = {.check_crc = check_crc};
+    dp.BG = tb->BG;
+    dp.Z = tb->Z;
+    dp.R = (s->r < tb->first_rE2) ? tb->R : tb->R2;
+    dp.numMaxIter = tb->max_ldpc_iterations;
+    dp.outMode = nrLDPC_outMode_BIT;
+    dp.Kprime = lenWithCrc(tb->C, tb->A);
+    dp.crc_type = crcType(tb->C, tb->A);
+    t_nrLDPC_time_stats ts = {0};
+    ok = s->dec(&dp, llr, bits, &ts, tb->abort_decode) < dp.numMaxIter;
+  }
+  uint8_t *out = tb->c + s->r * (tb->K >> 3);
+  if (ok)
+    memcpy(out, bits, tb->K >> 3);
+  else
+    memset(out, 0, tb->K >> 3);
+  tb->decodeSuccess[s->r] = ok;
+  completed_task_ans(s->ans);
+}
+
 static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
 {
   int8_t *batch_llr = NULL;
@@ -322,6 +388,19 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
       continue;
     }
 
+    /* ---- the last code blocks on the CPU, in the thread pool, while the DSP decodes the others ---- */
+    ldpc_ref_dec_t share_dec = cpu_share_pct() > 0 && slot->threadPool ? ldpc_hex_cpu_decoder() : NULL;
+    const int Cd = share_dec ? tb->C - cpu_share(tb->C) : tb->C;
+    task_ans_t cpu_ans;
+    cpu_seg_t cpu_seg[NR_LDPC_MAX_NUM_CB];
+    if (Cd < (int)tb->C) {
+      init_task_ans(&cpu_ans, tb->C - Cd);
+      for (int r = Cd; r < tb->C; r++) {
+        cpu_seg[r] = (cpu_seg_t){.tb = tb, .r = r, .Kc = Kc, .dec = share_dec, .ans = &cpu_ans};
+        pushTpool(slot->threadPool, (task_t){.func = cpu_segment, .args = &cpu_seg[r]});
+      }
+    }
+
     /* ---- one dispatch, one sleep ---- */
     ldpc_hex_batch_t b = {
         .BG = tb->BG,
@@ -329,7 +408,7 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
         .R2 = tb->R2,
         .numMaxIter = tb->max_ldpc_iterations,
         .Z = (uint16_t)tb->Z,
-        .C = (uint16_t)tb->C,
+        .C = (uint16_t)Cd,
         .first_rE2 = (uint16_t)tb->first_rE2,
         .Kprime = (uint16_t)lenWithCrc(tb->C, tb->A),
         .K = (uint16_t)tb->K,
@@ -376,16 +455,16 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
         b.E = tb->E;
         b.E2 = tb->E2;
         b.F = tb->F;
-        b.tbslbrm = tb->tbslbrm;
+        b.tbslbrm = Cd < (int)tb->C ? dsp_tbslbrm(tb, Cd) : tb->tbslbrm;
         b.harq_pid = tb->harq_unique_pid;
         b.G = tb->G;
-        for (int r = 0; r < tb->C; r++)
+        for (int r = 0; r < Cd; r++)
           prep_ok[r] = true;
         prepped_on_dsp = true;
       }
     }
     if (!prepped_on_dsp) {
-      for (int r = 0; r < tb->C; r++)
+      for (int r = 0; r < Cd; r++)
         prep_ok[r] = prep_segment(tb, r, Kc, batch_llr + (size_t)r * llr_stride);
     }
 
@@ -409,7 +488,7 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
         static unsigned long tb_seen = 0;
         unsigned bad_seg = 0, first_bad = 0, first_byte = 0;
         uint8_t ref[68 * 384 / 8 + 64];
-        for (int r = 0; r < tb->C; r++) {
+        for (int r = 0; r < Cd; r++) {
           t_nrLDPC_dec_params dp = {.check_crc = check_crc};
           dp.BG = tb->BG;
           dp.Z = tb->Z;
@@ -460,7 +539,7 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
     }
 
     /* ---- results ---- */
-    for (int r = 0; r < tb->C; r++) {
+    for (int r = 0; r < Cd; r++) {
       const bool ok = (rc == 0) && prep_ok[r] && (iters[r] < tb->max_ldpc_iterations);
       tb->decodeSuccess[r] = ok;
       if (ok) {
@@ -469,6 +548,11 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
       } else {
         memset(tb->c + r * (tb->K >> 3), 0, tb->K >> 3);
       }
+    }
+    if (Cd < (int)tb->C) {
+      join_task_ans(&cpu_ans);
+      for (int r = Cd; r < tb->C; r++)
+        *tb->processedSegments = *tb->processedSegments + tb->decodeSuccess[r];
     }
   }
   return 0;
