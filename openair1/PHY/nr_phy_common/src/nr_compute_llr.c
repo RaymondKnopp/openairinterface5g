@@ -674,235 +674,108 @@ void nr_qam16_llr_2layer(c16_t *stream0_in,
                          uint32_t length)
 {
 #ifdef USE_128BIT
-  simde__m128i *rho01_128i = (simde__m128i *)rho01;
-  simde__m128i *stream0_128i_in = (simde__m128i *)stream0_in;
-  simde__m128i *stream1_128i_in = (simde__m128i *)stream1_in;
-  simde__m128i *ch_mag_128i = (simde__m128i *)ch_mag;
-  simde__m128i *ch_mag_128i_i = (simde__m128i *)ch_mag_i;
-
-  simde__m128i ONE_OVER_SQRT_10 = simde_mm_set1_epi16(20724); // round(1/sqrt(10)*2^16)
-  simde__m128i ONE_OVER_SQRT_10_Q15 = simde_mm_set1_epi16(10362); // round(1/sqrt(10)*2^15)
-  simde__m128i THREE_OVER_SQRT_10 = simde_mm_set1_epi16(31086); // round(3/sqrt(10)*2^15)
-  simde__m128i SQRT_10_OVER_FOUR = simde_mm_set1_epi16(25905); // round(sqrt(10)/4*2^15)
-  simde__m128i ONE_OVER_TWO_SQRT_10 = simde_mm_set1_epi16(10362); // round(1/2/sqrt(10)*2^16)
-  simde__m128i NINE_OVER_TWO_SQRT_10 = simde_mm_set1_epi16(23315); // round(9/2/sqrt(10)*2^14)
-  simde__m128i ch_mag_des, ch_mag_int;
-  simde__m128i y0r_over_sqrt10;
-  simde__m128i y0i_over_sqrt10;
-  simde__m128i y0r_three_over_sqrt10;
-  simde__m128i y0i_three_over_sqrt10;
-  simde__m128i ch_mag_over_10;
-  simde__m128i ch_mag_over_2;
-  simde__m128i ch_mag_9_over_10;
-
-  simde__m128i xmm0;
-  simde__m128i xmm1;
-  simde__m128i xmm2;
-  simde__m128i xmm3;
-  simde__m128i xmm4;
-  simde__m128i xmm5;
-  simde__m128i xmm6;
-  simde__m128i xmm7;
-
-  simde__m128i rho_rpi;
-  simde__m128i rho_rmi;
-  simde__m128i rho_rs[8];
-  simde__m128i psi_rs[16];
-  simde__m128i psi_is[16];
-  simde__m128i a_rs[16];
-  simde__m128i a_is[16];
-  simde__m128i psi_as[16];
-  simde__m128i a_sqs[16];
-  simde__m128i y0_s[8];
-
-  simde__m128i y0r;
-  simde__m128i y0i;
-  simde__m128i y1r;
-  simde__m128i y1i;
+  // The interfering amplitude is c1 = 1/sqrt(10) or c3 = 3/sqrt(10) (Q15) per axis, so psi * a needs one multiply and
+  // a^2 |h1|^2 is one of two values per RE. vqdmulhq_s16(x, c / 2) is mulhi(x, c) for an even c.
+  const int16x8_t c1h = vdupq_n_s16(10362 / 2); // round(1/sqrt(10)*2^15) / 2
+  const int16x8_t c3h = vdupq_n_s16(31086 / 2); // round(3/sqrt(10)*2^15) / 2
+#define MULHI_X2(a, b) ((((a) * (b)) >> 16) * 2)
+  const int16_t sq1 = MULHI_X2(MULHI_X2(10362, 10362), 25905); // a^2 sqrt(10)/4, a = c1
+  const int16_t sq3 = MULHI_X2(MULHI_X2(31086, 31086), 25905); // a = c3
+#undef MULHI_X2
 
   // In one iteration, we deal with 8 REs
-  for (int i = 0; i < (length + 3) >> 2; i += 2) {
-    // Get rho
-    oai_mm_separate_real_imag_parts(&xmm2, &xmm3, rho01_128i[i], rho01_128i[i + 1]);
-    rho_rpi = simde_mm_adds_epi16(xmm2, xmm3); // rho = Re(rho) + Im(rho)
-    rho_rmi = simde_mm_subs_epi16(xmm2, xmm3); // rho* = Re(rho) - Im(rho)
+  for (uint32_t re = 0; re < length; re += 8) {
+    const int16x8x2_t rho = vld2q_s16((const int16_t *)&rho01[re]);
+    const int16x8x2_t y0 = vld2q_s16((const int16_t *)&stream0_in[re]);
+    const int16x8x2_t y1 = vld2q_s16((const int16_t *)&stream1_in[re]);
+    const int16x8_t mag0 = vld2q_s16((const int16_t *)&ch_mag[re]).val[0];
+    const int16x8_t mag1 = vld2q_s16((const int16_t *)&ch_mag_i[re]).val[0];
 
-    // Compute the different rhos
-    rho_rs[0] = simde_mm_mulhi_epi16(rho_rpi, ONE_OVER_SQRT_10);
-    rho_rs[4] = simde_mm_mulhi_epi16(rho_rmi, ONE_OVER_SQRT_10);
-    rho_rs[3] = simde_mm_slli_epi16(simde_mm_mulhi_epi16(rho_rpi, THREE_OVER_SQRT_10), 1);
-    rho_rs[7] = simde_mm_slli_epi16(simde_mm_mulhi_epi16(rho_rmi, THREE_OVER_SQRT_10), 1);
+    // rho_rs[4 s + 2 r + i]: rho times the desired symbol, amplitudes 1 or 3 (r: real, i: imaginary), s: sign of the product
+    const int16x8_t rho_p = vqaddq_s16(rho.val[0], rho.val[1]);
+    const int16x8_t rho_m = vqsubq_s16(rho.val[0], rho.val[1]);
+    const int16x8_t rr1 = vqdmulhq_n_s16(rho.val[0], 20724 / 2), ri1 = vqdmulhq_n_s16(rho.val[1], 20724 / 2);
+    const int16x8_t rr3 = vshlq_n_s16(vqdmulhq_s16(rho.val[0], c3h), 1), ri3 = vshlq_n_s16(vqdmulhq_s16(rho.val[1], c3h), 1);
+    const int16x8_t rho_rs[8] = {vqdmulhq_n_s16(rho_p, 20724 / 2),
+                                 vqaddq_s16(rr1, ri3),
+                                 vqaddq_s16(rr3, ri1),
+                                 vshlq_n_s16(vqdmulhq_s16(rho_p, c3h), 1),
+                                 vqdmulhq_n_s16(rho_m, 20724 / 2),
+                                 vqsubq_s16(rr1, ri3),
+                                 vqsubq_s16(rr3, ri1),
+                                 vshlq_n_s16(vqdmulhq_s16(rho_m, c3h), 1)};
 
-    xmm4 = simde_mm_mulhi_epi16(xmm2, ONE_OVER_SQRT_10); // Re(rho)
-    xmm5 = simde_mm_mulhi_epi16(xmm3, THREE_OVER_SQRT_10); // Im(rho)
-    xmm5 = simde_mm_slli_epi16(xmm5, 1);
+    // desired MF output times the symbol
+    const int16x8_t yr1 = vqdmulhq_n_s16(y0.val[0], 20724 / 2), yi1 = vqdmulhq_n_s16(y0.val[1], 20724 / 2);
+    const int16x8_t yr3 = vshlq_n_s16(vqdmulhq_s16(y0.val[0], c3h), 1), yi3 = vshlq_n_s16(vqdmulhq_s16(y0.val[1], c3h), 1);
+    const int16x8_t y0_s[8] = {vqaddq_s16(yr1, yi1),
+                               vqaddq_s16(yr1, yi3),
+                               vqaddq_s16(yr3, yi1),
+                               vqaddq_s16(yr3, yi3),
+                               vqsubq_s16(yr1, yi1),
+                               vqsubq_s16(yr1, yi3),
+                               vqsubq_s16(yr3, yi1),
+                               vqsubq_s16(yr3, yi3)};
 
-    rho_rs[1] = simde_mm_adds_epi16(xmm4, xmm5);
-    rho_rs[5] = simde_mm_subs_epi16(xmm4, xmm5);
+    // |h0|^2 times the energy of the symbol: 1/10, 1/2, 1/2, 9/10
+    const int16x8_t e10 = vqdmulhq_n_s16(mag0, 10362 / 2);
+    const int16x8_t e2 = vshlq_n_s16(vshrq_n_s16(vqdmulhq_n_s16(mag0, 25905), 1), 1);
+    const int16x8_t e90 = vshlq_n_s16(vshrq_n_s16(vqdmulhq_n_s16(mag0, 23315), 1), 2);
+    // |h1|^2 a^2 for the two interfering amplitudes
+    const int16x8_t int1 = vshlq_n_s16(vqdmulhq_n_s16(mag1, sq1 / 2), 1);
+    const int16x8_t int3 = vshlq_n_s16(vqdmulhq_n_s16(mag1, sq3 / 2), 1);
 
-    xmm6 = simde_mm_mulhi_epi16(xmm2, THREE_OVER_SQRT_10); // Re(rho)
-    xmm7 = simde_mm_mulhi_epi16(xmm3, ONE_OVER_SQRT_10); // Im(rho)
-    xmm6 = simde_mm_slli_epi16(xmm6, 1);
+    // bit metric of the desired symbol j = 4 row + col; the best interfering symbol is found per axis
+#define METRIC(psi_r_, psi_i_, addy, y_, e_)                                                       \
+  ({                                                                                               \
+    const int16x8_t psi_r = vabsq_s16(psi_r_), psi_i = vabsq_s16(psi_i_);                          \
+    const uint16x8_t lr = vcltq_s16(psi_r, mag1), li = vcltq_s16(psi_i, mag1);                     \
+    const int16x8_t pr = vshlq_n_s16(vqdmulhq_s16(psi_r, vbslq_s16(lr, c1h, c3h)), 1);             \
+    const int16x8_t pi = vshlq_n_s16(vqdmulhq_s16(psi_i, vbslq_s16(li, c1h, c3h)), 1);             \
+    const int16x8_t sq = vqaddq_s16(vbslq_s16(lr, int1, int3), vbslq_s16(li, int1, int3));         \
+    vqsubq_s16(addy(vqsubq_s16(vqaddq_s16(pr, pi), sq), y_), e_);                                  \
+  })
+#define SUB_R(k) vqsubq_s16(rho_rs[k], y1.val[0])
+#define ADD_R(k) vqaddq_s16(rho_rs[k], y1.val[0])
+#define SUB_I(k) vqsubq_s16(rho_rs[k], y1.val[1])
+#define ADD_I(k) vqaddq_s16(rho_rs[k], y1.val[1])
+    int16x8_t row[4], col[4];
+#define ROW(r, R, k0, I, i0, i1, i2, i3, addy, y)                    \
+  {                                                                  \
+    const int16x8_t m0 = METRIC(R(k0), I(i0), addy, y0_s[y], e10);   \
+    const int16x8_t m1 = METRIC(R(k0 + 1), I(i1), addy, y0_s[y + 1], e2); \
+    const int16x8_t m2 = METRIC(R(k0 + 2), I(i2), addy, y0_s[y + 2], e2); \
+    const int16x8_t m3 = METRIC(R(k0 + 3), I(i3), addy, y0_s[y + 3], e90); \
+    row[r] = vmaxq_s16(vmaxq_s16(m0, m1), vmaxq_s16(m2, m3));        \
+    col[0] = r ? vmaxq_s16(col[0], m0) : m0;                         \
+    col[1] = r ? vmaxq_s16(col[1], m1) : m1;                         \
+    col[2] = r ? vmaxq_s16(col[2], m2) : m2;                         \
+    col[3] = r ? vmaxq_s16(col[3], m3) : m3;                         \
+  }
+    ROW(0, SUB_R, 0, SUB_I, 4, 6, 5, 7, vqaddq_s16, 0)
+    ROW(1, SUB_R, 4, ADD_I, 0, 2, 1, 3, vqaddq_s16, 4)
+    ROW(2, ADD_R, 4, SUB_I, 0, 2, 1, 3, vqsubq_s16, 4)
+    ROW(3, ADD_R, 0, ADD_I, 4, 6, 5, 7, vqsubq_s16, 0)
+#undef ROW
+#undef METRIC
+#undef SUB_R
+#undef ADD_R
+#undef SUB_I
+#undef ADD_I
 
-    rho_rs[2] = simde_mm_adds_epi16(xmm6, xmm7);
-    rho_rs[6] = simde_mm_subs_epi16(xmm6, xmm7);
-
-    // Rearrange interfering MF output
-    oai_mm_separate_real_imag_parts(&y1r, &y1i, stream1_128i_in[i], stream1_128i_in[i + 1]);
-
-    // |  [Re(rho)+ Im(rho)]/sqrt(10) - y1r  |
-    for (int j = 0; j < 8; j++) { // psi_rs[0~7], rho_rs[0~7]
-      psi_rs[j] = simde_mm_abs_epi16(simde_mm_subs_epi16(rho_rs[j], y1r));
+    // LLR = lambda(c==0) - lambda(c==1)
+    const int16x8x4_t llr = {{vqsubq_s16(vmaxq_s16(row[0], row[1]), vmaxq_s16(row[2], row[3])),
+                              vqsubq_s16(vmaxq_s16(row[0], row[2]), vmaxq_s16(row[1], row[3])),
+                              vqsubq_s16(vmaxq_s16(col[0], col[1]), vmaxq_s16(col[2], col[3])),
+                              vqsubq_s16(vmaxq_s16(col[0], col[2]), vmaxq_s16(col[1], col[3]))}};
+    // RE-exact: never write past length, the next layer's LLRs may follow (tile-safety)
+    if (length - re >= 8) {
+      vst4q_s16(&stream0_out[4 * re], llr);
+    } else {
+      int16_t tail[32];
+      vst4q_s16(tail, llr);
+      memcpy(&stream0_out[4 * re], tail, (length - re) * 4 * sizeof(int16_t));
     }
-    for (int j = 8; j < 16; j++) { // psi_rs[8~16], rho_rs[4,5,6,7,0,1,2,3]
-      psi_rs[j] = simde_mm_abs_epi16(simde_mm_adds_epi16(rho_rs[(j - 4) & 7], y1r));
-    }
-    const uint8_t rho_rs_indexes[16] = {4, 6, 5, 7, 0, 2, 1, 3, 0, 2, 1, 3, 4, 6, 5, 7};
-    for (int k = 0; k < 16;
-         k += 8) { // psi_is[0~15], sub(rho_rs[4,6,5,7]), add(rho_rs[0,2,1,3]), sub(rho_rs[0,2,1,3]), add(rho_rs[4,6,5,7])
-      for (int j = k; j < k + 4; j++) {
-        psi_is[j] = simde_mm_abs_epi16(simde_mm_subs_epi16(rho_rs[rho_rs_indexes[j]], y1i));
-        psi_is[j + 4] = simde_mm_abs_epi16(simde_mm_adds_epi16(rho_rs[rho_rs_indexes[j + 4]], y1i));
-      }
-    }
-
-    // Rearrange desired MF output
-    oai_mm_separate_real_imag_parts(&y0r, &y0i, stream0_128i_in[i], stream0_128i_in[i + 1]);
-
-    // Rearrange desired channel magnitudes
-    // [|h|^2(1),|h|^2(2),|h|^2(3),|h|^2(4)]*(2/sqrt(10))
-    oai_mm_separate_real_imag_parts(&ch_mag_des, &xmm2, ch_mag_128i[i], ch_mag_128i[i + 1]);
-
-    // Rearrange interfering channel magnitudes
-    oai_mm_separate_real_imag_parts(&ch_mag_int, &xmm2, ch_mag_128i_i[i], ch_mag_128i_i[i + 1]);
-
-    // Scale MF output of desired signal
-    y0r_over_sqrt10 = simde_mm_mulhi_epi16(y0r, ONE_OVER_SQRT_10);
-    y0i_over_sqrt10 = simde_mm_mulhi_epi16(y0i, ONE_OVER_SQRT_10);
-    y0r_three_over_sqrt10 = simde_mm_slli_epi16(simde_mm_mulhi_epi16(y0r, THREE_OVER_SQRT_10), 1);
-    y0i_three_over_sqrt10 = simde_mm_slli_epi16(simde_mm_mulhi_epi16(y0i, THREE_OVER_SQRT_10), 1);
-
-    // Compute necessary combination of required terms
-    y0_s[0] = simde_mm_adds_epi16(y0r_over_sqrt10, y0i_over_sqrt10);
-    y0_s[4] = simde_mm_subs_epi16(y0r_over_sqrt10, y0i_over_sqrt10);
-
-    y0_s[1] = simde_mm_adds_epi16(y0r_over_sqrt10, y0i_three_over_sqrt10);
-    y0_s[5] = simde_mm_subs_epi16(y0r_over_sqrt10, y0i_three_over_sqrt10);
-
-    y0_s[2] = simde_mm_adds_epi16(y0r_three_over_sqrt10, y0i_over_sqrt10);
-    y0_s[6] = simde_mm_subs_epi16(y0r_three_over_sqrt10, y0i_over_sqrt10);
-
-    y0_s[3] = simde_mm_adds_epi16(y0r_three_over_sqrt10, y0i_three_over_sqrt10);
-    y0_s[7] = simde_mm_subs_epi16(y0r_three_over_sqrt10, y0i_three_over_sqrt10);
-
-    for (int j = 0; j < 16; j++) {
-      // Compute optimal interfering symbol magnitude
-      a_rs[j] = interference_abs_epi16(psi_rs[j], ch_mag_int, ONE_OVER_SQRT_10_Q15, THREE_OVER_SQRT_10);
-      a_is[j] = interference_abs_epi16(psi_is[j], ch_mag_int, ONE_OVER_SQRT_10_Q15, THREE_OVER_SQRT_10);
-
-      // Calculation of groups of two terms in the bit metric involving product of psi and interference magnitude
-      psi_as[j] = prodsum_psi_a_epi16(psi_rs[j], a_rs[j], psi_is[j], a_is[j]);
-
-      // squared interference magnitude times int. ch. power
-      a_sqs[j] = square_a_epi16(a_rs[j], a_is[j], ch_mag_int, SQRT_10_OVER_FOUR);
-    }
-
-    // Computing different multiples of channel norms
-    ch_mag_over_10 = simde_mm_mulhi_epi16(ch_mag_des, ONE_OVER_TWO_SQRT_10);
-    ch_mag_over_2 = simde_mm_mulhi_epi16(ch_mag_des, SQRT_10_OVER_FOUR);
-    ch_mag_over_2 = simde_mm_slli_epi16(ch_mag_over_2, 1);
-    ch_mag_9_over_10 = simde_mm_mulhi_epi16(ch_mag_des, NINE_OVER_TWO_SQRT_10);
-    ch_mag_9_over_10 = simde_mm_slli_epi16(ch_mag_9_over_10, 2);
-
-    /// Compute bit metrics (lambda)
-    simde__m128i bit_mets[16];
-    for (int j = 0; j < 8; j += 4) {
-      bit_mets[j + 0] = simde_mm_subs_epi16(psi_as[j + 0], a_sqs[j + 0]);
-      bit_mets[j + 0] = simde_mm_adds_epi16(bit_mets[j + 0], y0_s[j + 0]);
-      bit_mets[j + 0] = simde_mm_subs_epi16(bit_mets[j + 0], ch_mag_over_10);
-
-      bit_mets[j + 1] = simde_mm_subs_epi16(psi_as[j + 1], a_sqs[j + 1]);
-      bit_mets[j + 1] = simde_mm_adds_epi16(bit_mets[j + 1], y0_s[j + 1]);
-      bit_mets[j + 1] = simde_mm_subs_epi16(bit_mets[j + 1], ch_mag_over_2);
-      bit_mets[j + 2] = simde_mm_subs_epi16(psi_as[j + 2], a_sqs[j + 2]);
-      bit_mets[j + 2] = simde_mm_adds_epi16(bit_mets[j + 2], y0_s[j + 2]);
-      bit_mets[j + 2] = simde_mm_subs_epi16(bit_mets[j + 2], ch_mag_over_2);
-
-      bit_mets[j + 3] = simde_mm_subs_epi16(psi_as[j + 3], a_sqs[j + 3]);
-      bit_mets[j + 3] = simde_mm_adds_epi16(bit_mets[j + 3], y0_s[j + 3]);
-      bit_mets[j + 3] = simde_mm_subs_epi16(bit_mets[j + 3], ch_mag_9_over_10);
-    }
-    for (int j = 8; j < 16; j += 4) {
-      bit_mets[j + 0] = simde_mm_subs_epi16(psi_as[j + 0], a_sqs[j + 0]);
-      bit_mets[j + 0] = simde_mm_subs_epi16(bit_mets[j + 0], y0_s[(j - 4) & 0x07]);
-      bit_mets[j + 0] = simde_mm_subs_epi16(bit_mets[j + 0], ch_mag_over_10);
-
-      bit_mets[j + 1] = simde_mm_subs_epi16(psi_as[j + 1], a_sqs[j + 1]);
-      bit_mets[j + 1] = simde_mm_subs_epi16(bit_mets[j + 1], y0_s[(j - 3) & 0x07]);
-      bit_mets[j + 1] = simde_mm_subs_epi16(bit_mets[j + 1], ch_mag_over_2);
-      bit_mets[j + 2] = simde_mm_subs_epi16(psi_as[j + 2], a_sqs[j + 2]);
-      bit_mets[j + 2] = simde_mm_subs_epi16(bit_mets[j + 2], y0_s[(j - 2) & 0x07]);
-      bit_mets[j + 2] = simde_mm_subs_epi16(bit_mets[j + 2], ch_mag_over_2);
-
-      bit_mets[j + 3] = simde_mm_subs_epi16(psi_as[j + 3], a_sqs[j + 3]);
-      bit_mets[j + 3] = simde_mm_subs_epi16(bit_mets[j + 3], y0_s[(j - 1) & 0x07]);
-      bit_mets[j + 3] = simde_mm_subs_epi16(bit_mets[j + 3], ch_mag_9_over_10);
-    }
-    /// Compute the LLRs
-
-    // LLR = lambda(c==1) - lambda(c==0)
-
-    // LLR of the first bit: Bit = 1
-    simde__m128i logmax_num_re0 =
-        max_epi16(bit_mets[8], bit_mets[9], bit_mets[10], bit_mets[11], bit_mets[12], bit_mets[13], bit_mets[14], bit_mets[15]);
-    // LLR of the first bit: Bit = 0
-    simde__m128i logmax_den_re0 =
-        max_epi16(bit_mets[0], bit_mets[1], bit_mets[2], bit_mets[3], bit_mets[4], bit_mets[5], bit_mets[6], bit_mets[7]);
-    // LLR of the second bit: Bit = 1
-    simde__m128i logmax_num_re1 =
-        max_epi16(bit_mets[4], bit_mets[5], bit_mets[6], bit_mets[7], bit_mets[12], bit_mets[13], bit_mets[14], bit_mets[15]);
-    // LLR of the second bit: Bit = 0
-    simde__m128i logmax_den_re1 =
-        max_epi16(bit_mets[0], bit_mets[1], bit_mets[3], bit_mets[2], bit_mets[8], bit_mets[9], bit_mets[10], bit_mets[11]);
-    // LLR of the third bit: Bit = 1
-    simde__m128i logmax_num_im0 =
-        max_epi16(bit_mets[2], bit_mets[3], bit_mets[6], bit_mets[7], bit_mets[10], bit_mets[11], bit_mets[14], bit_mets[15]);
-    // LLR of the third bit: Bit = 0
-    simde__m128i logmax_den_im0 =
-        max_epi16(bit_mets[0], bit_mets[1], bit_mets[4], bit_mets[5], bit_mets[8], bit_mets[9], bit_mets[12], bit_mets[13]);
-    // LLR of the fourth bit: Bit = 1
-    simde__m128i logmax_num_im1 =
-        max_epi16(bit_mets[1], bit_mets[3], bit_mets[5], bit_mets[7], bit_mets[9], bit_mets[11], bit_mets[13], bit_mets[15]);
-    // LLR of the fourth bit: Bit = 0
-    simde__m128i logmax_den_im1 =
-        max_epi16(bit_mets[0], bit_mets[2], bit_mets[4], bit_mets[6], bit_mets[8], bit_mets[10], bit_mets[12], bit_mets[14]);
-
-    y0r = simde_mm_subs_epi16(logmax_den_re0,
-                              logmax_num_re0); // LLR of first bit  [L1(1), L1(2), L1(3), L1(4), L1(5), L1(6), L1(7), L1(8)]
-    y1r = simde_mm_subs_epi16(logmax_den_re1,
-                              logmax_num_re1); // LLR of second bit [L2(1), L2(2), L2(3), L2(4), L2(5), L2(6), L2(7), L2(8)]
-    y0i = simde_mm_subs_epi16(logmax_den_im0,
-                              logmax_num_im0); // LLR of third bit  [L3(1), L3(2), L3(3), L3(4), L3(5), L3(6), L3(7), L3(8)]
-    y1i = simde_mm_subs_epi16(logmax_den_im1,
-                              logmax_num_im1); // LLR of fourth bit [L4(1), L4(2), L4(3), L4(4), L4(5), L4(6), L4(7), L4(8)]
-
-    // Pack LLRs in output
-    xmm0 = simde_mm_unpacklo_epi16(y0r, y1r); // [L1(1), L2(1), L1(2), L2(2), L1(3), L2(3), L1(4), L2(4)]
-    xmm1 = simde_mm_unpackhi_epi16(y0r, y1r); // [L1(5), L2(5), L1(6), L2(6), L1(7), L2(7), L1(8), L2(8)]
-    xmm2 = simde_mm_unpacklo_epi16(y0i, y1i); // [L3(1), L4(1), L3(2), L4(2), L3(3), L4(3), L3(4), L4(4)]
-    xmm3 = simde_mm_unpackhi_epi16(y0i, y1i); // [L3(5), L4(5), L3(6), L4(6), L3(7), L4(7), L3(8), L4(8)]
-    // RE-exact: interleave the 8 REs [re_base, re_base+8) (2 REs per __m128i) and store only the
-    // valid ones (never past `length`) so the tail does not spill into the adjacent layer (tile-safety).
-    simde__m128i out4[4];
-    out4[0] = simde_mm_unpacklo_epi32(xmm0, xmm2); // REs re_base+0..1
-    out4[1] = simde_mm_unpackhi_epi32(xmm0, xmm2); // REs re_base+2..3
-    out4[2] = simde_mm_unpacklo_epi32(xmm1, xmm3); // REs re_base+4..5
-    out4[3] = simde_mm_unpackhi_epi32(xmm1, xmm3); // REs re_base+6..7
-    const uint32_t re_base = (uint32_t)i * 4;
-    uint32_t rem = (length > re_base) ? (length - re_base) : 0;
-    if (rem > 8)
-      rem = 8;
-    memcpy(&stream0_out[re_base * 4], out4, (size_t)rem * 4 * sizeof(int16_t));
   }
 #else
   simde__m256i *rho01_256i = (simde__m256i *)rho01;
