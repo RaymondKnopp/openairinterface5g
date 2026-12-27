@@ -57,10 +57,37 @@ static void test_bfp_known_vector(void)
   printf("BFP known-vector check passed!\n");
 }
 
+/* The kernels of every width against a bit-by-bit decompression, whatever the bytes and the number of PRBs. */
+static void test_bfp_decompress_reference(void)
+{
+  enum { MAX_PRB = 9 };
+  srand(1);
+  for (int width = 1; width <= 16; width++) {
+    for (int n_prb = 1; n_prb <= MAX_PRB; n_prb++) {
+      const int stride = FH_COMP_PRB_BYTES(width);
+      int8_t *src = malloc(n_prb * stride); /* no byte more, for the address sanitizer */
+      assert(src);
+      for (int i = 0; i < n_prb * stride; i++)
+        src[i] = rand();
+      for (int p = 0; p < n_prb; p++)
+        src[p * stride] = rand() % (17 - width);
+      int16_t dst[MAX_PRB * FH_VALS_PER_PRB];
+      fh_decompress_prbs(FH_COMP_BFP, width, n_prb, src, dst);
+      for (int i = 0; i < n_prb * FH_VALS_PER_PRB; i++) {
+        const int8_t *prb = src + i / FH_VALS_PER_PRB * stride;
+        const int32_t v = unpack_bits((const uint8_t *)prb + 1, i % FH_VALS_PER_PRB * width, width);
+        assert(dst[i] == (int16_t)(v * (1 << prb[0])));
+      }
+      free(src);
+    }
+  }
+}
+
 int main(void)
 {
   test_bfp_roundtrip();
   test_bfp_known_vector();
+  test_bfp_decompress_reference();
   printf("All compression tests passed!\n");
   return 0;
 }

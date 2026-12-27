@@ -8,6 +8,9 @@
 #include <limits.h>
 #include <string.h>
 #include <simde/x86/avx2.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 /* ---- bit-stream helpers ---- */
 
@@ -405,10 +408,72 @@ __attribute__((always_inline)) static inline void bfp_decompress_prb_pair(const 
                            bfp_unpack16_groups<W>(in1 + W, in1 + 2 * W, simde_mm256_set_m128i(scale1, scale1), ctl));
 }
 
+#ifdef __aarch64__
+// NEON BFP decompression, W >= 4: the AVX2 kernels above are slower than the scalar one when they
+// are emulated. A group is one register of 16-bit lanes. Its first two bytes with bits of a value
+// are shuffled big-endian into the lane and shifted so that the value starts at bit 15; the widths
+// whose values can span three bytes add the top of the third one. Reads 16 bytes per group, so up
+// to 16 - W bytes past the PRB, which must exist.
+struct bfp_neon_ctl_t {
+  uint8x16_t gather, gather3;
+  int16x8_t align, align3;
+};
+
+template <int W>
+static constexpr bool bfp_spans_three_bytes()
+{
+  for (int i = 0; i < 8; i++)
+    if (i * W % 8 + W > 16)
+      return true;
+  return false;
+}
+
+template <int W>
+static bfp_neon_ctl_t bfp_neon_ctl()
+{
+  uint8_t gather[16], gather3[16];
+  int16_t align[8], align3[8];
+  for (int i = 0; i < 8; i++) {
+    const int bit = i * W;
+    gather[2 * i] = bit / 8 + 1;
+    gather[2 * i + 1] = bit / 8;
+    gather3[2 * i] = bit / 8 + 2;
+    gather3[2 * i + 1] = 0xff; // zero
+    align[i] = bit % 8;
+    align3[i] = bit % 8 - 8; // to the right
+  }
+  return {vld1q_u8(gather), vld1q_u8(gather3), vld1q_s16(align), vld1q_s16(align3)};
+}
+
+template <int W>
+__attribute__((always_inline)) static inline void bfp_decompress_prb_neon(const int8_t *src, int16_t *dst, const bfp_neon_ctl_t &ctl)
+{
+  const int exponent = (uint8_t)src[0];
+  const int16x8_t scale = vdupq_n_s16(exponent < 16 ? exponent : 16); // 16: all bits out, as in bfp_scale16()
+  for (int g = 0; g < 3; g++) {
+    const uint8x16_t bytes = vld1q_u8((const uint8_t *)(src + 1 + g * W));
+    uint16x8_t v = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(bytes, ctl.gather)), ctl.align);
+    if constexpr (bfp_spans_three_bytes<W>())
+      v = vorrq_u16(v, vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(bytes, ctl.gather3)), ctl.align3));
+    int16x8_t x = vreinterpretq_s16_u16(v);
+    if constexpr (W < 16)
+      x = vshrq_n_s16(x, 16 - W);
+    vst1q_s16(dst + 8 * g, vshlq_s16(x, scale));
+  }
+}
+#endif
+
 template <int W>
 static void bfp_decompress_prbs(int n_prb, const int8_t *src, int16_t *dst)
 {
   int p = 0;
+#ifdef __aarch64__
+  if constexpr (W >= 4) {
+    const bfp_neon_ctl_t ctl = bfp_neon_ctl<W>();
+    for (; p < n_prb - 1; p++)
+      bfp_decompress_prb_neon<W>(src + p * FH_COMP_PRB_BYTES(W), dst + p * FH_VALS_PER_PRB, ctl);
+  }
+#endif
   if constexpr (W >= 4 && W <= 9) {
     const bfp_unpack16_ctl_t ctl = bfp_unpack16_ctl<W>();
     for (; p + 2 < n_prb; p += 2)
