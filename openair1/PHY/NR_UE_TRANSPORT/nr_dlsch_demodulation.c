@@ -317,7 +317,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   // Multi-layer detector of the L-best family (--pdsch-mimo-receiver; mmse = L = 1), as on the gNB. 3 and 4 layers are
   // deflated to 2 per target layer.
   const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, dlsch->cw_info.qamModOrder, nbRx, nl);
-  const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires);
+  const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires, nl);
   const bool window = lbest == NR_LBEST_WINDOW || lbest == NR_LBEST_WINDOW_HIRES;
 
   // Reinterpret flat dl_ch_estimates_ext as [nl][nbRx][rx_size_symbol]
@@ -597,7 +597,7 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
   const int nl = dlsch->cw_info.Nl, qm = dlsch->cw_info.qamModOrder, nbRx = fp->nb_antennas_rx;
   const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, qm, nbRx, nl);
   const int nb_rb = freq_alloc->num_rbs, nb_re_alloc = nb_rb * NR_NB_SC_PER_RB;
-  if (!irx->run || nl > 2 || nbRx > NR_IRX_MAX_RX || freq_alloc->last_rb - freq_alloc->first_rb + 1 != nb_rb
+  if (!irx->run || nbRx > NR_IRX_MAX_RX || freq_alloc->last_rb - freq_alloc->first_rb + 1 != nb_rb
       || !irx->supported(nl, nbRx, qm, nr_irx_detector(mimo_rx)))
     return 1;
   if (!irx_slot_enter())
@@ -635,7 +635,7 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
                          ue->chest_time,
                          dlsch->rnti,
                          ptrs0);
-    const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires);
+    const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires, nl);
     log2_maxh = pdsch_log2_maxh(proc,
                                 dlsch,
                                 mimo_rx,
@@ -715,7 +715,7 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
                                .mod_order = qm,
                                .detector = nr_irx_detector(mimo_rx),
                                .output_shift = log2_maxh,
-                               .lambda = nl == 2 ? nr_2layer_seed_lambda(nvar, log2_maxh) : 0};
+                               .lambda = nl > 1 ? nr_2layer_seed_lambda(nvar, log2_maxh) : 0};
     // one slot after the other: interleaved on the device, both would finish late
     static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&run_lock);
