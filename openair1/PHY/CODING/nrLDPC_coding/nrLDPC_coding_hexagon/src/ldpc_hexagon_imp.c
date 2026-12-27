@@ -3446,7 +3446,11 @@ int ldpc_hexagon_close(remote_handle64 handle)
     }
     for (int wi = 0; wi < LDPC_MAX_WORKERS; wi++) {
       ldpc_worker_t *w = &g_workers[wi];
+#ifdef LDPC_HEX_VTCM
       if (ctx->vtcm_ctx == 0) { /* heap fallback: these are ours to free */
+#else
+      {
+#endif
         free(w->cn_msg);
         free(w->bn_msg);
         free(w->llrRes);
