@@ -31,6 +31,9 @@ int nr_llr8_shift(int mod_order, int nb_layers);
  * lbest: the reduced-search L-best kernel is used (64QAM wants one bit cooler than full ML).
  */
 int nr_ml_llr_maxh_off(int mod_order, int lbest);
+/// Further log2_maxh offset for 3 and 4 layers (nr_compute_deflated_llr), <= 0: the deflation leaves less energy to the
+/// target layer than the 2-layer receivers have. 0 for nl <= 2.
+int nr_deflation_maxh_off(int nl, int mod_order);
 
 /// L-best / MMSE seed regularization (noise variance in the compensated Pp/rho units) for log2_maxh = shift
 float nr_2layer_seed_lambda(uint32_t nvar, int shift);
@@ -280,6 +283,37 @@ void nr_compute_lbest1_llr(c16_t *comp0,
                          uint8_t mod_order0,
                          uint8_t mod_order1,
                          float lambda);
+/**
+ * @brief 3- and 4-layer receiver from the extracted symbols: matched filter and deflation to 2 layers per target layer
+ * (nr_mimo_deflate), then the 2-layer detector. LLR units and output shift as nr_inner_rx with
+ * 2 layers; at L = 1 it is the nl-layer linear MMSE.
+ *
+ * @param nl number of layers, 3 or 4
+ * @param nb_rx number of RX antennas
+ * @param length number of REs
+ * @param buffer_length REs per row of rx and ch
+ * @param rx received symbols [nb_rx][buffer_length]
+ * @param ch channel estimates [nl][nb_rx][buffer_length]
+ * @param cpe common phase error applied to the channel (INT16_MAX, 0: none)
+ * @param output_shift log2_maxh
+ * @param mod_orders modulation order per layer; they may differ at L = 1 only
+ * @param lbest detector, NR_LBEST_*
+ * @param lambda nr_2layer_seed_lambda()
+ * @param llr per-layer LLRs; written in groups of 16 REs
+ */
+void nr_compute_deflated_llr(int nl,
+                             int nb_rx,
+                             uint32_t length,
+                             uint32_t buffer_length,
+                             const c16_t *rx,
+                             const c16_t *ch,
+                             c16_t cpe,
+                             int output_shift,
+                             const uint8_t mod_orders[],
+                             int lbest,
+                             float lambda,
+                             int16_t *const llr[]);
+
 /// scalar float reference of the 2-layer L = 1 (MMSE) LLR for one target layer (z0 / g00 target, z1 / g11 other)
 void nr_llr_2layer_mmse_ref(const c16_t *z0,
                             const c16_t *z1,

@@ -277,6 +277,8 @@ typedef struct NR_gNB_PUSCH_s {
   delay_t delay;
   /// information for UCI on PUSCH
   rate_match_info_uci_t uci_info;
+  /// the LLRs come from the ML / L-best receiver (2 layers or more, all UEs of a MU-MIMO group counted)
+  bool near_ml_llrs;
 } NR_gNB_PUSCH;
 
 /// Context data structure for RX/TX portion of slot processing
@@ -450,7 +452,7 @@ typedef struct PHY_VARS_gNB_s {
 
   int pucch0_thres;
   int pusch_thres;
-  /// 2-layer PUSCH receiver (L1 "pusch_mimo_receiver", nr_ulsim -D)
+  /// Multi-layer PUSCH receiver (L1 "pusch_mimo_receiver", nr_ulsim -D)
   nr_mimo_rx_t pusch_mimo_rx;
   /// 256QAM L-best with the fp32 metric (L1 "pusch_mimo_hires", nr_ulsim -J)
   bool pusch_mimo_hires;

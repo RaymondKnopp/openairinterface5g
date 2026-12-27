@@ -254,7 +254,6 @@ void nr_sl_rf_card_config_freq(PHY_VARS_NR_UE *ue,
     @param log2_maxhrx_size_symbol
     @param rx_size_symbol
     @param nbRx
-    @param rxdataF_comp
     @param ptrs_phase_per_slot
     @param ptrs_re_per_slot
 */
@@ -275,15 +274,10 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      uint32_t pdsch_buf_size_max,
                      int nbRx,
                      int max_layers,
-                     c16_t rxdataF_comp[][pdsch_buf_size_max],
-                     c16_t dl_ch_mag[][pdsch_buf_size_max],
-                     c16_t dl_ch_magb[][pdsch_buf_size_max],
-                     c16_t dl_ch_magr[][pdsch_buf_size_max],
                      c16_t ptrs_phase,
                      uint ptrs_re_per_symbol,
                      uint32_t nvar,
                      pdsch_scope_req_t *scope_req,
-                     c16_t rho_dl[][pdsch_buf_size_max],
                      uint16_t ptrs_symb_pos,
                      const int16_t *scramble);
 
@@ -327,7 +321,6 @@ void apply_ntn_config(PHY_VARS_NR_UE *UE,
 void fix_ntn_epoch_hfn(PHY_VARS_NR_UE *UE, int hfn, int frame);
 void apply_ntn_timing_advance_and_doppler(PHY_VARS_NR_UE *UE, const NR_DL_FRAME_PARMS *fp, int abs_subframe_tx);
 void dump_nrdlsch(PHY_VARS_NR_UE *ue,uint8_t gNB_id,uint8_t nr_slot_rx,unsigned int *coded_bits_per_codeword,int round,  unsigned char harq_pid);
-void nr_a_sum_b(c16_t *input_x, c16_t *input_y, unsigned short nb_rb);
 
 void nr_generate_psbch_llr(const NR_DL_FRAME_PARMS *frame_parms,
                            const c16_t rxdataF[][frame_parms->ofdm_symbol_size],

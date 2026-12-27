@@ -179,456 +179,6 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
   }
 }
 
-/*
- * nr_a_sum_b(): Compute the complex addition x=x+y
- */
-void nr_a_sum_b(c16_t *input_x, c16_t *input_y, unsigned short nb_rb)
-{
-  simde__m128i *x = (simde__m128i *)input_x;
-  simde__m128i *y = (simde__m128i *)input_y;
-  for (int rb = 0; rb < nb_rb; rb++) {
-    x[0] = simde_mm_adds_epi16(x[0], y[0]);
-    x[1] = simde_mm_adds_epi16(x[1], y[1]);
-    x[2] = simde_mm_adds_epi16(x[2], y[2]);
-    x += 3;
-    y += 3;
-  }
-}
-
-/* Zero Forcing Rx function: nr_element_sign()
- * Compute b=sign*a */
-static inline void nr_element_sign(c16_t *a, c16_t *b, unsigned short nb_rb, int32_t sign)
-{
-  const int16_t nr_sign[8] __attribute__((aligned(16))) = {-1, -1, -1, -1, -1, -1, -1, -1};
-  simde__m128i *a_128,*b_128;
-
-  a_128 = (simde__m128i *)a;
-  b_128 = (simde__m128i *)b;
-
-  for (int rb = 0; rb < 3 * nb_rb; rb++) {
-    if (sign < 0)
-      b_128[rb] = simde_mm_sign_epi16(a_128[rb], ((simde__m128i *)nr_sign)[0]);
-    else
-      b_128[rb] = a_128[rb];
-
-#ifdef DEBUG_DLSCH_DEMOD
-    print_shorts("b:", (int16_t *)b_128);
-#endif
-  }
-}
-
-/* Zero Forcing Rx function: nr_det_4x4()
- * Compute the matrix determinant for 4x4 Matrix
- *
- * */
-static void nr_determin(int size,
-                        c16_t *a44[][size], //
-                        c16_t *ad_bc, // ad-bc
-                        unsigned short nb_rb,
-                        int32_t sign,
-                        int32_t shift0)
-{
-  AssertFatal(size > 0, "impossible null size in nr_determin");
-
-  if(size==1) {
-    nr_element_sign(a44[0][0], // a
-                    ad_bc, // b
-                    nb_rb,
-                    sign);
-  } else {
-    int16_t k, rr[size - 1], cc[size - 1];
-    c16_t outtemp[12 * nb_rb] __attribute__((aligned(32)));
-    c16_t outtemp1[12 * nb_rb] __attribute__((aligned(32)));
-    c16_t *sub_matrix[size - 1][size - 1];
-    for (int rtx=0;rtx<size;rtx++) {//row calculation for determin
-      int ctx=0;
-      //find the submatrix row and column indices
-      k=0;
-      for(int rrtx=0;rrtx<size;rrtx++)
-        if(rrtx != rtx) rr[k++] = rrtx;
-      k=0;
-      for(int cctx=0;cctx<size;cctx++)
-        if(cctx != ctx) cc[k++] = cctx;
-      // fill out the sub matrix corresponds to this element
-
-      for (int ridx = 0; ridx < (size - 1); ridx++)
-        for (int cidx = 0; cidx < (size - 1); cidx++)
-          sub_matrix[cidx][ridx] = a44[cc[cidx]][rr[ridx]];
-
-      nr_determin(size - 1,
-                  sub_matrix, // a33
-                  outtemp,
-                  nb_rb,
-                  ((rtx & 1) == 1 ? -1 : 1) * ((ctx & 1) == 1 ? -1 : 1) * sign,
-                  shift0);
-      mult_complex_vectors(a44[ctx][rtx], outtemp, rtx == 0 ? ad_bc : outtemp1, sizeofArray(outtemp1), shift0);
-
-      if (rtx != 0)
-        nr_a_sum_b(ad_bc, outtemp1, nb_rb);
-    }
-  }
-}
-
-static double complex nr_determin_cpx(int32_t size, // size
-                                      double complex a44_cpx[][size], //
-                                      int32_t sign)
-{
-  double complex outtemp, outtemp1;
-  //Allocate the submatrix elements
-  DevAssert(size > 0);
-  if(size==1) {
-    return (a44_cpx[0][0] * sign);
-  }else {
-    double complex sub_matrix[size - 1][size - 1];
-    int16_t k, rr[size - 1], cc[size - 1];
-    outtemp1 = 0;
-    for (int rtx=0;rtx<size;rtx++) {//row calculation for determin
-      int ctx=0;
-      //find the submatrix row and column indices
-      k=0;
-      for(int rrtx=0;rrtx<size;rrtx++)
-        if(rrtx != rtx) rr[k++] = rrtx;
-      k=0;
-      for(int cctx=0;cctx<size;cctx++)
-        if(cctx != ctx) cc[k++] = cctx;
-      //fill out the sub matrix corresponds to this element
-       for (int ridx=0;ridx<(size-1);ridx++)
-         for (int cidx=0;cidx<(size-1);cidx++)
-           sub_matrix[cidx][ridx] = a44_cpx[cc[cidx]][rr[ridx]];
-
-       outtemp = nr_determin_cpx(size - 1,
-                                 sub_matrix, // a33
-                                 ((rtx & 1) == 1 ? -1 : 1) * ((ctx & 1) == 1 ? -1 : 1) * sign);
-       outtemp1 += a44_cpx[ctx][rtx] * outtemp;
-    }
-
-    return((double complex)outtemp1);
-  }
-}
-
-/* Zero Forcing Rx function: nr_matrix_inverse()
- * Compute the matrix inverse and determinant up to 4x4 Matrix
- *
- * */
-uint8_t nr_matrix_inverse(int32_t size,
-                          c16_t *a44[][size], // Input matrix//conjH_H_elements[0]
-                          c16_t *inv_H_h_H[][size], // Inverse
-                          c16_t *ad_bc, // determin
-                          unsigned short nb_rb,
-                          int32_t flag, // fixed point or floating flag
-                          int32_t shift0)
-{
-  DevAssert(size > 1);
-  int16_t k,rr[size-1],cc[size-1];
-
-  if(flag) {//fixed point SIMD calc.
-    //Allocate the submatrix elements
-    c16_t *sub_matrix[size - 1][size - 1];
-
-    //Compute Matrix determinant
-    nr_determin(size,
-                a44, //
-                ad_bc, // determinant
-                nb_rb,
-                +1,
-                shift0);
-    //print_shorts("nr_det_",(int16_t*)&ad_bc[0]);
-
-    //Compute Inversion of the H^*H matrix
-    /* For 2x2 MIMO matrix, we compute
-     * *        |(conj_H_00xH_00+conj_H_10xH_10)   (conj_H_00xH_01+conj_H_10xH_11)|
-     * * H_h_H= |                                                                 |
-     * *        |(conj_H_01xH_00+conj_H_11xH_10)   (conj_H_01xH_01+conj_H_11xH_11)|
-     * *
-     * *inv(H_h_H) =(1/det)*[d  -b
-     * *                     -c  a]
-     * **************************************************************************/
-    for (int rtx=0;rtx<size;rtx++) {//row
-      k=0;
-      for(int rrtx=0;rrtx<size;rrtx++)
-        if(rrtx != rtx) rr[k++] = rrtx;
-      for (int ctx=0;ctx<size;ctx++) {//column
-        k=0;
-        for(int cctx=0;cctx<size;cctx++)
-          if(cctx != ctx) cc[k++] = cctx;
-
-        //fill out the sub matrix corresponds to this element
-        for (int ridx=0;ridx<(size-1);ridx++)
-          for (int cidx=0;cidx<(size-1);cidx++)
-            // To verify
-            sub_matrix[cidx][ridx]=a44[cc[cidx]][rr[ridx]];
-
-        nr_determin(size - 1, // size
-                    sub_matrix,
-                    inv_H_h_H[rtx][ctx], // out transpose
-                    nb_rb,
-                    ((rtx & 1) == 1 ? -1 : 1) * ((ctx & 1) == 1 ? -1 : 1),
-                    shift0);
-      }
-    }
-  }
-  else {//floating point calc.
-    //Allocate the submatrix elements
-    double complex sub_matrix_cpx[size - 1][size - 1];
-    //Convert the IQ samples (in Q15 format) to float complex
-    double complex a44_cpx[size][size];
-    double complex inv_H_h_H_cpx[size][size];
-    double complex determin_cpx;
-    for (int i=0; i<12*nb_rb; i++) {
-
-      //Convert Q15 to floating point
-      for (int rtx=0;rtx<size;rtx++) {//row
-        for (int ctx=0;ctx<size;ctx++) {//column
-          a44_cpx[ctx][rtx] =
-              ((double)(a44[ctx][rtx])[i].r) / (1 << (shift0 - 1)) + I * ((double)(a44[ctx][rtx])[i].i) / (1 << (shift0 - 1));
-        }
-      }
-      //Compute Matrix determinant (copy real value only)
-      determin_cpx = nr_determin_cpx(size,
-                                     a44_cpx, //
-                                     +1);
-      //if (i<4) printf("order %d nr_det_cpx = %lf+j%lf \n",log2_approx(creal(determin_cpx)),creal(determin_cpx),cimag(determin_cpx));
-
-      //Round and convert to Q15 (Out in the same format as Fixed point).
-      if (creal(determin_cpx)>0) {//determin of the symmetric matrix is real part only
-        ((short *)ad_bc)[i << 1] = (short)((creal(determin_cpx) * (1 << (shift0))) + 0.5); //
-      } else {
-        ((short *)ad_bc)[i << 1] = (short)((creal(determin_cpx) * (1 << (shift0))) - 0.5); //
-      }
-      //Compute Inversion of the H^*H matrix (normalized output divide by determinant)
-      for (int rtx=0;rtx<size;rtx++) {//row
-        k=0;
-        for(int rrtx=0;rrtx<size;rrtx++)
-          if(rrtx != rtx) rr[k++] = rrtx;
-        for (int ctx=0;ctx<size;ctx++) {//column
-          k=0;
-          for(int cctx=0;cctx<size;cctx++)
-            if(cctx != ctx) cc[k++] = cctx;
-
-          //fill out the sub matrix corresponds to this element
-          for (int ridx=0;ridx<(size-1);ridx++)
-            for (int cidx=0;cidx<(size-1);cidx++)
-              sub_matrix_cpx[cidx][ridx] = a44_cpx[cc[cidx]][rr[ridx]];
-
-          inv_H_h_H_cpx[rtx][ctx] = nr_determin_cpx(size - 1, // size,
-                                                    sub_matrix_cpx, //
-                                                    ((rtx & 1) == 1 ? -1 : 1) * ((ctx & 1) == 1 ? -1 : 1));
-          //if (i==0) printf("H_h_H(r%d,c%d)=%lf+j%lf --> inv_H_h_H(%d,%d) = %lf+j%lf \n",rtx,ctx,creal(a44_cpx[ctx*size+rtx]),cimag(a44_cpx[ctx*size+rtx]),ctx,rtx,creal(inv_H_h_H_cpx[rtx*size+ctx]),cimag(inv_H_h_H_cpx[rtx*size+ctx]));
-
-          if (creal(inv_H_h_H_cpx[rtx][ctx]) > 0)
-            inv_H_h_H[rtx][ctx][i].r = (short)((creal(inv_H_h_H_cpx[rtx][ctx]) * (1 << (shift0 - 1))) + 0.5); // Convert to Q 18
-          else
-            inv_H_h_H[rtx][ctx][i].r = (short)((creal(inv_H_h_H_cpx[rtx][ctx]) * (1 << (shift0 - 1))) - 0.5); //
-
-          if (cimag(inv_H_h_H_cpx[rtx][ctx]) > 0)
-            inv_H_h_H[rtx][ctx][i].i = (short)((cimag(inv_H_h_H_cpx[rtx][ctx]) * (1 << (shift0 - 1))) + 0.5); //
-          else
-            inv_H_h_H[rtx][ctx][i].i = (short)((cimag(inv_H_h_H_cpx[rtx][ctx]) * (1 << (shift0 - 1))) - 0.5); //
-
-          //if (i<4) printf("inv_H_h_H_FP(%d,%d)= %d+j%d \n",ctx,rtx, ((short *) inv_H_h_H[rtx*size+ctx])[i<<1],((short *) inv_H_h_H[rtx*size+ctx])[(i<<1)+1]);
-        }
-      }
-    }
-  }
-  return(0);
-}
-
-/*
- * MMSE Rx function: up to 4 layers
- */
-static void nr_dlsch_mmse(uint32_t pdsch_buf_size_max,
-                          uint32_t rx_size_symbol,
-                          unsigned char nl, // number of layer
-                          c16_t rxdataF_comp[nl][pdsch_buf_size_max],
-                          c16_t dl_ch_mag[][pdsch_buf_size_max],
-                          c16_t dl_ch_magb[][pdsch_buf_size_max],
-                          c16_t dl_ch_magr[][pdsch_buf_size_max],
-                          unsigned char mod_order,
-                          int shift,
-                          int length,
-                          uint32_t noise_var,
-                          c16_t rho[nl * nl][pdsch_buf_size_max])
-{
-  uint32_t nb_rb_0 = (length + 11) / 12;
-  c16_t determ_fin[12 * nb_rb_0] __attribute__((aligned(32)));
-
-  // H^H H (scaled by 1/2^shift) = the nl x nl Gram already computed by the channel compensation:
-  // rho[i * nl + j] = Sum_rx conj(ch_i) * ch_j. conjH_H[ctx][rtx] = conj(ch_rtx) * ch_ctx = rho[rtx * nl + ctx].
-  c16_t conjH_H_elements_data[nl][nl][12 * nb_rb_0] __attribute__((aligned(32)));
-  memset(conjH_H_elements_data, 0, sizeof(conjH_H_elements_data));
-  c16_t *conjH_H_elements[nl][nl];
-  for (int rtx = 0; rtx < nl; rtx++)
-    for (int ctx = 0; ctx < nl; ctx++) {
-      conjH_H_elements[ctx][rtx] = conjH_H_elements_data[ctx][rtx];
-      memcpy(conjH_H_elements[ctx][rtx], rho[rtx * nl + ctx], length * sizeof(c16_t));
-    }
-
-  // Add noise_var such that: H^h * H + noise_var * I
-  if (noise_var != 0) {
-    const int16_t noise_var_q15 = noise_var >> shift > INT16_MAX ? INT16_MAX : noise_var >> shift;
-    simde__m128i nvar_128i = simde_mm_set_epi16(0, noise_var_q15, 0, noise_var_q15, 0, noise_var_q15, 0, noise_var_q15);
-    for (int p = 0; p < nl; p++) {
-      simde__m128i *conjH_H_128i = (simde__m128i *)conjH_H_elements[p][p];
-      for (int k = 0; k < 3 * nb_rb_0; k++) {
-        conjH_H_128i[0] = simde_mm_add_epi16(conjH_H_128i[0], nvar_128i);
-        conjH_H_128i++;
-      }
-    }
-  }
-
-  //Compute the inverse and determinant of the H^*H matrix
-  //Allocate the inverse matrix
-  c16_t *inv_H_h_H[nl][nl];
-  c16_t inv_H_h_H_data[nl][nl][12 * nb_rb_0];
-  memset(inv_H_h_H_data, 0, sizeof(inv_H_h_H_data));
-  for (int rtx = 0; rtx < nl; rtx++)
-    for (int ctx = 0; ctx < nl; ctx++)
-      inv_H_h_H[ctx][rtx] = inv_H_h_H_data[ctx][rtx];
-
-  int fp_flag = 1;//0: float point calc 1: Fixed point calc
-  nr_matrix_inverse(nl,
-                    conjH_H_elements, // Input matrix
-                    inv_H_h_H, // Inverse
-                    determ_fin, // determin
-                    nb_rb_0,
-                    fp_flag, // fixed point flag
-                    shift - (fp_flag == 1 ? 1 : 0)); // the out put is Q15
-
-  // multiply Matrix inversion pf H_h_H by the rx signal vector
-  c16_t outtemp[12 * nb_rb_0] __attribute__((aligned(32)));
-  //Allocate rxdataF for zforcing out
-  c16_t rxdataF_zforcing[nl][12 * nb_rb_0];
-  memset(rxdataF_zforcing, 0, sizeof(rxdataF_zforcing));
-
-  for (int rtx = 0; rtx < nl; rtx++) {//Output Layers row
-    // loop over Layers rtx=0,...,N_Layers-1
-    for (int ctx = 0; ctx < nl; ctx++) { // column multi
-      // printf("Computing r_%d c_%d\n",rtx,ctx);
-      // print_shorts(" H_h_H=",(int16_t*)&conjH_H_elements[ctx*nl+rtx][0][0]);
-      // print_shorts(" Inv_H_h_H=",(int16_t*)&inv_H_h_H[ctx*nl+rtx][0]);
-      mult_complex_vectors(inv_H_h_H[ctx][rtx],
-                           rxdataF_comp[ctx],
-                           outtemp,
-                           sizeofArray(outtemp),
-                           shift - (fp_flag == 1 ? 1 : 0));
-      nr_a_sum_b(rxdataF_zforcing[rtx], outtemp, nb_rb_0); // a = a + b
-    }
-#ifdef DEBUG_DLSCH_DEMOD
-    printf("Computing layer_%d \n", rtx);
-    print_shorts(" Rx signal:=", (int16_t*)&rxdataF_zforcing[rtx][0]);
-    print_shorts(" Rx signal:=", (int16_t*)&rxdataF_zforcing[rtx][4]);
-    print_shorts(" Rx signal:=", (int16_t*)&rxdataF_zforcing[rtx][8]);
-#endif
-  }
-
-  //Copy zero_forcing out to output array
-  for (int rtx = 0; rtx < nl; rtx++)
-    nr_element_sign(rxdataF_zforcing[rtx], rxdataF_comp[rtx], nb_rb_0, +1);
-
-  //Update LLR thresholds with the Matrix determinant
-  simde__m128i *dl_ch_mag128_0=NULL,*dl_ch_mag128b_0=NULL,*dl_ch_mag128r_0=NULL,*determ_fin_128;
-  simde__m128i mmtmpD2,mmtmpD3;
-  simde__m128i QAM_amp128={0},QAM_amp128b={0},QAM_amp128r={0};
-  short nr_realpart[8]__attribute__((aligned(16))) = {1,0,1,0,1,0,1,0};
-  determ_fin_128      = (simde__m128i *)&determ_fin[0];
-
-  if (mod_order > 2) {
-    if (mod_order == 4) {
-      QAM_amp128 = simde_mm_set1_epi16(QAM16_n1);  //2/sqrt(10)
-      QAM_amp128b = simde_mm_setzero_si128();
-      QAM_amp128r = simde_mm_setzero_si128();
-    } else if (mod_order == 6) {
-      QAM_amp128  = simde_mm_set1_epi16(QAM64_n1); //4/sqrt{42}
-      QAM_amp128b = simde_mm_set1_epi16(QAM64_n2); //2/sqrt{42}
-      QAM_amp128r = simde_mm_setzero_si128();
-    } else if (mod_order == 8) {
-      QAM_amp128 = simde_mm_set1_epi16(QAM256_n1); //8/sqrt{170}
-      QAM_amp128b = simde_mm_set1_epi16(QAM256_n2);//4/sqrt{170}
-      QAM_amp128r = simde_mm_set1_epi16(QAM256_n3);//2/sqrt{170}
-    }
-    dl_ch_mag128_0 = (simde__m128i *)dl_ch_mag[0];
-    dl_ch_mag128b_0 = (simde__m128i *)dl_ch_magb[0];
-    dl_ch_mag128r_0 = (simde__m128i *)dl_ch_magr[0];
-
-    for (int rb = 0; rb < 3 * nb_rb_0; rb++) {
-      //for symmetric H_h_H matrix, the determinant is only real values
-      mmtmpD2 = simde_mm_sign_epi16(determ_fin_128[0],*(simde__m128i*)&nr_realpart[0]);//set imag part to 0
-      mmtmpD3 = simde_mm_shufflelo_epi16(mmtmpD2,SIMDE_MM_SHUFFLE(2,3,0,1));
-      mmtmpD3 = simde_mm_shufflehi_epi16(mmtmpD3,SIMDE_MM_SHUFFLE(2,3,0,1));
-      mmtmpD2 = simde_mm_add_epi16(mmtmpD2,mmtmpD3);
-
-      dl_ch_mag128_0[0] = mmtmpD2;
-      dl_ch_mag128b_0[0] = mmtmpD2;
-      dl_ch_mag128r_0[0] = mmtmpD2;
-
-      dl_ch_mag128_0[0] = simde_mm_mulhrs_epi16(dl_ch_mag128_0[0], QAM_amp128);
-      dl_ch_mag128b_0[0] = simde_mm_mulhrs_epi16(dl_ch_mag128b_0[0],QAM_amp128b);
-      dl_ch_mag128r_0[0] = simde_mm_mulhrs_epi16(dl_ch_mag128r_0[0],QAM_amp128r);
-
-      determ_fin_128 += 1;
-      dl_ch_mag128_0 += 1;
-      dl_ch_mag128b_0 += 1;
-      dl_ch_mag128r_0 += 1;
-    }
-  }
-}
-
-/* Computes LLRs from compensated PDSCH signal per OFDM symbol for all layers */
-static int nr_dlsch_llr(const NR_UE_DLSCH_t *dlsch,
-                        const int len,
-                        const int pdsch_buf_size_max,
-                        const c16_t dl_ch_mag[pdsch_buf_size_max],
-                        const c16_t dl_ch_magb[pdsch_buf_size_max],
-                        const c16_t dl_ch_magr[pdsch_buf_size_max],
-                        const int nb_antennas_rx,
-                        const c16_t rxdataF_comp[dlsch->cw_info.Nl][pdsch_buf_size_max],
-                        const int llrSize,
-                        int16_t layer_llr[dlsch->cw_info.Nl][llrSize])
-{
-  switch (dlsch->cw_info.qamModOrder) {
-    case 2 :
-      for (int l = 0; l < dlsch->cw_info.Nl; l++)
-        nr_qpsk_llr(rxdataF_comp[l], layer_llr[l], len);
-      break;
-
-    case 4 :
-      for (int l = 0; l < dlsch->cw_info.Nl; l++)
-        nr_16qam_llr(rxdataF_comp[l], dl_ch_mag, layer_llr[l], len);
-      break;
-
-    case 6 :
-      for(int l=0; l < dlsch->cw_info.Nl; l++)
-        nr_64qam_llr(rxdataF_comp[l], dl_ch_mag, dl_ch_magb, layer_llr[l], len);
-      break;
-
-    case 8:
-      for(int l=0; l < dlsch->cw_info.Nl; l++)
-        nr_256qam_llr(rxdataF_comp[l], dl_ch_mag, dl_ch_magb, dl_ch_magr, layer_llr[l], len);
-      break;
-
-    default:
-      AssertFatal(false, "Unknown mod_order!!!!\n");
-      break;
-  }
-
-  return 0;
-}
-//==============================================================================================
-
-// Descramble this symbol's codeword LLR slice in place (+-1 sequence, int16 mullo: bit-exact with
-// the whole-codeword unscrambling pass it replaces).
-static void nr_dlsch_descramble_symbol(int16_t *llr, const int16_t *scramble, int n)
-{
-  int i = 0;
-  for (; i + 16 <= n; i += 16) {
-    simde__m256i v = simde_mm256_loadu_si256((const simde__m256i *)&llr[i]);
-    simde__m256i q = simde_mm256_loadu_si256((const simde__m256i *)&scramble[i]);
-    simde_mm256_storeu_si256((simde__m256i *)&llr[i], simde_mm256_mullo_epi16(v, q));
-  }
-  for (; i < n; i++)
-    llr[i] = llr[i] * scramble[i];
-}
-
 // REs of the symbol the CSI-RS for rate matching occupy, per RB (build_csi_overlap_bitmap)
 static uint32_t pdsch_csi_bitmap(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config, int symbol)
 {
@@ -708,18 +258,16 @@ static int32_t pdsch_log2_maxh(const UE_nr_rxtx_proc_t *proc,
   }
   // Output shift: half channel energy (log2|h|^2/2) + MRC antenna gain.
   // Single-layer adds +1 guard bit (raw peak); multi-layer uses median so no guard needed.
-  // 2-layer receivers (ML, L-best and the MMSE = L-best at L = 1): the input level is capped
-  // (nr_2layer_log2_maxh) so a hot input cannot overflow the quadratic metrics, and the offset is
-  // mod-order-dependent (nr_ml_llr_maxh_off) so the LLRs don't saturate at low mod orders. The 3/4-layer
-  // linear MMSE (nr_dlsch_mmse) normalizes in its matrix inverse and keeps the plain level.
+  // Multi-layer receivers (ML, L-best and the MMSE = L-best at L = 1; 3 and 4 layers are deflated to 2): the
+  // input level is capped (nr_2layer_log2_maxh) so a hot input cannot overflow the quadratic metrics, and the
+  // offset is mod-order-dependent (nr_ml_llr_maxh_off) so the LLRs don't saturate at low mod orders.
   int32_t log2_maxh;
   if (nl == 1)
     log2_maxh = (log2_approx(avgs) >> 1) + 1 + log2_approx(nbRx >> 1);
-  else if (mimo_rx == NR_MIMO_RX_MMSE && nl > 2)
-    log2_maxh = (log2_approx(avgs) >> 1) + log2_approx(nbRx >> 1);
   else
     log2_maxh = nr_2layer_log2_maxh(avgs, dlsch->cw_info.qamModOrder, mimo_rx == NR_MIMO_RX_MMSE)
-                + nr_ml_llr_maxh_off(dlsch->cw_info.qamModOrder, window) + log2_approx(nbRx >> 1);
+                + nr_ml_llr_maxh_off(dlsch->cw_info.qamModOrder, window) + nr_deflation_maxh_off(nl, dlsch->cw_info.qamModOrder)
+                + log2_approx(nbRx >> 1);
   LOG_D(PHY, "[DLSCH] AbsSubframe %d.%d log2_maxh = %d (%d)\n", proc->frame_rx % 1024, proc->nr_slot_rx, log2_maxh, avgs);
 #if T_TRACER
   T(T_UE_PHY_PDSCH_ENERGY,
@@ -753,15 +301,10 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      uint32_t pdsch_buf_size_max,
                      int nbRx,
                      int max_layers,
-                     c16_t rxdataF_comp[][pdsch_buf_size_max],
-                     c16_t dl_ch_mag[][pdsch_buf_size_max],
-                     c16_t dl_ch_magb[][pdsch_buf_size_max],
-                     c16_t dl_ch_magr[][pdsch_buf_size_max],
                      c16_t ptrs_phase,
                      uint ptrs_re_per_symbol,
                      uint32_t nvar,
                      pdsch_scope_req_t *scope_req,
-                     c16_t rho_dl[][pdsch_buf_size_max],
                      uint16_t is_ptrs,
                      const int16_t *scramble)
 {
@@ -771,18 +314,14 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   const uint32_t rx_size_symbol = ceil_mod(freq_alloc->num_rbs * NR_NB_SC_PER_RB, 16);
   __attribute__((aligned(64))) c16_t dl_ch_estimates_ext[matrixSz][rx_size_symbol];
 
-  // 2-layer detector of the L-best family (--pdsch-mimo-receiver; mmse = L = 1), as on the gNB. 3 and 4 layers: linear
-  // MMSE (nr_dlsch_mmse) whatever the receiver.
-  const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, dlsch->cw_info.qamModOrder, nbRx);
+  // Multi-layer detector of the L-best family (--pdsch-mimo-receiver; mmse = L = 1), as on the gNB. 3 and 4 layers are
+  // deflated to 2 per target layer.
+  const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, dlsch->cw_info.qamModOrder, nbRx, nl);
   const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires);
   const bool window = lbest == NR_LBEST_WINDOW || lbest == NR_LBEST_WINDOW_HIRES;
 
   // Reinterpret flat dl_ch_estimates_ext as [nl][nbRx][rx_size_symbol]
   c16_t(*chFext)[nbRx][rx_size_symbol] = (void *)dl_ch_estimates_ext;
-
-  c16_t *p_rxComp[nl];
-  for (int l = 0; l < nl; l++)
-    p_rxComp[l] = rxdataF_comp[l];
 
   const int frame = proc->frame_rx;
   const int nr_slot_rx = proc->nr_slot_rx;
@@ -795,10 +334,6 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     slot = 1;
 
   uint8_t pilots = (dlsch_config->dlDmrsSymbPos >> symbol) & 1;
-
-  // rho = full nl x nl Gram (H^H H): every multi-layer receiver (ML / L-best search and the
-  // linear MMSE) reads it. Single-layer (MRC) needs no rho.
-  const bool need_rho = (nl >= 2);
 
   int nb_rb_pdsch = freq_alloc->num_rbs;
   const uint32_t csi_res_bitmap = pdsch_csi_bitmap(dlsch_config, symbol);
@@ -882,55 +417,6 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
           ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_LEVEL_STATS].p_time / (1000.0));
   }
 
-  //----------------------------------------------------------
-  //--------------------- channel compensation ---------------
-  //----------------------------------------------------------
-  // Fused single-layer inner RX (OAI_FUSE): skip the standalone MRC compensation here;
-  // nr_inner_rx_1layer in the LLR block below does MRC+LLR tiled in L1 (no rxComp/mag round-trip,
-  // PTRS CPE applied inline). Not while the scope taps the compensated symbol: the fused path never
-  // materializes rxdataF_comp (so under OAI_FUSE the dlsim rxF_comp debug dump is stale too).
-  static int fuse_env = -1;
-  if (fuse_env < 0) {
-    const char *e = getenv("OAI_FUSE");
-    fuse_env = e ? atoi(e) : 0;
-  }
-  const bool fuse_1layer = fuse_env && (nl == 1) && !scope_req->copy_rxdataF_comp_to_scope;
-  // Fused 2-layer detector (MRC + Gram + detector, nr_inner_rx_2layer_fused): in FP16 for 64/256QAM on CPUs running
-  // the detector in FP16 (no int16 compensation), int16 with OAI_FUSE (not L = 1)
-  const bool fuse_2layer_ml = (nl == 2) && nr_inner_rx_2layer_fused(fuse_env, dlsch->cw_info.qamModOrder, nb_re_pdsch, lbest)
-                              && !scope_req->copy_rxdataF_comp_to_scope;
-
-  start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_COMPENSATION_STATS);
-  uint8_t qam_orders[nl];
-  for (int qam_idx = 0; qam_idx < nl; qam_idx++)
-    qam_orders[qam_idx] = dlsch->cw_info.qamModOrder;
-  if (!fuse_1layer && !fuse_2layer_ml)
-    nr_channel_compensation(rx_size_symbol,
-                            pdsch_buf_size_max,
-                            nbRx,
-                            nl,
-                            rxdataF_ext,
-                            chFext,
-                            dl_ch_mag,
-                            dl_ch_magb,
-                            dl_ch_magr,
-                            p_rxComp,
-                            need_rho ? (c16_t(*)[nl][pdsch_buf_size_max])rho_dl : NULL,
-                            ptrs_phase,
-                            qam_orders,
-                            0, // symbol already baked into p_rxComp
-                            *log2_maxh);
-  stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_COMPENSATION_STATS);
-  if (meas_enabled) {
-    LOG_D(PHY,
-          "[AbsSFN %u.%d] Slot%d Symbol %d log2_maxh %d Channel Comp  %5.2f \n",
-          frame,
-          nr_slot_rx,
-          slot,
-          symbol,
-          *log2_maxh,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_COMPENSATION_STATS].p_time / (1000.0));
-  }
   // Please keep it: useful for debugging
 #ifdef DEBUG_PDSCH_RX
   char filename[50];
@@ -942,120 +428,44 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   write_output(filename, "rxdataF_ext0", &rxdataF_ext[0][0], rx_size_symbol, 1, 1);
   snprintf(filename, 50, "dl_ch_estimates_ext0_symb_%d_nr_slot_rx_%d.m", symbol, nr_slot_rx);
   write_output(filename, "dl_ch_estimates_ext0", &dl_ch_estimates_ext[0][0], rx_size_symbol, 1, 1);
-  snprintf(filename, 50, "rxdataF_comp00_symb_%d_nr_slot_rx_%d.m", symbol, nr_slot_rx);
-  write_output(filename, "rxdataF_comp00", rxdataF_comp[0], pdsch_buf_size_max, 1, 1);
 #endif
 
-  // MRC is performed inline by nr_channel_compensation; apply MMSE for multi-layer
-  start_meas_nr_ue_phy(ue, DLSCH_MRC_MMSE_STATS);
   const uint8_t qamModOrder = dlsch->cw_info.qamModOrder;
-  if (nl > 2) {
-    nr_dlsch_mmse(pdsch_buf_size_max,
-                  rx_size_symbol,
-                  nl,
-                  rxdataF_comp,
-                  dl_ch_mag,
-                  dl_ch_magb,
-                  dl_ch_magr,
-                  qamModOrder,
-                  *log2_maxh,
-                  nb_re_pdsch,
-                  nvar,
-                  rho_dl);
+  // padded to 16 REs: the kernels write whole groups of REs
+  __attribute__((aligned(32))) int16_t sym_llr[nl][ceil_mod(nb_re_pdsch, 16) * qamModOrder];
+  int16_t *p_symllr[nl];
+  uint8_t mod_orders[nl];
+  for (int l = 0; l < nl; l++) {
+    p_symllr[l] = sym_llr[l];
+    mod_orders[l] = qamModOrder;
   }
-  // 2 layers: rxdataF_comp stays the MRC output; the detector (L = 1 included) works on it in nr_inner_rx below.
-  stop_meas_nr_ue_phy(ue, DLSCH_MRC_MMSE_STATS);
+  start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+  nr_inner_rx(nb_re_pdsch,
+              rx_size_symbol,
+              nbRx,
+              nl,
+              mod_orders,
+              rxdataF_ext,
+              chFext,
+              ptrs_phase,
+              *log2_maxh,
+              lbest,
+              nl > 1 ? nr_2layer_seed_lambda(nvar, *log2_maxh) : 0,
+              p_symllr,
+              scramble,
+              llr);
+  stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
 
-  if (meas_enabled) {
-    LOG_D(PHY,
-          "[AbsSFN %u.%d] Slot%d Symbol %d: Channel Combine and MMSE %5.2f \n",
-          frame,
-          nr_slot_rx,
-          slot,
-          symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_MRC_MMSE_STATS].p_time / (1000.0));
-  }
-
-  /* LLR computation and layer demapping per symbol: channel compensation has
-   * already filled rxdataF_comp/dl_ch_mag* for this symbol; consume them now
-   * while the data is still hot in cache, then write directly into llr. */
-  const int llr_per_symbol = nb_re_pdsch * qamModOrder;
-
-  start_meas_nr_ue_phy(ue, DLSCH_LLR_LAYER_DEMAP_STATS);
-  // Single layer, or the 2-layer L-best family: the detector set shared with the gNB. nr_inner_rx writes this
-  // symbol's layer-demapped, descrambled codeword straight into llr (fused kernels, else LLR on the compensated
-  // stream). rho_dl is [nl*nl][rx_size_symbol]: index 0 / 1 / nl / nl + 1 = rho[0][0] / [0][1] / [1][0] / [1][1].
-  if (nl <= 2) {
-    // padded to 16 REs: the SIMD ML LLR kernels write whole groups of REs
-    __attribute__((aligned(32))) int16_t sym_llr[nl][ceil_mod(nb_re_pdsch, 16) * qamModOrder];
-    int16_t *p_symllr[nl];
-    c16_t *mag_a[nl], *mag_b[nl], *mag_c[nl];
-    for (int l = 0; l < nl; l++) {
-      p_symllr[l] = sym_llr[l];
-      mag_a[l] = dl_ch_mag[l];
-      mag_b[l] = dl_ch_magb[l];
-      mag_c[l] = dl_ch_magr[l];
-    }
-    start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-    nr_inner_rx(nb_re_pdsch,
-                rx_size_symbol,
-                nbRx,
-                nl,
-                qamModOrder,
-                rxdataF_ext,
-                chFext,
-                ptrs_phase,
-                p_rxComp,
-                mag_a,
-                mag_b,
-                mag_c,
-                nl == 2 ? rho_dl[0] : NULL,
-                nl == 2 ? rho_dl[1] : NULL,
-                nl == 2 ? rho_dl[nl] : NULL,
-                nl == 2 ? rho_dl[nl + 1] : NULL,
-                *log2_maxh,
-                fuse_1layer || fuse_2layer_ml,
-                lbest,
-                nl == 2 ? nr_2layer_seed_lambda(nvar, *log2_maxh) : 0,
-                p_symllr,
-                scramble,
-                llr);
-    stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-  } else {
-    /* Multi-layer: LLR into per-layer temp buffers, then demapped into output. */
-    __attribute__((aligned(32))) int16_t sym_llr[nl][llr_per_symbol];
-    start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-    nr_dlsch_llr(dlsch,
-                 nb_re_pdsch,
-                 pdsch_buf_size_max,
-                 dl_ch_mag[0],
-                 dl_ch_magb[0],
-                 dl_ch_magr[0],
-                 nbRx,
-                 rxdataF_comp,
-                 llr_per_symbol,
-                 sym_llr);
-    stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-
-    int16_t *p_symllr[nl];
-    for (int l = 0; l < nl; l++)
-      p_symllr[l] = sym_llr[l];
-    start_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
-    nr_layer_demapping(nl, qamModOrder, nb_re_pdsch, p_symllr, llr);
-    nr_dlsch_descramble_symbol(llr, scramble, nl * llr_per_symbol);
-    stop_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
-  }
-  stop_meas_nr_ue_phy(ue, DLSCH_LLR_LAYER_DEMAP_STATS);
-
-  // rxdataF_comp is 1-symbol-wide like rxdataF_ext above, so only copy to scope when the
-  // try-lock succeeded; without it, skip rather than show stale data, same as pdschRxdataF.
+  // the matched filter of the first layer, for the displays only
+  bool show_comp = scope_req->copy_rxdataF_comp_to_scope;
+#if T_TRACER
+  show_comp |= T_ACTIVE(T_UE_PHY_PDSCH_IQ) != 0;
+#endif
+  __attribute__((aligned(64))) c16_t comp[show_comp ? rx_size_symbol : 1];
+  if (show_comp)
+    nr_mrc_1layer(rx_size_symbol, nbRx, rxdataF_ext, chFext[0], ptrs_phase, 2, *log2_maxh, comp, NULL, NULL, NULL);
   if (scope_req->copy_rxdataF_comp_to_scope) {
-    UEscopeCopyUnsafe(ue,
-                      pdschRxdataF_comp,
-                      rxdataF_comp[0],
-                      nb_re_pdsch * sizeof(c16_t),
-                      scope_req->scope_rxdataF_comp_offset,
-                      symbol);
+    UEscopeCopyUnsafe(ue, pdschRxdataF_comp, comp, nb_re_pdsch * sizeof(c16_t), scope_req->scope_rxdataF_comp_offset, symbol);
     scope_req->scope_rxdataF_comp_offset += nb_re_pdsch * sizeof(c16_t);
   }
 
@@ -1078,7 +488,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     T_INT(nb_rb_pdsch),
     T_INT(fp->N_RB_DL),
     T_INT(fp->symbols_per_slot),
-    T_BUFFER(rxdataF_comp[0], nb_re_pdsch * sizeof(c16_t)));
+    T_BUFFER(comp, nb_re_pdsch * sizeof(c16_t)));
 #endif
 
   if (ue->phy_sim_pdsch_rxdataF_comp) {
@@ -1088,7 +498,8 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     for (int l = 0; l < nl; l++) {
       /* Reproduce the [symbol][layer][re] layout that dlsim expects in phy_sim_pdsch_rxdataF_comp. */
       size_t byte_offset = (size_t)(symbol * max_layers + l) * pdsch_buf_size_max * sizeof(c16_t);
-      memcpy((char *)ue->phy_sim_pdsch_rxdataF_comp + byte_offset, rxdataF_comp[l], sizeof(c16_t) * pdsch_buf_size_max);
+      c16_t *out = (c16_t *)((char *)ue->phy_sim_pdsch_rxdataF_comp + byte_offset);
+      nr_mrc_1layer(rx_size_symbol, nbRx, rxdataF_ext, chFext[l], ptrs_phase, 2, *log2_maxh, out, NULL, NULL, NULL);
     }
   }
   if (ue->phy_sim_pdsch_dl_ch_estimates_ext)
@@ -1184,7 +595,7 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
   const nr_irx_interface_t *irx = &ue->irx;
   const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   const int nl = dlsch->cw_info.Nl, qm = dlsch->cw_info.qamModOrder, nbRx = fp->nb_antennas_rx;
-  const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, qm, nbRx);
+  const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, qm, nbRx, nl);
   const int nb_rb = freq_alloc->num_rbs, nb_re_alloc = nb_rb * NR_NB_SC_PER_RB;
   if (!irx->run || nl > 2 || nbRx > NR_IRX_MAX_RX || freq_alloc->last_rb - freq_alloc->first_rb + 1 != nb_rb
       || !irx->supported(nl, nbRx, qm, nr_irx_detector(mimo_rx)))

@@ -104,6 +104,40 @@ This is `nr_qam_llr_3layer_hybrid`; `nr_qam_llr_3layer_ml` is the exact referenc
 layers one at a time (each a scalar `1/ρ_cc` on the running-deflated Gram) down to a 2-layer
 problem — never needs an explicit matrix inverse.
 
+### 4a. Production deflation stage (`nr_mimo_deflate`)
+
+`nr_mimo_deflation.c` goes from the extracted symbols and channel estimates to one int16 2-layer problem per target layer,
+the input of the 2-layer kernels: matched filter, Gram matrix and projection in one pass, in fp32 or in FP16 on the CPUs
+that have it (`nr_lbest_f16.c`; both instantiate `nr_mimo_deflation_core.h`). Only the result is rounded to int16: the
+projection cancels most of the matched-filter energy on correlated channels, so an int16 matched filter
+and Gram matrix in front of it give a BLER floor with 4 layers. FP16 scales each RE by its own power of two and
+is slightly behind fp32 with 4 layers. The stage differs from the reference above in two ways:
+
+- **Regularized projection**: `1/(ρ_cc + λ)` instead of `1/ρ_cc`. The projected layers are Gaussian interference instead
+  of unconstrained unknowns, so the deflated problem keeps the noise level and the LLR units, and at L = 1 the 2-layer
+  kernel returns the N-layer linear MMSE. The ZF projection loses up to 1.4 dB at low code rate, below linear MMSE.
+- **Selection by determinant**: the projected set S is the one with the least `det(ρ_SS + λI)` (N=3: the weakest
+  interferer). By the Schur determinant identity it leaves the `(t, d)` pair with the largest determinant, where the angle
+  criterion only looks at the energy left to the target. The determinants do not depend on the target layer.
+
+Mutual information of the LLRs, 4 Rx, uncorrelated Rayleigh, exhaustive 2-layer search, floating point; gain in dB over
+linear MMSE at code rate 0.75 / 0.88:
+
+| | 16QAM | 64QAM |
+|---|---|---|
+| 3 layers | 0.5 / 1.1 | 0.3 / 0.85 |
+| 4 layers | 1.4 / 2.6 | 1.0 / 2.2 |
+
+`nr_compute_deflated_llr` runs the stage and the 2-layer detector per target layer, in tiles of 128 REs. It is the
+3/4-layer receiver of the UE (PDSCH) and of the gNB (PUSCH and MU-MIMO groups), for all the receiver settings (`mmse` =
+L = 1); groups of UEs with different modulation orders are received with L = 1. `auto` takes `ml` for QPSK/16QAM, `lbest`
+for 64QAM and `mmse` for 256QAM. The output shift is the 2-layer one plus `nr_deflation_maxh_off`: the deflation removes
+energy from the target layer, and without the correction the LLRs of its weak layers round to zero. The channel
+compensation is skipped above 2 layers, unless the scope displays its output.
+
+Determinant against angle selection: 0 to 0.13 dB better for 3 layers (0.18 dB worse at rate 0.88 with one layer 10 dB
+down), up to 0.7 dB better for 4 layers.
+
 ## 5. Complexity (per target layer, per RE; M = points/layer)
 
 | scheme | cost | note |
@@ -169,13 +203,13 @@ Selected per direction: UE `--pdsch-mimo-receiver` / `nr_dlsim -E`, gNB `pusch_m
 `nr_ulsim -D`, each `auto` (default), `mmse`, `ml` or `lbest`. `auto` resolves per PDSCH/PUSCH: `ml` for
 QPSK/16QAM (exact ML costs no more than MMSE there and gains up to 1 dB, more with 2 Rx), `mmse` for
 64/256QAM with ≥ 4 Rx (within ~0.4 dB of ML up to MCS 24 at a third of the L-best cost), `lbest` for
-64/256QAM with 2 Rx (1-4 dB over MMSE). Wired into
+64/256QAM with 2 Rx (1-4 dB over MMSE) and
+with 3 layers, and for 64QAM with 4 layers. Wired into
 **both** RX directions — UE RX (downlink PDSCH: `nr_dlsch_demodulation.c`, `phy_procedures_nr_ue.c`)
 and gNB RX (uplink PUSCH: `nr_ulsch_demodulation.c`) — via the shared kernels in `nr_compute_llr.c`.
 
 - `OAI_LBEST_PAT` — 64QAM 2-layer candidate pattern (0=3×3 [ML default], 1=6-cand, 2=5-plus).
 - `OAI_LBEST_PAT256` — 256QAM 2-layer candidate set (0=5×5/25, **1=3×3/9 [ML default]**, 2=5-plus, 3=full 16×16 ML).
-- `OAI_LBEST3` (1=hybrid, 2=full-ML ref) and `OAI_LBEST_L3` — 3-layer.
 - `OAI_LBEST_W512`/`_W256`/`_W128` — x86 SIMD-width override for A/B timing (see §7b).
 - `OAI_LBEST_DBG` / `_DBG256` — float-reference comparator, analysis only (§7a).
 
@@ -184,8 +218,8 @@ fixed-point/SIMD: the reduced-search `nr_qam{64,256}_llr_2layer_lbest_q15_simd16
 128/256/512-bit SIMD family, §7b) plus the int16 full-search `nr_qam64_llr_2layer`. The
 `nr_qam{16,64,256}_llr_2layer_lbest` **float** kernels are the reference/validation model. The
 2-layer **16QAM** path (`nr_qam16_llr_2layer`) and all **>2-layer** kernels
-(`nr_qam_llr_3layer_hybrid` / `_ml`) remain scalar `float`, analysis-only — SIMD-izing the 3/4-layer
-hybrid is future work (§9).
+(`nr_qam_llr_3layer_hybrid` / `_ml`) remain scalar `float`, analysis-only; the production 3/4-layer receiver
+is §4a.
 
 ### 7a. LLR scaling and the analysis knobs
 
@@ -313,8 +347,6 @@ Done since the first draft: production fixed-point/SIMD **256QAM** 2-layer kerne
 **gNB RX (PUSCH)**; the `test_llr_2layer` ctest.
 
 Remaining:
-- **>2-layer SIMD**: the 3/4-layer hybrid is still scalar float — SIMD-ize it (deflate → the existing
-  2-layer SIMD kernel). Then the next PR: 4-layer (nested deflation), QPSK/16QAM 3/4-layer coverage.
 - **Interferer-slice approximation** (2-layer): the one remaining lever to cut per-candidate cost
   further; backend-agnostic (helps NEON most). Not bit-exact — needs TDL BLER validation before default.
 - **256QAM AVX-512**: only ~1.05× on true-512 (§7c) because compares/blends round-trip through vectors;

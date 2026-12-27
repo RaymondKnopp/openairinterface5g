@@ -533,7 +533,7 @@ bool nr_irx_supported(int nb_layers, int nb_rx, int mod_order, int detector)
     return false;
   if (nb_layers == 1) // the detector is not used
     return mod_order == 2 || mod_order == 4 || mod_order == 6 || mod_order == 8;
-  // 2 layers: QPSK / 16QAM exact ML (also for L-best, as nr_compute_ML_llr), 64 / 256QAM L-best or ML; MMSE on the CPU
+  // 2 layers: QPSK / 16QAM exact ML (also for L-best, as nr_compute_ML_llr), their MMSE on the CPU; 64 / 256QAM all three
   return nb_layers == 2 && (mod_order == 2 || mod_order == 4 || mod_order == 6 || mod_order == 8)
          && (detector == NR_IRX_DET_LBEST || detector == NR_IRX_DET_ML || (detector == NR_IRX_DET_MMSE && mod_order >= 6));
 }

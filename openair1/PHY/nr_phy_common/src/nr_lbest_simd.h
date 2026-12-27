@@ -11,6 +11,7 @@
 
 #include <stdint.h>
 #include "PHY/TOOLS/tools_defs.h"
+#include "nr_mimo_deflation.h"
 
 // ---- 64QAM (PAM-8), scalar Q15 reference kernel ----
 #define NR_LBEST_Q_SQRT42_Q12 26545 // round(sqrt(42)        * 2^12)
@@ -82,9 +83,37 @@ NR_MMSE2L_SIMD_PROTOTYPES(128)
 NR_MMSE2L_SIMD_PROTOTYPES(256)
 NR_MMSE2L_SIMD_PROTOTYPES(512)
 #undef NR_MMSE2L_SIMD_PROTOTYPES
+#define NR_QAM16_2L_SIMD_PROTOTYPES(W)                          \
+  void nr_qam16_llr_2layer_simd_w##W(const c16_t *z0,           \
+                                     const c16_t *z1,           \
+                                     const c16_t *mag0,         \
+                                     const c16_t *mag1,         \
+                                     int16_t *out,              \
+                                     const c16_t *rho01,        \
+                                     uint32_t length);
+NR_QAM16_2L_SIMD_PROTOTYPES(128)
+NR_QAM16_2L_SIMD_PROTOTYPES(256)
+NR_QAM16_2L_SIMD_PROTOTYPES(512)
+#undef NR_QAM16_2L_SIMD_PROTOTYPES
 NR_LBEST_SIMD_PROTOTYPES(128)
 NR_LBEST_SIMD_PROTOTYPES(256)
 NR_LBEST_SIMD_PROTOTYPES(512)
 #undef NR_LBEST_SIMD_PROTOTYPES
+#define NR_DEFLATE_SIMD_PROTOTYPES(W)                   \
+  void nr_mimo_deflate_w##W(int nl,                     \
+                            int nb_rx,                  \
+                            uint32_t length,            \
+                            uint32_t buffer_length,     \
+                            const c16_t *rx,            \
+                            const c16_t *ch,            \
+                            c16_t cpe,                  \
+                            int output_shift,           \
+                            const uint8_t mod_orders[], \
+                            float lambda,               \
+                            const nr_deflated_2layer_t out[]);
+NR_DEFLATE_SIMD_PROTOTYPES(128)
+NR_DEFLATE_SIMD_PROTOTYPES(256)
+NR_DEFLATE_SIMD_PROTOTYPES(512)
+#undef NR_DEFLATE_SIMD_PROTOTYPES
 
 #endif

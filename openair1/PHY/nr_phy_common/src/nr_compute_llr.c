@@ -60,6 +60,16 @@ int nr_ml_llr_maxh_off(int mod_order, int lbest)
   }
 }
 
+// nr_dlsim and nr_ulsim, 4 Rx, TDL-A 30 ns, 3 and 4 layers, all detectors: within the error spread of the best offset.
+// Unscaled, the LLRs of the weak layers round to 0 at QPSK/16QAM; 64/256QAM lose the strong ones to int16 overflow one or
+// two bits below.
+int nr_deflation_maxh_off(int nl, int mod_order)
+{
+  if (nl <= 2)
+    return 0;
+  return mod_order < 6 ? -2 : -1;
+}
+
 // Channel-level part of log2_maxh for the 2-layer receivers, from avgs = the largest per-antenna,
 // per-layer channel energy |h|^2. The usual (log2 avgs) / 2 lets rxdataF_comp, ch_mag and rho grow
 // with the channel amplitude; the 2-layer metrics (ML / L-best search, MMSE Gram inverse) are
@@ -132,10 +142,8 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
     /// Compute real and imaginary parts of MF output for stream 0 (desired stream)
     simde__m128i y0r, y0i;
     oai_mm_separate_real_imag_parts(&y0r, &y0i, stream0_128i_in[i], stream0_128i_in[i + 1]);
-    simde__m128i y0r_over2 = simde_mm_mulhi_epi16(y0r, ONE_OVER_2_SQRT_2);
-    y0r_over2 = simde_mm_slli_epi16(y0r_over2, 1); // y0r_over2 = Re(y0) / sqrt(2)
-    simde__m128i y0i_over2 = simde_mm_mulhi_epi16(y0i, ONE_OVER_2_SQRT_2);
-    y0i_over2 = simde_mm_slli_epi16(y0i_over2, 1); // y0i_over2 = Im(y0) / sqrt(2)
+    simde__m128i y0r_over2 = simde_mm_srai_epi16(y0r, 1); // y0r_over2 = Re(y0) / 2
+    simde__m128i y0i_over2 = simde_mm_srai_epi16(y0i, 1); // y0i_over2 = Im(y0) / 2
 
     /// Compute real and imaginary parts of MF output for stream 1 (interference stream)
     simde__m128i y1r_over2, y1i_over2;
@@ -198,52 +206,52 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
 
     /// Compute bit metrics (lambda)
 
-    // lambda = max { |psi_r - y1r| * |x2R| + |psi_i - y1i| * |x2I| + y0r * xR + y0i * xI}
+    // lambda = max { |psi_r - y1r| * |x2R| + |psi_i - y1i| * |x2I| + y0r * xR + y0i * xI}, all terms scaled by 1/sqrt(2)
 
     // xR = 1/sqrt(2) and xI = 1/sqrt(2)
-    // For numerator: bit_met_num_re_p = abs_psi_rpm + abs_psi_imm + y0r/sqrt(2) + y0i/sqrt(2)
+    // For numerator: bit_met_num_re_p = abs_psi_rpm + abs_psi_imm + y0r/2 + y0i/2
     simde__m128i bit_met_num_re_p = simde_mm_adds_epi16(abs_psi_rpm, abs_psi_imm);
     bit_met_num_re_p = simde_mm_adds_epi16(bit_met_num_re_p, y0r_over2);
     bit_met_num_re_p = simde_mm_adds_epi16(bit_met_num_re_p, y0i_over2);
 
     // xR = 1/sqrt(2) and xI = -1/sqrt(2)
-    // For numerator: bit_met_num_re_m = abs_psi_rmm + abs_psi_ipp + y0r/sqrt(2) - y0i/sqrt(2)
+    // For numerator: bit_met_num_re_m = abs_psi_rmm + abs_psi_ipp + y0r/2 - y0i/2
     simde__m128i bit_met_num_re_m = simde_mm_adds_epi16(abs_psi_rmm, abs_psi_ipp);
     bit_met_num_re_m = simde_mm_adds_epi16(bit_met_num_re_m, y0r_over2);
     bit_met_num_re_m = simde_mm_subs_epi16(bit_met_num_re_m, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = 1/sqrt(2)
-    // For denominator: bit_met_den_re_p = abs_psi_rmp + abs_psi_ipm - y0r/sqrt(2) + y0i/sqrt(2)
+    // For denominator: bit_met_den_re_p = abs_psi_rmp + abs_psi_ipm - y0r/2 + y0i/2
     simde__m128i bit_met_den_re_p = simde_mm_adds_epi16(abs_psi_rmp, abs_psi_ipm);
     bit_met_den_re_p = simde_mm_subs_epi16(bit_met_den_re_p, y0r_over2);
     bit_met_den_re_p = simde_mm_adds_epi16(bit_met_den_re_p, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = -1/sqrt(2)
-    // For denominator: bit_met_den_re_m = abs_psi_rpp + abs_psi_imp - y0r/sqrt(2) - y0i/sqrt(2)
+    // For denominator: bit_met_den_re_m = abs_psi_rpp + abs_psi_imp - y0r/2 - y0i/2
     simde__m128i bit_met_den_re_m = simde_mm_adds_epi16(abs_psi_rpp, abs_psi_imp);
     bit_met_den_re_m = simde_mm_subs_epi16(bit_met_den_re_m, y0r_over2);
     bit_met_den_re_m = simde_mm_subs_epi16(bit_met_den_re_m, y0i_over2);
 
     // xR = 1/sqrt(2) and xI = 1/sqrt(2)
-    // For numerator: bit_met_num_im_p = abs_psi_rpm + abs_psi_imm + y0r/sqrt(2) + y0i/sqrt(2)
+    // For numerator: bit_met_num_im_p = abs_psi_rpm + abs_psi_imm + y0r/2 + y0i/2
     simde__m128i bit_met_num_im_p = simde_mm_adds_epi16(abs_psi_rpm, abs_psi_imm);
     bit_met_num_im_p = simde_mm_adds_epi16(bit_met_num_im_p, y0r_over2);
     bit_met_num_im_p = simde_mm_adds_epi16(bit_met_num_im_p, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = 1/sqrt(2)
-    // For numerator: bit_met_num_im_m = abs_psi_rmp + abs_psi_ipm - y0r/sqrt(2) + y0i/sqrt(2)
+    // For numerator: bit_met_num_im_m = abs_psi_rmp + abs_psi_ipm - y0r/2 + y0i/2
     simde__m128i bit_met_num_im_m = simde_mm_adds_epi16(abs_psi_rmp, abs_psi_ipm);
     bit_met_num_im_m = simde_mm_subs_epi16(bit_met_num_im_m, y0r_over2);
     bit_met_num_im_m = simde_mm_adds_epi16(bit_met_num_im_m, y0i_over2);
 
     // xR = 1/sqrt(2) and xI = -1/sqrt(2)
-    // For denominator: bit_met_den_im_p = abs_psi_rmm + abs_psi_ipp + y0r/sqrt(2) - y0i/sqrt(2)
+    // For denominator: bit_met_den_im_p = abs_psi_rmm + abs_psi_ipp + y0r/2 - y0i/2
     simde__m128i bit_met_den_im_p = simde_mm_adds_epi16(abs_psi_rmm, abs_psi_ipp);
     bit_met_den_im_p = simde_mm_adds_epi16(bit_met_den_im_p, y0r_over2);
     bit_met_den_im_p = simde_mm_subs_epi16(bit_met_den_im_p, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = -1/sqrt(2)
-    // For denominator: bit_met_den_im_m = abs_psi_rpp + abs_psi_imp - y0r/sqrt(2)- y0i/sqrt(2)
+    // For denominator: bit_met_den_im_m = abs_psi_rpp + abs_psi_imp - y0r/2- y0i/2
     simde__m128i bit_met_den_im_m = simde_mm_adds_epi16(abs_psi_rpp, abs_psi_imp);
     bit_met_den_im_m = simde_mm_subs_epi16(bit_met_den_im_m, y0r_over2);
     bit_met_den_im_m = simde_mm_subs_epi16(bit_met_den_im_m, y0i_over2);
@@ -284,10 +292,8 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
     /// Compute real and imaginary parts of MF output for stream 0 (desired stream)
     simde__m256i y0r, y0i;
     oai_mm256_separate_real_imag_parts(&y0r, &y0i, stream0_256i_in[i], stream0_256i_in[i + 1]);
-    simde__m256i y0r_over2 = simde_mm256_mulhi_epi16(y0r, ONE_OVER_2_SQRT_2);
-    y0r_over2 = simde_mm256_slli_epi16(y0r_over2, 1); // y0r_over2 = Re(y0) / sqrt(2)
-    simde__m256i y0i_over2 = simde_mm256_mulhi_epi16(y0i, ONE_OVER_2_SQRT_2);
-    y0i_over2 = simde_mm256_slli_epi16(y0i_over2, 1); // y0i_over2 = Im(y0) / sqrt(2)
+    simde__m256i y0r_over2 = simde_mm256_srai_epi16(y0r, 1); // y0r_over2 = Re(y0) / 2
+    simde__m256i y0i_over2 = simde_mm256_srai_epi16(y0i, 1); // y0i_over2 = Im(y0) / 2
 
     /// Compute real and imaginary parts of MF output for stream 1 (interference stream)
     simde__m256i y1r_over2, y1i_over2;
@@ -350,52 +356,52 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
 
     /// Compute bit metrics (lambda)
 
-    // lambda = max { |psi_r - y1r| * |x2R| + |psi_i - y1i| * |x2I| + y0r * xR + y0i * xI}
+    // lambda = max { |psi_r - y1r| * |x2R| + |psi_i - y1i| * |x2I| + y0r * xR + y0i * xI}, all terms scaled by 1/sqrt(2)
 
     // xR = 1/sqrt(2) and xI = 1/sqrt(2)
-    // For numerator: bit_met_num_re_p = abs_psi_rpm + abs_psi_imm + y0r/sqrt(2) + y0i/sqrt(2)
+    // For numerator: bit_met_num_re_p = abs_psi_rpm + abs_psi_imm + y0r/2 + y0i/2
     simde__m256i bit_met_num_re_p = simde_mm256_adds_epi16(abs_psi_rpm, abs_psi_imm);
     bit_met_num_re_p = simde_mm256_adds_epi16(bit_met_num_re_p, y0r_over2);
     bit_met_num_re_p = simde_mm256_adds_epi16(bit_met_num_re_p, y0i_over2);
 
     // xR = 1/sqrt(2) and xI = -1/sqrt(2)
-    // For numerator: bit_met_num_re_m = abs_psi_rmm + abs_psi_ipp + y0r/sqrt(2) - y0i/sqrt(2)
+    // For numerator: bit_met_num_re_m = abs_psi_rmm + abs_psi_ipp + y0r/2 - y0i/2
     simde__m256i bit_met_num_re_m = simde_mm256_adds_epi16(abs_psi_rmm, abs_psi_ipp);
     bit_met_num_re_m = simde_mm256_adds_epi16(bit_met_num_re_m, y0r_over2);
     bit_met_num_re_m = simde_mm256_subs_epi16(bit_met_num_re_m, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = 1/sqrt(2)
-    // For denominator: bit_met_den_re_p = abs_psi_rmp + abs_psi_ipm - y0r/sqrt(2) + y0i/sqrt(2)
+    // For denominator: bit_met_den_re_p = abs_psi_rmp + abs_psi_ipm - y0r/2 + y0i/2
     simde__m256i bit_met_den_re_p = simde_mm256_adds_epi16(abs_psi_rmp, abs_psi_ipm);
     bit_met_den_re_p = simde_mm256_subs_epi16(bit_met_den_re_p, y0r_over2);
     bit_met_den_re_p = simde_mm256_adds_epi16(bit_met_den_re_p, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = -1/sqrt(2)
-    // For denominator: bit_met_den_re_m = abs_psi_rpp + abs_psi_imp - y0r/sqrt(2) - y0i/sqrt(2)
+    // For denominator: bit_met_den_re_m = abs_psi_rpp + abs_psi_imp - y0r/2 - y0i/2
     simde__m256i bit_met_den_re_m = simde_mm256_adds_epi16(abs_psi_rpp, abs_psi_imp);
     bit_met_den_re_m = simde_mm256_subs_epi16(bit_met_den_re_m, y0r_over2);
     bit_met_den_re_m = simde_mm256_subs_epi16(bit_met_den_re_m, y0i_over2);
 
     // xR = 1/sqrt(2) and xI = 1/sqrt(2)
-    // For numerator: bit_met_num_im_p = abs_psi_rpm + abs_psi_imm + y0r/sqrt(2) + y0i/sqrt(2)
+    // For numerator: bit_met_num_im_p = abs_psi_rpm + abs_psi_imm + y0r/2 + y0i/2
     simde__m256i bit_met_num_im_p = simde_mm256_adds_epi16(abs_psi_rpm, abs_psi_imm);
     bit_met_num_im_p = simde_mm256_adds_epi16(bit_met_num_im_p, y0r_over2);
     bit_met_num_im_p = simde_mm256_adds_epi16(bit_met_num_im_p, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = 1/sqrt(2)
-    // For numerator: bit_met_num_im_m = abs_psi_rmp + abs_psi_ipm - y0r/sqrt(2) + y0i/sqrt(2)
+    // For numerator: bit_met_num_im_m = abs_psi_rmp + abs_psi_ipm - y0r/2 + y0i/2
     simde__m256i bit_met_num_im_m = simde_mm256_adds_epi16(abs_psi_rmp, abs_psi_ipm);
     bit_met_num_im_m = simde_mm256_subs_epi16(bit_met_num_im_m, y0r_over2);
     bit_met_num_im_m = simde_mm256_adds_epi16(bit_met_num_im_m, y0i_over2);
 
     // xR = 1/sqrt(2) and xI = -1/sqrt(2)
-    // For denominator: bit_met_den_im_p = abs_psi_rmm + abs_psi_ipp + y0r/sqrt(2) - y0i/sqrt(2)
+    // For denominator: bit_met_den_im_p = abs_psi_rmm + abs_psi_ipp + y0r/2 - y0i/2
     simde__m256i bit_met_den_im_p = simde_mm256_adds_epi16(abs_psi_rmm, abs_psi_ipp);
     bit_met_den_im_p = simde_mm256_adds_epi16(bit_met_den_im_p, y0r_over2);
     bit_met_den_im_p = simde_mm256_subs_epi16(bit_met_den_im_p, y0i_over2);
 
     // xR = -1/sqrt(2) and xI = -1/sqrt(2)
-    // For denominator: bit_met_den_im_m = abs_psi_rpp + abs_psi_imp - y0r/sqrt(2)- y0i/sqrt(2)
+    // For denominator: bit_met_den_im_m = abs_psi_rpp + abs_psi_imp - y0r/2- y0i/2
     simde__m256i bit_met_den_im_m = simde_mm256_adds_epi16(abs_psi_rpp, abs_psi_imp);
     bit_met_den_im_m = simde_mm256_subs_epi16(bit_met_den_im_m, y0r_over2);
     bit_met_den_im_m = simde_mm256_subs_epi16(bit_met_den_im_m, y0i_over2);
@@ -673,348 +679,13 @@ void nr_qam16_llr_2layer(c16_t *stream0_in,
                          c16_t *rho01,
                          uint32_t length)
 {
-#ifdef USE_128BIT
-  // The interfering amplitude is c1 = 1/sqrt(10) or c3 = 3/sqrt(10) (Q15) per axis, so psi * a needs one multiply and
-  // a^2 |h1|^2 is one of two values per RE. vqdmulhq_s16(x, c / 2) is mulhi(x, c) for an even c.
-  const int16x8_t c1h = vdupq_n_s16(10362 / 2); // round(1/sqrt(10)*2^15) / 2
-  const int16x8_t c3h = vdupq_n_s16(31086 / 2); // round(3/sqrt(10)*2^15) / 2
-#define MULHI_X2(a, b) ((((a) * (b)) >> 16) * 2)
-  const int16_t sq1 = MULHI_X2(MULHI_X2(10362, 10362), 25905); // a^2 sqrt(10)/4, a = c1
-  const int16_t sq3 = MULHI_X2(MULHI_X2(31086, 31086), 25905); // a = c3
-#undef MULHI_X2
-
-  // In one iteration, we deal with 8 REs
-  for (uint32_t re = 0; re < length; re += 8) {
-    const int16x8x2_t rho = vld2q_s16((const int16_t *)&rho01[re]);
-    const int16x8x2_t y0 = vld2q_s16((const int16_t *)&stream0_in[re]);
-    const int16x8x2_t y1 = vld2q_s16((const int16_t *)&stream1_in[re]);
-    const int16x8_t mag0 = vld2q_s16((const int16_t *)&ch_mag[re]).val[0];
-    const int16x8_t mag1 = vld2q_s16((const int16_t *)&ch_mag_i[re]).val[0];
-
-    // rho_rs[4 s + 2 r + i]: rho times the desired symbol, amplitudes 1 or 3 (r: real, i: imaginary), s: sign of the product
-    const int16x8_t rho_p = vqaddq_s16(rho.val[0], rho.val[1]);
-    const int16x8_t rho_m = vqsubq_s16(rho.val[0], rho.val[1]);
-    const int16x8_t rr1 = vqdmulhq_n_s16(rho.val[0], 20724 / 2), ri1 = vqdmulhq_n_s16(rho.val[1], 20724 / 2);
-    const int16x8_t rr3 = vshlq_n_s16(vqdmulhq_s16(rho.val[0], c3h), 1), ri3 = vshlq_n_s16(vqdmulhq_s16(rho.val[1], c3h), 1);
-    const int16x8_t rho_rs[8] = {vqdmulhq_n_s16(rho_p, 20724 / 2),
-                                 vqaddq_s16(rr1, ri3),
-                                 vqaddq_s16(rr3, ri1),
-                                 vshlq_n_s16(vqdmulhq_s16(rho_p, c3h), 1),
-                                 vqdmulhq_n_s16(rho_m, 20724 / 2),
-                                 vqsubq_s16(rr1, ri3),
-                                 vqsubq_s16(rr3, ri1),
-                                 vshlq_n_s16(vqdmulhq_s16(rho_m, c3h), 1)};
-
-    // desired MF output times the symbol
-    const int16x8_t yr1 = vqdmulhq_n_s16(y0.val[0], 20724 / 2), yi1 = vqdmulhq_n_s16(y0.val[1], 20724 / 2);
-    const int16x8_t yr3 = vshlq_n_s16(vqdmulhq_s16(y0.val[0], c3h), 1), yi3 = vshlq_n_s16(vqdmulhq_s16(y0.val[1], c3h), 1);
-    const int16x8_t y0_s[8] = {vqaddq_s16(yr1, yi1),
-                               vqaddq_s16(yr1, yi3),
-                               vqaddq_s16(yr3, yi1),
-                               vqaddq_s16(yr3, yi3),
-                               vqsubq_s16(yr1, yi1),
-                               vqsubq_s16(yr1, yi3),
-                               vqsubq_s16(yr3, yi1),
-                               vqsubq_s16(yr3, yi3)};
-
-    // |h0|^2 times the energy of the symbol: 1/10, 1/2, 1/2, 9/10
-    const int16x8_t e10 = vqdmulhq_n_s16(mag0, 10362 / 2);
-    const int16x8_t e2 = vshlq_n_s16(vshrq_n_s16(vqdmulhq_n_s16(mag0, 25905), 1), 1);
-    const int16x8_t e90 = vshlq_n_s16(vshrq_n_s16(vqdmulhq_n_s16(mag0, 23315), 1), 2);
-    // |h1|^2 a^2 for the two interfering amplitudes
-    const int16x8_t int1 = vshlq_n_s16(vqdmulhq_n_s16(mag1, sq1 / 2), 1);
-    const int16x8_t int3 = vshlq_n_s16(vqdmulhq_n_s16(mag1, sq3 / 2), 1);
-
-    // bit metric of the desired symbol j = 4 row + col; the best interfering symbol is found per axis
-#define METRIC(psi_r_, psi_i_, addy, y_, e_)                                                       \
-  ({                                                                                               \
-    const int16x8_t psi_r = vabsq_s16(psi_r_), psi_i = vabsq_s16(psi_i_);                          \
-    const uint16x8_t lr = vcltq_s16(psi_r, mag1), li = vcltq_s16(psi_i, mag1);                     \
-    const int16x8_t pr = vshlq_n_s16(vqdmulhq_s16(psi_r, vbslq_s16(lr, c1h, c3h)), 1);             \
-    const int16x8_t pi = vshlq_n_s16(vqdmulhq_s16(psi_i, vbslq_s16(li, c1h, c3h)), 1);             \
-    const int16x8_t sq = vqaddq_s16(vbslq_s16(lr, int1, int3), vbslq_s16(li, int1, int3));         \
-    vqsubq_s16(addy(vqsubq_s16(vqaddq_s16(pr, pi), sq), y_), e_);                                  \
-  })
-#define SUB_R(k) vqsubq_s16(rho_rs[k], y1.val[0])
-#define ADD_R(k) vqaddq_s16(rho_rs[k], y1.val[0])
-#define SUB_I(k) vqsubq_s16(rho_rs[k], y1.val[1])
-#define ADD_I(k) vqaddq_s16(rho_rs[k], y1.val[1])
-    int16x8_t row[4], col[4];
-#define ROW(r, R, k0, I, i0, i1, i2, i3, addy, y)                    \
-  {                                                                  \
-    const int16x8_t m0 = METRIC(R(k0), I(i0), addy, y0_s[y], e10);   \
-    const int16x8_t m1 = METRIC(R(k0 + 1), I(i1), addy, y0_s[y + 1], e2); \
-    const int16x8_t m2 = METRIC(R(k0 + 2), I(i2), addy, y0_s[y + 2], e2); \
-    const int16x8_t m3 = METRIC(R(k0 + 3), I(i3), addy, y0_s[y + 3], e90); \
-    row[r] = vmaxq_s16(vmaxq_s16(m0, m1), vmaxq_s16(m2, m3));        \
-    col[0] = r ? vmaxq_s16(col[0], m0) : m0;                         \
-    col[1] = r ? vmaxq_s16(col[1], m1) : m1;                         \
-    col[2] = r ? vmaxq_s16(col[2], m2) : m2;                         \
-    col[3] = r ? vmaxq_s16(col[3], m3) : m3;                         \
-  }
-    ROW(0, SUB_R, 0, SUB_I, 4, 6, 5, 7, vqaddq_s16, 0)
-    ROW(1, SUB_R, 4, ADD_I, 0, 2, 1, 3, vqaddq_s16, 4)
-    ROW(2, ADD_R, 4, SUB_I, 0, 2, 1, 3, vqsubq_s16, 4)
-    ROW(3, ADD_R, 0, ADD_I, 4, 6, 5, 7, vqsubq_s16, 0)
-#undef ROW
-#undef METRIC
-#undef SUB_R
-#undef ADD_R
-#undef SUB_I
-#undef ADD_I
-
-    // LLR = lambda(c==0) - lambda(c==1)
-    const int16x8x4_t llr = {{vqsubq_s16(vmaxq_s16(row[0], row[1]), vmaxq_s16(row[2], row[3])),
-                              vqsubq_s16(vmaxq_s16(row[0], row[2]), vmaxq_s16(row[1], row[3])),
-                              vqsubq_s16(vmaxq_s16(col[0], col[1]), vmaxq_s16(col[2], col[3])),
-                              vqsubq_s16(vmaxq_s16(col[0], col[2]), vmaxq_s16(col[1], col[3]))}};
-    // RE-exact: never write past length, the next layer's LLRs may follow (tile-safety)
-    if (length - re >= 8) {
-      vst4q_s16(&stream0_out[4 * re], llr);
-    } else {
-      int16_t tail[32];
-      vst4q_s16(tail, llr);
-      memcpy(&stream0_out[4 * re], tail, (length - re) * 4 * sizeof(int16_t));
-    }
-  }
+#if defined(USE_128BIT)
+  nr_qam16_llr_2layer_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length);
+#elif defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512F__)
+  // faster than w256 also on CPUs that split 512-bit operations (Zen 4: 5%, Zen 5: 1.9x)
+  nr_qam16_llr_2layer_simd_w512(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length);
 #else
-  simde__m256i *rho01_256i = (simde__m256i *)rho01;
-  simde__m256i *stream0_256i_in = (simde__m256i *)stream0_in;
-  simde__m256i *stream1_256i_in = (simde__m256i *)stream1_in;
-  simde__m256i *ch_mag_256i = (simde__m256i *)ch_mag;
-  simde__m256i *ch_mag_256i_i = (simde__m256i *)ch_mag_i;
-
-  simde__m256i ONE_OVER_SQRT_10 = simde_mm256_set1_epi16(20724); // round(1/sqrt(10)*2^16)
-  simde__m256i ONE_OVER_SQRT_10_Q15 = simde_mm256_set1_epi16(10362); // round(1/sqrt(10)*2^15)
-  simde__m256i THREE_OVER_SQRT_10 = simde_mm256_set1_epi16(31086); // round(3/sqrt(10)*2^15)
-  simde__m256i SQRT_10_OVER_FOUR = simde_mm256_set1_epi16(25905); // round(sqrt(10)/4*2^15)
-  simde__m256i ONE_OVER_TWO_SQRT_10 = simde_mm256_set1_epi16(10362); // round(1/2/sqrt(10)*2^16)
-  simde__m256i NINE_OVER_TWO_SQRT_10 = simde_mm256_set1_epi16(23315); // round(9/2/sqrt(10)*2^14)
-  simde__m256i ch_mag_des, ch_mag_int;
-  simde__m256i y0r_over_sqrt10;
-  simde__m256i y0i_over_sqrt10;
-  simde__m256i y0r_three_over_sqrt10;
-  simde__m256i y0i_three_over_sqrt10;
-  simde__m256i ch_mag_over_10;
-  simde__m256i ch_mag_over_2;
-  simde__m256i ch_mag_9_over_10;
-
-  simde__m256i xmm2;
-  simde__m256i xmm3;
-  simde__m256i xmm4;
-  simde__m256i xmm5;
-  simde__m256i xmm6;
-  simde__m256i xmm7;
-
-  simde__m256i rho_rpi;
-  simde__m256i rho_rmi;
-  simde__m256i rho_rs[8];
-  simde__m256i psi_rs[16];
-  simde__m256i psi_is[16];
-  simde__m256i a_rs[16];
-  simde__m256i a_is[16];
-  simde__m256i psi_as[16];
-  simde__m256i a_sqs[16];
-  simde__m256i y0_s[8];
-
-  simde__m256i y0r;
-  simde__m256i y0i;
-  simde__m256i y1r;
-  simde__m256i y1i;
-
-  // In one iteration, we deal with 8 REs
-  for (int i = 0; i < (length + 7) >> 3; i += 2) {
-    // Get rho
-    oai_mm256_separate_real_imag_parts(&xmm2, &xmm3, rho01_256i[i], rho01_256i[i + 1]);
-    rho_rpi = simde_mm256_adds_epi16(xmm2, xmm3); // rho = Re(rho) + Im(rho)
-    rho_rmi = simde_mm256_subs_epi16(xmm2, xmm3); // rho* = Re(rho) - Im(rho)
-
-    // Compute the different rhos
-    rho_rs[0] = simde_mm256_mulhi_epi16(rho_rpi, ONE_OVER_SQRT_10);
-    rho_rs[4] = simde_mm256_mulhi_epi16(rho_rmi, ONE_OVER_SQRT_10);
-    rho_rs[3] = simde_mm256_slli_epi16(simde_mm256_mulhi_epi16(rho_rpi, THREE_OVER_SQRT_10), 1);
-    rho_rs[7] = simde_mm256_slli_epi16(simde_mm256_mulhi_epi16(rho_rmi, THREE_OVER_SQRT_10), 1);
-
-    xmm4 = simde_mm256_mulhi_epi16(xmm2, ONE_OVER_SQRT_10); // Re(rho)
-    xmm5 = simde_mm256_mulhi_epi16(xmm3, THREE_OVER_SQRT_10); // Im(rho)
-    xmm5 = simde_mm256_slli_epi16(xmm5, 1);
-
-    rho_rs[1] = simde_mm256_adds_epi16(xmm4, xmm5);
-    rho_rs[5] = simde_mm256_subs_epi16(xmm4, xmm5);
-
-    xmm6 = simde_mm256_mulhi_epi16(xmm2, THREE_OVER_SQRT_10); // Re(rho)
-    xmm7 = simde_mm256_mulhi_epi16(xmm3, ONE_OVER_SQRT_10); // Im(rho)
-    xmm6 = simde_mm256_slli_epi16(xmm6, 1);
-
-    rho_rs[2] = simde_mm256_adds_epi16(xmm6, xmm7);
-    rho_rs[6] = simde_mm256_subs_epi16(xmm6, xmm7);
-
-    // Rearrange interfering MF output
-    oai_mm256_separate_real_imag_parts(&y1r, &y1i, stream1_256i_in[i], stream1_256i_in[i + 1]);
-
-    // |  [Re(rho)+ Im(rho)]/sqrt(10) - y1r  |
-    for (int j = 0; j < 8; j++) { // psi_rs[0~7], rho_rs[0~7]
-      psi_rs[j] = simde_mm256_abs_epi16(simde_mm256_subs_epi16(rho_rs[j], y1r));
-    }
-    for (int j = 8; j < 16; j++) { // psi_rs[8~16], rho_rs[4,5,6,7,0,1,2,3]
-      psi_rs[j] = simde_mm256_abs_epi16(simde_mm256_adds_epi16(rho_rs[(j - 4) & 7], y1r));
-    }
-    const uint8_t rho_rs_indexes[16] = {4, 6, 5, 7, 0, 2, 1, 3, 0, 2, 1, 3, 4, 6, 5, 7};
-    for (int k = 0; k < 16;
-         k += 8) { // psi_is[0~15], sub(rho_rs[4,6,5,7]), add(rho_rs[0,2,1,3]), sub(rho_rs[0,2,1,3]), add(rho_rs[4,6,5,7])
-      for (int j = k; j < k + 4; j++) {
-        psi_is[j] = simde_mm256_abs_epi16(simde_mm256_subs_epi16(rho_rs[rho_rs_indexes[j]], y1i));
-        psi_is[j + 4] = simde_mm256_abs_epi16(simde_mm256_adds_epi16(rho_rs[rho_rs_indexes[j + 4]], y1i));
-      }
-    }
-
-    // Rearrange desired MF output
-    oai_mm256_separate_real_imag_parts(&y0r, &y0i, stream0_256i_in[i], stream0_256i_in[i + 1]);
-
-    // Rearrange desired channel magnitudes
-    // [|h|^2(1),|h|^2(2),|h|^2(3),|h|^2(4)]*(2/sqrt(10))
-    oai_mm256_separate_real_imag_parts(&ch_mag_des, &xmm2, ch_mag_256i[i], ch_mag_256i[i + 1]);
-
-    // Rearrange interfering channel magnitudes
-    oai_mm256_separate_real_imag_parts(&ch_mag_int, &xmm2, ch_mag_256i_i[i], ch_mag_256i_i[i + 1]);
-
-    // Scale MF output of desired signal
-    y0r_over_sqrt10 = simde_mm256_mulhi_epi16(y0r, ONE_OVER_SQRT_10);
-    y0i_over_sqrt10 = simde_mm256_mulhi_epi16(y0i, ONE_OVER_SQRT_10);
-    y0r_three_over_sqrt10 = simde_mm256_slli_epi16(simde_mm256_mulhi_epi16(y0r, THREE_OVER_SQRT_10), 1);
-    y0i_three_over_sqrt10 = simde_mm256_slli_epi16(simde_mm256_mulhi_epi16(y0i, THREE_OVER_SQRT_10), 1);
-
-    // Compute necessary combination of required terms
-    y0_s[0] = simde_mm256_adds_epi16(y0r_over_sqrt10, y0i_over_sqrt10);
-    y0_s[4] = simde_mm256_subs_epi16(y0r_over_sqrt10, y0i_over_sqrt10);
-
-    y0_s[1] = simde_mm256_adds_epi16(y0r_over_sqrt10, y0i_three_over_sqrt10);
-    y0_s[5] = simde_mm256_subs_epi16(y0r_over_sqrt10, y0i_three_over_sqrt10);
-
-    y0_s[2] = simde_mm256_adds_epi16(y0r_three_over_sqrt10, y0i_over_sqrt10);
-    y0_s[6] = simde_mm256_subs_epi16(y0r_three_over_sqrt10, y0i_over_sqrt10);
-
-    y0_s[3] = simde_mm256_adds_epi16(y0r_three_over_sqrt10, y0i_three_over_sqrt10);
-    y0_s[7] = simde_mm256_subs_epi16(y0r_three_over_sqrt10, y0i_three_over_sqrt10);
-
-    for (int j = 0; j < 16; j++) {
-      // Compute optimal interfering symbol magnitude
-      a_rs[j] = interference_abs_epi16_256(psi_rs[j], ch_mag_int, ONE_OVER_SQRT_10_Q15, THREE_OVER_SQRT_10);
-      a_is[j] = interference_abs_epi16_256(psi_is[j], ch_mag_int, ONE_OVER_SQRT_10_Q15, THREE_OVER_SQRT_10);
-
-      // Calculation of groups of two terms in the bit metric involving product of psi and interference magnitude
-      psi_as[j] = prodsum_psi_a_epi16_256(psi_rs[j], a_rs[j], psi_is[j], a_is[j]);
-
-      // squared interference magnitude times int. ch. power
-      a_sqs[j] = square_a_epi16_256(a_rs[j], a_is[j], ch_mag_int, SQRT_10_OVER_FOUR);
-    }
-
-    // Computing different multiples of channel norms
-    ch_mag_over_10 = simde_mm256_mulhi_epi16(ch_mag_des, ONE_OVER_TWO_SQRT_10);
-    ch_mag_over_2 = simde_mm256_mulhi_epi16(ch_mag_des, SQRT_10_OVER_FOUR);
-    ch_mag_over_2 = simde_mm256_slli_epi16(ch_mag_over_2, 1);
-    ch_mag_9_over_10 = simde_mm256_mulhi_epi16(ch_mag_des, NINE_OVER_TWO_SQRT_10);
-    ch_mag_9_over_10 = simde_mm256_slli_epi16(ch_mag_9_over_10, 2);
-
-    /// Compute bit metrics (lambda)
-
-    simde__m256i bit_mets[16];
-    for (int j = 0; j < 8; j += 4) {
-      bit_mets[j + 0] = simde_mm256_subs_epi16(psi_as[j + 0], a_sqs[j + 0]);
-      bit_mets[j + 0] = simde_mm256_adds_epi16(bit_mets[j + 0], y0_s[j + 0]);
-      bit_mets[j + 0] = simde_mm256_subs_epi16(bit_mets[j + 0], ch_mag_over_10);
-
-      bit_mets[j + 1] = simde_mm256_subs_epi16(psi_as[j + 1], a_sqs[j + 1]);
-      bit_mets[j + 1] = simde_mm256_adds_epi16(bit_mets[j + 1], y0_s[j + 1]);
-      bit_mets[j + 1] = simde_mm256_subs_epi16(bit_mets[j + 1], ch_mag_over_2);
-      bit_mets[j + 2] = simde_mm256_subs_epi16(psi_as[j + 2], a_sqs[j + 2]);
-      bit_mets[j + 2] = simde_mm256_adds_epi16(bit_mets[j + 2], y0_s[j + 2]);
-      bit_mets[j + 2] = simde_mm256_subs_epi16(bit_mets[j + 2], ch_mag_over_2);
-
-      bit_mets[j + 3] = simde_mm256_subs_epi16(psi_as[j + 3], a_sqs[j + 3]);
-      bit_mets[j + 3] = simde_mm256_adds_epi16(bit_mets[j + 3], y0_s[j + 3]);
-      bit_mets[j + 3] = simde_mm256_subs_epi16(bit_mets[j + 3], ch_mag_9_over_10);
-    }
-    for (int j = 8; j < 16; j += 4) {
-      bit_mets[j + 0] = simde_mm256_subs_epi16(psi_as[j + 0], a_sqs[j + 0]);
-      bit_mets[j + 0] = simde_mm256_subs_epi16(bit_mets[j + 0], y0_s[(j - 4) & 0x07]);
-      bit_mets[j + 0] = simde_mm256_subs_epi16(bit_mets[j + 0], ch_mag_over_10);
-
-      bit_mets[j + 1] = simde_mm256_subs_epi16(psi_as[j + 1], a_sqs[j + 1]);
-      bit_mets[j + 1] = simde_mm256_subs_epi16(bit_mets[j + 1], y0_s[(j - 3) & 0x07]);
-      bit_mets[j + 1] = simde_mm256_subs_epi16(bit_mets[j + 1], ch_mag_over_2);
-      bit_mets[j + 2] = simde_mm256_subs_epi16(psi_as[j + 2], a_sqs[j + 2]);
-      bit_mets[j + 2] = simde_mm256_subs_epi16(bit_mets[j + 2], y0_s[(j - 2) & 0x07]);
-      bit_mets[j + 2] = simde_mm256_subs_epi16(bit_mets[j + 2], ch_mag_over_2);
-
-      bit_mets[j + 3] = simde_mm256_subs_epi16(psi_as[j + 3], a_sqs[j + 3]);
-      bit_mets[j + 3] = simde_mm256_subs_epi16(bit_mets[j + 3], y0_s[(j - 1) & 0x07]);
-      bit_mets[j + 3] = simde_mm256_subs_epi16(bit_mets[j + 3], ch_mag_9_over_10);
-    }
-
-    /// Compute the LLRs
-
-    // LLR = lambda(c==1) - lambda(c==0)
-
-    // LLR of the first bit: Bit = 1
-    simde__m256i logmax_num_re0 =
-        max_epi16_256(bit_mets[8], bit_mets[9], bit_mets[10], bit_mets[11], bit_mets[12], bit_mets[13], bit_mets[14], bit_mets[15]);
-    // LLR of the first bit: Bit = 0
-    simde__m256i logmax_den_re0 =
-        max_epi16_256(bit_mets[0], bit_mets[1], bit_mets[2], bit_mets[3], bit_mets[4], bit_mets[5], bit_mets[6], bit_mets[7]);
-    // LLR of the second bit: Bit = 1
-    simde__m256i logmax_num_re1 =
-        max_epi16_256(bit_mets[4], bit_mets[5], bit_mets[6], bit_mets[7], bit_mets[12], bit_mets[13], bit_mets[14], bit_mets[15]);
-    // LLR of the second bit: Bit = 0
-    simde__m256i logmax_den_re1 =
-        max_epi16_256(bit_mets[0], bit_mets[1], bit_mets[3], bit_mets[2], bit_mets[8], bit_mets[9], bit_mets[10], bit_mets[11]);
-    // LLR of the third bit: Bit = 1
-    simde__m256i logmax_num_im0 =
-        max_epi16_256(bit_mets[2], bit_mets[3], bit_mets[6], bit_mets[7], bit_mets[10], bit_mets[11], bit_mets[14], bit_mets[15]);
-    // LLR of the third bit: Bit = 0
-    simde__m256i logmax_den_im0 =
-        max_epi16_256(bit_mets[0], bit_mets[1], bit_mets[4], bit_mets[5], bit_mets[8], bit_mets[9], bit_mets[12], bit_mets[13]);
-    // LLR of the fourth bit: Bit = 1
-    simde__m256i logmax_num_im1 =
-        max_epi16_256(bit_mets[1], bit_mets[3], bit_mets[5], bit_mets[7], bit_mets[9], bit_mets[11], bit_mets[13], bit_mets[15]);
-    // LLR of the fourth bit: Bit = 0
-    simde__m256i logmax_den_im1 =
-        max_epi16_256(bit_mets[0], bit_mets[2], bit_mets[4], bit_mets[6], bit_mets[8], bit_mets[10], bit_mets[12], bit_mets[14]);
-
-    y0r = simde_mm256_subs_epi16(logmax_den_re0,
-                                 logmax_num_re0); // LLR of first bit  [L1(1), L1(2), L1(3), L1(4), L1(5), L1(6), L1(7), L1(8)...]
-    y1r = simde_mm256_subs_epi16(logmax_den_re1,
-                                 logmax_num_re1); // LLR of second bit [L2(1), L2(2), L2(3), L2(4), L2(5), L2(6), L2(7), L2(8)...]
-    y0i = simde_mm256_subs_epi16(logmax_den_im0,
-                                 logmax_num_im0); // LLR of third bit  [L3(1), L3(2), L3(3), L3(4), L3(5), L3(6), L3(7), L3(8)...]
-    y1i = simde_mm256_subs_epi16(logmax_den_im1,
-                                 logmax_num_im1); // LLR of fourth bit [L4(1), L4(2), L4(3), L4(4), L4(5), L4(6), L4(7), L4(8)...]
-
-    // Pack LLRs in output
-    simde__m128i *y0r_128 = (simde__m128i *)&y0r;
-    simde__m128i *y1r_128 = (simde__m128i *)&y1r;
-    simde__m128i *y0i_128 = (simde__m128i *)&y0i;
-    simde__m128i *y1i_128 = (simde__m128i *)&y1i;
-    // Interleave the 4 LLRs/RE for the 16 REs [re_base, re_base+16) into out8 (RE order, 2 REs per
-    // __m128i), then store EXACTLY the valid REs. RE-exact: never write past `length` so the tail
-    // does not spill into the adjacent layer's LLR buffer (tile-safety).
-    simde__m128i out8[8];
-    for (int h = 0; h < 2; h++) {
-      simde__m128i a = simde_mm_unpacklo_epi16(y0r_128[h], y1r_128[h]);
-      simde__m128i b = simde_mm_unpackhi_epi16(y0r_128[h], y1r_128[h]);
-      simde__m128i c = simde_mm_unpacklo_epi16(y0i_128[h], y1i_128[h]);
-      simde__m128i d = simde_mm_unpackhi_epi16(y0i_128[h], y1i_128[h]);
-      out8[h * 4 + 0] = simde_mm_unpacklo_epi32(a, c); // 2 REs
-      out8[h * 4 + 1] = simde_mm_unpackhi_epi32(a, c); // 2 REs
-      out8[h * 4 + 2] = simde_mm_unpacklo_epi32(b, d); // 2 REs
-      out8[h * 4 + 3] = simde_mm_unpackhi_epi32(b, d); // 2 REs
-    }
-    const uint32_t re_base = (uint32_t)i * 8;
-    uint32_t rem = (length > re_base) ? (length - re_base) : 0;
-    if (rem > 16)
-      rem = 16;
-    memcpy(&stream0_out[re_base * 4], out8, (size_t)rem * 4 * sizeof(int16_t));
-  }
+  nr_qam16_llr_2layer_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length);
 #endif
 }
 
@@ -2470,22 +2141,6 @@ static void nr_llr_srai(int16_t *llr, uint32_t n, int shift)
     llr[i] >>= shift;
 }
 
-static void nr_ml_llr_shift(int16_t *llr_layer0, int16_t *llr_layer1, uint32_t nb_re, int shift)
-{
-  const uint32_t n = 2 * nb_re; // QPSK: 2 LLRs per RE
-  uint32_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    simde__m128i *l0 = (simde__m128i *)&llr_layer0[i];
-    simde__m128i *l1 = (simde__m128i *)&llr_layer1[i];
-    simde_mm_storeu_si128(l0, simde_mm_srai_epi16(simde_mm_loadu_si128(l0), shift));
-    simde_mm_storeu_si128(l1, simde_mm_srai_epi16(simde_mm_loadu_si128(l1), shift));
-  }
-  for (; i < n; i++) {
-    llr_layer0[i] >>= shift;
-    llr_layer1[i] >>= shift;
-  }
-}
-
 // ============================================================================
 // References for the L-best / reduced-search soft-output MIMO detectors below
 // (2-layer kernels and the >2-layer hybrid). These are "partial marginalization"
@@ -3913,28 +3568,25 @@ void nr_qam256_llr_2layer_lbest_f32_simd16(c16_t *stream0_in,
 #endif
 }
 
-void nr_compute_ML_llr(c16_t *rxdataF_comp0,
-                       c16_t *rxdataF_comp1,
-                       c16_t *ch_mag0,
-                       c16_t *ch_mag1,
-                       int16_t *llr_layers0,
-                       int16_t *llr_layers1,
-                       c16_t *rho0,
-                       c16_t *rho1,
-                       uint32_t nb_re,
-                       uint8_t mod_order,
-                       int lbest,
-                       float lambda)
+// max-log ML / L-best LLRs of one layer (comp0) of the 2-layer problem, rho = h_0^H h_1
+static void nr_ml_llr_layer(c16_t *comp0,
+                            c16_t *comp1,
+                            c16_t *ch_mag0,
+                            c16_t *ch_mag1,
+                            int16_t *llr,
+                            c16_t *rho,
+                            uint32_t nb_re,
+                            uint8_t mod_order,
+                            int lbest,
+                            float lambda)
 {
   switch (mod_order) {
     case 2:
-      nr_qpsk_llr_2layer(rxdataF_comp0, rxdataF_comp1, llr_layers0, rho0, nb_re);
-      nr_qpsk_llr_2layer(rxdataF_comp1, rxdataF_comp0, llr_layers1, rho1, nb_re);
-      nr_ml_llr_shift((int16_t *)llr_layers0, (int16_t *)llr_layers1, nb_re, 4);
+      nr_qpsk_llr_2layer(comp0, comp1, llr, rho, nb_re);
+      nr_llr_srai(llr, nb_re * 2, 4);
       break;
     case 4:
-      nr_qam16_llr_2layer(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re);
-      nr_qam16_llr_2layer(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re);
+      nr_qam16_llr_2layer(comp0, comp1, ch_mag0, ch_mag1, llr, rho, nb_re);
       break;
     case 6:
       // 2-layer 64QAM. lbest (gNB pusch_mimo_receiver = "lbest", or "auto" with 2 Rx) runs the reduced search with the
@@ -3945,19 +3597,16 @@ void nr_compute_ML_llr(c16_t *rxdataF_comp0,
       // -> 96% and 3x3 86% -> 88% throughput at 30 dB), at the same cost for the 3x3 search and ~2x for full ML.
 #if defined(NR_LBEST_F16)
       if (nr_lbest_f16()) {
-        nr_qam64_llr_2layer_lbest_f16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, lbest ? 1 : 3, lambda);
-        nr_qam64_llr_2layer_lbest_f16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, lbest ? 1 : 3, lambda);
+        nr_qam64_llr_2layer_lbest_f16(comp0, comp1, ch_mag0, ch_mag1, llr, rho, nb_re, lbest ? 1 : 3, lambda);
       } else
 #endif
       {
-        nr_qam64_llr_2layer_lbest_f32_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, lbest ? 1 : 3, lambda);
-        nr_qam64_llr_2layer_lbest_f32_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, lbest ? 1 : 3, lambda);
+        nr_qam64_llr_2layer_lbest_f32_simd16(comp0, comp1, ch_mag0, ch_mag1, llr, rho, nb_re, lbest ? 1 : 3, lambda);
       }
       // 64QAM: the input runs one bit hot (nr_ml_llr_maxh_off(6, .) = -2 / -3, tuned with the former int16
       // search); cool the LLRs back by one bit for the LDPC int8 input (the hot output clips and loses
       // ~0.5 dB at low SNR, MCS 20).
-      nr_llr_srai((int16_t *)llr_layers0, nb_re * 6, 1);
-      nr_llr_srai((int16_t *)llr_layers1, nb_re * 6, 1);
+      nr_llr_srai(llr, nb_re * 6, 1);
       break;
     case 8:
       // 2-layer 256QAM. lbest = reduced search with the 3x3/9-candidate window, which matches the full
@@ -3971,23 +3620,38 @@ void nr_compute_ML_llr(c16_t *rxdataF_comp0,
 #if defined(NR_LBEST_F16)
       if (nr_lbest_f16()) {
         const int pat = lbest ? 1 : 3;
-        nr_qam256_llr_2layer_lbest_f16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, pat, lambda);
-        nr_qam256_llr_2layer_lbest_f16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, pat, lambda);
+        nr_qam256_llr_2layer_lbest_f16(comp0, comp1, ch_mag0, ch_mag1, llr, rho, nb_re, pat, lambda);
       } else
 #endif
       if (lbest == 1) {
-        nr_qam256_llr_2layer_lbest_q15_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, 1, lambda);
-        nr_qam256_llr_2layer_lbest_q15_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, 1, lambda);
+        nr_qam256_llr_2layer_lbest_q15_simd16(comp0, comp1, ch_mag0, ch_mag1, llr, rho, nb_re, 1, lambda);
       } else {
         const int pat = lbest ? 1 : 3;
-        nr_qam256_llr_2layer_lbest_f32_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, pat, lambda);
-        nr_qam256_llr_2layer_lbest_f32_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, pat, lambda);
+        nr_qam256_llr_2layer_lbest_f32_simd16(comp0, comp1, ch_mag0, ch_mag1, llr, rho, nb_re, pat, lambda);
       }
       break;
     default:
       AssertFatal(1 == 0, "nr_compute_ML_llr: invalid mod_order, Qm = %d\n", mod_order);
   }
 }
+
+void nr_compute_ML_llr(c16_t *rxdataF_comp0,
+                       c16_t *rxdataF_comp1,
+                       c16_t *ch_mag0,
+                       c16_t *ch_mag1,
+                       int16_t *llr_layers0,
+                       int16_t *llr_layers1,
+                       c16_t *rho0,
+                       c16_t *rho1,
+                       uint32_t nb_re,
+                       uint8_t mod_order,
+                       int lbest,
+                       float lambda)
+{
+  nr_ml_llr_layer(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, mod_order, lbest, lambda);
+  nr_ml_llr_layer(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, mod_order, lbest, lambda);
+}
+
 // 2-layer linear MMSE, scalar float reference of nr_llr_2layer_mmse_simd (and its tail below one SIMD block):
 // unbiased MMSE estimate + piecewise-linear per-axis Gray-PAM LLRs, 4 g v_b, g = 0.5 * Peff / K.
 void nr_llr_2layer_mmse_ref(const c16_t *z0,
@@ -4042,6 +3706,57 @@ static void nr_llr_2layer_mmse(const c16_t *z0,
 #endif
 }
 
+void nr_mimo_deflate(int nl,
+                     int nb_rx,
+                     uint32_t length,
+                     uint32_t buffer_length,
+                     const c16_t *rx,
+                     const c16_t *ch,
+                     c16_t cpe,
+                     int output_shift,
+                     const uint8_t mod_orders[],
+                     float lambda,
+                     const nr_deflated_2layer_t out[])
+{
+#if defined(NR_LBEST_F16)
+  if (nr_lbest_f16() && (nl == 3 || nl == 4)) {
+    nr_mimo_deflate_f16(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
+    return;
+  }
+#endif
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
+  nr_mimo_deflate_w128(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
+#elif defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512F__)
+  nr_mimo_deflate_w512(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
+#else
+  nr_mimo_deflate_w256(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
+#endif
+}
+
+// L = 1 LLRs of one layer (z0) of the 2-layer problem, rho01 = h_0^H h_1
+static void nr_lbest1_llr_layer(c16_t *z0,
+                                c16_t *z1,
+                                c16_t *g00,
+                                c16_t *g11,
+                                c16_t *rho01,
+                                int16_t *llr,
+                                uint32_t nb_re,
+                                uint8_t mod_order,
+                                float lambda)
+{
+#if defined(NR_LBEST_F16)
+  if (mod_order >= 6 && nr_lbest_f16()) // as the other L-best detectors on these CPUs
+    nr_llr_2layer_lbest1_f16(z0, z1, g00, g11, llr, rho01, nb_re, mod_order, lambda);
+  else
+#endif
+    nr_llr_2layer_mmse(z0, z1, g00, g11, rho01, llr, nb_re, mod_order, lambda);
+  // the output scaling of nr_ml_llr_layer (its QPSK and 64QAM kernels), so that both receivers share the
+  // nr_ml_llr_maxh_off table
+  const int shift = mod_order == 2 ? 4 : (mod_order == 6 ? 1 : 0);
+  if (shift)
+    nr_llr_srai(llr, nb_re * mod_order, shift);
+}
+
 // 2-layer L-best at L = 1 (linear MMSE): the L-best seed (unbiased MMSE estimate) alone, piecewise-linear per-axis
 // LLRs at the max-log scale, for all modulation orders. A layer's LLRs depend on its own constellation only (the other
 // layer is MMSE-suppressed): MU-MIMO UEs with different modulation orders.
@@ -4058,25 +3773,43 @@ void nr_compute_lbest1_llr(c16_t *comp0,
                            uint8_t mod_order1,
                            float lambda)
 {
-#if defined(NR_LBEST_F16)
-  if (mod_order0 >= 6 && nr_lbest_f16()) // as the other L-best detectors on these CPUs
-    nr_llr_2layer_lbest1_f16(comp0, comp1, rho00, rho11, llr_layer0, rho01, nb_re, mod_order0, lambda);
-  else
-#endif
-    nr_llr_2layer_mmse(comp0, comp1, rho00, rho11, rho01, llr_layer0, nb_re, mod_order0, lambda);
-#if defined(NR_LBEST_F16)
-  if (mod_order1 >= 6 && nr_lbest_f16())
-    nr_llr_2layer_lbest1_f16(comp1, comp0, rho11, rho00, llr_layer1, rho10, nb_re, mod_order1, lambda);
-  else
-#endif
-    nr_llr_2layer_mmse(comp1, comp0, rho11, rho00, rho10, llr_layer1, nb_re, mod_order1, lambda);
-  // the output scaling of nr_compute_ML_llr (its QPSK and 64QAM kernels), so that both receivers share the
-  // nr_ml_llr_maxh_off table
-  const int shift0 = mod_order0 == 2 ? 4 : (mod_order0 == 6 ? 1 : 0), shift1 = mod_order1 == 2 ? 4 : (mod_order1 == 6 ? 1 : 0);
-  if (shift0)
-    nr_llr_srai(llr_layer0, nb_re * mod_order0, shift0);
-  if (shift1)
-    nr_llr_srai(llr_layer1, nb_re * mod_order1, shift1);
+  nr_lbest1_llr_layer(comp0, comp1, rho00, rho11, rho01, llr_layer0, nb_re, mod_order0, lambda);
+  nr_lbest1_llr_layer(comp1, comp0, rho11, rho00, rho10, llr_layer1, nb_re, mod_order1, lambda);
+}
+
+void nr_compute_deflated_llr(int nl,
+                             int nb_rx,
+                             uint32_t length,
+                             uint32_t buffer_length,
+                             const c16_t *rx,
+                             const c16_t *ch,
+                             c16_t cpe,
+                             int output_shift,
+                             const uint8_t mod_orders[],
+                             int lbest,
+                             float lambda,
+                             int16_t *const llr[])
+{
+  enum { TILE = 4 * NR_DEFLATION_MAX_VEC }; // REs: the 2-layer problems of all the layers stay in L1
+  __attribute__((aligned(64))) c16_t buf[4][7][TILE];
+  nr_deflated_2layer_t d[4];
+  for (int l = 0; l < nl; l++) {
+    AssertFatal(lbest == NR_LBEST_L1 || mod_orders[l] == mod_orders[0], "layers of different modulation orders need L = 1\n");
+    c16_t(*b)[TILE] = buf[l];
+    d[l] = (nr_deflated_2layer_t){{b[0], b[1]}, {b[2], b[3]}, {b[4], b[5]}, b[6]};
+  }
+  for (uint32_t re = 0; re < length; re += TILE) {
+    const uint32_t n = min(length - re, TILE);
+    nr_mimo_deflate(nl, nb_rx, n, buffer_length, rx + re, ch + re, cpe, output_shift, mod_orders, lambda, d);
+    for (int t = 0; t < nl; t++) {
+      const int qm = mod_orders[t];
+      int16_t *out = llr[t] + re * qm;
+      if (lbest == NR_LBEST_L1)
+        nr_lbest1_llr_layer(d[t].z[0], d[t].z[1], d[t].g[0], d[t].g[1], d[t].rho, out, n, qm, lambda);
+      else
+        nr_ml_llr_layer(d[t].z[0], d[t].z[1], d[t].mag[0], d[t].mag[1], out, d[t].rho, n, qm, lbest, lambda);
+    }
+  }
 }
 
 //----------------------------------------------------------------------------------------------

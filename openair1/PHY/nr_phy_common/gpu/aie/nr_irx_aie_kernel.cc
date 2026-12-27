@@ -4,8 +4,8 @@
  * AIE tile kernels of the inner-RX module (nr_irx_aie.cpp) on one chunk of up to NRX_T REs of a symbol, ports of
  * nr_irx_int.cl bit-exact with the CPU except the 2-layer 16QAM metric, which avoids the CPU's intermediate saturation
  * (BLER-identical, see qam16_shift). Built with -DNRX=<antennas> and -DNL=<layers>: NL 1, the single-layer receiver
- * (nr_inner_rx_1layer: the MRC of nr_channel_compensation, the LLRs of nr_compute_llr, descrambling); NL 2, the 2-layer
- * QPSK / 16QAM receiver (nr_inner_rx_2layer_int: the compensation of nr_channel_compensation, the exact ML of
+ * (nr_inner_rx: matched filter with MRC, the LLRs of nr_compute_llr, descrambling); NL 2, the 2-layer
+ * QPSK / 16QAM receiver (nr_inner_rx: matched filter and Gram matrix, the exact ML of
  * nr_qpsk_llr_2layer / nr_qam16_llr_2layer as nr_compute_ML_llr runs it, layer demap, descrambling); NL 12, both, the
  * entry point nr_irx_aie_kernel choosing per chunk (NR_IRX_AIE_2L), built with -Os to fit the 16 KB of program memory
  * (hence the run-time antenna and modulation loops of the shared front ends, and one scratch buffer for both receivers).
@@ -378,7 +378,7 @@ static inline vN<N> abs16(vN<N> x)
 // exact max-log ML for 2-layer QPSK, target layer (qpsk_2layer_re of nr_irx_int.cl): z0 target / z1 other MF output,
 // rho = h0^H h1; llr = {I bit, Q bit}, before the >> 4 of nr_compute_ML_llr
 // one hypothesis: sat(sat(sat(|sat(a + b)| + |sat(c + d)|) + e) + f), the CPU's chain of paddsw / psubsw with the
-// subtracted operands negated by the caller (their magnitudes stay below 2^15: |y1| <= 2^14, |y0| <= 23170, so a
+// subtracted operands negated by the caller (their magnitudes stay below 2^15: |y0|, |y1| <= 2^14, so a
 // saturating add of the negation is the saturating subtraction); one copy for the four (program memory)
 __attribute__((noinline)) static v16 qpsk_term(v16 a, v16 b, v16 c, v16 d, v16 e, v16 f)
 {
@@ -388,7 +388,7 @@ __attribute__((noinline)) static v16 qpsk_term(v16 a, v16 b, v16 c, v16 d, v16 e
 static inline void qpsk_2layer(v16 z0r, v16 z0i, v16 z1r, v16 z1i, v16 rr, v16 ri, v16 llr[2])
 {
   const int16_t K = 23170; // round(2^16 / (2 sqrt(2)))
-  const v16 y0r = sll1(mulhi(z0r, K)), y0i = sll1(mulhi(z0i, K));
+  const v16 y0r = aie::downshift(z0r, 1), y0i = aie::downshift(z0i, 1);
   const v16 y1r = aie::downshift(z1r, 1), y1i = aie::downshift(z1i, 1);
   const v16 rho_p = mulhi(adds(rr, ri), K), rho_m = mulhi(subs(rr, ri), K);
   const v16 ny0r = neg16(y0r), ny0i = neg16(y0i), ny1r = neg16(y1r), ny1i = neg16(y1i);
