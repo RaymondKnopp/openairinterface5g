@@ -529,7 +529,7 @@ void init_NR_UE_fd(PHY_VARS_NR_UE **UE_list, int num_ues)
   }
   if (remote) {
     AssertFatal(num_ues == 1, "[fd-ue] a remote Low-PHY serves one UE\n");
-    ue_low_phy_frontend_t *fe = ue_low_phy_remote_create(fp, remote);
+    ue_low_phy_frontend_t *fe = ue_low_phy_remote_create(fp, remote, get_nrUE_params()->ue_fd_remote_iq_width);
     AssertFatal(fe, "[fd-ue] cannot use the remote Low-PHY at %s\n", remote);
     fd_host = ue_low_phy_external_create(fp, fe);
   } else {

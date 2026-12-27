@@ -8,6 +8,10 @@
  * in parts of at most UE_LOW_PHY_LINK_PART bytes, so that a packet fits an Ethernet
  * frame: IP fragments are costly to reassemble and may overtake other packets. With
  * UDP the kernel handles the parts of a row at once (GSO and GRO).
+ *
+ * Downlink rows are sent as they are, or compressed with block floating point per PRB
+ * (fh_compression.h) to the width the UE asks for: 4 RX antennas on 100 MHz are 11.7
+ * Gbit/s in 16 bits and 6.8 in 9. Uplink rows and PRACH are not compressed.
  */
 
 #ifndef UE_LOW_PHY_LINK_H
@@ -21,8 +25,9 @@
 #include "PHY/defs_nr_common.h"
 #include "frontend.h"
 #include "port.h"
+#include "fronthaul/common/fh_compression.h"
 
-#define UE_LOW_PHY_LINK_MAGIC 0x4c505931u // changes with the format
+#define UE_LOW_PHY_LINK_MAGIC 0x4c505932u // changes with the format
 #define UE_LOW_PHY_LINK_PART 1408
 
 typedef enum {
@@ -54,6 +59,7 @@ typedef struct {
   uint32_t request; ///< counts the searches asked for
   int32_t expected_pci;
   uint32_t timeout_ms;
+  uint32_t dl_iq_width; ///< bits of I and of Q in the downlink rows, 16: not compressed. The first request of the session decides.
   // The server refuses a UE whose parameters differ from its own.
   uint32_t fft_size, n_rb_dl, n_rb_ul, nb_rx, nb_tx, slots_per_frame, offset_divisor;
   uint64_t dl_freq, ul_freq;
@@ -110,7 +116,18 @@ static inline bool ue_low_phy_link_valid(const ue_low_phy_pkt_t *pkt, size_t n)
   return n >= sizeof(*h) && n <= sizeof(*pkt) && h->magic == UE_LOW_PHY_LINK_MAGIC && h->len == n - sizeof(*h)
          && h->offset <= h->total && h->len <= h->total - h->offset;
 }
-/// The parameters both ends must agree on; request, expected_pci and timeout_ms are 0.
+/// The parameters both ends must agree on; the fields before them are 0.
 ue_low_phy_pkt_find_cell_t ue_low_phy_link_params(const NR_DL_FRAME_PARMS *fp);
+
+
+static inline bool ue_low_phy_link_iq_width_valid(uint32_t iq_width)
+{
+  return iq_width >= 8 && iq_width <= 16;
+}
+/// Bytes of a row of n_rb PRBs on the link.
+static inline uint32_t ue_low_phy_link_row_bytes(uint32_t n_rb, uint32_t iq_width)
+{
+  return n_rb * (iq_width == 16 ? NR_NB_SC_PER_RB * sizeof(c16_t) : FH_COMP_PRB_BYTES(iq_width));
+}
 
 #endif

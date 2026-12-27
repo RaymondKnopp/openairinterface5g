@@ -10,7 +10,8 @@
 #include "PHY/defs_nr_common.h"
 #include "frontend.h"
 
-/// server: as ue_low_phy_link_open() with a peer. NULL on failure.
-ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server);
+/// server: as ue_low_phy_link_open() with a peer. dl_iq_width: 16, or 8 to 15 for compressed
+/// downlink rows. NULL on failure.
+ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server, int dl_iq_width);
 
 #endif

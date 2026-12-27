@@ -34,7 +34,7 @@ struct ue_low_phy_serve {
   ue_low_phy_client_t client;
   NR_DL_FRAME_PARMS fp;
   int margin_symbols;
-  uint32_t dl_bytes, ul_bytes; ///< of one row
+  uint32_t ul_bytes; ///< of one row
   uint32_t prach_max_bytes;
   ue_low_phy_link_t *link;
   pthread_t dl_thread, ul_thread;
@@ -43,6 +43,7 @@ struct ue_low_phy_serve {
   bool running;
   bool streaming; ///< downlink goes to ue
   ue_low_phy_addr_t ue;
+  uint32_t dl_iq_width; ///< asked for by ue
   uint32_t session;
   ue_low_phy_serve_stats_t stats;
 
@@ -117,12 +118,14 @@ static void *dl_thread(void *arg)
   c16_t *row[UE_LOW_PHY_MAX_ANT];
   for (int a = 0; a < fp->nb_antennas_rx; a++)
     row[a] = malloc16_clear_or_fail(fp->ofdm_symbol_size * sizeof(c16_t));
+  int8_t *packed = malloc16_clear_or_fail(ue_low_phy_link_row_bytes(fp->N_RB_DL, 16));
   uint32_t session = 0;
   uint64_t k = 0;
   for (;;) {
     mutexlock(s->mutex);
     const bool running = s->running, streaming = s->streaming;
     const ue_low_phy_addr_t ue = s->ue;
+    const uint32_t iq_width = s->dl_iq_width;
     const bool fresh = session != s->session;
     session = s->session;
     mutexunlock(s->mutex);
@@ -150,7 +153,12 @@ static void *dl_thread(void *arg)
       for (int a = 0; a < fp->nb_antennas_rx; a++) {
         ue_low_phy_pkt_hdr_t h = hdr;
         h.ant = a;
-        ok &= s->link->send(s->link, &ue, h, row[a], s->dl_bytes);
+        const void *data = row[a];
+        if (iq_width != 16) {
+          fh_compress_prbs(FH_COMP_BFP, iq_width, fp->N_RB_DL, (int16_t *)row[a], packed);
+          data = packed;
+        }
+        ok &= s->link->send(s->link, &ue, h, data, ue_low_phy_link_row_bytes(fp->N_RB_DL, iq_width));
       }
       k++;
     } else {
@@ -163,6 +171,7 @@ static void *dl_thread(void *arg)
   }
   for (int a = 0; a < fp->nb_antennas_rx; a++)
     free(row[a]);
+  free(packed);
   return NULL;
 }
 
@@ -295,6 +304,7 @@ static void find_cell(ue_low_phy_serve_t *s, const ue_low_phy_addr_t *from, uint
     s->session = session;
     s->streaming = false;
     s->ue = *from;
+    s->dl_iq_width = f.dl_iq_width;
     for (int i = 0; i < STAGED_SLOTS; i++) // what the UE before had sent
       s->staged[i].valid &= s->staged[i].posted;
   }
@@ -303,7 +313,7 @@ static void find_cell(ue_low_phy_serve_t *s, const ue_low_phy_addr_t *from, uint
     if (fresh) {
       char name[64];
       s->link->name(from, name, sizeof(name));
-      LOG_I(PHY, "[ue-low-phy] serving the UE at %s\n", name);
+      LOG_I(PHY, "[ue-low-phy] serving the UE at %s, %u-bit downlink samples\n", name, s->dl_iq_width);
       s->shift_total = 0;
       s->missed = 0;
       s->ul_seen = false;
@@ -312,13 +322,13 @@ static void find_cell(ue_low_phy_serve_t *s, const ue_low_phy_addr_t *from, uint
     s->answer = (ue_low_phy_pkt_cell_t){.request = f.request};
     const int pci = f.expected_pci;
     const uint32_t timeout_ms = f.timeout_ms;
-    f.request = f.expected_pci = f.timeout_ms = 0;
+    f.request = f.expected_pci = f.timeout_ms = f.dl_iq_width = 0;
     const ue_low_phy_pkt_find_cell_t own = ue_low_phy_link_params(&s->fp);
-    s->searching = !memcmp(&f, &own, sizeof(own));
+    s->searching = !memcmp(&f, &own, sizeof(own)) && ue_low_phy_link_iq_width_valid(s->dl_iq_width);
     if (s->searching) {
       s->port_request = ue_low_phy_client_request_sync(&s->client, pci, timeout_ms);
     } else {
-      LOG_E(PHY, "[ue-low-phy] UE refused: its carrier, bandwidth, antennas or DFT window differ from the Low-PHY's\n");
+      LOG_E(PHY, "[ue-low-phy] UE refused: its carrier, bandwidth, antennas or DFT window differ from the Low-PHY's, or its sample width is unknown\n");
       s->answer.status = -1;
     }
   }
@@ -432,7 +442,6 @@ ue_low_phy_serve_t *ue_low_phy_serve_start(ue_low_phy_host_t *host, const NR_DL_
   s->host = host;
   s->fp = *fp;
   s->margin_symbols = margin_symbols;
-  s->dl_bytes = fp->N_RB_DL * NR_NB_SC_PER_RB * sizeof(c16_t);
   s->ul_bytes = fp->N_RB_UL * NR_NB_SC_PER_RB * sizeof(c16_t);
   s->prach_max_bytes = host->port->mem->geo.prach_max_samples * sizeof(c16_t);
   for (int i = 0; i < STAGED_SLOTS; i++) {

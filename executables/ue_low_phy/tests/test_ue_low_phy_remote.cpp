@@ -9,6 +9,7 @@
  */
 
 #include "gtest/gtest.h"
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <map>
@@ -188,9 +189,9 @@ class UeLowPhyRemote : public ::testing::Test {
     served->destroy(served);
   }
 
-  void connect(const NR_DL_FRAME_PARMS *ue_fp)
+  void connect(const NR_DL_FRAME_PARMS *ue_fp, int iq_width = 16)
   {
-    ue_low_phy_frontend_t *fe = ue_low_phy_remote_create(ue_fp, address.c_str());
+    ue_low_phy_frontend_t *fe = ue_low_phy_remote_create(ue_fp, address.c_str(), iq_width);
     ASSERT_NE(fe, nullptr);
     ue = ue_low_phy_external_create(ue_fp, fe);
     ASSERT_EQ(ue->start(ue), 0);
@@ -304,9 +305,13 @@ class UeLowPhyRemote : public ::testing::Test {
   std::string address;
 };
 
-TEST_F(UeLowPhyRemote, Downlink)
+class UeLowPhyRemoteWidth : public UeLowPhyRemote, public ::testing::WithParamInterface<int> {};
+
+TEST_P(UeLowPhyRemoteWidth, Downlink)
 {
-  connect(&fp);
+  // Samples up to 8000 have 14 bits. BFP truncates by up to a step in I and in Q; the rotation adds the two.
+  const int iq_width = GetParam(), step = iq_width < 14 ? 1 << (14 - iq_width) : 0, tolerance = 3 + (int)(step * M_SQRT2);
+  connect(&fp, iq_width);
   ue_low_phy_cell_t cell{};
   ASSERT_TRUE(sync(-1, &cell));
   EXPECT_EQ(cell.pci, PCI);
@@ -333,12 +338,20 @@ TEST_F(UeLowPhyRemote, Downlink)
         }
         make_row(expected.p, k, a, 0);
         ue_low_phy_test_rx_rotation(&fp, s, sym, expected.p);
-        EXPECT_LE(max_diff(dst[a], expected.p, n_re()), 3) << "slot " << s << " symbol " << sym << " antenna " << a;
+        EXPECT_LE(max_diff(dst[a], expected.p, n_re()), tolerance) << "slot " << s << " symbol " << sym << " antenna " << a;
       }
     }
   }
   EXPECT_GT(ue->rx_time(ue), 0);
   EXPECT_EQ(ue_low_phy_serve_stats(server).dl_errors, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(IqWidth, UeLowPhyRemoteWidth, ::testing::Values(16, 14, 12, 9, 8));
+
+TEST_F(UeLowPhyRemote, UnknownIqWidth)
+{
+  EXPECT_EQ(ue_low_phy_remote_create(&fp, address.c_str(), 7), nullptr);
+  EXPECT_EQ(ue_low_phy_remote_create(&fp, address.c_str(), 17), nullptr);
 }
 
 TEST_F(UeLowPhyRemote, Uplink)
@@ -417,6 +430,7 @@ TEST_F(UeLowPhyRemote, RecordBeforeSymbols)
   find.request = 1;
   find.expected_pci = -1;
   find.timeout_ms = 1000;
+  find.dl_iq_width = 16;
   bool found = false;
   for (int i = 0; i < 500 && !found; i++) {
     hdr.type = UE_LOW_PHY_PKT_FIND_CELL;

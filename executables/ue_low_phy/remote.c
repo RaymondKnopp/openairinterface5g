@@ -21,7 +21,8 @@ typedef struct {
   uint32_t session;
   int nb_rx, nb_tx;
   int symbols_per_slot;
-  uint32_t dl_bytes, ul_bytes; ///< of one row
+  uint32_t dl_bytes, ul_bytes; ///< of one row on the link
+  int n_rb_dl;
   ue_low_phy_progress_t rx_time;
   // Search
   ue_low_phy_pkt_find_cell_t find;
@@ -32,6 +33,7 @@ typedef struct {
   uint64_t cur_sym;
   uint32_t cur_bytes;
   c16_t *row[UE_LOW_PHY_MAX_ANT];
+  uint8_t *rx_row[UE_LOW_PHY_MAX_ANT]; ///< as received: row if not compressed
   uint64_t rx_incomplete;
   // Uplink. shift_total is written by the RX thread and read by the TX thread.
   int64_t shift_total;
@@ -112,14 +114,17 @@ static int remote_dl_get(ue_low_phy_frontend_t *fe, uint64_t *abs_sym, const c16
       r->cur_sym = k;
       r->cur_bytes = 0;
     }
-    memcpy((uint8_t *)r->row[h->ant] + h->offset, r->pkt->data, h->len);
+    memcpy(r->rx_row[h->ant] + h->offset, r->pkt->data, h->len);
     r->cur_bytes += h->len;
     if (r->cur_bytes < all)
       continue;
     r->cur_sym = NO_SYMBOL;
     *abs_sym = k;
-    for (int a = 0; a < r->nb_rx; a++)
+    for (int a = 0; a < r->nb_rx; a++) {
+      if (r->find.dl_iq_width != 16)
+        fh_decompress_prbs(FH_COMP_BFP, r->find.dl_iq_width, r->n_rb_dl, (int8_t *)r->rx_row[a], (int16_t *)r->row[a]);
       rows[a] = r->row[a];
+    }
     return 1;
   }
 }
@@ -172,13 +177,20 @@ static void remote_destroy(ue_low_phy_frontend_t *fe)
   LOG_I(PHY, "[ue-low-phy] remote link: %lu incomplete downlink symbols, %lu uplink sends failed\n", r->rx_incomplete, r->tx_errors);
   r->link->close(r->link);
   ue_low_phy_progress_destroy(&r->rx_time);
-  for (int a = 0; a < r->nb_rx; a++)
+  for (int a = 0; a < r->nb_rx; a++) {
+    if (r->rx_row[a] != (uint8_t *)r->row[a])
+      free(r->rx_row[a]);
     free(r->row[a]);
+  }
   free(r);
 }
 
-ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server)
+ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, const char *server, int dl_iq_width)
 {
+  if (!ue_low_phy_link_iq_width_valid(dl_iq_width)) {
+    LOG_E(PHY, "[ue-low-phy] no %d-bit downlink samples: 8 to 16\n", dl_iq_width);
+    return NULL;
+  }
   ue_low_phy_addr_t addr;
   ue_low_phy_link_t *link = ue_low_phy_link_open(server, &addr);
   if (!link)
@@ -192,13 +204,17 @@ ue_low_phy_frontend_t *ue_low_phy_remote_create(const NR_DL_FRAME_PARMS *fp, con
   r->nb_rx = fp->nb_antennas_rx;
   r->nb_tx = fp->nb_antennas_tx;
   r->symbols_per_slot = fp->symbols_per_slot;
-  r->dl_bytes = fp->N_RB_DL * NR_NB_SC_PER_RB * sizeof(c16_t);
+  r->n_rb_dl = fp->N_RB_DL;
+  r->dl_bytes = ue_low_phy_link_row_bytes(fp->N_RB_DL, dl_iq_width);
   r->ul_bytes = fp->N_RB_UL * NR_NB_SC_PER_RB * sizeof(c16_t);
   ue_low_phy_progress_init(&r->rx_time, 0);
   r->find = ue_low_phy_link_params(fp);
+  r->find.dl_iq_width = dl_iq_width;
   r->cur_sym = NO_SYMBOL;
-  for (int a = 0; a < r->nb_rx; a++)
+  for (int a = 0; a < r->nb_rx; a++) {
     r->row[a] = malloc16_clear_or_fail(fp->ofdm_symbol_size * sizeof(c16_t));
+    r->rx_row[a] = dl_iq_width == 16 ? (uint8_t *)r->row[a] : malloc16_clear_or_fail(r->dl_bytes);
+  }
   r->fe = (ue_low_phy_frontend_t){.start = remote_start,
                                   .find_cell = remote_find_cell,
                                   .dl_get = remote_dl_get,

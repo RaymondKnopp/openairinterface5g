@@ -9,7 +9,8 @@ add_library(ue_low_phy_sync STATIC sync.c ssb_search.c)
 target_link_libraries(ue_low_phy_sync PUBLIC ue_low_phy)
 
 # UE Low-PHY on another machine: the UE host's side and the server.
-add_library(ue_low_phy_remote STATIC external.c link.c link_udp.c remote.c serve.c)
+add_library(ue_low_phy_remote STATIC external.c link.c link_udp.c remote.c serve.c
+  ${OPENAIR_DIR}/fronthaul/common/fh_compression.cpp) # its target needs OAI_RU_FRONTHAUL and DPDK
 target_link_libraries(ue_low_phy_remote PUBLIC ue_low_phy)
 add_boolean_option(ENABLE_UE_LOW_PHY_DPDK OFF "DPDK link between the UE and its Low-PHY on another machine" OFF)
 if(ENABLE_UE_LOW_PHY_DPDK)
