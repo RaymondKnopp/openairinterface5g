@@ -16,6 +16,7 @@ get_filename_component(OAI_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../..
 set(HEXAGON_DSP_ARCH "v73" CACHE STRING "Hexagon architecture of the target CDSP (QCS9075: v73)")
 option(LDPC_HEX_VTCM "Keep the decoder working set in VTCM (needs a signed protection domain)" ON)
 option(LDPC_HEX_GATHER "Deinterleave with vgather from VTCM (falls back to scalar if VTCM is unavailable)" ON)
+option(LDPC_HEX_LAYERED "Layered decoder for Zc >= 128 (OFF: flooding for every Zc)" ON)
 option(LDPC_HEX_SIMTEST "Build ldpc_hexagon_simtest, the decoder test run under hexagon-sim" OFF)
 
 list(APPEND CMAKE_MODULE_PATH ${OAI_SOURCE_DIR}/cmake_targets/tools/MODULES)
@@ -36,6 +37,7 @@ add_custom_command(
 set(_hex_defs
   $<$<BOOL:${LDPC_HEX_VTCM}>:LDPC_HEX_VTCM>
   $<$<BOOL:${LDPC_HEX_GATHER}>:LDPC_HEX_GATHER>
+  LDPC_HEX_LAYERED=$<BOOL:${LDPC_HEX_LAYERED}>
 )
 
 add_library(ldpc_hexagon_skel SHARED

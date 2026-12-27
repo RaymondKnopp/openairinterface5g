@@ -422,6 +422,101 @@ static void crc_checks(void)
   free(buf);
 }
 
+/* ---- layered decoder against a plain C version of nrLDPC_layered_neon.h ------------- */
+
+#if LDPC_HEX_LAYERED
+static int sat8(int v)
+{
+  return v > 127 ? 127 : (v < -128 ? -128 : v);
+}
+
+/* n iterations at most, stops when every row's parity holds. Returns the iterations done, posteriors in L. */
+static int layered_ref(const ldpc_lay_prog_t *g, const int8_t *llr, int8_t *L, uint32_t numLLR, int n)
+{
+  const int Z = g->Z;
+  int live[LDPC_LAY_MAX_ROWS], nLive = 0;
+  for (int i = 0; i < g->nRows; i++) {
+    live[i] = g->ext[i] < 0;
+    for (int z = 0; z < Z && !live[i]; z++)
+      live[i] = llr[g->ext[i] * Z + z] != 0;
+    nLive += live[i];
+  }
+  const uint32_t target = nLive >= 40 ? 14 : 22;
+  uint32_t sum = 0, cnt = 0;
+  for (uint32_t i = 0; i < numLLR; i++) {
+    sum += llr[i] == -128 ? 127 : abs(llr[i]);
+    cnt += llr[i] != 0;
+  }
+  const int f = sum > target * cnt ? 256 * target * cnt / sum : 256;
+  for (uint32_t i = 0; i < numLLR; i++)
+    L[i] = (llr[i] * f + 128) >> 8;
+  int8_t *R = calloc(NR_LDPC_NUM_EDGE_BG1, Z);
+  int it = 0, ok = 0;
+  while (it < n && !ok) {
+    ok = 1;
+    it++;
+    for (int i = 0; i < g->nRows; i++)
+      for (int z = 0; live[i] && z < Z; z++) {
+        int min1 = 127, min2 = 127, neg = 0, par = 0, t[19];
+        for (int e = g->rowStart[i], j = 0; e < g->rowStart[i + 1]; e++, j++) {
+          const int l = L[g->col[e] * Z + (z + g->shift[e]) % Z];
+          t[j] = sat8(l - R[e * Z + z]);
+          const int a = t[j] == -128 ? 127 : abs(t[j]);
+          par ^= l < 0;
+          neg ^= t[j] < 0;
+          if (a < min1) {
+            min2 = min1;
+            min1 = a;
+          } else if (a < min2)
+            min2 = a;
+        }
+        ok &= !par;
+        for (int e = g->rowStart[i], j = 0; e < g->rowStart[i + 1]; e++, j++) {
+          const int a = t[j] == -128 ? 127 : abs(t[j]);
+          int m = a == min1 ? min2 : min1;
+          m -= m >> 2;
+          m = m > LDPC_LAY_MAX_MSG ? LDPC_LAY_MAX_MSG : m;
+          m = neg ^ (t[j] < 0) ? -m : m;
+          R[e * Z + z] = m;
+          L[g->col[e] * Z + (z + g->shift[e]) % Z] = sat8(t[j] + m);
+        }
+      }
+  }
+  free(R);
+  return it;
+}
+
+/* Random LLRs do not converge, so all iterations run and every posterior is compared. */
+static void layered_checks(uint16_t Z, uint8_t BG, uint8_t R)
+{
+  t_nrLDPC_dec_params dp = {.BG = BG, .Z = Z, .R = R, .numMaxIter = 1};
+  t_nrLDPC_lut lut;
+  memset(&lut, 0, sizeof lut);
+  const uint32_t numLLR = nrLDPC_init(&dp, &lut);
+  int8_t *llr = memalign(128, NR_LDPC_MAX_NUM_LLR + 128), *a = malloc(NR_LDPC_MAX_NUM_LLR), *b = memalign(128, NR_LDPC_MAX_NUM_LLR + 128);
+  uint32_t phase_us[LDPC_NUM_PHASES] = {0};
+  int bad = 0;
+  g_rng = Z * 31u + R;
+  for (int k = 0; k < 4; k++) {
+    memset(llr, 0, NR_LDPC_MAX_NUM_LLR + 128);
+    /* k 0: weak LLRs, not scaled; 1: full range with the end not received; 2: signs of the zero codeword; 3: all of it */
+    const uint32_t end = k == 1 ? numLLR - numLLR / 5u : numLLR;
+    for (uint32_t i = 2u * Z; i < end; i++) {
+      const int8_t v = (int8_t)(rng_u32() >> 24);
+      llr[i] = k == 0 ? v / 16 : (k == 2 ? (v & 31) + 3 : v);
+    }
+    const int n = k == 0 ? 1 : (k == 1 ? 2 : 4);
+    const int it = ldpc_layered_core(llr, b, numLLR, numLLR / Z, &lut, BG, Z, R, n, &g_workers[0], 0, 0, phase_us);
+    const int ref = layered_ref(&g_lay_prog[0], llr, a, numLLR, n);
+    bad += it != ref || memcmp(a, b, numLLR);
+  }
+  CHECK(!bad, "layered decoder differs from the C reference in %d of 4 cases (BG%u Z=%u R=%u)", bad, BG, Z, R);
+  free(llr);
+  free(a);
+  free(b);
+}
+#endif
+
 /* ---- worker buffers: the heap layout ldpc_hexagon_open() falls back to without VTCM ---- */
 
 static void worker_init(ldpc_worker_t *w)
@@ -432,8 +527,7 @@ static void worker_init(ldpc_worker_t *w)
   w->llrProcBuf = memalign(128, NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
   w->llrout = memalign(128, NR_LDPC_MAX_NUM_LLR + HVX_VLEN);
   w->crc_bits = memalign(128, (((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u);
-  w->prep_e = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t));
-  w->prep_z = memalign(128, (68 * 384 + 16) * sizeof(int16_t));
+  w->prep_e = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t) + HVX_VLEN);
   w->prep_out = memalign(128, NR_LDPC_MAX_NUM_LLR);
   w->gv_f = w->gv_e = NULL; /* no VTCM: the deinterleave takes its scalar path */
 }
@@ -448,6 +542,14 @@ int main(void)
   kernel_checks(176, 1, 23);
   kernel_checks(104, 2, 15);
   kernel_checks(64, 2, 13);
+#if LDPC_HEX_LAYERED
+  static const uint16_t lz[] = {128, 144, 176, 208, 256, 288, 352, 384};
+  static const uint8_t lr[2][3] = {{13, 23, 89}, {15, 13, 23}};
+  for (unsigned i = 0; i < sizeof lz / sizeof lz[0]; i++)
+    for (int k = 0; k < 6; k++)
+      if (lz[i] == 384 || k % 3 == (int)i % 3)
+        layered_checks(lz[i], 1 + k / 3, lr[k / 3][k % 3]);
+#endif
 
   /* name, BG, Z, K', C, Qm, E, E2, first_rE2, sigma
    *

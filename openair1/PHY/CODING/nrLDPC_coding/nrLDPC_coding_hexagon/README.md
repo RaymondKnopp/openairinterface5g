@@ -151,6 +151,26 @@ cDSP thread stack limit (~64 KB):
 | llrProcBuf     | 27 000                    |
 | **Total**      | **~540 KB**               |
 
+## Layered decoder
+
+For Zc >= 128 the DSP runs a layered normalized min-sum decoder
+(`src/ldpc_hexagon_layered.h`) instead of the flooding one described above. It
+has the arithmetic of the aarch64 layered decoder, bit for bit: int8 posteriors,
+input scaled to a mean magnitude, messages x3/4 and capped at 40, rows without
+received parity bits dropped. Smaller Zc use the flooding decoder.
+
+DSP time per slot in `nr_dlsim` on the IQ-9075, 273 PRB, 2 layers, both DSPs, all
+code blocks on the DSP:
+
+| MCS (64QAM table) | code blocks | flooding | layered |
+|---|---|---|---|
+| 28 | 52 | 781 us | 247 us |
+| 22 | 36 | 931 us | 318 us |
+| 10 | 13 | 439 us | 167 us |
+
+The layered column includes the faster deinterleaving and rate dematching that
+came with it. The ARM side adds about 235 us per slot in both cases.
+
 ## Build
 
 The offload is part of the normal DragonWing cross build (see the DragonWing
@@ -182,6 +202,7 @@ DSP build options (pass them to the main cmake invocation, they are forwarded):
 | `HEXAGON_DSP_ARCH` | `v73` | CDSP architecture (QCS9075: v73) |
 | `LDPC_HEX_VTCM` | `ON` | keep the decoder working set in VTCM; needs a signed protection domain (testsig) |
 | `LDPC_HEX_GATHER` | `ON` | `vgather` deinterleave from VTCM; falls back to scalar if VTCM cannot be acquired |
+| `LDPC_HEX_LAYERED` | `ON` | layered decoder for Zc >= 128, see [Layered decoder](#layered-decoder); `OFF`: flooding for every Zc |
 
 Without a testsig on the device, build with `-DLDPC_HEX_VTCM=OFF`: the
 `compute_resource_*` symbols are absent from the unsigned DSP runtime and the

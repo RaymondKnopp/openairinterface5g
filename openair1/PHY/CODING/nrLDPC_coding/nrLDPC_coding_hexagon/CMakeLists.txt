@@ -35,6 +35,7 @@ set_target_properties(ldpc_hexagon PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_B
 set(HEXAGON_DSP_ARCH "v73" CACHE STRING "Hexagon architecture of the target CDSP (QCS9075: v73)")
 option(LDPC_HEX_VTCM "Keep the DSP decoder working set in VTCM (needs a signed protection domain)" ON)
 option(LDPC_HEX_GATHER "Deinterleave with vgather from VTCM (falls back to scalar if VTCM is unavailable)" ON)
+option(LDPC_HEX_LAYERED "Hexagon LDPC: layered decoder for Zc >= 128 (OFF: flooding for every Zc)" ON)
 include(ExternalProject)
 ExternalProject_Add(ldpc_hexagon_skel
   SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/dsp
@@ -46,6 +47,7 @@ ExternalProject_Add(ldpc_hexagon_skel
     -DHEXAGON_DSP_ARCH=${HEXAGON_DSP_ARCH}
     -DLDPC_HEX_VTCM=${LDPC_HEX_VTCM}
     -DLDPC_HEX_GATHER=${LDPC_HEX_GATHER}
+    -DLDPC_HEX_LAYERED=${LDPC_HEX_LAYERED}
     -DLDPC_HEX_SIMTEST=${ENABLE_TESTS}
     -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}
   BUILD_ALWAYS ON

@@ -79,6 +79,10 @@
 #define LDPC_KERNEL
 #endif
 #define LDPC_HEX_MAX_BN_PER_CN_GROUP 19 // BG1 CN group 8 has 19 BNs (max across all groups)
+/* Layered decoder (ldpc_hexagon_layered.h) for Zc >= 128; 0: flooding for every Zc. */
+#ifndef LDPC_HEX_LAYERED
+#define LDPC_HEX_LAYERED 1
+#endif
 /* PROFILING KNOB, not a tunable. Selects which stages of cnProc_fused_group are emitted,
  * so cycles can be attributed to them under hexagon-sim: bit0 DCFETCH prefetch, bit1
  * Pass 1 (min1/min2/sgn), bit2 Pass 2 (extrinsic -> tmp), bit3 the circular scatter to
@@ -365,12 +369,12 @@ static void scalar_cnProc_group(const int8_t *cnProcBuf, int8_t *cnProcBufRes, u
 #endif
 
 // 2D L2 prefetch: `height` rows of `width` bytes, rows spaced `stride` bytes apart.
-// Descriptor format (Hexagon ISA): stride→bits[63:48], width→bits[47:32], height→bits[31:16].
+// Descriptor: direction bit 48, stride bits[47:32], width bits[31:16], height bits[15:0].
 // Only useful when data is NOT already in L2 (cold working set / DRAM misses).
 static inline void hvx_l2fetch_2d(const void *base, uint32_t stride, uint32_t width, uint32_t height)
 {
   uint64_t desc =
-      ((uint64_t)(stride & 0xFFFFu) << 48) | ((uint64_t)(width & 0xFFFFu) << 32) | ((uint64_t)(height & 0xFFFFu) << 16) | 0ULL;
+      ((uint64_t)(stride & 0xFFFFu) << 32) | ((uint64_t)(width & 0xFFFFu) << 16) | (uint64_t)(height & 0xFFFFu);
   Q6_l2fetch_AP((void *)(uintptr_t)base, desc);
 }
 
@@ -1801,7 +1805,6 @@ typedef struct {
   int8_t *llrout; // gather target for the batch path
   uint8_t *crc_bits; // packed hard bits for the per-iteration CRC
   int16_t *prep_e; // deinterleave output
-  int16_t *prep_z; // int16 staging before the saturate
   int8_t *prep_out; // saturated decoder input
   int16_t *gv_f; // VTCM gather staging: source
   int16_t *gv_e; // VTCM gather staging: one deinterleaved row
@@ -2229,7 +2232,7 @@ static int16_t *ldpc_harq_d(uint32_t pid, uint32_t words_needed)
   }
   if (sl->words < words_needed) {
     free(sl->d);
-    sl->d = (int16_t *)malloc((size_t)words_needed * sizeof(int16_t));
+    sl->d = (int16_t *)malloc((size_t)words_needed * sizeof(int16_t) + 2u * HVX_VLEN);
     sl->words = sl->d ? words_needed : 0;
     /* A grown buffer holds no usable history, so the caller must clear it;
      * ldpc_batch_prep does that whenever d_to_be_cleared or a resize says so. */
@@ -2247,7 +2250,7 @@ static void ldpc_harq_prealloc(void)
   unsigned n = 0;
   for (unsigned i = 0; i < LDPC_HEX_MAX_HARQ; i++) {
     if (!g_harq[i].d) {
-      g_harq[i].d = (int16_t *)malloc((size_t)words * sizeof(int16_t));
+      g_harq[i].d = (int16_t *)malloc((size_t)words * sizeof(int16_t) + 2u * HVX_VLEN);
       g_harq[i].words = g_harq[i].d ? words : 0;
       if (g_harq[i].d)
         memset(g_harq[i].d, 0, (size_t)words * sizeof(int16_t));
@@ -2292,7 +2295,7 @@ static inline void ldpc_vcopy(void *dst, const void *src, uint32_t bytes)
 static int ldpc_deinterleave_gather(ldpc_worker_t *w, uint32_t E, uint8_t Qm, int16_t *e, const int16_t *f)
 {
   const uint32_t n = E / Qm;
-  if (E > LDPC_GV_F_HW || n > LDPC_GV_E_HW || Qm == 0)
+  if (E + 64u * Qm > LDPC_GV_F_HW || n + 64u > LDPC_GV_E_HW || Qm == 0)
     return 0;
   if (!w->gv_f || !w->gv_e) /* no VTCM: caller falls back to the scalar path */
     return 0;
@@ -2307,7 +2310,7 @@ static int ldpc_deinterleave_gather(ldpc_worker_t *w, uint32_t E, uint8_t Qm, in
     memcpy(&voff, tmp, sizeof voff);
   }
 
-  const uint32_t nblk = n / 64u;
+  const uint32_t nblk = (n + 63u) / 64u; /* the last one runs past the row, into the next one that follows it */
   const uint32_t range = 2u * 64u * Qm; /* bytes one block's offsets span */
   for (uint32_t j = 0; j < Qm; j++) {
     for (uint32_t b = 0; b < nblk; b++) {
@@ -2316,10 +2319,7 @@ static int ldpc_deinterleave_gather(ldpc_worker_t *w, uint32_t E, uint8_t Qm, in
        * are not available in this skel's include set */
       Q6_vgather_ARMVh((HVX_Vector *)(w->gv_e + (size_t)b * 64u), (int)(long)base, (int)range, voff);
     }
-    if (nblk)
-      ldpc_vcopy(e + (size_t)j * n, w->gv_e, nblk * 64u * (uint32_t)sizeof(int16_t));
-    for (uint32_t i = nblk * 64u; i < n; i++) /* < 64 left */
-      e[(size_t)j * n + i] = f[(size_t)i * Qm + j];
+    ldpc_vcopy(e + (size_t)j * n, w->gv_e, nblk * 64u * (uint32_t)sizeof(int16_t));
   }
   return 1;
 }
@@ -2397,16 +2397,19 @@ static void ldpc_deinterleave(ldpc_worker_t *w, uint32_t E, uint8_t Qm, int16_t 
  * `d[ind] += soft_input[k]` does -- Q6_Vh_vadd_VhVh is the non-saturating add
  * (verified: 32752 + 32 gives -32752). Unaligned on both sides: the runs start
  * wherever the RV offset and the filler boundaries put them. */
-static inline void ldpc_rm_acc(int16_t *d, const int16_t *si, uint32_t n)
+static inline void ldpc_rm_acc(int16_t *d, const int16_t *si, uint32_t n, int first)
 {
   uint32_t i = 0;
   for (; i + 64u <= n; i += 64u) {
-    const HVX_Vector vd = *(const HVX_UVector *)(d + i);
     const HVX_Vector vs = *(const HVX_UVector *)(si + i);
-    *(HVX_UVector *)(d + i) = Q6_Vh_vadd_VhVh(vd, vs);
+    *(HVX_UVector *)(d + i) = first ? vs : Q6_Vh_vadd_VhVh(*(const HVX_UVector *)(d + i), vs);
   }
-  for (; i < n; i++)
-    d[i] += si[i];
+  if (i < n) { /* si can be in VTCM: no scalar reads from it. d can end here: no vector write past it. */
+    int16_t tail[64] __attribute__((aligned(128)));
+    *(HVX_Vector *)tail = *(const HVX_UVector *)(si + i);
+    for (const int16_t *t = tail; i < n; i++)
+      d[i] = first ? *t++ : (int16_t)(d[i] + *t++);
+  }
 }
 
 /* int16 -> int8 saturating pack. Q6_Vb_vpack_VhVh_sat takes the LOW half from its
@@ -2414,16 +2417,20 @@ static inline void ldpc_rm_acc(int16_t *d, const int16_t *si, uint32_t n)
  * class of bug that cost a day on the CRC bit-packer). */
 static void ldpc_prep_saturate(int8_t *out, const int16_t *in, uint32_t n, uint32_t shift)
 {
-  uint32_t i = 0;
-  for (; i + 128u <= n; i += 128u) {
+  /* the last vector reads up to one vector past in and rewrites what is behind out: both have the slack */
+  for (uint32_t i = 0; i < n; i += 128u) {
     const HVX_Vector lo = Q6_Vh_vasr_VhR(*(const HVX_UVector *)(in + i), shift);
     const HVX_Vector hi = Q6_Vh_vasr_VhR(*(const HVX_UVector *)(in + i + 64u), shift);
-    *(HVX_UVector *)(out + i) = Q6_Vb_vpack_VhVh_sat(hi, lo);
+    hvx_store_partial(out + i, Q6_Vb_vpack_VhVh_sat(hi, lo), n - i);
   }
-  for (; i < n; i++) {
-    const int16_t v = (int16_t)(in[i] >> shift);
-    out[i] = (int8_t)(v > 127 ? 127 : (v < -128 ? -128 : v));
-  }
+}
+
+/* memset with vector stores only: usable on VTCM */
+static void ldpc_vfill(int8_t *out, int val, uint32_t n)
+{
+  const HVX_Vector v = Q6_Vb_vsplat_R(val);
+  for (uint32_t i = 0; i < n; i += 128u)
+    hvx_store_partial(out + i, v, n - i);
 }
 
 /* nr_rate_matching_ldpc_rx, same bit selection and the same ACCUMULATION into d
@@ -2456,7 +2463,17 @@ static int ldpc_rate_dematch(uint32_t Tbslbrm,
    * round's code rate reads: the decoder's rate index comes from the number of
    * LLRs received so far, so a later HARQ round can read further into d than
    * round 0 did, and it must find that part cleared and accumulated. */
-  if (clear)
+  /* One pass over a cleared buffer is a copy: write the received part and clear only the rest. */
+  const uint32_t F0 = ind < Foffset + F && ind >= Foffset ? Foffset + F : ind; /* first position written */
+  const uint32_t fill = F0 < Foffset ? F : 0; /* filler skipped on the way */
+  const int first = clear && F0 + fill + E <= Ncb;
+  if (first) {
+    const uint32_t end = F0 + E <= Foffset ? F0 + E : F0 + fill + E;
+    memset(d, 0, (size_t)F0 * sizeof(int16_t));
+    if (F0 < Foffset && end > Foffset)
+      memset(d + Foffset, 0, (size_t)F * sizeof(int16_t));
+    memset(d + end, 0, (size_t)(Ncb - end) * sizeof(int16_t));
+  } else if (clear)
     memset(d, 0, (size_t)Ncb * sizeof(int16_t));
 
     /* Whole runs at a time. */
@@ -2467,7 +2484,7 @@ static int ldpc_rate_dematch(uint32_t Tbslbrm,
       uint32_t _n = _b - _a;                   \
       if (_n > E - k)                          \
         _n = E - k;                            \
-      ldpc_rm_acc(d + _a, soft_input + k, _n); \
+      ldpc_rm_acc(d + _a, soft_input + k, _n, first); \
       k += _n;                                 \
       ind = _a + _n;                           \
     } else {                                   \
@@ -2493,17 +2510,23 @@ static int ldpc_rate_dematch(uint32_t Tbslbrm,
 }
 
 /* Build one code block's int8 decoder input from the TB's codeword LLRs. */
+/* First LLR of code block r in the TB */
+static inline uint32_t ldpc_seg_off(const ldpc_q_batch_req_t *br, uint32_t r)
+{
+  return r < br->first_rE2 ? r * br->E : br->first_rE2 * br->E + (r - br->first_rE2) * br->E2;
+}
+
 static int ldpc_batch_prep(ldpc_worker_t *w,
                            const ldpc_q_batch_req_t *br,
                            const int16_t *cw_llr,
                            uint16_t r,
                            int16_t *d,
+                           int16_t *e,
                            int8_t *out,
                            uint32_t numLLR)
 {
   const uint32_t E = (r < br->first_rE2) ? br->E : br->E2;
-  const uint32_t llr_off =
-      (r < br->first_rE2) ? (uint32_t)r * br->E : (uint32_t)br->first_rE2 * br->E + ((uint32_t)r - br->first_rE2) * br->E2;
+  const uint32_t llr_off = ldpc_seg_off(br, r);
   if (E > NR_LDPC_MAX_NUM_LLR)
     return -1;
 
@@ -2512,7 +2535,9 @@ static int ldpc_batch_prep(ldpc_worker_t *w,
    * rather than overrun into the neighbouring prep buffers if it ever does. */
   if (E > NR_LDPC_MAX_NUM_LLR)
     return -1;
-  ldpc_deinterleave(w, E, br->Qm, w->prep_e, cw_llr + llr_off);
+  /* E is not in the cache yet on the first block of a worker; later ones were fetched during the previous decode */
+  hvx_l2fetch_2d(cw_llr + llr_off, HVX_VLEN, HVX_VLEN, (E * (uint32_t)sizeof(int16_t) + HVX_VLEN - 1u) / HVX_VLEN);
+  ldpc_deinterleave(w, E, br->Qm, e, cw_llr + llr_off);
 
   const uint32_t Kprime_z = (uint32_t)br->K - br->F; /* the z layout's K', not the CRC one */
   const uint32_t Kc_Z = numLLR; /* what the R-specific graph covers */
@@ -2524,7 +2549,7 @@ static int ldpc_batch_prep(ldpc_worker_t *w,
                         br->BG,
                         br->Z,
                         d,
-                        w->prep_e,
+                        e,
                         (uint8_t)br->C,
                         br->rv_index,
                         br->d_clear,
@@ -2534,16 +2559,15 @@ static int ldpc_batch_prep(ldpc_worker_t *w,
       != 0)
     return -1;
 
-  memset(w->prep_z, 0, 2u * br->Z * sizeof(int16_t));
-  memcpy(w->prep_z + 2u * br->Z, d, (Kprime_z - 2u * br->Z) * sizeof(int16_t));
-  memcpy(w->prep_z + br->K, d + (br->K - 2u * br->Z), (Kc_Z - br->K) * sizeof(int16_t));
+  ldpc_vfill(out, 0, 2u * br->Z);
 
   /* int16 -> int8 shifted by llr_shift and saturated, over Kc_Z only -- the
    * reference packed the full 68Z regardless of rate, which at R=2/3 is nearly
    * twice the work. The filler bits are set after the pack, so the shift does
-   * not shrink them (they overwrite whatever prep_z held there). */
-  ldpc_prep_saturate(out, w->prep_z, Kc_Z, br->llr_shift);
-  memset(out + Kprime_z, 127, br->F);
+   * not shrink them. */
+  ldpc_prep_saturate(out + 2u * br->Z, d, Kprime_z - 2u * br->Z, br->llr_shift);
+  ldpc_prep_saturate(out + br->K, d + (br->K - 2u * br->Z), Kc_Z - br->K, br->llr_shift);
+  ldpc_vfill(out + Kprime_z, 127, br->F);
   return 0;
 }
 
@@ -2560,12 +2584,17 @@ static int ldpc_batch_prep(ldpc_worker_t *w,
  * operating point you care about. */
 #define LDPC_CRC_FIRST_ITER 2
 
+#if LDPC_HEX_LAYERED
+#include "ldpc_hexagon_layered.h"
+#endif
+
 static int32_t ldpc_scalar_core(const int8_t *p_llr,
                                 uint8_t *llr_out,
                                 uint32_t numLLR,
                                 t_nrLDPC_lut *p_lut,
                                 uint8_t BG,
                                 uint16_t Z,
+                                uint8_t R,
                                 uint8_t numMaxIter,
                                 ldpc_worker_t *w,
                                 int skip_gather,
@@ -2574,6 +2603,18 @@ static int32_t ldpc_scalar_core(const int8_t *p_llr,
                                 uint32_t *phase_us,
                                 const ldpc_addr_cache_t *ac)
 {
+#if LDPC_HEX_LAYERED
+  if (Z >= LDPC_LAY_MIN_Z && !skip_gather) {
+    /* the batch path only needs the K information bits, the per-segment one returns all LLRs */
+    const int batch = llr_out == (uint8_t *)w->llrout;
+    const uint32_t ncol = batch ? (BG == 1 ? 22u : 10u) : numLLR / Z;
+    const int32_t it =
+        ldpc_layered_core(p_llr, w->llrout, numLLR, ncol, p_lut, BG, Z, R, numMaxIter, w, Kprime, crc_type, phase_us);
+    if (!batch)
+      hvx_memcpy((int8_t *)llr_out, w->llrout, numLLR);
+    return it;
+  }
+#endif
   int8_t *cn_msg = w->cn_msg;
   int8_t *bn_msg = w->bn_msg;
   int8_t *llrRes = w->llrRes;
@@ -2773,6 +2814,21 @@ static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
   const uint32_t numLLR = nrLDPC_init(&dp, &lut);
   int32_t it = (int32_t)br->numMaxIter;
   const int8_t *seg_in = NULL;
+  const uint64_t t_prep = HAP_perf_get_time_us();
+  int8_t *prep_out = w->prep_out;
+  int16_t *prep_e = w->prep_e;
+#if LDPC_HEX_LAYERED
+  const int layered = br->Z >= LDPC_LAY_MIN_Z;
+#ifdef LDPC_HEX_VTCM
+  if (layered && w->gv_f) {
+    /* prepare in VTCM: the check-node messages that live there are written after the input was read */
+    prep_out = w->cn_msg;
+    prep_e = (int16_t *)(w->cn_msg + LDPC_VTCM_LLR_SZ);
+  }
+#endif
+#else
+  const int layered = 0;
+#endif
   if (numLLR) {
     if (br->prep_on_dsp) {
       /* bufs[0] is the TB codeword (int16); prep it here.
@@ -2780,13 +2836,20 @@ static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
       const uint32_t dstride = ldpc_harq_stride(br);
       int16_t *dbase = g_job.harq_d;
       if (dbase
-          && ldpc_batch_prep(w, br, (const int16_t *)g_job.llr_base, r, dbase + (size_t)r * dstride, w->prep_out, numLLR) == 0)
-        seg_in = w->prep_out;
+          && ldpc_batch_prep(w, br, (const int16_t *)g_job.llr_base, r, dbase + (size_t)r * dstride, prep_e, prep_out, numLLR) == 0)
+        seg_in = prep_out;
     } else if (numLLR <= br->llr_stride) {
       seg_in = g_job.llr_base + (size_t)r * br->llr_stride;
     }
   }
+  phase_us[LDPC_PHASE_LLRCOPY] += (uint32_t)(HAP_perf_get_time_us() - t_prep);
   if (seg_in) {
+    if (br->prep_on_dsp) { /* the input of the block this worker is likely to take next */
+      const uint32_t rn = (uint32_t)r + (br->nworkers ? br->nworkers : 1u);
+      const uint32_t end = br->seg_count ? (uint32_t)br->seg_first + br->seg_count : br->C;
+      if (rn < end)
+        hvx_l2fetch_2d((const int16_t *)g_job.llr_base + ldpc_seg_off(br, rn), HVX_VLEN, HVX_VLEN, br->E * 2u / HVX_VLEN);
+    }
     const ldpc_addr_cache_t *ac = ldpc_addr_cache_find(br->BG, br->Z, dp.R);
     it = ldpc_scalar_core(seg_in,
                           (uint8_t *)w->llrout,
@@ -2794,6 +2857,7 @@ static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
                           &lut,
                           br->BG,
                           br->Z,
+                          dp.R,
                           br->numMaxIter,
                           w,
                           0,
@@ -2803,6 +2867,14 @@ static void ldpc_decode_one(ldpc_worker_t *w, int r_in, uint32_t *phase_us)
                           ac);
     /* Hard-decide K bits straight into the caller's slot. */
     uint8_t *op = g_job.out_base + (size_t)r * br->out_stride;
+    const int crc = br->Kprime > 0u && (br->crc_type == 0u || br->crc_type == 1u);
+    if (layered && crc && br->Kprime % 8u == 0) {
+      /* the decoder has just packed and checked these bits; the filler bits are 0 */
+      memcpy(op, w->crc_bits, br->Kprime / 8u);
+      memset(op + br->Kprime / 8u, 0, out_bytes - br->Kprime / 8u);
+      g_job.meta[r] = (uint8_t)it;
+      return;
+    }
     ldpc_llr2bits(op, w->llrout, br->K);
 
     /* The iteration count ALONE is not a success signal when
@@ -3034,7 +3106,8 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
         t_nrLDPC_dec_params dp0;
         t_nrLDPC_lut lut0;
         const uint8_t rates[2] = {br->R, br->R2};
-        for (int v = 0; v < LDPC_ADDR_CACHE_N; v++) {
+        /* the layered decoder has its own tables */
+        for (int v = 0; v < LDPC_ADDR_CACHE_N && !(LDPC_HEX_LAYERED && br->Z >= HVX_VLEN); v++) {
           g_addr_cache[v].valid = 0;
           if (v == 1 && br->R2 == br->R)
             break;
@@ -3195,6 +3268,7 @@ AEEResult ldpc_hexagon_worker_start(remote_handle64 handle, uint64 queue_id)
                                  &lut,
                                  req.BG,
                                  req.Z,
+                                 req.R,
                                  req.numMaxIter,
                                  &g_workers[0],
                                  0,
@@ -3358,10 +3432,9 @@ int ldpc_hexagon_open(const char *uri, remote_handle64 *handle)
     }
     w->llrout = memalign(128, NR_LDPC_MAX_NUM_LLR + HVX_VLEN); /* slack: vector tail */
     w->crc_bits = memalign(128, (((NR_LDPC_MAX_NUM_LLR + 7) / 8) + 127) & ~127u);
-    w->prep_e = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t));
-    w->prep_z = memalign(128, (68 * 384 + 16) * sizeof(int16_t));
+    w->prep_e = memalign(128, NR_LDPC_MAX_NUM_LLR * sizeof(int16_t) + HVX_VLEN);
     w->prep_out = memalign(128, NR_LDPC_MAX_NUM_LLR);
-    if (!w->cn_msg || !w->bn_msg || !w->llrRes || !w->llrProcBuf || !w->llrout || !w->crc_bits || !w->prep_e || !w->prep_z
+    if (!w->cn_msg || !w->bn_msg || !w->llrRes || !w->llrProcBuf || !w->llrout || !w->crc_bits || !w->prep_e
         || !w->prep_out) {
       FARF(ERROR, "ldpc_hexagon: worker %d allocation failed", wi);
       free(ctx);
@@ -3459,7 +3532,6 @@ int ldpc_hexagon_close(remote_handle64 handle)
       free(w->llrout);
       free(w->crc_bits);
       free(w->prep_e);
-      free(w->prep_z);
       free(w->prep_out);
       memset(w, 0, sizeof *w);
     }
@@ -3602,6 +3674,7 @@ int ldpc_hexagon_decode(remote_handle64 handle,
                                      &lut,
                                      p.BG,
                                      p.Z,
+                                     p.R,
                                      p.numMaxIter,
                                      &g_workers[0],
                                      skip_gather,
