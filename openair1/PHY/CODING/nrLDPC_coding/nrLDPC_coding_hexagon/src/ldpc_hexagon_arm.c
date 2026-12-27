@@ -174,12 +174,9 @@ static uint32_t g_batch_wall_max_us;
 
 /* ---- TB-level batch buffers -------------------------------------------------
  *
- * Sized for LDPC_HEX_BATCH_CB code blocks. 144 (NR_LDPC_MAX_NUM_CB) would need
- * 3.8 MB of contiguous ION for the input alone; 96 covers every configuration we
- * run (273 PRB, 2 layers, 256QAM tops out around 143 only at the very largest
- * TBS) and a caller whose C exceeds the cap is told so by ldpc_hex_batch_caps()
- * and falls back to the per-segment path rather than truncating. */
-#define LDPC_HEX_BATCH_CB 96u
+ * Sized for LDPC_HEX_BATCH_MAX_CB code blocks, 3.8 MB for the input. A caller whose C exceeds
+ * the cap is told so by ldpc_hex_batch_caps() and falls back to the per-segment path rather
+ * than truncating. */
 #define LDPC_HEX_BATCH_LLR_STR LDPC_HEX_MAX_LLR /* Kc*Z, BG1 worst case */
 #define LDPC_HEX_BATCH_OUT_STR 1152u /* (22*384)/8 = 1056, padded */
 static int8_t *g_batch_llr = NULL;
@@ -245,7 +242,7 @@ static void warm_up(void)
   for (int r = 0; r < C; r++)
     memset(g_batch_llr + (size_t)r * LDPC_HEX_BATCH_LLR_STR + 2 * Z, 16, 66 * Z);
   const ldpc_hex_batch_t b = {.BG = 1, .R = 13, .R2 = 13, .numMaxIter = 8, .Z = Z, .C = C, .first_rE2 = C, .Kprime = K, .K = K, .crc_type = 1};
-  uint8_t iters[LDPC_HEX_BATCH_CB];
+  uint8_t iters[LDPC_HEX_BATCH_MAX_CB];
   g_wait_timeout_us = 200000;
   const int rc = ldpc_hex_batch_run(&b, iters);
   g_wait_timeout_us = 0; /* the configured value, from the next batch on */
@@ -360,8 +357,8 @@ static int32_t LDPCinit_body(void)
   /* Batch buffers. Failure here is NOT fatal: ldpc_hex_batch_bufs() then
    * reports unavailable and the coding layer keeps the per-segment path. */
   {
-    const uint32_t llr_sz = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_LLR_STR;
-    const uint32_t out_sz = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_OUT_STR;
+    const uint32_t llr_sz = LDPC_HEX_BATCH_MAX_CB * LDPC_HEX_BATCH_LLR_STR;
+    const uint32_t out_sz = LDPC_HEX_BATCH_MAX_CB * LDPC_HEX_BATCH_OUT_STR;
     const uint32_t meta_sz = (uint32_t)sizeof(ldpc_q_batch_meta_t);
     g_batch_llr = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, llr_sz);
     g_batch_out = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, out_sz);
@@ -377,7 +374,7 @@ static int32_t LDPCinit_body(void)
         g_batch_mapped = 1;
         fprintf(stderr,
                 "ldpc_hexagon: batch buffers ready (%u CB, %u kB in, %u kB out)\n",
-                LDPC_HEX_BATCH_CB,
+                LDPC_HEX_BATCH_MAX_CB,
                 llr_sz >> 10,
                 out_sz >> 10);
       } else {
@@ -420,8 +417,8 @@ static int32_t LDPCinit_body(void)
    * path here leaves g_ndev == 1, so the caller silently keeps the single-device
    * behaviour rather than half-configuring the split. */
   if (g_batch_mapped && getenv("OAI_LDPC_DUAL") && getenv("OAI_LDPC_DUAL")[0] == '1') {
-    const uint32_t llr_sz = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_LLR_STR;
-    const uint32_t out_sz = LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_OUT_STR;
+    const uint32_t llr_sz = LDPC_HEX_BATCH_MAX_CB * LDPC_HEX_BATCH_LLR_STR;
+    const uint32_t out_sz = LDPC_HEX_BATCH_MAX_CB * LDPC_HEX_BATCH_OUT_STR;
     const uint32_t meta_sz = (uint32_t)sizeof(ldpc_q_batch_meta_t);
     int ok = 0;
     do {
@@ -1294,7 +1291,7 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params *p_decParams,
 void ldpc_hex_batch_caps(uint32_t *max_cb, uint32_t *max_llr_stride)
 {
   if (max_cb)
-    *max_cb = g_batch_mapped ? LDPC_HEX_BATCH_CB : 0u;
+    *max_cb = g_batch_mapped ? LDPC_HEX_BATCH_MAX_CB : 0u;
   if (max_llr_stride)
     *max_llr_stride = LDPC_HEX_BATCH_LLR_STR;
 }
@@ -1341,7 +1338,7 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
 {
   if (!g_batch_mapped || !g_queue || !b || !iters)
     return -1;
-  if (b->C == 0 || b->C > LDPC_HEX_BATCH_CB)
+  if (b->C == 0 || b->C > LDPC_HEX_BATCH_MAX_CB)
     return -1;
 
   if (!g_wait_timeout_us) {
@@ -1735,6 +1732,6 @@ int ldpc_hex_batch_cw(int16_t **cw, uint32_t *max_g)
   if (cw)
     *cw = (int16_t *)g_batch_llr;
   if (max_g)
-    *max_g = (LDPC_HEX_BATCH_CB * LDPC_HEX_BATCH_LLR_STR) / (uint32_t)sizeof(int16_t);
+    *max_g = (LDPC_HEX_BATCH_MAX_CB * LDPC_HEX_BATCH_LLR_STR) / (uint32_t)sizeof(int16_t);
   return 0;
 }

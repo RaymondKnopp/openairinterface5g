@@ -134,7 +134,7 @@ typedef struct __attribute__((packed)) {
 
 /* Per-segment iteration counts, in bufs[2]. numMaxIter means "did not converge",
  * exactly as the per-segment return value did. */
-#define LDPC_HEX_BATCH_MAX_CB 144u /* NR_LDPC_MAX_NUM_CB */
+#define LDPC_HEX_BATCH_MAX_CB 144u /* NR_LDPC_MAX_NUM_CB: 36 per layer, 4 layers. Sizes the batch buffers and the soft buffers too */
 typedef struct __attribute__((packed)) {
   uint8_t numIter[LDPC_HEX_BATCH_MAX_CB];
 } ldpc_q_batch_meta_t;
