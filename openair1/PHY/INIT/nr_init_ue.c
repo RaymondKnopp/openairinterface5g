@@ -379,6 +379,7 @@ void nr_init_dl_harq_processes(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSE
       // segment r of d starts at r * Kc * Z (nrLDPC_coding_segment_decoder.c): Kc * Z is at most 68 * 384 (BG1)
       harq_list[j][i].d = malloc16(a_segments * sizeof(*harq_list[j][i].d) * 68 * 384);
       init_abort(&harq_list[j][i].abort_decode);
+      pthread_mutex_init(&harq_list[j][i].decode_lock, NULL);
       harq_list[j][i].status  = 0;
       harq_list[j][i].DLround = 0;
     }

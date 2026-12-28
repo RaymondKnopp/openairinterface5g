@@ -736,21 +736,32 @@ static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   // exit dlsch procedures as there are no active dlsch
   NR_DL_UE_HARQ_t *dl_harq = &ue->dl_harq_processes[dlsch->cw_info.tb_idx][harq_pid];
-  if (dl_harq->status != NR_ACTIVE) {
+  mutexlock(dl_harq->decode_lock);
+  /* A retransmission of a TB that a late slot decoded and reported in the meantime: that is also the ACK of this slot. */
+  const bool already_delivered = dl_harq->tb_delivered && dl_harq->tb_seq == dlsch->tb_seq;
+  if (already_delivered) {
+    LOG_D(NR_PHY, "%d.%d DLSCH harq %d already decoded from the previous transmission\n", frame_rx, nr_slot_rx, harq_pid);
+    dlsch->last_iteration_cnt = dlsch->max_ldpc_iterations - 1;
+  } else if (dl_harq->status != NR_ACTIVE) {
     /* Grant arrived (dlsch active, LLRs demodulated) but the HARQ process is no longer ACTIVE. */
-    LOG_E(NR_PHY, "Internal error nr_ue_dlsch_procedure() no active cw slot %d harq %d (now %d.%d status %d activated %d.%d)\n",
-          nr_slot_rx, harq_pid, frame_rx, nr_slot_rx, dl_harq->status, dl_harq->activated_frame, dl_harq->activated_slot);
-    if (config->k1_feedback) {
-      const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
-      dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
-    }
-    return;
+    LOG_E(NR_PHY,
+          "Internal error nr_ue_dlsch_procedure() no active cw slot %d harq %d (now %d.%d status %d activated %d.%d)\n",
+          nr_slot_rx,
+          harq_pid,
+          frame_rx,
+          nr_slot_rx,
+          dl_harq->status,
+          dl_harq->activated_frame,
+          dl_harq->activated_slot);
   }
-
-  /* Late finish of a TB that no longer owns the PID: do not decode, ACK, or write HARQ state. */
-  if (dl_harq->activated_frame != frame_rx || dl_harq->activated_slot != nr_slot_rx) {
+  /* Late slot whose TB no longer owns the PID: do not decode, ACK, or write HARQ state. If the PID only got a retransmission
+   * of the TB, decode: this transmission may be needed, and the result is the ACK of the later one. */
+  const bool superseded = dl_harq->tb_seq != dlsch->tb_seq;
+  if (superseded)
     LOG_W(NR_PHY, "%d.%d DLSCH harq %d late decode skipped, re-armed %d.%d first_rx %d\n",
           frame_rx, nr_slot_rx, harq_pid, dl_harq->activated_frame, dl_harq->activated_slot, dl_harq->first_rx);
+  if (already_delivered || superseded || dl_harq->status != NR_ACTIVE) {
+    mutexunlock(dl_harq->decode_lock);
     if (config->k1_feedback) {
       const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
       dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
@@ -764,6 +775,7 @@ static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
 
   start_meas_nr_ue_phy(ue, DLSCH_DECODING_STATS);
   uint8_t output[lenWithCrc(1, dlsch->cw_info.TBS) / 8];
+  dl_harq->decodeResult = false; // the decoder can return without a result
   nr_dlsch_decoding(ue, proc, dlsch, cw_idx, config, llr, output, freq_alloc->num_rbs, G);
   stop_meas_nr_ue_phy(ue, DLSCH_DECODING_STATS);
 
@@ -798,12 +810,11 @@ static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
           ue->phy_cpu_stats.cpu_time_stats[DLSCH_DECODING_STATS].p_time / (1000.0));
   }
 
-  /* The PID was re-armed while decoding: the soft buffer and segment parameters may belong to the newer grant,
-     so this result is not trusted. The newer grant decodes and reports the TB. Not with downlinkHARQ-FeedbackDisabled
+  /* The PID was re-armed with another TB while decoding: the soft buffer and segment parameters may belong to the newer
+     TB, so this result is not trusted. Not with downlinkHARQ-FeedbackDisabled
      (NTN): the gNB reuses the process at once and every TB must be delivered. k1_feedback cannot tell: it is also 0 for
      the SI-RNTI, P-RNTI and RA-RNTI PDSCHs, which have no HARQ feedback but are re-armed like the others. */
-  const bool rearmed =
-      !config->harq_feedback_disabled && (dl_harq->activated_frame != frame_rx || dl_harq->activated_slot != nr_slot_rx);
+  const bool rearmed = !config->harq_feedback_disabled && dl_harq->tb_seq != dlsch->tb_seq;
   if (rearmed)
     LOG_W(NR_PHY,
           "[UE %d] %d.%d DLSCH harq %d re-armed %d.%d during decode, result dropped\n",
@@ -814,8 +825,14 @@ static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
           dl_harq->activated_frame,
           dl_harq->activated_slot);
 
+  /* A retransmission was received while decoding: it brings the ACK or NACK if this one failed. */
+  const bool retransmitted = dl_harq->activated_frame != frame_rx || dl_harq->activated_slot != nr_slot_rx;
+  const bool report = !rearmed && (dl_harq->decodeResult || !retransmitted || config->harq_feedback_disabled);
+  if (report && dl_harq->decodeResult)
+    dl_harq->tb_delivered = true;
+
   // send to mac
-  if (!rearmed && ue->if_inst && ue->if_inst->dl_indication) {
+  if (report && ue->if_inst && ue->if_inst->dl_indication) {
     fapi_nr_rx_indication_t rx_ind;
     rx_ind.number_pdus = 0;
     nr_fill_rx_indication(&rx_ind, ind_type, ue, cw_idx, harq_pid, dlsch, proc, output);
@@ -830,6 +847,7 @@ static void nr_ue_dlsch_procedures(PHY_VARS_NR_UE *ue,
     };
     ue->if_inst->dl_indication(&dl_indication);
   }
+  mutexunlock(dl_harq->decode_lock);
 
   // DLSCH decoding finished! don't wait anymore in Tx process, we know if we should answer ACK/NACK PUCCH
   if ((dlsch->rnti_type == TYPE_C_RNTI_ || dlsch->rnti_type == TYPE_RA_RNTI_) && config->k1_feedback) {

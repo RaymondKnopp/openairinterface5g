@@ -7,6 +7,7 @@
  */
 #ifndef __NR_TRANSPORT_UE__H__
 #define __NR_TRANSPORT_UE__H__
+#include <pthread.h>
 #include <limits.h>
 #include "PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/fapi_nr_ue_interface.h"
@@ -89,9 +90,16 @@ typedef struct {
   /// Number of segments processed so far
   uint32_t processedSegments;
   decode_abort_t abort_decode;
-  /* Slot of the grant that armed this process. A late decode only retires if it still matches. */
+  /* Slot of the last grant that armed this process */
   int activated_frame;
   int activated_slot;
+  /* Number of the TB in this process, incremented by each new one: a late decode is of use as long as it still matches the
+     number in NR_UE_DLSCH_t, whatever retransmissions were received meanwhile. */
+  uint32_t tb_seq;
+  /* The TB was decoded and given to the MAC */
+  bool tb_delivered;
+  /* Held while decoding: a slot can still decode this TB when the slot with its retransmission gets there */
+  pthread_mutex_t decode_lock;
 } NR_DL_UE_HARQ_t;
 
 typedef struct {
@@ -106,5 +114,7 @@ typedef struct {
   uint8_t max_ldpc_iterations;
   /// number of iterations used in last turbo decoding
   int8_t last_iteration_cnt;
+  /// tb_seq of the HARQ process when this grant was received
+  uint32_t tb_seq;
 } NR_UE_DLSCH_t;
 #endif

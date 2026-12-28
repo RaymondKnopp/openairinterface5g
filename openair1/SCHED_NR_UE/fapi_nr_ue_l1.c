@@ -67,6 +67,13 @@ static void configure_dlsch(NR_UE_DLSCH_t *dlsch,
   } else {
     dlsch_harq->DLround++;
   }
+  // without HARQ (SI-, P- and RA-RNTI), each PDSCH is a new TB
+  if (dlsch->cw_info.new_data_indicator || dlsch->rnti_type == TYPE_SI_RNTI_ || dlsch->rnti_type == TYPE_P_RNTI_
+      || dlsch->rnti_type == TYPE_RA_RNTI_) {
+    dlsch_harq->tb_seq++;
+    dlsch_harq->tb_delivered = false;
+  }
+  dlsch->tb_seq = dlsch_harq->tb_seq;
   downlink_harq_process(dlsch_harq, current_harq_pid, dlsch->cw_info.new_data_indicator, dlsch->cw_info.rv, dlsch->rnti_type);
   dlsch_harq->activated_frame = dl_config->sfn;
   dlsch_harq->activated_slot = dl_config->slot;
