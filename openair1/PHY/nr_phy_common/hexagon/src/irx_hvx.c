@@ -209,8 +209,53 @@ AINL int deflate_target(const irx_hvx_prep_job_t *j, const gram_t g[2], int nl, 
   return prep_target(c[0], c[1], c[2], c[3], Q6_Vh_vshuffe_VhVh(lt[1], lt[0]), lp, nb, j->mode, &o->t);
 }
 
+// MMSE is linear: the estimate as one filter of the antennas, a times the filter of the target less br + j bi times the other
+// one, instead of two filters and their combination in every symbol
+typedef struct {
+  hv w[IRX_HVX_MAX_RX_DEFL][2];
+  hv ga, inv;
+} linear_t;
+
+AINL void linear_filter(const deflated_t *d, int nb_rx, linear_t *o)
+{
+  const target_t *c = &d->t;
+  for (int a = 0; a < nb_rx; a++) {
+    const hv *t = d->f[a][0], *i = d->f[a][1];
+    o->w[a][0] = hv_fma(hv_fms(hv_mul(c->a, t[0]), c->br, i[0]), c->bi, i[1]);
+    o->w[a][1] = hv_fms(hv_fms(hv_mul(c->a, t[1]), c->br, i[1]), c->bi, i[0]);
+  }
+  o->ga = c->ga;
+  o->inv = c->inv.b;
+}
+
+AINL void prep_linear(const irx_hvx_prep_job_t *j, int nl, int nb, const hlam_t *lp)
+{
+  for (uint32_t re = j->re0; re < j->re1; re += NRH_N) {
+    linear_t *o = (linear_t *)j->prep + re / NRH_N * nl;
+    gram_t g[2];
+    gram(j, re, nl, g);
+    // one by one: the elimination is specialized for the target
+    deflated_t d;
+    deflate_target(j, g, nl, 0, nb, lp, &d);
+    linear_filter(&d, j->nb_rx, &o[0]);
+    deflate_target(j, g, nl, 1, nb, lp, &d);
+    linear_filter(&d, j->nb_rx, &o[1]);
+    deflate_target(j, g, nl, 2, nb, lp, &d);
+    linear_filter(&d, j->nb_rx, &o[2]);
+    if (nl == 4) {
+      deflate_target(j, g, nl, 3, nb, lp, &d);
+      linear_filter(&d, j->nb_rx, &o[3]);
+    }
+    j->wide[re / NRH_N] = 0;
+  }
+}
+
 AINL void prep_deflated(const irx_hvx_prep_job_t *j, int nl, int nb, const hlam_t *lp)
 {
+  if (j->mode == NRH_L1) {
+    prep_linear(j, nl, nb, lp);
+    return;
+  }
   for (uint32_t re = j->re0; re < j->re1; re += NRH_N) {
     deflated_t *o = (deflated_t *)j->prep + re / NRH_N * nl;
     gram_t g[2];
@@ -240,9 +285,74 @@ void irx_hvx_prep(const irx_hvx_prep_job_t *j)
       j->wide[re / NRH_N] = prep_block(j, re, 4, &lp, &o[re / NRH_N]);
 }
 
-// controls of the vrdelta that packs the first v of every g halfwords: 12 of 16, 24 of 32, 18 of 32
-static HVX_Vector pack[3];
+// control of the vrdelta that packs the first v of every g halfwords: 12 of 16 (2 layers, 64QAM)
+static HVX_Vector pack;
 static HVX_Vector lane_bit; // 1 << (lane % 16)
+static HVX_Vector spread; // vdelta: halfword h % 4 of the first 8 bytes to the 16 lanes of quarter h
+
+// Interleaving of n = 3 or 9 vectors of n-th elements (16 or 4 bytes), M elements each, n odd: element i of vector s goes to
+// element n i + s of the output. Within a vector this is a permutation of the lanes, n i + s mod M, and lane x of output q
+// then comes from vector (q M + x) mod n: a rotation of the n vectors by x mod n, bit by bit.
+typedef struct {
+  HVX_Vector perm[9];
+  HVX_Vector rot[4]; // bytes of the lanes with bit b of x mod n
+} ilv_t;
+static ilv_t ilv3, ilv9;
+
+typedef union {
+  HVX_Vector v;
+  uint8_t b[128];
+} bytes_t;
+
+static int ilv_init(ilv_t *t, int n, int size)
+{
+  const int M = 128 / size;
+  int bad = 0;
+  for (int s = 0; s < n; s++) {
+    bytes_t c = {Q6_V_vzero()}, in, out;
+    for (int src = 0; src < 128; src++) {
+      const int dst = (n * (src / size) + s) % M * size + src % size;
+      int pos = src;
+      for (int k = 0; k < 7; k++)
+        if ((pos ^ dst) & (1 << k)) {
+          pos ^= 1 << k;
+          c.b[pos] |= 1 << k;
+        }
+      in.b[src] = src;
+    }
+    t->perm[s] = c.v;
+    out.v = Q6_V_vrdelta_VV(in.v, c.v);
+    for (int src = 0; src < 128; src++)
+      bad |= out.b[(n * (src / size) + s) % M * size + src % size] != src;
+  }
+  for (int b = 0; b < 4; b++) {
+    bytes_t m;
+    for (int i = 0; i < 128; i++)
+      m.b[i] = (i / size % n >> b & 1) ? 0xff : 0;
+    t->rot[b] = m.v;
+  }
+  return bad;
+}
+
+static int spread_init(void)
+{
+  bytes_t c = {Q6_V_vzero()}, in, out;
+  int bad = 0;
+  for (int dst = 0; dst < 128; dst++) {
+    int pos = (dst >> 5) * 2 + (dst & 1); // forward from the source, the high bits first
+    for (int k = 6; k >= 0; k--)
+      if ((pos ^ dst) & (1 << k)) {
+        pos ^= 1 << k;
+        c.b[pos] |= 1 << k;
+      }
+    in.b[dst] = dst;
+  }
+  spread = c.v;
+  out.v = Q6_V_vdelta_VV(in.v, c.v);
+  for (int dst = 0; dst < 128; dst++)
+    bad |= out.b[dst] != (dst >> 5) * 2 + (dst & 1);
+  return bad;
+}
 
 static int pack_init(HVX_Vector *ctl, int g, int v)
 {
@@ -282,18 +392,22 @@ int irx_hvx_init(void)
   for (int i = 0; i < 64; i++)
     in.h[i] = 1 << (i % 16);
   lane_bit = in.v;
-  return pack_init(&pack[0], 32, 24) || pack_init(&pack[1], 64, 48) || pack_init(&pack[2], 64, 36) ? -1 : 0;
+  return pack_init(&pack, 32, 24) || ilv_init(&ilv3, 3, 16) || ilv_init(&ilv9, 9, 4) || spread_init() ? -1 : 0;
 }
 
 // negates the lanes whose descrambling bit is set
-AINL HVX_Vector descramble(HVX_Vector v, const uint32_t *scr, uint32_t bit)
+// 1024 bits of the sequence, from any bit. Reads 132 bytes, maybe behind its end: the control buffer has 256 spare ones
+AINL HVX_Vector scr_load(const uint32_t *scr, uint32_t bit)
 {
-  const uint32_t w = bit >> 5, sh = bit & 31;
-  uint64_t b = (scr[w] | (uint64_t)scr[w + 1] << 32) >> sh;
-  if (sh)
-    b |= (uint64_t)scr[w + 2] << (64 - sh);
-  const HVX_Vector lo = Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((uint32_t)b)), hi_ = Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((uint32_t)(b >> 32)));
-  const HVX_Vector h = Q6_V_vand_VV(Q6_Vh_vpacke_VwVw(hi_, lo), lane_bit); // 16 lanes per halfword of b
+  const uint32_t *p = scr + (bit >> 5), sh = bit & 31;
+  const HVX_Vector a = vldu(p);
+  return sh ? Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(a, sh), Q6_Vw_vasl_VwR(vldu(p + 1), 32 - sh)) : a;
+}
+
+// vector i % 16 of the 1024 LLRs of b
+AINL HVX_Vector descramble(HVX_Vector v, HVX_Vector b, int i)
+{
+  const HVX_Vector h = Q6_V_vand_VV(Q6_V_vdelta_VV(Q6_V_vror_VR(b, 8 * (i & 15)), spread), lane_bit);
   const HVX_VectorPred pos = Q6_Q_vcmp_eq_VhVh(h, Q6_V_vzero());
   return Q6_V_vmux_QVV(pos, v, Q6_Vh_vsub_VhVh(Q6_V_vzero(), v));
 }
@@ -308,22 +422,85 @@ AINL void merge(const HVX_Vector *a, const HVX_Vector *b, int n, int step, HVX_V
   }
 }
 
+// v[s]: see ilv_t
+AINL void interleave(const ilv_t *t, int n, const HVX_Vector *in, HVX_Vector *out)
+{
+  HVX_Vector p[9], q[9];
+  for (int s = 0; s < n; s++)
+    p[s] = Q6_V_vrdelta_VV(in[s], t->perm[s]);
+  for (int b = 0; 1 << b < n; b++) {
+    const HVX_VectorPred m = Q6_Q_vand_VR(t->rot[b], -1);
+    for (int s = 0; s < n; s++)
+      q[s] = Q6_V_vmux_QVV(m, p[(s + (1 << b)) % n], p[s]);
+    for (int s = 0; s < n; s++)
+      p[s] = q[s];
+  }
+  const int M = n == 3 ? 8 : 32;
+  for (int s = 0; s < n; s++)
+    out[s] = p[s * M % n];
+}
+
+// 3 layers, 64QAM: 9 streams of (I, Q) pairs
+AINL void order_18(const hi res[][8], HVX_Vector out[18])
+{
+  HVX_Vector lo[9], hi_[9];
+  for (int s = 0; s < 9; s++) {
+    const HVX_VectorPair p = Q6_W_vshuff_VVR(res[s / 3][s % 3 * 2 + 1], res[s / 3][s % 3 * 2], -2);
+    lo[s] = Q6_V_lo_W(p);
+    hi_[s] = Q6_V_hi_W(p);
+  }
+  interleave(&ilv9, 9, lo, out);
+  interleave(&ilv9, 9, hi_, out + 9);
+}
+
+// 8 sequences of LLRs to 8 vectors of 8 REs
+AINL void order_8(const HVX_Vector v[8], HVX_Vector o[8])
+{
+  HVX_Vector a[8], b[8];
+  for (int i = 0; i < 4; i++)
+    merge(&v[2 * i], &v[2 * i + 1], 1, 2, &a[2 * i]);
+  for (int i = 0; i < 2; i++)
+    merge(&a[4 * i], &a[4 * i + 2], 2, 4, &b[4 * i]);
+  merge(&b[0], &b[4], 4, 8, o);
+}
+
+// 24 LLRs per RE: 3 groups of 8
+AINL void order_24(const hi res[][8], int Qm, HVX_Vector out[24])
+{
+  HVX_Vector g[3][8];
+  for (int k = 0; k < 3; k++) {
+    HVX_Vector v[8];
+    for (int i = 0; i < 8; i++)
+      v[i] = res[(8 * k + i) / Qm][(8 * k + i) % Qm];
+    order_8(v, g[k]);
+  }
+  for (int i = 0; i < 8; i++) {
+    const HVX_Vector in[3] = {g[0][i], g[1][i], g[2][i]};
+    interleave(&ilv3, 3, in, out + 3 * i);
+  }
+}
+
 // 64 REs, the layers of each one after the other: codeword order, descrambled; n: LLRs to write
 AINL void store_cw(const hi res[][8], int nl, int nb, int16_t *out, uint32_t n, const uint32_t *scr, uint32_t bit)
 {
   const int Qm = 2 * nb, nq = nl * Qm, g = nl == 2 ? 16 : 32; // LLRs per RE, and with the padding
   HVX_Vector b0[32], b1[32], *v = b0, *o = b1;
-  for (int p = 0; p < g; p++)
+  if (nq == 18)
+    order_18(res, v);
+  else if (nq == 24)
+    order_24(res, Qm, v);
+  const int merged = nq == 18 || nq == 24;
+  for (int p = 0; p < g && !merged; p++)
     v[p] = p < nq ? res[p / Qm][p % Qm] : Q6_V_vzero();
-  for (int w = 1; w < g; w *= 2) {
+  for (int w = 1; w < g && !merged; w *= 2) {
     for (int i = 0; i < g; i += 2 * w)
       merge(&v[i], &v[i + w], w, 2 * w, &o[i]);
     HVX_Vector *x = v;
     v = o;
     o = x;
   }
-  if (nq < g) { // without the padding: m bytes of each vector appended to the p bytes of acc
-    const HVX_Vector ctl = pack[nl == 2 ? 0 : nq == 24 ? 1 : 2];
+  if (nq == 12) { // without the padding: m bytes of each vector appended to the p bytes of acc
+    const HVX_Vector ctl = pack;
     const int m = 128 / g * nq;
     HVX_Vector acc = Q6_V_vzero();
     int p = 0, k = 0;
@@ -341,18 +518,21 @@ AINL void store_cw(const hi res[][8], int nl, int nb, int16_t *out, uint32_t n, 
     }
     v = o;
   }
+  HVX_Vector sb[2];
+  sb[0] = scr ? scr_load(scr, bit) : Q6_V_vzero();
+  sb[1] = scr && nq > 16 ? scr_load(scr, bit + 1024) : Q6_V_vzero();
   if (n == (uint32_t)nq * 64 && ((uintptr_t)out & 127)) {
     HVX_UVector *d = (HVX_UVector *)out;
     for (int i = 0; i < nq; i++)
-      d[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];
+      d[i] = scr ? descramble(v[i], sb[i >> 4], i) : v[i];
   } else if (n == (uint32_t)nq * 64) {
     HVX_Vector *d = (HVX_Vector *)out;
     for (int i = 0; i < nq; i++)
-      d[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];
+      d[i] = scr ? descramble(v[i], sb[i >> 4], i) : v[i];
   } else {
     HVX_Vector t[32];
     for (int i = 0; i < nq && (uint32_t)i * 64 < n; i++)
-      t[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];
+      t[i] = scr ? descramble(v[i], sb[i >> 4], i) : v[i];
     memcpy(out, t, n * sizeof(*out));
   }
 }
@@ -410,15 +590,25 @@ AINL void window(const target_t *c, int any_wide, const nrh_seed_t *s, int nb, h
 }
 
 // nrh_layer_l1: piecewise-linear LLRs of the MMSE estimate
-AINL void linear(const target_t *c, hv ztr, hv zti, hv zor, hv zoi, int nb, hi res[8])
+AINL void linear_llr(hv estI, hv estQ, hv ga, hv inv, int nb, hi res[8])
 {
-  hv v[2] = {hv_fma(hv_fms(hv_mul(c->a, ztr), c->br, zor), c->bi, zoi), hv_fms(hv_fms(hv_mul(c->a, zti), c->br, zoi), c->bi, zor)};
+  hv v[2] = {estI, estQ};
   for (int b = 0; b < nb; b++)
     for (int q = 0; q < 2; q++) {
       if (b > 0)
         v[q] = hv_sub(hv_set1((float)(1 << (nb - b))), hv_abs(v[q]));
-      res[2 * b + q] = hv_trunc16(nrh_clamp(hv_mul(hv_mul(v[q], c->ga), c->inv.b), hv_set1(32752.0f)));
+      res[2 * b + q] = hv_trunc16(nrh_clamp(hv_mul(hv_mul(v[q], ga), inv), hv_set1(32752.0f)));
     }
+}
+
+AINL void linear(const target_t *c, hv ztr, hv zti, hv zor, hv zoi, int nb, hi res[8])
+{
+  linear_llr(hv_fma(hv_fms(hv_mul(c->a, ztr), c->br, zor), c->bi, zoi),
+             hv_fms(hv_fms(hv_mul(c->a, zti), c->br, zoi), c->bi, zor),
+             c->ga,
+             c->inv.b,
+             nb,
+             res);
 }
 
 AINL void detect(const target_t *c, int any_wide, hv ztr, hv zti, hv zor, hv zoi, int nb, int mode, hi res[8])
@@ -486,7 +676,18 @@ AINL void run_deflated(const irx_hvx_job_t *j, int nl, int nb, int mode)
       y[a][1] = hv_cvt(y1);
     }
     hi res[4][8];
-    for (int t = 0; t < nl; t++) {
+    for (int t = 0; t < nl && mode == NRH_L1; t++) {
+      const linear_t *w = (const linear_t *)j->prep + re / NRH_N * nl + t;
+      hv z[2] = {Q6_V_vzero(), Q6_V_vzero()};
+      for (int a = 0; a < nb_rx; a++) {
+        z[0] = hv_fms(hv_fma(z[0], w->w[a][0], y[a][0]), w->w[a][1], y[a][1]);
+        z[1] = hv_fma(hv_fma(z[1], w->w[a][0], y[a][1]), w->w[a][1], y[a][0]);
+      }
+      if (rot)
+        rotate(z, cr, ci);
+      linear_llr(z[0], z[1], w->ga, w->inv, nb, res[t]);
+    }
+    for (int t = 0; t < nl && mode != NRH_L1; t++) {
       hv z[2][2];
       z[0][0] = z[0][1] = z[1][0] = z[1][1] = Q6_V_vzero();
       for (int a = 0; a < nb_rx; a++)
