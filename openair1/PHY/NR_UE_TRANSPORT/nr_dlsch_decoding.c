@@ -77,7 +77,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
   AssertFatal(dmrs_Type == 0 || dmrs_Type == 1, "Illegal dmrs_type %d\n", dmrs_Type);
   fapi_nr_dl_cw_info_t *cw_info = &dlsch->cw_info;
   NR_DL_UE_HARQ_t *harq_process = &phy_vars_ue->dl_harq_processes[cw_info->tb_idx][dlsch_config->harq_process_nbr];
-  if (harq_process->activated_frame != proc->frame_rx || harq_process->activated_slot != proc->nr_slot_rx) {
+  if (harq_process->tb_seq != dlsch->tb_seq) {
     LOG_W(PHY, "%d.%d DLSCH harq %d late decode aborted, re-armed %d.%d\n",
           proc->frame_rx, proc->nr_slot_rx, harq_pid, harq_process->activated_frame, harq_process->activated_slot);
     return;
@@ -322,8 +322,8 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
 
   if (harq_process->decodeResult) {
     LOG_D(PHY, "%d.%d DLSCH received ok \n", proc->frame_rx, proc->nr_slot_rx);
-    /* Only retire if this decode still owns the PID; a late finish must not idle a newer grant. */
-    if (harq_process->activated_frame == proc->frame_rx && harq_process->activated_slot == proc->nr_slot_rx) {
+    /* Only retire if the PID still has this TB; a late finish must not idle a newer one. */
+    if (harq_process->tb_seq == dlsch->tb_seq) {
       harq_process->status = NR_SCH_IDLE;
     } else {
       LOG_W(PHY, "%d.%d DLSCH harq %d decoded ok but re-armed %d.%d, not retiring\n",
