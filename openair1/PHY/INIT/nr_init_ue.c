@@ -310,9 +310,12 @@ void free_nr_ue_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors)
       // llr_dev[c] is the device alias of llr[c], not a separate allocation
       gpuFreeHost(buffers[i].llr[c]);
 #else
-      free_and_zero(buffers[i].llr[c]);
+      nr_irx_free_rx_buffer(buffers[i].llr[c]);
+      buffers[i].llr[c] = NULL;
 #endif
     }
+    nr_irx_free_rx_buffer(buffers[i].rxdataF);
+    buffers[i].rxdataF = NULL;
     free_and_zero(buffers[i].scramble);
   }
 }
@@ -453,10 +456,12 @@ void nr_init_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors, const NR_DL
       buffers[i].llr[c] = gpuHostAlloc_or_fail((66 * 3 * NR_MAX_BLOCK_LENGTH) * sizeof(int16_t), gpuHostAllocMapped);
       buffers[i].llr_dev[c] = gpuHostGetDevicePointer_or_fail(buffers[i].llr[c]);
 #else
-      buffers[i].llr[c] = malloc16(llr_buf_max * sizeof(int16_t));
+      buffers[i].llr[c] = nr_irx_alloc_rx_buffer(llr_buf_max * sizeof(int16_t));
 #endif
     }
     buffers[i].llr[1] = NULL;
+    // 64 bytes: vector loads past the end
+    buffers[i].rxdataF = nr_irx_alloc_rx_buffer(fp->nb_antennas_rx * fp->samples_per_slot_wCP * sizeof(c16_t) + 64);
     buffers[i].scramble = malloc16(ceil_mod(llr_buf_max, 32) * sizeof(int16_t)); // whole words of the Gold sequence
   }
 }

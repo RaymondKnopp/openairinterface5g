@@ -83,7 +83,12 @@ static void prefetch_job(int n)
   if (re >= end)
     return;
   const uint64_t w = (end - re < JOB_RE ? end - re : JOB_RE) * sizeof(*p);
-  Q6_l2fetch_AP((void *)(p + re), (uint64_t)(stride * sizeof(*p)) << 32 | w << 16 | rows);
+  if (stride * sizeof(*p) < 1 << 16) {
+    Q6_l2fetch_AP((void *)(p + re), (uint64_t)(stride * sizeof(*p)) << 32 | w << 16 | rows);
+    return;
+  }
+  for (uint32_t r = 0; r < rows; r++) // the stride has 16 bits: rows of rxdataF one by one
+    Q6_l2fetch_AP((void *)(p + (size_t)r * stride + re), w << 32 | w << 16 | 1);
 }
 
 static void pool_body(void *arg)
@@ -189,9 +194,15 @@ static int pool_start(void)
   return -1;
 }
 
-static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
+static void *start_of(const struct dspqueue_buffer *b) // of the whole buffer
 {
-  const irx_hex_ctl_t *ctl = b[IRX_HEX_BUF_CTL].ptr;
+  return (uint8_t *)b->ptr - b->offset;
+}
+
+// base: IRX_HEX_BUF_* buffers
+static int run_batch(const irx_hex_req_t *r, void *const *base)
+{
+  const irx_hex_ctl_t *ctl = base[IRX_HEX_BUF_CTL];
   g_batch.kernel = irx_hvx_kernel(r->nb_layers, r->mod_order, r->detector);
   if (!g_batch.kernel || r->nb_rx < 1 || r->nb_rx > (r->nb_layers == 2 ? 8 : IRX_HVX_MAX_RX_DEFL)
       || r->sym0 + r->nsym > IRX_HEX_MAX_SYM)
@@ -212,7 +223,7 @@ static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
     irx_hvx_prep_job_t *p = &g_batch.est[e];
     if (e == g_batch.nest) {
       key[g_batch.nest++] = m->ch;
-      *p = (irx_hvx_prep_job_t){.ch = (const irx_c16_t *)b[IRX_HEX_BUF_CH].ptr + m->ch,
+      *p = (irx_hvx_prep_job_t){.ch = (const irx_c16_t *)base[IRX_HEX_BUF_CH] + m->ch,
                                 .ch_stride = m->ch_stride,
                                 .nb_layers = r->nb_layers,
                                 .nb_rx = r->nb_rx,
@@ -225,7 +236,7 @@ static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
     p->re1 = m->length > p->re1 ? m->length : p->re1; // the end of the estimate, here
     max_len = m->length > max_len ? m->length : max_len;
     g_batch.of[s] = e;
-    g_batch.sym[s] = (irx_hvx_job_t){.rx = (const irx_c16_t *)b[IRX_HEX_BUF_RX].ptr + m->rx,
+    g_batch.sym[s] = (irx_hvx_job_t){.rx = (const irx_c16_t *)base[m->in_place ? IRX_HEX_BUF_RXDATAF : IRX_HEX_BUF_RX] + m->rx,
 
                                      .stride = m->stride,
                                      .length = m->length,
@@ -234,7 +245,7 @@ static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
                                      .cpe_i = m->cpe_i,
                                      .scramble = r->has_scramble ? ctl->scramble : NULL,
                                      .scr_bit = m->scr_bit,
-                                     .llr = (int16_t *)b[IRX_HEX_BUF_LLR].ptr + m->llr};
+                                     .llr = (int16_t *)base[IRX_HEX_BUF_LLR] + m->llr};
     g_batch.first[s + 1] = g_batch.first[s] + (m->length + JOB_RE - 1) / JOB_RE;
   }
   g_batch.chunks = (max_len + JOB_RE - 1) / JOB_RE;
@@ -284,9 +295,9 @@ AEEResult irx_hexagon_worker(remote_handle64 h, uint64 queue_id)
   uint32_t spins = 0;
   while (1) {
     irx_hex_req_t r;
-    struct dspqueue_buffer b[IRX_HEX_NUM_BUFS];
+    struct dspqueue_buffer b[IRX_HEX_MAX_PART];
     uint32_t flags, nb = 0, len = 0;
-    err = dspqueue_read_noblock(q, &flags, IRX_HEX_NUM_BUFS, &nb, b, sizeof(r), &len, (uint8_t *)&r);
+    err = dspqueue_read_noblock(q, &flags, IRX_HEX_MAX_PART, &nb, b, sizeof(r), &len, (uint8_t *)&r);
     if (err == AEE_EWOULDBLOCK) {
       if (++spins >= 200000) {
         spins = 0;
@@ -299,21 +310,28 @@ AEEResult irx_hexagon_worker(remote_handle64 h, uint64 queue_id)
     if (err || r.type == IRX_HEX_MSG_STOP)
       break;
     irx_hex_resp_t resp = {.type = IRX_HEX_MSG_DONE, .seq = r.seq, .version = IRX_HEX_VERSION};
-    if (r.type != IRX_HEX_MSG_BATCH || nb != IRX_HEX_NUM_BUFS) {
+    struct dspqueue_buffer o[IRX_HEX_MAX_LLR_PART];
+    uint32_t nb_o = 0;
+    if (r.type != IRX_HEX_MSG_BATCH || !r.nb_llr || !(r.nb_rx_staged + r.nb_rxdataF)
+        || r.nb_llr > IRX_HEX_MAX_LLR_PART || nb != 2u + r.nb_llr + r.nb_rx_staged + r.nb_rxdataF) {
       resp.status = AEE_EBADPARM;
-      nb = 0;
     } else {
-      resp.status = run_batch(&r, b);
+      const uint32_t rx = 2 + r.nb_llr, rxdataF = rx + r.nb_rx_staged;
+      void *const base[IRX_HEX_NUM_BUFS + 1] = {[IRX_HEX_BUF_CH] = start_of(&b[0]),
+                                            [IRX_HEX_BUF_CTL] = start_of(&b[1]),
+                                            [IRX_HEX_BUF_LLR] = start_of(&b[2]),
+                                            [IRX_HEX_BUF_RX] = r.nb_rx_staged ? start_of(&b[rx]) : NULL,
+                                                [IRX_HEX_BUF_RXDATAF] = r.nb_rxdataF ? start_of(&b[rxdataF]) : NULL};
+      resp.status = run_batch(&r, base);
+      for (; nb_o < r.nb_llr; nb_o++) {
+        o[nb_o] = b[2 + nb_o];
+        o[nb_o].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
+      }
     }
     resp.busy_us = g_batch.busy_us;
     resp.vtcm = g_vtcm != 0;
     resp.wall_us = (uint32_t)(HAP_perf_get_time_us() - last);
-    // the buffer from its mapped address on: the host's invalidation does not resolve an address inside the mapping
-    struct dspqueue_buffer o = {.fd = b[IRX_HEX_BUF_LLR].fd,
-                                .ptr = b[IRX_HEX_BUF_LLR].ptr,
-                                .size = b[IRX_HEX_BUF_LLR].size,
-                                .flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT};
-    err = dspqueue_write(q, 0, nb ? 1 : 0, &o, sizeof(resp), (const uint8_t *)&resp, DSPQUEUE_TIMEOUT_NONE);
+    err = dspqueue_write(q, 0, nb_o, o, sizeof(resp), (const uint8_t *)&resp, DSPQUEUE_TIMEOUT_NONE);
     if (err)
       break;
   }

@@ -487,7 +487,8 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   int16_t *llr,
                                   c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
                                   freq_alloc_bitmap_t *freq_alloc,
-                                  const int16_t *scramble)
+                                  const uint32_t *gold, // of the codeword, 1 bit per LLR
+                                  int nb_gold_words)
 {
   int frame_rx = proc->frame_rx;
   int nr_slot_rx = proc->nr_slot_rx;
@@ -668,7 +669,15 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
       LOG_E(NR_PHY, "%d.%d PDSCH inner RX offload failed, symbols processed on the CPU\n", frame_rx, nr_slot_rx);
   }
   int16_t *llr_out = llr;
-  const int16_t *scramble_out = scramble; // this symbol's slice of the codeword descrambling sequence
+  const int16_t *scramble_out = scratch->scramble; // this symbol's slice of the codeword descrambling sequence
+  if (irx_ret != 0) {
+    // Precompute the codeword descrambling sequence (+-1 per bit) once for this slot so the demod
+    // folds it into the LLR store per symbol (symmetric with the gNB PUSCH), replacing the
+    // whole-codeword unscrambling pass before decoding. The offload module uses the packed bits.
+    start_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
+    nr_codeword_unscrambling_expand(gold, nb_gold_words, scratch->scramble);
+    stop_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
+  }
   for (int m = dlschCfg->start_symbol; irx_ret != 0 && m < (dlschCfg->number_symbols + dlschCfg->start_symbol); m++) {
     // Symbol fully occupied by DMRS with no multiplexed data (e.g. DMRS Type 1 with
     // n_dmrs_cdm_groups == 2): skip the call entirely, nr_rx_pdsch would just report 0 REs.
@@ -1314,7 +1323,8 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 
   bool slot_fep_map[14] = {0};
   const uint32_t rxdataF_sz = ue->frame_parms.samples_per_slot_wCP;
-  __attribute__ ((aligned(32))) c16_t rxdataF[ue->frame_parms.nb_antennas_rx][rxdataF_sz];
+  // the actor's: in memory the inner-RX offload module reads in place, if it has any
+  c16_t(*rxdataF)[rxdataF_sz] = (c16_t(*)[rxdataF_sz])ue->pdsch_scratch[proc->nr_slot_rx % ue->pdsch_num_actors].rxdataF;
 
   // do procedures for CSI-IM
   if (phy_data->csiim_vars.active == 1) {
@@ -1423,21 +1433,15 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
                      dlsch->cw_info.Nl);
     const uint32_t rx_llr_buf_sz = ALIGNARRAYSIZE(G, 32); // each LLR is 2 bytes hence 64 byte aligned
 
-    // Precompute the codeword descrambling sequence (+-1 per bit) once for this slot so the demod
-    // folds it into the LLR store per symbol (symmetric with the gNB PUSCH), replacing the
-    // whole-codeword unscrambling pass before decoding; q: the codeword (TS 38.211 §7.3.1.1).
-    int16_t *scramble = ue->pdsch_scratch[actor_idx_llr].scramble;
-    start_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
+    // descrambling sequence; c: the codeword (TS 38.211 §7.3.1.1)
     const int nb_words = (G + 31) / 32;
-    nr_codeword_unscrambling_expand(gold_cache((dlsch->rnti << 15) + (c << 14) + dlsch_config->dlDataScramblingId, nb_words),
-                                    nb_words,
-                                    scramble);
-    stop_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
+    const uint32_t *gold = gold_cache((dlsch->rnti << 15) + (c << 14) + dlsch_config->dlDataScramblingId, nb_words);
 
     // dlsch_harq contains the previous transmissions data for this harq pid
     NR_DL_UE_HARQ_t *harq = &ue->dl_harq_processes[dlsch->cw_info.tb_idx][dlsch_config->harq_process_nbr];
     // it returns -1 in case of internal failure, or 0 in case of normal result
-    int ret_pdsch = nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, &freq_alloc, scramble);
+    int ret_pdsch =
+        nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, &freq_alloc, gold, nb_words);
     TracyCPlot("pdsch mcs", dlsch->cw_info.mcs);
 
     UEscopeCopy(ue, pdschLlr, llr[c], sizeof(int16_t), 1, G, 0);

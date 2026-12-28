@@ -574,7 +574,7 @@ static void irx_slot_leave(void)
 /* PDSCH inner RX of the slot on the inner-RX offload module (nr_inner_rx_offload.h), as the CPU path of
  * nr_ue_pdsch_procedures() would run it symbol by symbol with nr_rx_pdsch(): 1 or 2 layers on a contiguous allocation,
  * all data symbols in one batch. The output shift is the CPU path's (the first data symbol's channel level); the RX of
- * each symbol is gathered into the module's staging (rxdataF is per slot on the UE), the channel estimates staged once
+ * each symbol is read in place, or gathered into the module's staging if it does not have rxdataF mapped, the channel estimates staged once
  * per DMRS symbol, the descrambling bits packed from the codeword's Gold sequence. Returns 0 when the module wrote the
  * codeword LLRs, 1 when it does not take this PDSCH, -1 when its run failed (the CPU path then runs). */
 int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
@@ -648,6 +648,7 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
 
   const int start_re = (freq_alloc->first_rb + dlsch_config->BWPStart) * NR_NB_SC_PER_RB;
   nr_irx_sym_t sym[NR_IRX_MAX_SYM];
+  const bool in_place = irx->register_host(rxdataF, sizeof(*rxdataF) * nbRx) == 0;
   int ch_symbol[NR_IRX_MAX_CH], nb_ch = 0, n = 0;
   uint32_t bit0 = 0;
   int ret = 0;
@@ -681,9 +682,9 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
                (const c16_t *)dl_ch_estimates[r] + dmrs * fp->ofdm_symbol_size,
                sizeof(*ch) * nb_re_alloc);
     }
-    // the data REs of each antenna, gathered into the RX staging
+    // the data REs of each antenna: read in place, or gathered into the RX staging
     c16_t *rx = irx->staging(ctx, n, NR_IRX_STAGING_RX);
-    for (int a = 0; a < nbRx; a++) {
+    for (int a = 0; a < nbRx && !in_place; a++) {
       const c16_t *src = rxdataF[a] + m * fp->ofdm_symbol_size + start_re;
       c16_t *dst = rx + (size_t)a * rx_size_symbol;
       if (!nb_map)
@@ -702,6 +703,8 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
                               .stride = rx_size_symbol,
                               .ch_stride = rx_size_symbol,
                               .cpe = cpe[m]};
+    for (int a = 0; a < nbRx && in_place; a++)
+      sym[n - 1].rx_ant[a] = rxdataF[a] + m * fp->ofdm_symbol_size + start_re;
     bit0 += len * nl * qm;
   }
   if (ret == 0 && n > 0) {
@@ -716,11 +719,14 @@ int nr_pdsch_irx_offload(PHY_VARS_NR_UE *ue,
                                .detector = nr_irx_detector(mimo_rx),
                                .output_shift = log2_maxh,
                                .lambda = nl > 1 ? nr_2layer_seed_lambda(nvar, log2_maxh) : 0};
-    // one slot after the other: interleaved on the device, both would finish late
+    // one slot after the other, unless the module says it can do better: interleaved on the device, both would finish late
     static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&run_lock);
+    const bool parallel = irx->parallel && irx->parallel();
+    if (!parallel)
+      pthread_mutex_lock(&run_lock);
     ret = irx->run(ctx, sym, n, &p) == 0 ? 0 : -1;
-    pthread_mutex_unlock(&run_lock);
+    if (!parallel)
+      pthread_mutex_unlock(&run_lock);
   }
   irx->release(ctx);
   irx_slot_leave();

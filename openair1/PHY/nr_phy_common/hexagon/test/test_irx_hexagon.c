@@ -20,6 +20,9 @@
 
 int nr_irx_init(uint32_t, int, int);
 int nr_irx_shutdown(void);
+void *nr_irx_alloc_host(size_t);
+int nr_irx_free_host(void *);
+int nr_irx_register_host(const void *, size_t);
 nr_irx_ctx_t *nr_irx_acquire(void);
 void nr_irx_release(nr_irx_ctx_t *);
 void *nr_irx_staging(nr_irx_ctx_t *, int, int);
@@ -45,6 +48,49 @@ static double now(void)
 #define NSYM 12
 #define NRE (273 * 12)
 #define STRIDE 3280
+
+// the batch again with the RX in rows of rxdataF and the LLRs one symbol after the other, both in alloc_host memory;
+// full: without the symbols that have an RE map, the RX is read in place. The LLRs have to be those of cw
+#define FFT 4096
+static int in_place(nr_irx_ctx_t *x, const nr_irx_sym_t *sym, const nr_irx_params_t *p, const int16_t *cw, size_t cw_step, bool full)
+{
+  const int llr_re = p->nb_layers * p->mod_order;
+  c16_t *rxd = nr_irx_alloc_host(sizeof(c16_t) * p->nb_rx * NSYM * FFT);
+  int16_t *llr = nr_irx_alloc_host(sizeof(int16_t) * (NSYM + 1) * NRE * llr_re);
+  c16_t *src = malloc(sizeof(c16_t) * NSYM * p->nb_rx * STRIDE); // the module gathers into the staging
+  for (int k = 0; k < NSYM; k++)
+    memcpy(src + k * p->nb_rx * STRIDE, sym[k].rxF, sizeof(c16_t) * p->nb_rx * STRIDE);
+  int bad = !rxd || !llr || nr_irx_register_host(rxd, sizeof(c16_t) * p->nb_rx * NSYM * FFT) != 0;
+  for (int run = 0; run < 20 && !bad; run++) {
+    nr_irx_sym_t s2[NSYM];
+    int n = 0, of[NSYM];
+    int16_t *out = llr;
+    memset(rxd, run, sizeof(c16_t) * p->nb_rx * NSYM * FFT);
+    memset(llr, 0x55, sizeof(int16_t) * NSYM * NRE * llr_re);
+    for (int k = run % 5; k < NSYM; k++) { // the split between the DSPs at different places
+      if (full && sym[k].re_map)
+        continue;
+      s2[n] = sym[k];
+      for (int a = 0; a < p->nb_rx; a++) {
+        c16_t *row = rxd + (a * NSYM + k) * FFT + run % 3 * 12;
+        for (uint32_t i = 0; i < sym[k].length; i++)
+          row[sym[k].re_map ? sym[k].re_map[i] : i] = src[(k * p->nb_rx + a) * STRIDE + i];
+        s2[n].rx_ant[a] = row;
+      }
+      s2[n].rxF = NULL;
+      s2[n].llr_cw = out;
+      out += sym[k].length * llr_re;
+      of[n++] = k;
+    }
+    bad = nr_irx_run(x, s2, n, p) != 0;
+    for (int i = 0; i < n && !bad; i++)
+      bad = memcmp(s2[i].llr_cw, cw + of[i] * cw_step, sizeof(int16_t) * s2[i].length * llr_re) != 0;
+  }
+  free(src);
+  nr_irx_free_host(rxd);
+  nr_irx_free_host(llr);
+  return bad;
+}
 
 int main(int argc, char **argv)
 {
@@ -154,6 +200,7 @@ int main(int argc, char **argv)
             tmin = t < tmin ? t : tmin;
           }
         }
+        const bool direct = !r && !in_place(x, sym, &p, cw1, llr_max, true) && !in_place(x, sym, &p, cw1, llr_max, false);
         nr_irx_release(x);
         long d1 = 0, big = 0, maxd = 0, flips = 0, ec = 0, ed = 0;
         double sr = 0;
@@ -175,12 +222,13 @@ int main(int argc, char **argv)
           }
         }
         const bool same = !memcmp(cw, cw1, NSYM * llr_max * 2);
-        const int bad = r || !same || ed > ec + ec / 50 + 5;
+        const int bad = r || !same || !direct || ed > ec + ec / 50 + 5;
         fails += bad;
         printf(
             "%s %dL %3dQAM %-5s %d Rx: %u LLRs, mean |LLR| %.0f, off by > 1: %.2f%%, by > 3%%: %ld, max %ld, sign flips %ld; "
             "MSB errors CPU %ld DSP %ld | DSP %.0f us (min %.0f), CPU 1 thread %.0f\n",
-            !same ? "FAIL (runs differ)"
+            !same    ? "FAIL (runs differ)"
+            : !direct ? "FAIL (in place)"
             : bad ? "FAIL"
                   : "ok  ",
             nl,

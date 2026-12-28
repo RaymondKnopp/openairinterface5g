@@ -58,6 +58,7 @@ static int irx_dlopen(void)
   // optional entry points (the library is loaded RTLD_GLOBAL)
   lib.submit = (nr_irx_submit_t *)dlsym(RTLD_DEFAULT, "nr_irx_submit");
   lib.flush = (nr_irx_flush_t *)dlsym(RTLD_DEFAULT, "nr_irx_flush");
+  lib.parallel = (nr_irx_parallel_t *)dlsym(RTLD_DEFAULT, "nr_irx_parallel");
   if (!lib.submit || !lib.flush)
     lib.submit = NULL, lib.flush = NULL;
   lib_state = 1;

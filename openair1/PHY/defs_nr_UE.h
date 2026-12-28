@@ -495,6 +495,7 @@ typedef struct PHY_VARS_NR_UE_s {
   struct pdsch_scratch_s {
     int32_t *pdsch_dl_ch_estimates; // [nb_antennas_rx*NR_MAX_NB_LAYERS][pdsch_est_size]
     int16_t *llr[2];               // [2 codewords][llr_buf_max]
+    c16_t *rxdataF;                // [nb_antennas_rx][samples_per_slot_wCP] of the slot, where the inner-RX module can read it
     int16_t *scramble;             // [llr_buf_max] precomputed +-1 descrambling sequence (per slot)
 #ifdef LDPC_CUDA
     // gpu mapped version (gpuHostGetDevicePointer), typically the same for Jetson/GH/GB

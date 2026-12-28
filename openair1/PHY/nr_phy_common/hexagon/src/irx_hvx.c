@@ -341,7 +341,11 @@ AINL void store_cw(const hi res[][8], int nl, int nb, int16_t *out, uint32_t n, 
     }
     v = o;
   }
-  if (n == (uint32_t)nq * 64) {
+  if (n == (uint32_t)nq * 64 && ((uintptr_t)out & 127)) {
+    HVX_UVector *d = (HVX_UVector *)out;
+    for (int i = 0; i < nq; i++)
+      d[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];
+  } else if (n == (uint32_t)nq * 64) {
     HVX_Vector *d = (HVX_Vector *)out;
     for (int i = 0; i < nq; i++)
       d[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];

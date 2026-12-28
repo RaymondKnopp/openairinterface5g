@@ -89,6 +89,8 @@ typedef int(nr_irx_submit_t)(nr_irx_ctx_t *ctx, const nr_irx_sym_t *sym, int nsy
 /// optional, synchronous: the batches submitted to ctx[0..n), together where the module can (one accelerator run per slot
 /// instead of one per PUSCH); ret[i]: run's result for ctx[i] (0 also without a submitted batch). 0 if all succeeded
 typedef int(nr_irx_flush_t)(nr_irx_ctx_t *const *ctx, int n, int *ret);
+/// optional: true if runs of different contexts can proceed side by side; without it the UE gives the module one slot at a time
+typedef bool(nr_irx_parallel_t)(void);
 /// makes [ptr, ptr + bytes) readable by the module (rxdataF), idempotent for a registered ptr: 0 when registered (rx_ant
 /// may point into it), 1 when the module reads extracted RX in the RX staging faster, < 0 on error
 typedef int(nr_irx_register_host_t)(const void *ptr, size_t bytes);
@@ -112,6 +114,7 @@ typedef struct {
   nr_irx_free_host_t *free_host;
   nr_irx_submit_t *submit;
   nr_irx_flush_t *flush;
+  nr_irx_parallel_t *parallel;
 } nr_irx_interface_t;
 
 /// Initializes the module named by loader.inner_rx.shlibversion (loaded at its first use, once per process) for at least
