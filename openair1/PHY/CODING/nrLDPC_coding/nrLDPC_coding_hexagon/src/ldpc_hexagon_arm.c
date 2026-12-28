@@ -22,6 +22,7 @@
 #include "ldpc_hexagon.h" // qaic-generated from ldpc_hexagon.idl
 #include "ldpc_hexagon_queue.h" // dspqueue packet format
 #include "ldpc_hexagon_batch.h" // TB-level batch API
+#include "AEEStdErr.h"
 #include "remote.h" // CDSP_DOMAIN_ID, fastrpc_mmap/munmap
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -1360,8 +1361,8 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
    * offload came to read a mix of stale cache and fresh DDR, which cost days:
    * the first dispatch after init was always right and every later one was
    * subtly wrong, in a way that moved with timing. */
-  bufs[0].fd = g_batch_llr_fd;
-  bufs[0].ptr = g_batch_llr;
+  bufs[0].fd = b->cw ? b->cw_fd : g_batch_llr_fd;
+  bufs[0].ptr = b->cw ? (void *)b->cw : (void *)g_batch_llr;
   /* prep-on-DSP sends the TB codeword (int16) once; otherwise C prepped
    * int8 blocks at llr_stride each. */
   bufs[0].size = b->prep_on_dsp ? (uint32_t)b->G * (uint32_t)sizeof(int16_t) : (uint32_t)b->C * LDPC_HEX_BATCH_LLR_STR;
@@ -1721,6 +1722,38 @@ int ldpc_hex_batch_run(const ldpc_hex_batch_t *b, uint8_t *iters)
   if (resp.batch_us > g_batch_wall_max_us)
     g_batch_wall_max_us = resp.batch_us;
   return 0;
+}
+
+int ldpc_hex_batch_shared(const int16_t *llr)
+{
+  static struct {
+    const void *p;
+    int fd;
+  } seen[64]; /* called under the decoder lock */
+  static int nb_seen;
+  if (!g_batch_mapped)
+    return -1;
+  const int fd = rpcmem_to_fd((void *)llr);
+  if (fd < 0)
+    return -1;
+  for (int i = 0; i < nb_seen; i++)
+    if (seen[i].p == llr && seen[i].fd == fd)
+      return fd;
+  if (nb_seen == (int)(sizeof(seen) / sizeof(seen[0])))
+    return -1;
+  const off_t size = lseek(fd, 0, SEEK_END); /* a dma-buf */
+  if (size <= 0)
+    return -1;
+  for (int d = 0; d < g_ndev; d++) {
+    const int e = fastrpc_mmap(d ? CDSP1_DOMAIN_ID : g_domain, fd, (void *)llr, 0, size, FASTRPC_MAP_FD);
+    if (e && e != AEE_EALREADY) {
+      fprintf(stderr, "ldpc_hexagon: LLR buffer not mapped (0x%x), copied\n", (unsigned)e);
+      return -1;
+    }
+  }
+  seen[nb_seen].p = llr;
+  seen[nb_seen++].fd = fd;
+  return fd;
 }
 
 int ldpc_hex_batch_cw(int16_t **cw, uint32_t *max_g)

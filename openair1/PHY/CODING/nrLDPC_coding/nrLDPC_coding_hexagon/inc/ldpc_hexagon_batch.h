@@ -58,11 +58,17 @@ typedef struct {
   uint32_t tbslbrm;
   uint32_t harq_pid; /* harq_unique_pid, selects this TB's persistent `d` */
   uint32_t G; /* codeword LLRs supplied when prep_on_dsp */
+  const int16_t *cw; /* where they are (ldpc_hex_batch_shared()), NULL: in the buffer of ldpc_hex_batch_cw() */
+  int cw_fd;
 } ldpc_hex_batch_t;
 
 /* Where to write the codeword LLRs when prep_on_dsp is set. Capacity in int16
  * entries is returned in *max_g. */
 int ldpc_hex_batch_cw(int16_t **cw, uint32_t *max_g);
+
+/* File descriptor of a codeword buffer the DSPs can read in place: llr is the start of an rpcmem allocation (the inner-RX
+ * module's, for the receiver to write the LLRs where they are decoded). Mapped at its first use; -1: copy it. */
+int ldpc_hex_batch_shared(const int16_t *llr);
 
 /* Shared buffers, valid after a successful LDPCinit(). The input holds C
  * segments at *llr_stride bytes; the output C segments at *out_stride bytes of

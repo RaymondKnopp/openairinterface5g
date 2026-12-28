@@ -558,8 +558,12 @@ static int32_t decode_slot(nrLDPC_slot_decoding_parameters_t *slot)
     if (idle && dsp_prep && prep_fits) {
       int16_t *cw = NULL;
       uint32_t max_g = 0;
-      if (ldpc_hex_batch_cw(&cw, &max_g) == 0 && tb->G <= max_g) {
-        memcpy(cw, tb->llr, (size_t)tb->G * sizeof(int16_t));
+      b.cw_fd = ldpc_hex_batch_shared(tb->llr);
+      if (b.cw_fd >= 0 || (ldpc_hex_batch_cw(&cw, &max_g) == 0 && tb->G <= max_g)) {
+        if (b.cw_fd >= 0)
+          b.cw = tb->llr;
+        else
+          memcpy(cw, tb->llr, (size_t)tb->G * sizeof(int16_t));
         b.prep_on_dsp = 1;
         b.Qm = tb->Qm;
         b.rv_index = tb->rv_index;
