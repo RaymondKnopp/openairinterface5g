@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-CSSL-1.0
+//
+// FastRPC interface of the Hexagon inner-RX module: opens the session and runs the worker, which takes its batches
+// from a dspqueue (irx_hexagon_msg.h) until it reads a stop message.
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface irx_hexagon : remote_handle64 {
+    AEEResult worker(in uint64 queue_id);
+};

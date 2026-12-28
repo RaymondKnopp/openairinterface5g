@@ -135,6 +135,13 @@ if (ENABLE_PHY_OPENCL)
   endforeach()
 endif()
 
+# Hexagon inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _hexagon): the 2-layer 64 / 256QAM
+# receivers on the compute DSPs of Qualcomm SoCs
+add_boolean_option(ENABLE_PHY_HEXAGON OFF "Build the Hexagon NR inner-RX offload module" OFF)
+if (ENABLE_PHY_HEXAGON)
+  add_subdirectory(hexagon)
+endif()
+
 # AIE inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _aie): the single-layer and the
 # 2-layer QPSK / 16QAM receivers on the XDNA NPU of Ryzen AI (gpu/aie/README.md). The NPU binaries (nr_irx_aie/irx<nrx>l<layers>c<cols>r<rows>.xclbin and the
 # instruction stream aiecc generates with it) are built with mlir-aie (IRON + Peano) from AIE_MLIR_AIE_DIR, a checkout set up with utils/quick_setup.sh.
