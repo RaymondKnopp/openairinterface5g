@@ -1,15 +1,15 @@
 /*
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  *
- * 2-layer 64/256QAM inner RX on HVX, 64 REs at a time. irx_hvx_prep: what depends on the channel estimate alone (matched
- * filter, Gram, the divisions of the detector), once per estimate. The kernels: matched filter of a symbol, detector
- * (nr_lbest_f16_core.h), layer demap and
- * descrambling. No VTCM, which the LDPC decoder may hold.
+ * 2- to 4-layer 64/256QAM inner RX on HVX, 64 REs at a time. irx_hvx_prep: what depends on the channel estimate alone
+ * (matched filter or deflation filters, Gram, the divisions of the detector), once per estimate. The kernels: filters
+ * applied to a symbol, 2-layer detector (nr_lbest_f16_core.h) for each layer, layer demap and descrambling.
  */
 
 #include <string.h>
 #include "nrh_hvx_layer.h"
 #include "nr_lbest_f16_core.h"
+#include "irx_defl.h"
 #include "irx_hvx.h"
 
 #define AINL static inline __attribute__((always_inline))
@@ -27,32 +27,65 @@ AINL void load_c16(const irx_c16_t *p, hi *re, hi *im)
   *im = Q6_V_hi_W(d);
 }
 
-// one block of REs of a channel estimate. Units: 2^k of the int16 compensation units per RE, max(P0, P1) in [8, 16)
-struct irx_hvx_prep {
+// 2-layer problem of a target layer t, o the other layer, rho = h_t^H h_o: what the detector needs of the channel.
+// Units: 2^k of the int16 compensation units per RE, max(P_t, P_o) in [8, 16)
+typedef struct {
+  hv hPt, hPo; // P / 2
+  hv rr, ri; // rho
+  hv a, br, bi; // unbiased MMSE estimate of the levels: a z_t - b z_o
+  hv sl; // sqrt(K) / P_o
+  hv ga; // Peff / (2 K), times the first factor of the LLR scale for the MMSE LLRs
+  hsc inv; // back to the int16 units
+  HVX_Vector wide; // lanes of the REs that take the full grid
+} target_t;
+
+// one block of REs of a channel estimate, 2 layers
+typedef struct {
   hv S; // scale of the received samples
   hv f[2][8][2]; // conj(h) scaled, [layer][antenna]
-  // per target layer t, o the other one, rho = h_t^H h_o
-  struct {
-    hv hPt; // P_t / 2
-    hv ri; // Im rho (Re rho: rr)
-    hv a, br, bi; // unbiased MMSE estimate of the levels: a z_t - b z_o
-    hv sl; // sqrt(K) / P_o
-    hv ga; // Peff / (2 K), times the first factor of the LLR scale for the MMSE LLRs
-    HVX_Vector wide; // lanes of the REs that take the full grid
-  } t[2];
-  hv rr;
-  hsc inv; // back to the int16 units
-};
+  target_t t[2];
+} prep2_t;
 
-size_t irx_hvx_prep_size(void)
+// target layer of 3 or 4: z_t = sum f[a][0] y_a, z_o = sum f[a][1] y_a, the other layers projected out
+typedef struct {
+  hv f[IRX_HVX_MAX_RX_DEFL][2][2];
+  target_t t;
+} deflated_t;
+
+size_t irx_hvx_prep_size(int nb_layers)
 {
-  return sizeof(struct irx_hvx_prep);
+  return nb_layers == 2 ? sizeof(prep2_t) : nb_layers * sizeof(deflated_t);
 }
 
-AINL int prep_block(const irx_hvx_prep_job_t *j, uint32_t re, int nb, const hlam_t *lp, struct irx_hvx_prep *o)
+// the channel's part of nrh_seed; lam: lambda in the units of k. True if some REs take the full grid
+AINL int prep_target(hv Pt, hv Po, hv rr, hv ri, hi k, const hlam_t *lp, int nb, int mode, target_t *o)
+{
+  const float sqK = nb == 3 ? 6.48074069840786f : 13.038404810405298f, K = nb == 3 ? 42.0f : 170.0f;
+  const hv FLOOR = hv_set1(1.0f / 256.0f), ZERO = hv_set1(0.0f), SK = hv_set1(sqK), HALF = hv_set1(0.5f);
+  o->inv = nrh_llr_scale(nb == 3 ? hi_add(k, hi_set1(1)) : k); // 64QAM: with the one-bit cooling of nr_compute_ML_llr
+  const hv lame = hv_fma(hv_lam(lp, k), hv_set1(0.5f * NR_2LAYER_CSI_EPS), hv_add(Pt, Po));
+  const hv P1s = hv_add(Po, lame);
+  const hv rho2 = hv_fma(hv_mul(rr, rr), ri, ri);
+  const hv det = hv_max(hv_sub(hv_mul(Pt, P1s), rho2), FLOOR);
+  const hv idet = hv_div(SK, det);
+  o->hPt = hv_mul(HALF, Pt);
+  o->hPo = hv_mul(HALF, Po);
+  o->rr = rr;
+  o->ri = ri;
+  o->a = hv_mul(P1s, idet);
+  o->br = hv_mul(rr, idet);
+  o->bi = hv_mul(ri, idet);
+  o->sl = hv_sel(hv_eq(Po, ZERO), ZERO, hv_div(SK, Po));
+  const hv g = hv_mul(hv_set1((mode == NRH_L1 ? 2.0f : 0.5f) / K), hv_div(det, hv_max(P1s, FLOOR)));
+  o->ga = mode == NRH_L1 ? hv_mul(g, o->inv.a) : g;
+  const hm w = hv_lt(det, hv_mul(hv_set1(nb == 4 ? NR_LBEST_WIDE_SINR256 : NR_LBEST_WIDE_SINR64), hv_mul(lame, P1s)));
+  o->wide = Q6_V_vand_QR(w, -1);
+  return mode == NRH_WINDOW && hm_any(w);
+}
+
+AINL int prep_block(const irx_hvx_prep_job_t *j, uint32_t re, int nb, const hlam_t *lp, prep2_t *o)
 {
   const int nb_rx = j->nb_rx;
-  const float sqK = nb == 3 ? 6.48074069840786f : 13.038404810405298f, K = nb == 3 ? 42.0f : 170.0f;
   hi h[2][8][2];
   hi m = hi_set1(1);
   for (int l = 0; l < 2; l++)
@@ -86,61 +119,142 @@ AINL int prep_block(const irx_hvx_prep_job_t *j, uint32_t re, int nb, const hlam
   rr = hv_mul(rr, T);
   ri = hv_mul(ri, T);
   o->S = S;
-  o->rr = rr;
-  o->inv = nrh_llr_scale(nb == 3 ? hi_add(k, hi_set1(1)) : k); // 64QAM: with the one-bit cooling of nr_compute_ML_llr
-  int any = 0;
-  // as nrh_seed
-  const hv FLOOR = hv_set1(1.0f / 256.0f), ZERO = hv_set1(0.0f), SK = hv_set1(sqK), HALF = hv_set1(0.5f);
-  const hv lame = hv_fma(hv_lam(lp, k), hv_set1(0.5f * NR_2LAYER_CSI_EPS), hv_add(P[0], P[1]));
-  const hv rho2 = hv_fma(hv_mul(rr, rr), ri, ri);
-  for (int t = 0; t < 2; t++) {
-    const hv Pt = P[t], Po = P[1 - t];
-    const hv P1s = hv_add(Po, lame);
-    const hv det = hv_max(hv_sub(hv_mul(Pt, P1s), rho2), FLOOR);
-    const hv idet = hv_div(SK, det);
-    o->t[t].hPt = hv_mul(HALF, Pt);
-    o->t[t].ri = t ? hv_neg(ri) : ri;
-    o->t[t].a = hv_mul(P1s, idet);
-    o->t[t].br = hv_mul(rr, idet);
-    o->t[t].bi = hv_mul(o->t[t].ri, idet);
-    o->t[t].sl = hv_sel(hv_eq(Po, ZERO), ZERO, hv_div(SK, Po));
-    const hv g = hv_mul(hv_set1((j->mode == NRH_L1 ? 2.0f : 0.5f) / K), hv_div(det, hv_max(P1s, FLOOR)));
-    o->t[t].ga = j->mode == NRH_L1 ? hv_mul(g, o->inv.a) : g;
-    const hm w = hv_lt(det, hv_mul(hv_set1(nb == 4 ? NR_LBEST_WIDE_SINR256 : NR_LBEST_WIDE_SINR64), hv_mul(lame, P1s)));
-    o->t[t].wide = Q6_V_vand_QR(w, -1);
-    if (j->mode == NRH_WINDOW && hm_any(w))
-      any |= 1 << t;
+  int any = prep_target(P[0], P[1], rr, ri, k, lp, nb, j->mode, &o->t[0]);
+  return any | prep_target(P[1], P[0], rr, hv_neg(ri), k, lp, nb, j->mode, &o->t[1]) << 1;
+}
+
+// the even and the odd REs of a block apart: the conversion to FP16 interleaves them again
+typedef struct {
+  dmimo_t m;
+  dcv_t f[4][IRX_HVX_MAX_RX_DEFL]; // conj(h)
+  DV lame;
+} gram_t;
+
+AINL void gram(const irx_hvx_prep_job_t *j, uint32_t re, int nl, gram_t g[2])
+{
+  const int nb_rx = j->nb_rx;
+  const HVX_Vector zero = Q6_V_vzero(), scale = sf_set1(1.0f / (float)(1 << j->output_shift));
+  const HVX_VectorPred qi = Q6_Q_vand_VR(Q6_V_vsplat_R(0xffff0000), -1); // the imaginary parts
+  for (int h = 0; h < 2; h++)
+    for (int l = 0; l < nl; l++) {
+      g[h].m.p[l] = zero;
+      for (int i = l + 1; i < nl; i++)
+        g[h].m.g[l][i] = (dcv_t){zero, zero};
+    }
+  for (int a = 0; a < nb_rx; a++) {
+    HVX_Vector c[4][2];
+    for (int l = 0; l < nl; l++) {
+      const irx_c16_t *p = j->ch + (size_t)(l * nb_rx + a) * j->ch_stride + re;
+      const HVX_VectorPair d = Q6_W_vdeal_VVR(vldu(p + 32), vldu(p), -4);
+      c[l][0] = Q6_V_lo_W(d);
+      c[l][1] = Q6_V_hi_W(d);
+    }
+    for (int h = 0; h < 2; h++)
+      for (int l = 0; l < nl; l++) {
+        const HVX_Vector x = c[l][h];
+        g[h].m.p[l] = sf_add(g[h].m.p[l], sf_from_w(Q6_Vw_vdmpy_VhVh_sat(x, x)));
+        for (int i = l + 1; i < nl; i++) { // conj(x) y: Re = xr yr + xi yi, Im = xr yi - xi yr
+          const HVX_Vector y = c[i][h], s = Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(y, 16), Q6_Vw_vasl_VwR(y, 16));
+          const HVX_Vector ys = Q6_V_vmux_QVV(qi, Q6_Vh_vsub_VhVh_sat(zero, s), s); // yi, -yr
+          g[h].m.g[l][i].r = sf_add(g[h].m.g[l][i].r, sf_from_w(Q6_Vw_vdmpy_VhVh_sat(x, y)));
+          g[h].m.g[l][i].i = sf_add(g[h].m.g[l][i].i, sf_from_w(Q6_Vw_vdmpy_VhVh_sat(x, ys)));
+        }
+        g[h].f[l][a].r = sf_mul(sf_from_w(Q6_Vw_vasr_VwR(Q6_Vw_vasl_VwR(x, 16), 16)), scale);
+        g[h].f[l][a].i = sf_mul(sf_sub(zero, sf_from_w(Q6_Vw_vasr_VwR(x, 16))), scale);
+      }
   }
-  return any;
+  for (int h = 0; h < 2; h++) {
+    DV sum = zero;
+    for (int l = 0; l < nl; l++) {
+      g[h].m.p[l] = sf_mul(g[h].m.p[l], scale);
+      sum = sf_add(sum, g[h].m.p[l]);
+      for (int i = l + 1; i < nl; i++)
+        g[h].m.g[l][i] = dc_scale(g[h].m.g[l][i], scale);
+    }
+    g[h].lame = sf_add(sf_set1(j->lambda), sf_mul(sum, sf_set1(NR_DEFLATION_CSI_EPS / nl)));
+  }
+}
+
+AINL int deflate_target(const irx_hvx_prep_job_t *j, const gram_t g[2], int nl, int t, int nb, const hlam_t *lp, deflated_t *o)
+{
+  const int nb_rx = j->nb_rx;
+  DV f[2][IRX_HVX_MAX_RX_DEFL][4], v[2][4], T[2], lt[2];
+  for (int h = 0; h < 2; h++) {
+    dpair_t s = {0};
+    dmimo_t m = g[h].m;
+    for (int a = 0; a < nb_rx; a++) { // the matched filters of the unit vector of antenna a
+      for (int l = 0; l < nl; l++)
+        m.z[l] = g[h].f[l][a];
+      s = ddeflate(nl, t, &m, g[h].lame);
+      f[h][a][0] = s.zt.r;
+      f[h][a][1] = s.zt.i;
+      f[h][a][2] = s.zd.r;
+      f[h][a][3] = s.zd.i;
+    }
+    // 2^lt: max(pt, pd) in [8, 16)
+    const HVX_Vector e = Q6_Vuw_vlsr_VuwR(sf_max(sf_max(s.pt, s.pd), sf_set1(1.0f / 4096.0f)), 23);
+    lt[h] = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(127 + 3), e);
+    T[h] = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(lt[h], Q6_V_vsplat_R(127)), 23);
+    v[h][0] = s.pt;
+    v[h][1] = s.pd;
+    v[h][2] = s.rtd.r;
+    v[h][3] = s.rtd.i;
+  }
+  hv c[4]; // this conversion takes the even lanes from its first argument
+  for (int i = 0; i < 4; i++)
+    c[i] = Q6_Vhf_vcvt_VsfVsf(sf_mul(v[0][i], T[0]), sf_mul(v[1][i], T[1]));
+  for (int a = 0; a < nb_rx; a++)
+    for (int i = 0; i < 4; i++)
+      o->f[a][i / 2][i % 2] = Q6_Vhf_vcvt_VsfVsf(sf_mul(f[0][a][i], T[0]), sf_mul(f[1][a][i], T[1]));
+  return prep_target(c[0], c[1], c[2], c[3], Q6_Vh_vshuffe_VhVh(lt[1], lt[0]), lp, nb, j->mode, &o->t);
+}
+
+AINL void prep_deflated(const irx_hvx_prep_job_t *j, int nl, int nb, const hlam_t *lp)
+{
+  for (uint32_t re = j->re0; re < j->re1; re += NRH_N) {
+    deflated_t *o = (deflated_t *)j->prep + re / NRH_N * nl;
+    gram_t g[2];
+    gram(j, re, nl, g);
+    int any = deflate_target(j, g, nl, 0, nb, lp, &o[0]);
+    any |= deflate_target(j, g, nl, 1, nb, lp, &o[1]) << 1;
+    any |= deflate_target(j, g, nl, 2, nb, lp, &o[2]) << 2;
+    if (nl == 4)
+      any |= deflate_target(j, g, nl, 3, nb, lp, &o[3]) << 3;
+    j->wide[re / NRH_N] = any;
+  }
 }
 
 void irx_hvx_prep(const irx_hvx_prep_job_t *j)
 {
   const hlam_t lp = hv_lam_prep(j->lambda);
+  if (j->nb_layers == 3)
+    return j->mod_order == 6 ? prep_deflated(j, 3, 3, &lp) : prep_deflated(j, 3, 4, &lp);
+  if (j->nb_layers == 4)
+    return j->mod_order == 6 ? prep_deflated(j, 4, 3, &lp) : prep_deflated(j, 4, 4, &lp);
+  prep2_t *o = j->prep;
   if (j->mod_order == 6)
     for (uint32_t re = j->re0; re < j->re1; re += NRH_N)
-      j->wide[re / NRH_N] = prep_block(j, re, 3, &lp, &j->prep[re / NRH_N]);
+      j->wide[re / NRH_N] = prep_block(j, re, 3, &lp, &o[re / NRH_N]);
   else
     for (uint32_t re = j->re0; re < j->re1; re += NRH_N)
-      j->wide[re / NRH_N] = prep_block(j, re, 4, &lp, &j->prep[re / NRH_N]);
+      j->wide[re / NRH_N] = prep_block(j, re, 4, &lp, &o[re / NRH_N]);
 }
 
-// control of the vrdelta that packs the first 12 of every 16 halfwords
-static HVX_Vector pack12;
+// controls of the vrdelta that packs the first v of every g halfwords: 12 of 16, 24 of 32, 18 of 32
+static HVX_Vector pack[3];
 static HVX_Vector lane_bit; // 1 << (lane % 16)
 
-int irx_hvx_init(void)
+static int pack_init(HVX_Vector *ctl, int g, int v)
 {
   union {
     HVX_Vector v;
     uint8_t b[128];
-    uint16_t h[64];
   } c = {Q6_V_vzero()}, in, out;
   // butterfly of offsets 1 .. 64: each stage moves a byte if the bit of its position differs from the destination's
   for (int src = 0; src < 128; src++) {
-    if (src % 32 >= 24)
+    if (src % g >= v)
       continue;
-    const int dst = src / 32 * 24 + src % 32;
+    const int dst = src / g * v + src % g;
     int pos = src;
     for (int k = 0; k < 7; k++) {
       if ((pos ^ dst) & (1 << k)) {
@@ -149,17 +263,26 @@ int irx_hvx_init(void)
       }
     }
   }
-  pack12 = c.v;
+  *ctl = c.v;
   for (int i = 0; i < 128; i++)
     in.b[i] = i;
-  out.v = Q6_V_vrdelta_VV(in.v, pack12);
-  for (int i = 0; i < 96; i++)
-    if (out.b[i] != i / 24 * 32 + i % 24)
+  out.v = Q6_V_vrdelta_VV(in.v, *ctl);
+  for (int i = 0; i < 128 / g * v; i++)
+    if (out.b[i] != i / v * g + i % v)
       return -1;
+  return 0;
+}
+
+int irx_hvx_init(void)
+{
+  union {
+    HVX_Vector v;
+    uint16_t h[64];
+  } in;
   for (int i = 0; i < 64; i++)
     in.h[i] = 1 << (i % 16);
   lane_bit = in.v;
-  return 0;
+  return pack_init(&pack[0], 32, 24) || pack_init(&pack[1], 64, 48) || pack_init(&pack[2], 64, 36) ? -1 : 0;
 }
 
 // negates the lanes whose descrambling bit is set
@@ -185,55 +308,59 @@ AINL void merge(const HVX_Vector *a, const HVX_Vector *b, int n, int step, HVX_V
   }
 }
 
-// 64 REs, layer 0 then layer 1 of each: codeword order, descrambled; n: LLRs to write
-AINL void store_cw(const hi res[2][8], int nb, int16_t *out, uint32_t n, const uint32_t *scr, uint32_t bit)
+// 64 REs, the layers of each one after the other: codeword order, descrambled; n: LLRs to write
+AINL void store_cw(const hi res[][8], int nl, int nb, int16_t *out, uint32_t n, const uint32_t *scr, uint32_t bit)
 {
-  const int Qm = 2 * nb;
-  HVX_Vector v[16], s1[16], s2[16], s3[16], o[16];
-  for (int p = 0; p < 16; p++)
-    v[p] = p < Qm ? res[0][p] : p < 2 * Qm ? res[1][p - Qm] : Q6_V_vzero();
-  for (int i = 0; i < 8; i++)
-    merge(&v[2 * i], &v[2 * i + 1], 1, 2, &s1[2 * i]);
-  for (int i = 0; i < 4; i++)
-    merge(&s1[4 * i], &s1[4 * i + 2], 2, 4, &s2[4 * i]);
-  for (int i = 0; i < 2; i++)
-    merge(&s2[8 * i], &s2[8 * i + 4], 4, 8, &s3[8 * i]);
-  merge(&s3[0], &s3[8], 8, 16, o);
-  int nv = 16;
-  if (nb == 3) { // 12 of 16 lanes per RE: 48 per vector, then 4 vectors to 3
-    nv = 12;
-    const HVX_VectorPred q96 = Q6_Q_vsetq_R(96), q64 = Q6_Q_vsetq_R(64), q32 = Q6_Q_vsetq_R(32);
-    for (int i = 0; i < 4; i++) {
-      const HVX_Vector a = Q6_V_vrdelta_VV(o[4 * i], pack12);
-      const HVX_Vector b = Q6_V_vror_VR(Q6_V_vrdelta_VV(o[4 * i + 1], pack12), 32);
-      const HVX_Vector c = Q6_V_vror_VR(Q6_V_vrdelta_VV(o[4 * i + 2], pack12), 64);
-      const HVX_Vector d = Q6_V_vror_VR(Q6_V_vrdelta_VV(o[4 * i + 3], pack12), 96);
-      v[3 * i] = Q6_V_vmux_QVV(q96, a, b);
-      v[3 * i + 1] = Q6_V_vmux_QVV(q64, b, c);
-      v[3 * i + 2] = Q6_V_vmux_QVV(q32, c, d);
-    }
+  const int Qm = 2 * nb, nq = nl * Qm, g = nl == 2 ? 16 : 32; // LLRs per RE, and with the padding
+  HVX_Vector b0[32], b1[32], *v = b0, *o = b1;
+  for (int p = 0; p < g; p++)
+    v[p] = p < nq ? res[p / Qm][p % Qm] : Q6_V_vzero();
+  for (int w = 1; w < g; w *= 2) {
+    for (int i = 0; i < g; i += 2 * w)
+      merge(&v[i], &v[i + w], w, 2 * w, &o[i]);
+    HVX_Vector *x = v;
+    v = o;
+    o = x;
   }
-  const HVX_Vector *w = nb == 3 ? v : o;
-  if (n == (uint32_t)nv * 64) {
+  if (nq < g) { // without the padding: m bytes of each vector appended to the p bytes of acc
+    const HVX_Vector ctl = pack[nl == 2 ? 0 : nq == 24 ? 1 : 2];
+    const int m = 128 / g * nq;
+    HVX_Vector acc = Q6_V_vzero();
+    int p = 0, k = 0;
+    for (int i = 0; i < g; i++) {
+      const HVX_Vector r = Q6_V_vror_VR(Q6_V_vrdelta_VV(v[i], ctl), 128 - p);
+      const HVX_Vector c = Q6_V_vmux_QVV(Q6_Q_vsetq_R(p), acc, r);
+      p += m;
+      if (p >= 128) {
+        o[k++] = c;
+        acc = r;
+        p -= 128;
+      } else {
+        acc = c;
+      }
+    }
+    v = o;
+  }
+  if (n == (uint32_t)nq * 64) {
     HVX_Vector *d = (HVX_Vector *)out;
-    for (int i = 0; i < nv; i++)
-      d[i] = scr ? descramble(w[i], scr, bit + 64 * i) : w[i];
+    for (int i = 0; i < nq; i++)
+      d[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];
   } else {
-    HVX_Vector t[16];
-    for (int i = 0; i < nv && (uint32_t)i * 64 < n; i++)
-      t[i] = scr ? descramble(w[i], scr, bit + 64 * i) : w[i];
+    HVX_Vector t[32];
+    for (int i = 0; i < nq && (uint32_t)i * 64 < n; i++)
+      t[i] = scr ? descramble(v[i], scr, bit + 64 * i) : v[i];
     memcpy(out, t, n * sizeof(*out));
   }
 }
 
 // estimates and residuals of target layer t (nrh_seed with the channel's part precomputed)
-AINL void seed(const struct irx_hvx_prep *c, int t, hv ztr, hv zti, hv zor, hv zoi, int nb, nrh_seed_t *s)
+AINL void seed(const target_t *c, hv ztr, hv zti, hv zor, hv zoi, int nb, nrh_seed_t *s)
 {
   const int M = 1 << nb;
   const hv NA = hv_set1(nb == 3 ? 1.0f / 6.48074069840786f : 1.0f / 13.038404810405298f), LMAX = hv_set1((float)(M - 1));
-  const hv rr = c->rr, ri = c->t[t].ri, hPt = c->t[t].hPt, hPo = c->t[1 - t].hPt, sl = c->t[t].sl;
-  s->estI = hv_fma(hv_fms(hv_mul(c->t[t].a, ztr), c->t[t].br, zor), c->t[t].bi, zoi);
-  s->estQ = hv_fms(hv_fms(hv_mul(c->t[t].a, zti), c->t[t].br, zoi), c->t[t].bi, zor);
+  const hv rr = c->rr, ri = c->ri, hPt = c->hPt, hPo = c->hPo, sl = c->sl;
+  s->estI = hv_fma(hv_fms(hv_mul(c->a, ztr), c->br, zor), c->bi, zoi);
+  s->estQ = hv_fms(hv_fms(hv_mul(c->a, zti), c->br, zoi), c->bi, zor);
   nrh_re_t *e = &s->e;
   e->rr = rr;
   e->ri = ri;
@@ -255,14 +382,14 @@ AINL void seed(const struct irx_hvx_prep *c, int t, hv ztr, hv zti, hv zor, hv z
 }
 
 // nrh_layer_window: 3x3 window, full grid on the wide REs, graded fallback of the bits the window does not span
-AINL void window(const struct irx_hvx_prep *c, int t, int any_wide, const nrh_seed_t *s, int nb, hi res[8])
+AINL void window(const target_t *c, int any_wide, const nrh_seed_t *s, int nb, hi res[8])
 {
   const int Qm = 2 * nb;
   hv l[8];
   hm u[8];
   nrh_grid(&s->e, 0, nb, l, u);
   if (any_wide) {
-    const hm wide = Q6_Q_vand_VR(c->t[t].wide, -1);
+    const hm wide = Q6_Q_vand_VR(c->wide, -1);
     hv lf[8];
     hm uf[8];
     nrh_grid(&s->e, 1, nb, lf, uf);
@@ -272,23 +399,43 @@ AINL void window(const struct irx_hvx_prep *c, int t, int any_wide, const nrh_se
     }
   }
   hv aI[4], aQ[4];
-  nrh_axis_llr(s->estI, c->t[t].ga, nb, aI);
-  nrh_axis_llr(s->estQ, c->t[t].ga, nb, aQ);
+  nrh_axis_llr(s->estI, c->ga, nb, aI);
+  nrh_axis_llr(s->estQ, c->ga, nb, aQ);
   for (int p = 0; p < Qm; p++)
     res[p] = nrh_llr16(hv_sel(u[p], p & 1 ? aQ[p / 2] : aI[p / 2], l[p]), &c->inv);
 }
 
 // nrh_layer_l1: piecewise-linear LLRs of the MMSE estimate
-AINL void linear(const struct irx_hvx_prep *c, int t, hv ztr, hv zti, hv zor, hv zoi, int nb, hi res[8])
+AINL void linear(const target_t *c, hv ztr, hv zti, hv zor, hv zoi, int nb, hi res[8])
 {
-  hv v[2] = {hv_fma(hv_fms(hv_mul(c->t[t].a, ztr), c->t[t].br, zor), c->t[t].bi, zoi),
-             hv_fms(hv_fms(hv_mul(c->t[t].a, zti), c->t[t].br, zoi), c->t[t].bi, zor)};
+  hv v[2] = {hv_fma(hv_fms(hv_mul(c->a, ztr), c->br, zor), c->bi, zoi), hv_fms(hv_fms(hv_mul(c->a, zti), c->br, zoi), c->bi, zor)};
   for (int b = 0; b < nb; b++)
     for (int q = 0; q < 2; q++) {
       if (b > 0)
         v[q] = hv_sub(hv_set1((float)(1 << (nb - b))), hv_abs(v[q]));
-      res[2 * b + q] = hv_trunc16(nrh_clamp(hv_mul(hv_mul(v[q], c->t[t].ga), c->inv.b), hv_set1(32752.0f)));
+      res[2 * b + q] = hv_trunc16(nrh_clamp(hv_mul(hv_mul(v[q], c->ga), c->inv.b), hv_set1(32752.0f)));
     }
+}
+
+AINL void detect(const target_t *c, int any_wide, hv ztr, hv zti, hv zor, hv zoi, int nb, int mode, hi res[8])
+{
+  if (mode == NRH_L1) {
+    linear(c, ztr, zti, zor, zoi, nb, res);
+    return;
+  }
+  nrh_seed_t s;
+  seed(c, ztr, zti, zor, zoi, nb, &s);
+  if (mode == NRH_FULL)
+    nrh_layer_full(&s, nb, &c->inv, res);
+  else
+    window(c, any_wide, &s, nb, res);
+}
+
+AINL void rotate(hv z[2], hv cr, hv ci) // z conj(cpe)
+{
+  const hv r = hv_fma(hv_mul(z[0], cr), z[1], ci);
+  z[1] = hv_fms(hv_mul(z[1], cr), z[0], ci);
+  z[0] = r;
 }
 
 AINL void run_2layer(const irx_hvx_job_t *j, int nb, int mode)
@@ -297,7 +444,7 @@ AINL void run_2layer(const irx_hvx_job_t *j, int nb, int mode)
   const int rot = !(j->cpe_r == 32767 && j->cpe_i == 0);
   const hv cr = hv_set1(j->cpe_r / 32768.0f), ci = hv_set1(j->cpe_i / 32768.0f);
   for (uint32_t re = j->re0; re < j->re1; re += NRH_N) {
-    const struct irx_hvx_prep *c = &j->prep[re / NRH_N];
+    const prep2_t *c = (const prep2_t *)j->prep + re / NRH_N;
     hv z[2][2];
     z[0][0] = z[0][1] = z[1][0] = z[1][1] = Q6_V_vzero();
     for (int a = 0; a < nb_rx; a++) {
@@ -309,34 +456,62 @@ AINL void run_2layer(const irx_hvx_job_t *j, int nb, int mode)
         z[l][1] = hv_fms(hv_fma(z[l][1], c->f[l][a][0], yi), c->f[l][a][1], yr);
       }
     }
-    if (rot) // y conj(cpe)
-      for (int l = 0; l < 2; l++) {
-        const hv r = hv_fma(hv_mul(z[l][0], cr), z[l][1], ci);
-        z[l][1] = hv_fms(hv_mul(z[l][1], cr), z[l][0], ci);
-        z[l][0] = r;
-      }
+    if (rot)
+      for (int l = 0; l < 2; l++)
+        rotate(z[l], cr, ci);
     hi res[2][8];
-    for (int t = 0; t < 2; t++) {
-      if (mode == NRH_L1) {
-        linear(c, t, z[t][0], z[t][1], z[1 - t][0], z[1 - t][1], nb, res[t]);
-      } else {
-        nrh_seed_t s;
-        seed(c, t, z[t][0], z[t][1], z[1 - t][0], z[1 - t][1], nb, &s);
-        if (mode == NRH_FULL)
-          nrh_layer_full(&s, nb, &c->inv, res[t]);
-        else
-          window(c, t, j->wide[re / NRH_N] >> t & 1, &s, nb, res[t]);
-      }
-    }
+    for (int t = 0; t < 2; t++)
+      detect(&c->t[t], j->wide[re / NRH_N] >> t & 1, z[t][0], z[t][1], z[1 - t][0], z[1 - t][1], nb, mode, res[t]);
     const uint32_t left = j->length - re, n = left < NRH_N ? left : NRH_N;
-    store_cw((const hi(*)[8])res, nb, j->llr + (size_t)re * 2 * Qm, n * 2 * Qm, j->scramble, j->scr_bit + re * 2 * Qm);
+    store_cw((const hi(*)[8])res, 2, nb, j->llr + (size_t)re * 2 * Qm, n * 2 * Qm, j->scramble, j->scr_bit + re * 2 * Qm);
   }
 }
 
-#define SPEC(NB, MODE)                                  \
-  static void run_##NB##_##MODE(const irx_hvx_job_t *j) \
-  {                                                     \
-    run_2layer(j, NB, MODE);                            \
+AINL void run_deflated(const irx_hvx_job_t *j, int nl, int nb, int mode)
+{
+  const int Qm = 2 * nb, nb_rx = j->nb_rx;
+  const int rot = !(j->cpe_r == 32767 && j->cpe_i == 0);
+  const hv cr = hv_set1(j->cpe_r / 32768.0f), ci = hv_set1(j->cpe_i / 32768.0f);
+  for (uint32_t re = j->re0; re < j->re1; re += NRH_N) {
+    const deflated_t *c = (const deflated_t *)j->prep + re / NRH_N * nl;
+    hv y[IRX_HVX_MAX_RX_DEFL][2];
+    for (int a = 0; a < nb_rx; a++) {
+      hi y0, y1;
+      load_c16(j->rx + (size_t)a * j->stride + re, &y0, &y1);
+      y[a][0] = hv_cvt(y0);
+      y[a][1] = hv_cvt(y1);
+    }
+    hi res[4][8];
+    for (int t = 0; t < nl; t++) {
+      hv z[2][2];
+      z[0][0] = z[0][1] = z[1][0] = z[1][1] = Q6_V_vzero();
+      for (int a = 0; a < nb_rx; a++)
+        for (int l = 0; l < 2; l++) {
+          z[l][0] = hv_fms(hv_fma(z[l][0], c[t].f[a][l][0], y[a][0]), c[t].f[a][l][1], y[a][1]);
+          z[l][1] = hv_fma(hv_fma(z[l][1], c[t].f[a][l][0], y[a][1]), c[t].f[a][l][1], y[a][0]);
+        }
+      if (rot)
+        for (int l = 0; l < 2; l++)
+          rotate(z[l], cr, ci);
+      detect(&c[t].t, j->wide[re / NRH_N] >> t & 1, z[0][0], z[0][1], z[1][0], z[1][1], nb, mode, res[t]);
+    }
+    const uint32_t left = j->length - re, n = left < NRH_N ? left : NRH_N, nq = nl * Qm;
+    store_cw((const hi(*)[8])res, nl, nb, j->llr + (size_t)re * nq, n * nq, j->scramble, j->scr_bit + re * nq);
+  }
+}
+
+#define SPEC(NB, MODE)                                    \
+  static void run_2_##NB##_##MODE(const irx_hvx_job_t *j) \
+  {                                                       \
+    run_2layer(j, NB, MODE);                              \
+  }                                                       \
+  static void run_3_##NB##_##MODE(const irx_hvx_job_t *j) \
+  {                                                       \
+    run_deflated(j, 3, NB, MODE);                         \
+  }                                                       \
+  static void run_4_##NB##_##MODE(const irx_hvx_job_t *j) \
+  {                                                       \
+    run_deflated(j, 4, NB, MODE);                         \
   }
 SPEC(3, 0)
 SPEC(3, 1)
@@ -353,7 +528,10 @@ int irx_hvx_mode(int detector)
 
 irx_hvx_kernel_t irx_hvx_kernel(int nb_layers, int mod_order, int detector)
 {
-  static const irx_hvx_kernel_t f[2][3] = {{run_3_0, run_3_1, run_3_2}, {run_4_0, run_4_1, run_4_2}};
+#define MODES(NL, NB) {run_##NL##_##NB##_0, run_##NL##_##NB##_1, run_##NL##_##NB##_2}
+  static const irx_hvx_kernel_t f[3][2][3] = {{MODES(2, 3), MODES(2, 4)}, {MODES(3, 3), MODES(3, 4)}, {MODES(4, 3), MODES(4, 4)}};
   const int mode = irx_hvx_mode(detector);
-  return nb_layers == 2 && (mod_order == 6 || mod_order == 8) && mode >= 0 ? f[mod_order / 2 - 3][mode] : NULL;
+  if (nb_layers < 2 || nb_layers > 4 || (mod_order != 6 && mod_order != 8) || mode < 0)
+    return NULL;
+  return f[nb_layers - 2][mod_order / 2 - 3][mode];
 }

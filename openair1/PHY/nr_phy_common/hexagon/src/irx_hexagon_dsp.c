@@ -19,7 +19,7 @@
 #include "irx_hexagon_msg.h"
 #include "irx_hvx.h"
 
-#define STACK_BYTES (64 * 1024) // the full 256QAM grid keeps some 200 vectors
+#define STACK_BYTES (128 * 1024) // the full 256QAM grid keeps some 200 vectors
 #define VTCM_BYTES (2 * 1024 * 1024) // of the 8 MB of the DSP; the LDPC decoder takes 4
 #define JOB_RE (8 * IRX_HVX_BLOCK)
 // a host that died without a stop message must not leave the reader spinning
@@ -42,7 +42,7 @@ static struct {
 } g_batch;
 // [estimates][chunks * JOB_RE / IRX_HVX_BLOCK]: in VTCM if the estimates of the batch fit (HVX loads have no L1)
 static uint8_t *g_prep_vtcm, *g_prep_ddr;
-static uint32_t g_prep_vtcm_size;
+static uint32_t g_prep_vtcm_size, g_prep_ddr_size;
 static unsigned int g_vtcm;
 
 static struct {
@@ -193,7 +193,8 @@ static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
 {
   const irx_hex_ctl_t *ctl = b[IRX_HEX_BUF_CTL].ptr;
   g_batch.kernel = irx_hvx_kernel(r->nb_layers, r->mod_order, r->detector);
-  if (!g_batch.kernel || r->nb_rx < 1 || r->nb_rx > 8 || r->sym0 + r->nsym > IRX_HEX_MAX_SYM)
+  if (!g_batch.kernel || r->nb_rx < 1 || r->nb_rx > (r->nb_layers == 2 ? 8 : IRX_HVX_MAX_RX_DEFL)
+      || r->sym0 + r->nsym > IRX_HEX_MAX_SYM)
     return AEE_EBADPARM;
   g_batch.nsym = r->nsym;
   g_batch.nl = r->nb_layers;
@@ -213,6 +214,7 @@ static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
       key[g_batch.nest++] = m->ch;
       *p = (irx_hvx_prep_job_t){.ch = (const irx_c16_t *)b[IRX_HEX_BUF_CH].ptr + m->ch,
                                 .ch_stride = m->ch_stride,
+                                .nb_layers = r->nb_layers,
                                 .nb_rx = r->nb_rx,
                                 .mod_order = r->mod_order,
                                 .mode = irx_hvx_mode(r->detector),
@@ -237,10 +239,18 @@ static int run_batch(const irx_hex_req_t *r, const struct dspqueue_buffer *b)
   }
   g_batch.chunks = (max_len + JOB_RE - 1) / JOB_RE;
   g_batch.nprep = g_batch.nest * g_batch.chunks;
-  const size_t est_size = g_batch.chunks * JOB_RE / IRX_HVX_BLOCK * irx_hvx_prep_size();
-  uint8_t *prep = g_batch.nest * est_size <= g_prep_vtcm_size ? g_prep_vtcm : g_prep_ddr;
+  const size_t est_size = g_batch.chunks * JOB_RE / IRX_HVX_BLOCK * irx_hvx_prep_size(r->nb_layers);
+  const size_t prep_size = g_batch.nest * est_size;
+  if (prep_size > g_prep_vtcm_size && prep_size > g_prep_ddr_size) {
+    free(g_prep_ddr);
+    g_prep_ddr = memalign(128, prep_size);
+    g_prep_ddr_size = g_prep_ddr ? prep_size : 0;
+    if (!g_prep_ddr)
+      return AEE_ENOMEMORY;
+  }
+  uint8_t *prep = prep_size <= g_prep_vtcm_size ? g_prep_vtcm : g_prep_ddr;
   for (int e = 0; e < g_batch.nest; e++) {
-    g_batch.est[e].prep = (struct irx_hvx_prep *)(prep + e * est_size);
+    g_batch.est[e].prep = prep + e * est_size;
     g_batch.est[e].wide = g_batch.wide[e];
   }
   for (int s = 0; s < r->nsym; s++) {
@@ -264,10 +274,8 @@ AEEResult irx_hexagon_worker(remote_handle64 h, uint64 queue_id)
   int err = dspqueue_import(queue_id, NULL, NULL, NULL, &q);
   if (err)
     return err;
-  g_prep_ddr = memalign(128, MAX_EST * MAX_CHUNK * JOB_RE / IRX_HVX_BLOCK * irx_hvx_prep_size());
   vtcm_get();
-  if (!g_prep_ddr || irx_hvx_init() || pool_start()) {
-    free(g_prep_ddr);
+  if (irx_hvx_init() || pool_start()) {
     vtcm_put();
     dspqueue_close(q);
     return AEE_EFAILED;
@@ -311,6 +319,8 @@ AEEResult irx_hexagon_worker(remote_handle64 h, uint64 queue_id)
   }
   pool_stop();
   free(g_prep_ddr);
+  g_prep_ddr = NULL;
+  g_prep_ddr_size = 0;
   vtcm_put();
   dspqueue_close(q);
   return err == AEE_EWOULDBLOCK ? 0 : err;

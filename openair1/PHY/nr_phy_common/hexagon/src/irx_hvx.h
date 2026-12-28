@@ -14,17 +14,18 @@ typedef struct {
 
 #define IRX_HVX_BLOCK 64 // REs per vector: the granularity of a job
 
-struct irx_hvx_prep; // the detector's constants of one block of a channel estimate, vector aligned
-size_t irx_hvx_prep_size(void);
+#define IRX_HVX_MAX_RX_DEFL 4 // 3 and 4 layers; 2 layers: 8
+
+size_t irx_hvx_prep_size(int nb_layers); // the detector's constants of one block of a channel estimate, vector aligned
 
 // a range of REs of a channel estimate
 typedef struct {
   const irx_c16_t *ch; // [nb_layers][nb_rx][ch_stride]
   uint32_t ch_stride;
   uint32_t re0, re1; // re0: a multiple of IRX_HVX_BLOCK
-  int nb_rx, mod_order, mode, output_shift;
+  int nb_layers, nb_rx, mod_order, mode, output_shift;
   float lambda;
-  struct irx_hvx_prep *prep; // of RE 0
+  void *prep; // of RE 0
   uint8_t *wide; // per block: bit t, some REs of target layer t take the full grid (not in VTCM: read by scalar loads)
 } irx_hvx_prep_job_t;
 void irx_hvx_prep(const irx_hvx_prep_job_t *);
@@ -32,7 +33,7 @@ void irx_hvx_prep(const irx_hvx_prep_job_t *);
 // a range of REs of one symbol
 typedef struct {
   const irx_c16_t *rx; // [nb_rx][stride]
-  const struct irx_hvx_prep *prep; // of RE 0
+  const void *prep; // of RE 0
   const uint8_t *wide;
   uint32_t stride;
   uint32_t re0, re1; // re0: a multiple of IRX_HVX_BLOCK

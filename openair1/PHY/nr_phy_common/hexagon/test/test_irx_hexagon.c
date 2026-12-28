@@ -1,11 +1,11 @@
 /*
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  *
- * The Hexagon inner-RX module through its offload interface against the CPU's FP16 receiver (nr_inner_rx_2layer_f16):
- * slots of 12 symbols of 273 PRB with two channel estimates, RE maps on some symbols, a PTRS phase error and descrambling.
- * The LLRs are not the CPU's to the bit (division, rounding): passes if the first-bit decisions against the sent symbols
- * are within 2% + 5 of the CPU's. Arguments: number of runs for the times, correlated (1: the channel is constant over 12
- * REs, 0: independent REs)
+ * The Hexagon inner-RX module through its offload interface against the CPU's receiver (nr_inner_rx_2layer_f16,
+ * nr_compute_deflated_llr): slots of 12 symbols of 273 PRB with two channel estimates, RE maps on some symbols, a PTRS phase error
+ * and descrambling. The LLRs are not the CPU's to the bit (division, rounding): passes if the first-bit decisions against the sent
+ * symbols are within 2% + 5 of the CPU's. Arguments: number of runs for the times, correlated (1: the channel is constant over 12
+ * REs, 0: independent REs), layers
  */
 
 #include <math.h>
@@ -48,23 +48,26 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-  const int runs = argc > 1 ? atoi(argv[1]) : 100, corr = argc > 2 ? atoi(argv[2]) : 1;
+  const int runs = argc > 1 ? atoi(argv[1]) : 100, corr = argc > 2 ? atoi(argv[2]) : 1, nl = argc > 3 ? atoi(argv[3]) : 2;
   if (nr_irx_init(NRE, 4, 2)) {
     fprintf(stderr, "no DSP: skipped\n");
     return 77;
   }
-  const size_t llr_max = (size_t)NRE * 2 * 8;
+  const size_t llr_max = (size_t)NRE * 4 * 8;
   int16_t *cw = calloc(NSYM * llr_max, 2), *cw1 = malloc(NSYM * llr_max * 2), *ref = malloc(NSYM * llr_max * 2),
           *scr16 = malloc(llr_max * 2 + 64);
-  c16_t *chx = aligned_alloc(64, sizeof(c16_t) * 8 * STRIDE), *rxc = aligned_alloc(64, sizeof(c16_t) * 4 * STRIDE);
-  int8_t *sgn = malloc(NSYM * 2 * NRE);
+  c16_t *chx = aligned_alloc(64, sizeof(c16_t) * 16 * STRIDE), *rxc = aligned_alloc(64, sizeof(c16_t) * 4 * STRIDE);
+  int8_t *sgn = malloc(NSYM * 4 * NRE);
   uint32_t *bits = malloc(NSYM * llr_max / 8 + 64);
   for (size_t i = 0; i < NSYM * llr_max / 32 + 16; i++)
     bits[i] = (uint32_t)(urand() * 4294967296.0);
+  int16_t *lay[4];
+  for (int l = 0; l < 4; l++)
+    lay[l] = aligned_alloc(64, STRIDE * 8 * sizeof(int16_t));
   int fails = 0;
   for (int qm = 6; qm <= 8; qm += 2)
     for (int id = 0; id < 3; id++)
-      for (int nb_rx = 2; nb_rx <= 4; nb_rx += 2) {
+      for (int nb_rx = nl == 2 ? 2 : 4; nb_rx <= 4; nb_rx += 2) {
         const int det = (const int[]){NR_IRX_DET_MMSE, NR_IRX_DET_LBEST, NR_IRX_DET_ML}[id];
         const int shift = nb_rx == 2 ? 8 : 9, M = 1 << (qm / 2);
         const double amp = 800, sk = qm == 6 ? 6.48 : 13.04, sig = amp * (qm == 6 ? 0.03 : 0.015);
@@ -72,7 +75,7 @@ int main(int argc, char **argv)
         nr_irx_ctx_t *x = nr_irx_acquire();
         for (int c = 0; c < 2; c++) {
           c16_t *ch = nr_irx_staging(x, c, NR_IRX_STAGING_CH);
-          for (int r = 0; r < 2 * nb_rx; r++)
+          for (int r = 0; r < nl * nb_rx; r++)
             for (int i = 0; i < NRE; i++)
               ch[r * STRIDE + i] = corr && i % 12 ? ch[r * STRIDE + i - 1] : (c16_t){lrint(gauss() * amp), lrint(gauss() * amp)};
         }
@@ -89,15 +92,15 @@ int main(int argc, char **argv)
             if (k % 6 != 2 || i % 24 != 7)
               map[len++] = i;
           for (uint32_t i = 0; i < len; i++) {
-            double xs[2][2];
-            for (int l = 0; l < 2; l++) {
+            double xs[4][2];
+            for (int l = 0; l < nl; l++) {
               for (int q = 0; q < 2; q++)
                 xs[l][q] = (2 * (int)(urand() * M) - M + 1) / sk;
-              sgn[(k * NRE + i) * 2 + l] = xs[l][0] < 0 ? -1 : 1;
+              sgn[(k * NRE + i) * nl + l] = xs[l][0] < 0 ? -1 : 1;
             }
             for (int a = 0; a < nb_rx; a++) {
               double yr = gauss() * sig, yi = gauss() * sig;
-              for (int l = 0; l < 2; l++) {
+              for (int l = 0; l < nl; l++) {
                 const c16_t h = ch[(l * nb_rx + a) * STRIDE + map[i]];
                 yr += h.r * xs[l][0] - h.i * xs[l][1];
                 yi += h.r * xs[l][1] + h.i * xs[l][0];
@@ -116,34 +119,28 @@ int main(int argc, char **argv)
                                   .stride = STRIDE,
                                   .ch_stride = STRIDE,
                                   .cpe = cpe};
-          for (int r = 0; r < 2 * nb_rx; r++)
+          for (int r = 0; r < nl * nb_rx; r++)
             for (uint32_t i = 0; i < len; i++)
               chx[r * STRIDE + i] = ch[r * STRIDE + map[i]];
           memcpy(rxc, rx, sizeof(c16_t) * nb_rx * STRIDE);
-          for (uint32_t i = 0; i < len * 2 * qm; i++)
+          for (uint32_t i = 0; i < len * nl * qm; i++)
             scr16[i] = (bits[(bit + i) >> 5] >> ((bit + i) & 31)) & 1 ? -1 : 1;
           const double t0 = now();
-          nr_inner_rx_2layer_f16(len,
-                                 STRIDE,
-                                 nb_rx,
-                                 rxc,
-                                 chx,
-                                 cpe,
-                                 qm,
-                                 det == NR_IRX_DET_MMSE ? NR_LBEST_L1
-                                 : det == NR_IRX_DET_ML ? NR_LBEST_ML
-                                                        : NR_LBEST_WINDOW,
-                                 lambda,
-                                 shift,
-                                 NULL,
-                                 NULL,
-                                 ref + k * llr_max,
-                                 scr16);
+          const int lbest = det == NR_IRX_DET_MMSE ? NR_LBEST_L1 : det == NR_IRX_DET_ML ? NR_LBEST_ML : NR_LBEST_WINDOW;
+          int16_t *rk = ref + k * llr_max;
+          if (nl == 2) {
+            nr_inner_rx_2layer_f16(len, STRIDE, nb_rx, rxc, chx, cpe, qm, lbest, lambda, shift, NULL, NULL, rk, scr16);
+          } else {
+            const uint8_t qms[4] = {qm, qm, qm, qm};
+            nr_compute_deflated_llr(nl, nb_rx, len, STRIDE, rxc, chx, cpe, shift, qms, lbest, lambda, lay);
+          }
           tc += now() - t0;
-          bit += len * 2 * qm;
+          for (uint32_t i = 0; nl > 2 && i < len * nl * qm; i++)
+            rk[i] = lay[i / qm % nl][i / (nl * qm) * qm + i % qm] * scr16[i];
+          bit += len * nl * qm;
         }
         const nr_irx_params_t p =
-            {.nb_layers = 2, .nb_rx = nb_rx, .mod_order = qm, .detector = det, .output_shift = shift, .lambda = lambda};
+            {.nb_layers = nl, .nb_rx = nb_rx, .mod_order = qm, .detector = det, .output_shift = shift, .lambda = lambda};
         double tmin = 1e9, tsum = 0;
         int r = 0;
         for (int i = 0; i < runs + 1 && !r; i++) {
@@ -162,7 +159,7 @@ int main(int argc, char **argv)
         double sr = 0;
         for (int k = 0; k < NSYM; k++) {
           const int16_t *g = cw1 + k * llr_max, *f = ref + k * llr_max;
-          for (uint32_t i = 0; i < sym[k].length * 2 * qm; i++) {
+          for (uint32_t i = 0; i < sym[k].length * nl * qm; i++) {
             const long e = labs((long)g[i] - f[i]);
             sr += abs(f[i]);
             d1 += e > 1;
@@ -170,9 +167,9 @@ int main(int argc, char **argv)
             maxd = e > maxd ? e : maxd;
             flips += (long)g[i] * f[i] < 0;
           }
-          for (uint32_t i = 0; i < sym[k].length * 2; i++) {
+          for (uint32_t i = 0; i < sym[k].length * nl; i++) {
             const uint32_t b = sym[k].scramble_offset + i * qm;
-            const int s = ((bits[b >> 5] >> (b & 31)) & 1 ? -1 : 1) * sgn[k * NRE * 2 + i];
+            const int s = ((bits[b >> 5] >> (b & 31)) & 1 ? -1 : 1) * sgn[k * NRE * nl + i];
             ec += f[i * qm] * s <= 0;
             ed += g[i * qm] * s <= 0;
           }
@@ -181,11 +178,12 @@ int main(int argc, char **argv)
         const int bad = r || !same || ed > ec + ec / 50 + 5;
         fails += bad;
         printf(
-            "%s %3dQAM %-5s %d Rx: %u LLRs, mean |LLR| %.0f, off by > 1: %.2f%%, by > 3%%: %ld, max %ld, sign flips %ld; "
+            "%s %dL %3dQAM %-5s %d Rx: %u LLRs, mean |LLR| %.0f, off by > 1: %.2f%%, by > 3%%: %ld, max %ld, sign flips %ld; "
             "MSB errors CPU %ld DSP %ld | DSP %.0f us (min %.0f), CPU 1 thread %.0f\n",
             !same ? "FAIL (runs differ)"
             : bad ? "FAIL"
                   : "ok  ",
+            nl,
             1 << qm,
             det == NR_IRX_DET_MMSE ? "MMSE"
             : det == NR_IRX_DET_ML ? "ML"

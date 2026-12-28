@@ -25,7 +25,7 @@
 #include "irx_hexagon_msg.h"
 #include "nr_inner_rx_offload.h"
 
-#define MAX_LAYERS 2
+#define MAX_LAYERS 4
 #define MAX_CTX 8
 #define MAX_DSP 2
 #define NB_CH_BUF (NR_IRX_MAX_CH + NR_IRX_MAX_SYM) // the estimates, and one per symbol for the ones reordered by re_map
@@ -226,7 +226,7 @@ int nr_irx_init(uint32_t max_re_per_symbol, int max_nb_rx, int contexts)
 
 bool nr_irx_supported(int nb_layers, int nb_rx, int mod_order, int detector)
 {
-  return nb_layers == 2 && nb_rx <= max_rx && (mod_order == 6 || mod_order == 8)
+  return nb_layers >= 2 && nb_layers <= 4 && nb_rx <= max_rx && (nb_layers == 2 || nb_rx <= 4) && (mod_order == 6 || mod_order == 8)
          && (detector == NR_IRX_DET_MMSE || detector == NR_IRX_DET_LBEST || detector == NR_IRX_DET_ML);
 }
 
