@@ -763,25 +763,148 @@ void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
   }
 }
 
-static void revert_delay(c16_t *dl_ch, uint num_dl_ch, const delay_t *delay, const c16_t delay_table[][NR_MAX_OFDM_SYMBOL_SIZE])
+// (a b) >> shift, 4 complex values, in 32 bits
+static inline __attribute__((always_inline)) void cmul_epi32(simde__m128i a,
+                                                             simde__m128i b,
+                                                             int shift,
+                                                             simde__m128i *re,
+                                                             simde__m128i *im)
 {
-  int inv_delay_idx = get_delay_idx(-delay->est_delay, MAX_DELAY_COMP);
-  const c16_t *dl_inv_delay_table = delay_table[inv_delay_idx];
-  mult_complex_vectors(dl_ch, dl_inv_delay_table, dl_ch, num_dl_ch, 8);
+#ifdef __aarch64__
+  const int16x8_t a16 = vreinterpretq_s16_s64(a), b16 = vreinterpretq_s16_s64(b);
+  const int16x4_t ar = vget_low_s16(vuzp1q_s16(a16, a16)), ai = vget_low_s16(vuzp2q_s16(a16, a16));
+  const int16x4_t br = vget_low_s16(vuzp1q_s16(b16, b16)), bi = vget_low_s16(vuzp2q_s16(b16, b16));
+  const int32x4_t sh = vdupq_n_s32(-shift);
+  *re = vreinterpretq_s64_s32(vshlq_s32(vmlsl_s16(vmull_s16(ar, br), ai, bi), sh));
+  *im = vreinterpretq_s64_s32(vshlq_s32(vmlal_s16(vmull_s16(ar, bi), ai, br), sh));
+#else
+  // b.i is never -32768
+  const simde__m128i imag = simde_mm_set1_epi32(0xffff0000);
+  const simde__m128i b_conj = simde_mm_sub_epi16(simde_mm_xor_si128(b, imag), imag);
+  const simde__m128i b_swap = simde_mm_shufflehi_epi16(simde_mm_shufflelo_epi16(b, 0xB1), 0xB1);
+  *re = simde_mm_srai_epi32(simde_mm_madd_epi16(a, b_conj), shift);
+  *im = simde_mm_srai_epi32(simde_mm_madd_epi16(a, b_swap), shift);
+#endif
 }
 
-static inline uint32_t estimate_noise_var(const c16_t *dl_ls_est, const c16_t *dl_ch, uint num_dl_ch)
+static inline simde__m128i pack_c16(simde__m128i re, simde__m128i im)
 {
-  if (num_dl_ch == 0) {
+  const simde__m128i p = simde_mm_packs_epi32(re, im);
+  return simde_mm_unpacklo_epi16(p, simde_mm_unpackhi_epi64(p, p));
+}
+
+// the first elements (odd = false), or the second ones, of 4 pairs of complex values
+static inline __attribute__((always_inline)) simde__m128i c16_of_pairs(const c16_t *p, bool odd)
+{
+#ifdef __aarch64__
+  const int32x4_t a = vld1q_s32((const int32_t *)p), b = vld1q_s32((const int32_t *)p + 4);
+  return vreinterpretq_s64_s32(odd ? vuzp2q_s32(a, b) : vuzp1q_s32(a, b));
+#else
+  const simde__m128 a = simde_mm_castsi128_ps(simde_mm_loadu_si128((const simde__m128i *)p));
+  const simde__m128 b = simde_mm_castsi128_ps(simde_mm_loadu_si128((const simde__m128i *)p + 1));
+  return simde_mm_castps_si128(odd ? simde_mm_shuffle_ps(a, b, 0xDD) : simde_mm_shuffle_ps(a, b, 0x88));
+#endif
+}
+
+// One group of 4 REs of the interpolation, at or near an edge of the allocation. ch: the n (even) values at every second RE.
+// Value k weighs 2048 / 2^14 in the 4 groups from (k - 3) / 2 on, except for the first three and the last one.
+static c16_t interp_group(const c16_t *ch, int n, int g)
+{
+  int32_t re = 0, im = 0;
+  for (int k = max(0, 2 * g - 3); k <= min(n - 1, 2 * g + 4); k++) {
+    int w;
+    if (k == 0)
+      w = g < 2 ? 4096 : 0;
+    else if (k <= 2)
+      w = g == 0 ? 4096 : g <= 2 ? 2048 : 0;
+    else if (k == n - 1)
+      w = g == n / 2 - 2 ? 4096 : g == n / 2 - 1 ? 8192 : 0;
+    else
+      w = 2048;
+    re += 2 * ((ch[k].r * w + 0x4000) >> 15);
+    im += 2 * ((ch[k].i * w + 0x4000) >> 15);
+  }
+  return (c16_t){.r = min(max(re, INT16_MIN), INT16_MAX), .i = min(max(im, INT16_MIN), INT16_MAX)};
+}
+
+/* Channel estimate from the least-squares one of len REs (a multiple of 12; zeros up to the symbol size): the delay is
+ * compensated, the estimate smoothed over 16 REs in steps of 4, and the delay put back. Adds the noise variance to nvar.
+ * ls_repetition: ls holds each value that many times in a row */
+static void smooth_ls_estimate(const NR_DL_FRAME_PARMS *frame_parms,
+                               const c16_t *ls,
+                               int ls_repetition,
+                               int len,
+                               c16_t *dl_ch,
+                               uint32_t *nvar)
+{
+  if (len == 0) {
     LOG_E(NR_PHY, "Couldn't estimate PDSCH N_0\n");
-    return 0;
+    return;
+  }
+  const int symb_sz = frame_parms->ofdm_symbol_size;
+  c16_t ch_estimates_time[symb_sz] __attribute__((aligned(32)));
+  delay_t delay = {0};
+  // the shorter IDFT is less accurate at low SNR for narrow allocations
+  if (ls_repetition == 4 && symb_sz % 1024 == 0 && len >= 24 * NR_NB_SC_PER_RB) {
+    c16_t ls_once[symb_sz / 4] __attribute__((aligned(32)));
+    for (int k = 0; k < symb_sz / 4; k++)
+      ls_once[k] = ls[4 * k];
+    nr_est_delay_repeated(symb_sz / 4, 4, ls_once, ch_estimates_time, &delay);
+  } else {
+    nr_est_delay(symb_sz, ls, ch_estimates_time, &delay);
+  }
+  const c16_t *comp = frame_parms->delay_table[get_delay_idx(delay.est_delay, MAX_DELAY_COMP)];
+  const c16_t *revert = frame_parms->delay_table[get_delay_idx(-delay.est_delay, MAX_DELAY_COMP)];
+
+  // every second RE without the delay, and its contribution to a group
+  const int n = len / 2, groups = len / 4;
+  c16_t ch[n + 4] __attribute__((aligned(16)));
+  c16_t part[n + 8] __attribute__((aligned(16)));
+  const simde__m128i w = simde_mm_set1_epi16(2048);
+  for (int k = 0; k < n; k += 4) {
+    simde__m128i re, im;
+    cmul_epi32(c16_of_pairs(ls + 2 * k, false), c16_of_pairs(comp + 2 * k, false), 8, &re, &im);
+    const simde__m128i c = pack_c16(re, im);
+    simde_mm_store_si128((simde__m128i *)(ch + k), c);
+    const simde__m128i p = simde_mm_mulhrs_epi16(c, w);
+    simde_mm_store_si128((simde__m128i *)(part + k), simde_mm_add_epi16(p, p));
   }
 
-  uint64_t noise_amp2 = 0;
-  for (uint k = 0; k < num_dl_ch; k++)
-    noise_amp2 += c16amp2(c16sub(dl_ls_est[k], dl_ch[k]));
+  // group g, away from the edges: the sum of part[2g - 3 .. 2g + 4]
+  c16_t smooth[groups + 4] __attribute__((aligned(16)));
+  c16_t pairs[groups + 4] __attribute__((aligned(16))); // pairs[g] = part[2g + 1] + part[2g + 2]
+  memset(part + n, 0, 8 * sizeof(*part));
+  for (int g = 0; g < groups; g += 4)
+    simde_mm_store_si128((simde__m128i *)(pairs + g),
+                         simde_mm_add_epi16(c16_of_pairs(part + 2 * g + 1, false), c16_of_pairs(part + 2 * g + 1, true)));
+  for (int g = 3; g < groups - 2; g += 4) {
+    const simde__m128i a = simde_mm_add_epi16(simde_mm_loadu_si128((simde__m128i *)(pairs + g - 2)),
+                                              simde_mm_loadu_si128((simde__m128i *)(pairs + g - 1)));
+    const simde__m128i b = simde_mm_add_epi16(simde_mm_loadu_si128((simde__m128i *)(pairs + g)),
+                                              simde_mm_loadu_si128((simde__m128i *)(pairs + g + 1)));
+    simde_mm_storeu_si128((simde__m128i *)(smooth + g), simde_mm_adds_epi16(a, b));
+  }
+  for (int g = 0; g < min(3, groups); g++)
+    smooth[g] = interp_group(ch, n, g);
+  for (int g = max(3, groups - 2); g < groups; g++)
+    smooth[g] = interp_group(ch, n, g);
 
-  return (uint32_t)(noise_amp2 / num_dl_ch);
+  simde__m128i noise = simde_mm_setzero_si128();
+  const simde__m128i zero = simde_mm_setzero_si128();
+  for (int g = 0; g < groups; g++) {
+    simde__m128i re, im;
+    cmul_epi32(simde_mm_set1_epi32(*(int32_t *)&smooth[g]), simde_mm_loadu_si128((simde__m128i *)(revert + 4 * g)), 8, &re, &im);
+    const simde__m128i c = pack_c16(re, im);
+    simde_mm_storeu_si128((simde__m128i *)(dl_ch + 4 * g), c);
+    const simde__m128i d = simde_mm_sub_epi16(simde_mm_loadu_si128((simde__m128i *)(ls + 4 * g)), c);
+    const simde__m128i d2 = simde_mm_madd_epi16(d, d);
+    noise = simde_mm_add_epi64(noise, simde_mm_add_epi64(simde_mm_unpacklo_epi32(d2, zero), simde_mm_unpackhi_epi32(d2, zero)));
+  }
+  if (nvar) {
+    uint64_t sum[2];
+    simde_mm_storeu_si128((simde__m128i *)sum, noise);
+    *nvar += (uint32_t)((sum[0] + sum[1]) / len);
+  }
 }
 
 static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_parms,
@@ -806,58 +929,25 @@ static void NFAPI_NR_DMRS_TYPE1_linear_interp(const NR_DL_FRAME_PARMS *frame_par
     int skipped_rbs = block_start - last_processed_rb;
     pil += skipped_rbs * 6;
     re_offset += skipped_rbs * NR_NB_SC_PER_RB;
-    for (int rb = block_start; rb <= block_end; rb++) {
-      for (int pilot_cnt = 0; pilot_cnt < 6; pilot_cnt += 2) {
-        c16_t ch_l = c16mulShift(*pil, rxF[re_offset], 15);
-#ifdef DEBUG_PDSCH
-        printf("pilot %3d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d) \n", pilot_cnt, pil->r, pil->i, rxF[re_offset].r, rxF[re_offset].i, ch_l.r, ch_l.i);
-#endif
-        pil++;
-        re_offset += 2;
-        c16_t ch_r = c16mulShift(*pil, rxF[re_offset], 15);
-#ifdef DEBUG_PDSCH
-        printf("pilot %3d: pil -> (%6d,%6d), rxF -> (%4d,%4d), ch -> (%4d,%4d) \n", pilot_cnt + 1, pil->r, pil->i, rxF[re_offset].r, rxF[re_offset].i, ch_r.r, ch_r.i);
-#endif
-        c16_t ch = c16addShift(ch_l, ch_r, 1);
-        pil++;
-        re_offset += 2;
-        for (int k = 0; k < 4; k++) {
-          dl_ls_est[idx] = ch;
-          idx++;
-        }
-      }
+    // the average of two neighbouring pilots (the CDM group) for the 4 REs that they span
+    const int nb_pilots = (block_end - block_start + 1) * 6;
+    int p = 0;
+    for (; p + 4 <= nb_pilots; p += 4, pil += 4, re_offset += 8, idx += 8) {
+      simde__m128i re, im;
+      cmul_epi32(c16_of_pairs(rxF + re_offset, false), simde_mm_loadu_si128((simde__m128i *)pil), 15, &re, &im);
+      const simde__m128i avg = simde_mm_srai_epi32(simde_mm_hadd_epi32(re, im), 1);
+      const simde__m128i ch = pack_c16(avg, simde_mm_unpackhi_epi64(avg, avg)); // c0 c1
+      simde_mm_storeu_si128((simde__m128i *)(dl_ls_est + idx), simde_mm_shuffle_epi32(ch, 0x00));
+      simde_mm_storeu_si128((simde__m128i *)(dl_ls_est + idx + 4), simde_mm_shuffle_epi32(ch, 0x55));
+    }
+    for (; p < nb_pilots; p += 2, pil += 2, re_offset += 4) {
+      const c16_t ch = c16addShift(c16mulShift(pil[0], rxF[re_offset], 15), c16mulShift(pil[1], rxF[re_offset + 2], 15), 1);
+      for (int k = 0; k < 4; k++)
+        dl_ls_est[idx++] = ch;
     }
     last_processed_rb = block_end + 1;
   }
-  c16_t ch_estimates_time[symb_sz] __attribute__((aligned(32)));
-  delay_t delay = {0};
-  nr_est_delay(symb_sz, dl_ls_est, ch_estimates_time, &delay);
-  int delay_idx = get_delay_idx(delay.est_delay, MAX_DELAY_COMP);
-  const c16_t *dl_delay_table = frame_parms->delay_table[delay_idx];
-  c16_t *dl_ch = dl_ch0;
-  for (int pilot_cnt = 0; pilot_cnt < idx >> 1; pilot_cnt++) {
-    int k = pilot_cnt << 1;
-    c16_t ch = c16mulShift(dl_ls_est[k], dl_delay_table[k], 8);
-    if (pilot_cnt == 0) { // Treat first pilot
-      c16multaddVectRealComplex(filt16_ul_p0, &ch, dl_ch, 16);
-    } else if (pilot_cnt == 1 || pilot_cnt == 2) {
-      c16multaddVectRealComplex(filt16_ul_p1p2, &ch, dl_ch, 16);
-    } else if (pilot_cnt == (idx >> 1) - 1) { // Treat last pilot
-      c16multaddVectRealComplex(filt16_ul_last, &ch, dl_ch, 16);
-    } else { // Treat middle pilots
-      c16multaddVectRealComplex(filt16_ul_middle, &ch, dl_ch, 16);
-      if (pilot_cnt % 2 == 0) {
-        dl_ch += 4;
-      }
-    }
-  }
-
-  // Revert delay
-  revert_delay(dl_ch0, idx, &delay, frame_parms->delay_table);
-
-  // Estimate noise var
-  if (nvar)
-    *nvar += estimate_noise_var(dl_ls_est, dl_ch0, idx);
+  smooth_ls_estimate(frame_parms, dl_ls_est, 4, idx, dl_ch0, nvar);
 }
 
 static void NFAPI_NR_DMRS_TYPE1_average_prb(const int symb_sz,
@@ -988,36 +1078,7 @@ static void NFAPI_NR_DMRS_TYPE2_linear_interp(const NR_DL_FRAME_PARMS *frame_par
     last_processed_rb = block_end + 1;
   }
 
-  c16_t ch_estimates_time[symb_sz] __attribute__((aligned(32)));
-  delay_t delay = {0};
-  nr_est_delay(symb_sz, dl_ls_est, ch_estimates_time, &delay);
-  int delay_idx = get_delay_idx(delay.est_delay, MAX_DELAY_COMP);
-  const c16_t *dl_delay_table = frame_parms->delay_table[delay_idx];
-  // kept the same as before but unclear why  would it be nb_rb_pdsch / 2 and not / 3
-  c16_t *dl_ch = dl_ch0;
-  for (int pilot_cnt = 0; pilot_cnt < idx >> 1; pilot_cnt++) {
-    int k = pilot_cnt << 1;
-    c16_t ch = c16mulShift(dl_ls_est[k], dl_delay_table[k], 8);
-    if (pilot_cnt == 0) { // Treat first pilot
-      c16multaddVectRealComplex(filt16_ul_p0, &ch, dl_ch, 16);
-    } else if (pilot_cnt == 1 || pilot_cnt == 2) {
-      c16multaddVectRealComplex(filt16_ul_p1p2, &ch, dl_ch, 16);
-    } else if (pilot_cnt == (idx >> 1) - 1) { // Treat last pilot
-      c16multaddVectRealComplex(filt16_ul_last, &ch, dl_ch, 16);
-    } else { // Treat middle pilots
-      c16multaddVectRealComplex(filt16_ul_middle, &ch, dl_ch, 16);
-      if (pilot_cnt % 2 == 0) {
-        dl_ch += 4;
-      }
-    }
-  }
-
-  // Revert delay
-  revert_delay(dl_ch0, idx, &delay, frame_parms->delay_table);
-
-  // Estimate noise var
-  if (nvar)
-    *nvar += estimate_noise_var(dl_ls_est, dl_ch0, idx);
+  smooth_ls_estimate(frame_parms, dl_ls_est, 6, idx, dl_ch0, nvar);
 }
 
 static void NFAPI_NR_DMRS_TYPE2_average_prb(const int symb_sz,
