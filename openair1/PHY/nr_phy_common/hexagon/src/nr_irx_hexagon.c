@@ -4,7 +4,7 @@
  * Inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _hexagon) on the compute DSPs of
  * Qualcomm SoCs: 2-layer 64/256QAM (MMSE, L-best, full ML). Everything else stays on the CPU.
  * The batches go to the DSP over a dspqueue, without a FastRPC call per slot.
- * NR_IRX_HEXAGON_DSPS: 1 (first DSP, default), 2 (the symbols of a batch shared between both), or -2 (second DSP only)
+ * NR_IRX_HEXAGON_DSPS: 1 (first DSP, default), 2 (both: see take_dsps()), or -2 (second DSP only)
  */
 
 #define _GNU_SOURCE // CPU_SET
@@ -52,6 +52,8 @@ typedef struct {
   uint64_t qid;
   pthread_t th;
   bool up;
+  bool warned;
+  uint32_t ns_per_re; // of the last batch
 } dsp_t;
 
 static dsp_t dsp[MAX_DSP];
@@ -59,10 +61,18 @@ static int nb_dsp;
 static struct nr_irx_ctx ctx[MAX_CTX];
 static int nb_ctx, max_rx;
 static uint32_t stride;
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER, run_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t seq;
-static uint32_t last_us; // time in the DSPs of the last batch
-static uint64_t st_n, st_wall, st_dsp[MAX_DSP], st_busy[MAX_DSP], st_submit, st_copy;
+static struct {
+  pthread_mutex_t lock;
+  pthread_cond_t cond;
+  unsigned int next, serving; // tickets
+  int busy; // mask of DSPs
+} sched = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
+// statistics, under sched.lock; times in us
+static struct {
+  uint64_t n, shared, wall, queue, submit, copy, dsp_n[MAX_DSP], dsp[MAX_DSP], busy[MAX_DSP];
+} st;
 
 static uint64_t now_us(void)
 {
@@ -124,16 +134,23 @@ static int dsp_open(dsp_t *d, int domain)
 
 int nr_irx_shutdown(void)
 {
-  if (st_n)
-    LOG("%lu batches: %lu us, submit %lu, copy of the LLRs %lu; DSP 0: %lu us, %.1f threads; DSP 1: %lu us\n",
-        st_n,
-        st_wall / st_n,
-        st_submit / st_n,
-        st_copy / st_n,
-        st_dsp[0] / st_n,
-        st_dsp[0] ? (double)st_busy[0] / st_dsp[0] : 0,
-        st_dsp[1] / st_n);
-  st_n = st_wall = st_submit = st_copy = st_dsp[0] = st_dsp[1] = st_busy[0] = st_busy[1] = 0;
+  if (st.n) {
+    LOG("%lu batches, %lu on both DSPs: %lu us, of which waiting for a DSP %lu, submit %lu, copy of the LLRs %lu\n",
+        st.n,
+        st.shared,
+        st.wall / st.n,
+        st.queue / st.n,
+        st.submit / st.n,
+        st.copy / st.n);
+    for (int d = 0; d < nb_dsp; d++)
+      if (st.dsp_n[d])
+        LOG("domain %d: %lu batches, %lu us, %.1f threads\n",
+            dsp[d].domain,
+            st.dsp_n[d],
+            st.dsp[d] / st.dsp_n[d],
+            st.dsp[d] ? (double)st.busy[d] / st.dsp[d] : 0);
+  }
+  memset(&st, 0, sizeof(st));
   for (int d = 0; d < nb_dsp; d++) {
     if (!dsp[d].up)
       continue;
@@ -266,17 +283,50 @@ void *nr_irx_staging(nr_irx_ctx_t *x, int k, int which)
   }
 }
 
-static int wait_batch(uint32_t want, uint64_t t0, uint32_t *dsp_us)
+/* The DSPs for one slot, in the order of arrival. Both, with the symbols shared, if both are idle and no other slot is waiting:
+ * the shortest time. Otherwise the one that is free, so that slots run side by side when they come in faster than they are
+ * processed. Returns a mask. */
+static int take_dsps(void)
+{
+  pthread_mutex_lock(&sched.lock);
+  const unsigned int ticket = sched.next++;
+  const int all = (1 << nb_dsp) - 1;
+  while (sched.serving != ticket || sched.busy == all)
+    pthread_cond_wait(&sched.cond, &sched.lock);
+  sched.serving++;
+  const int idle = all & ~sched.busy;
+  const int mask = idle == all && sched.next == sched.serving ? all : idle & -idle;
+  sched.busy |= mask;
+  pthread_cond_broadcast(&sched.cond);
+  pthread_mutex_unlock(&sched.lock);
+  return mask;
+}
+
+static void give_dsps(int mask)
+{
+  pthread_mutex_lock(&sched.lock);
+  sched.busy &= ~mask;
+  pthread_cond_broadcast(&sched.cond);
+  pthread_mutex_unlock(&sched.lock);
+}
+
+// re: the REs given to each DSP
+static int wait_batch(int mask, uint32_t want, uint64_t t0, const uint32_t *re, uint32_t *wall, uint32_t *busy)
 {
   int ret = 0;
-  // asleep for most of the time the last batch took in the DSPs, then polling
-  const uint32_t nap = last_us * 3 / 4;
+  // asleep for most of the time that the DSPs took for the last REs, then polling
+  uint32_t nap = 0;
+  for (int d = 0; d < nb_dsp; d++)
+    if (mask & (1 << d)) {
+      const uint32_t n = (uint64_t)dsp[d].ns_per_re * re[d] * 3 / 4000;
+      nap = n > nap ? n : nap;
+    }
   if (nap > 100) {
     const struct timespec ts = {0, nap * 1000};
     clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
   }
   for (int d = 0; d < nb_dsp; d++) {
-    while (1) {
+    while (mask & (1 << d)) {
       irx_hex_resp_t r = {0};
       struct dspqueue_buffer b[IRX_HEX_NUM_BUFS];
       uint32_t flags, nb = 0, len = 0;
@@ -284,7 +334,9 @@ static int wait_batch(uint32_t want, uint64_t t0, uint32_t *dsp_us)
       if (e == AEE_EWOULDBLOCK) {
         if (now_us() - t0 > TIMEOUT_US) {
           LOG("no answer from domain %d\n", dsp[d].domain);
-          return -1;
+          dsp[d].ns_per_re = 0;
+          ret = -1;
+          break;
         }
         for (int i = 0; i < 50; i++)
           __asm__ __volatile__("yield");
@@ -292,7 +344,8 @@ static int wait_batch(uint32_t want, uint64_t t0, uint32_t *dsp_us)
       }
       if (e) {
         LOG("queue of domain %d: 0x%x\n", dsp[d].domain, (unsigned)e);
-        return -1;
+        ret = -1;
+        break;
       }
       if (r.seq != want) // the answer to a batch given up before
         continue;
@@ -300,11 +353,13 @@ static int wait_batch(uint32_t want, uint64_t t0, uint32_t *dsp_us)
         LOG("domain %d: status 0x%x, version %u\n", dsp[d].domain, (unsigned)r.status, r.version);
         ret = -1;
       }
-      *dsp_us = r.wall_us > *dsp_us ? r.wall_us : *dsp_us;
-      st_dsp[d] += r.wall_us;
-      st_busy[d] += r.busy_us;
-      if (!r.vtcm && !(st_n))
+      dsp[d].ns_per_re = re[d] && !ret ? (uint64_t)r.wall_us * 1000 / re[d] : 0;
+      wall[d] = r.wall_us;
+      busy[d] = r.busy_us;
+      if (!r.vtcm && !dsp[d].warned) {
+        dsp[d].warned = true;
         LOG("domain %d: no VTCM, slower\n", dsp[d].domain);
+      }
       break;
     }
   }
@@ -362,37 +417,47 @@ int nr_irx_run(nr_irx_ctx_t *x, const nr_irx_sym_t *sym, int nsym, const nr_irx_
   if (sym[0].scramble && sym[0].scramble != ctl->scramble)
     memcpy(ctl->scramble, sym[0].scramble, (bits + 31) / 32 * 4);
 
+  const uint32_t used[IRX_HEX_NUM_BUFS] = {rx_end * sizeof(c16_t),
+                                           ch_end * sizeof(c16_t),
+                                           sizeof(irx_hex_ctl_t) + (bits + 31) / 32 * 4 + 8,
+                                           total * sizeof(int16_t)};
+  const uint64_t t0 = now_us();
+  const int mask = take_dsps();
+  const uint64_t t1 = now_us();
+  const uint32_t my_seq = __sync_add_and_fetch(&seq, 1);
+
   // two DSPs: the symbols split where half of the REs are done
-  int first[MAX_DSP + 1] = {0, nsym, nsym};
-  if (nb_dsp == 2) {
+  int first[MAX_DSP + 1] = {0, mask & 1 ? nsym : 0, nsym};
+  uint32_t dsp_re[MAX_DSP] = {mask & 1 ? re : 0, mask & 2 ? re : 0};
+  if (mask == 3) {
     uint32_t acc = 0;
     int s = 0;
     while (s < nsym - 1 && acc + sym[s].length / 2 < re / 2)
       acc += sym[s++].length;
     first[1] = s;
+    dsp_re[0] = acc;
+    dsp_re[1] = re - acc;
   }
-  const uint32_t used[IRX_HEX_NUM_BUFS] = {rx_end * sizeof(c16_t),
-                                           ch_end * sizeof(c16_t),
-                                           sizeof(irx_hex_ctl_t) + (bits + 31) / 32 * 4 + 8,
-                                           total * sizeof(int16_t)};
-  pthread_mutex_lock(&run_lock);
-  const uint64_t t0 = now_us();
-  seq++;
   int ret = 0;
+  bool flushed = false;
+  int sent = 0;
   for (int d = 0; d < nb_dsp && ret == 0; d++) {
+    if (!(mask & (1 << d)))
+      continue;
     struct dspqueue_buffer b[IRX_HEX_NUM_BUFS] = {0};
     for (int i = 0; i < IRX_HEX_NUM_BUFS; i++) {
       b[i].fd = buf[i].fd;
       b[i].ptr = buf[i].p;
       b[i].size = used[i];
       // the caches of the CPU are written back once; the DSP only writes the LLRs
-      if (i != IRX_HEX_BUF_LLR && d == 0)
+      if (i != IRX_HEX_BUF_LLR && !flushed)
         b[i].flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER;
       if (i != IRX_HEX_BUF_LLR)
         b[i].flags |= DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
     }
+    flushed = true;
     const irx_hex_req_t r = {.type = IRX_HEX_MSG_BATCH,
-                             .seq = seq,
+                             .seq = my_seq,
                              .sym0 = first[d],
                              .nsym = first[d + 1] - first[d],
                              .nb_layers = p->nb_layers,
@@ -406,23 +471,33 @@ int nr_irx_run(nr_irx_ctx_t *x, const nr_irx_sym_t *sym, int nsym, const nr_irx_
     if (e) {
       LOG("submission to domain %d: 0x%x\n", dsp[d].domain, (unsigned)e);
       ret = -1;
+    } else {
+      sent |= 1 << d;
     }
   }
-  uint32_t dsp_us = 0;
-  const uint64_t t1 = now_us();
-  if (ret == 0)
-    ret = wait_batch(seq, t0, &dsp_us);
+  uint32_t wall[MAX_DSP] = {0}, busy[MAX_DSP] = {0};
   const uint64_t t2 = now_us();
-  last_us = ret ? 0 : dsp_us;
+  if (sent && wait_batch(sent, my_seq, t2, dsp_re, wall, busy))
+    ret = -1;
+  give_dsps(mask);
+  const uint64_t t3 = now_us();
   if (ret == 0)
     for (int s = 0; s < nsym; s++)
       memcpy(sym[s].llr_cw, (int16_t *)buf[IRX_HEX_BUF_LLR].p + ctl->sym[s].llr, sym[s].length * nr / p->nb_rx * p->mod_order * 2);
-  const uint64_t t3 = now_us();
-  st_n++;
-  st_wall += t3 - t0;
-  st_submit += t1 - t0;
-  st_copy += t3 - t2;
-  pthread_mutex_unlock(&run_lock);
+  const uint64_t t4 = now_us();
+  pthread_mutex_lock(&sched.lock);
+  st.n++;
+  st.shared += mask == 3;
+  st.wall += t4 - t0;
+  st.queue += t1 - t0;
+  st.submit += t2 - t1;
+  st.copy += t4 - t3;
+  for (int d = 0; d < nb_dsp; d++) {
+    st.dsp_n[d] += (mask >> d) & 1;
+    st.dsp[d] += wall[d];
+    st.busy[d] += busy[d];
+  }
+  pthread_mutex_unlock(&sched.lock);
   return ret;
 }
 
