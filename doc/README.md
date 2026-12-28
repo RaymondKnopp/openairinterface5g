@@ -147,6 +147,7 @@ Radio drivers under `radio/` with their own documentation. The other SDRs
 - [O-RAN 7.2 fronthaul driver (fhi_72)](../radio/fhi_72/README.md): developer notes on the xran-based driver
 - [Ethernet fronthaul drivers](../radio/ETHERNET/ethernet.md): eCPRI split 8 and IF4.5 split 7 transport over Ethernet
 - [vrtsim](../radio/vrtsim/README.md): shared memory radio interface
+- [UE Low-PHY](../executables/ue_low_phy/README.md): frequency-domain UE, with its Low-PHY in the same process or on another machine
 - [RF emulator](../radio/emulator/README.md): runs without a radio, drops TX and generates noise as RX
 - [ZeroMQ (zmq)](../radio/zmq/README.md): exchange samples between processes over ZeroMQ
 
