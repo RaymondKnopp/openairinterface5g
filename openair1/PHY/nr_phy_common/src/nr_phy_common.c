@@ -45,17 +45,21 @@ void init_delay_table(uint16_t ofdm_symbol_size,
 /* L1 norm of n int16 values */
 static int64_t l1_norm_i16(const int16_t *x, int n)
 {
-  simde__m256i acc = simde_mm256_setzero_si256();
+  simde__m128i acc = simde_mm_setzero_si128();
   int i = 0;
-  for (; i + 16 <= n; i += 16) {
-    const simde__m256i v = simde_mm256_loadu_si256((const simde__m256i *)(x + i));
-    acc = simde_mm256_add_epi32(acc, simde_mm256_abs_epi32(simde_mm256_cvtepi16_epi32(simde_mm256_castsi256_si128(v))));
-    acc = simde_mm256_add_epi32(acc, simde_mm256_abs_epi32(simde_mm256_cvtepi16_epi32(simde_mm256_extracti128_si256(v, 1))));
+  for (; i + 8 <= n; i += 8) {
+    const simde__m128i v = simde_mm_abs_epi16(simde_mm_loadu_si128((const simde__m128i *)(x + i))); // unsigned: 32768
+#ifdef __aarch64__
+    acc = vreinterpretq_s64_u32(vpadalq_u16(vreinterpretq_u32_s64(acc), vreinterpretq_u16_s64(v)));
+#else
+    const simde__m128i even = simde_mm_and_si128(v, simde_mm_set1_epi32(0xffff));
+    acc = simde_mm_add_epi32(acc, simde_mm_add_epi32(even, simde_mm_srli_epi32(v, 16)));
+#endif
   }
-  int32_t lane[8];
-  simde_mm256_storeu_si256((simde__m256i *)lane, acc);
+  int32_t lane[4];
+  simde_mm_storeu_si128((simde__m128i *)lane, acc);
   int64_t l1 = 0;
-  for (int k = 0; k < 8; k++)
+  for (int k = 0; k < 4; k++)
     l1 += lane[k];
   for (; i < n; i++)
     l1 += abs(x[i]);
@@ -156,6 +160,14 @@ void freq2time(uint16_t ofdm_symbol_size, int16_t *freq_signal, int16_t *time_si
 
 void nr_est_delay(int ofdm_symbol_size, const c16_t *ls_est, c16_t *ch_estimates_time, delay_t *delay)
 {
+  nr_est_delay_repeated(ofdm_symbol_size, 1, ls_est, ch_estimates_time, delay);
+}
+
+/* The LS estimate on one subcarrier out of r. If the full one repeats each value r times, its IDFT is r times the periodic
+ * extension of this one, under a window that is flat near 0: same peak position within +-ofdm_symbol_size / 2, and an r times
+ * higher peak-to-mean ratio. */
+void nr_est_delay_repeated(int ofdm_symbol_size, int r, const c16_t *ls_est, c16_t *ch_estimates_time, delay_t *delay)
+{
   // prescale the input so that the IDFT output fits int16; delay_max_val is returned unscaled
   const int shift = nr_idft_prescale_shift(ls_est, ofdm_symbol_size);
   const c16_t *in = ls_est;
@@ -175,14 +187,32 @@ void nr_est_delay(int ofdm_symbol_size, const c16_t *ls_est, c16_t *ch_estimates
   int64_t max_val = delay->delay_max_val >> (2 * shift);
   const int sync_pos = 0;
 
-  uint64_t mean_val = 0;
-  for (int i = 0; i < ofdm_symbol_size; i++) {
-    int temp = c16amp2(ch_estimates_time[i]) >> 1;
-    mean_val += temp;
-    if (temp > max_val) {
-      max_pos = i;
-      max_val = temp;
-    }
+  // sum and maximum of the energies / 2, then the first position of the maximum
+  simde__m128i sum = simde_mm_setzero_si128(), peak = simde_mm_setzero_si128();
+  const simde__m128i zero = simde_mm_setzero_si128();
+  int i = 0;
+  for (; i + 4 <= ofdm_symbol_size; i += 4) {
+    const simde__m128i v = simde_mm_loadu_si128((const simde__m128i *)(ch_estimates_time + i));
+    const simde__m128i e = simde_mm_srli_epi32(simde_mm_madd_epi16(v, v), 1);
+    sum = simde_mm_add_epi64(sum, simde_mm_add_epi64(simde_mm_unpacklo_epi32(e, zero), simde_mm_unpackhi_epi32(e, zero)));
+    peak = simde_mm_max_epi32(peak, e);
+  }
+  uint64_t sums[2];
+  int32_t peaks[4];
+  simde_mm_storeu_si128((simde__m128i *)sums, sum);
+  simde_mm_storeu_si128((simde__m128i *)peaks, peak);
+  uint64_t mean_val = sums[0] + sums[1];
+  int32_t peak_val = max(max(peaks[0], peaks[1]), max(peaks[2], peaks[3]));
+  for (; i < ofdm_symbol_size; i++) {
+    const int32_t e = c16amp2(ch_estimates_time[i]) >> 1;
+    mean_val += e;
+    peak_val = max(peak_val, e);
+  }
+  if (peak_val > max_val) {
+    max_val = peak_val;
+    max_pos = 0;
+    while (c16amp2(ch_estimates_time[max_pos]) >> 1 != peak_val)
+      max_pos++;
   }
   mean_val /= ofdm_symbol_size;
 
@@ -196,7 +226,7 @@ void nr_est_delay(int ofdm_symbol_size, const c16_t *ls_est, c16_t *ch_estimates
   // estimated delay, and causing the delay compensation to worsen the result instead of improving it. After analyzing several
   // peaks, and doing many tests, a PEAK_DETECT_THRESHOLD = 15 is an adequate value, to apply delay compensation only when there is
   // clearly a peak
-  delay->valid = mean_val > 0 && max_val / mean_val > PEAK_DETECT_THRESHOLD;
+  delay->valid = mean_val > 0 && r * max_val / mean_val > PEAK_DETECT_THRESHOLD;
   delay->est_delay = delay->valid ? max_pos - sync_pos : 0;
 }
 

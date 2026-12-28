@@ -451,6 +451,42 @@ static void nr_ue_measurement_procedures(uint16_t l,
   }
 }
 
+// smallest PDSCH channel estimation (PRB x antennas x layers x DMRS symbols) to share with the thread pool
+#define NR_PDSCH_CHEST_POOL_MIN_PRB 4096
+
+// channel estimation of one layer in one DMRS symbol, all antennas
+typedef struct {
+  PHY_VARS_NR_UE *ue;
+  const UE_nr_rxtx_proc_t *proc;
+  const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch;
+  const freq_alloc_bitmap_t *freq_alloc;
+  int layer, port, symbol;
+  uint32_t est_size;
+  int32_t *estimates;
+  c16_t *rxdataF;
+  uint32_t nvar;
+  task_ans_t *ans;
+} pdsch_chest_job_t;
+
+static void pdsch_chest_job(void *arg)
+{
+  pdsch_chest_job_t *j = arg;
+  const int rxdataF_size = j->ue->frame_parms.samples_per_slot_wCP;
+  nr_pdsch_channel_estimation(j->ue,
+                              j->proc,
+                              j->dlsch,
+                              j->freq_alloc,
+                              j->layer,
+                              j->port,
+                              j->symbol,
+                              j->est_size,
+                              (int32_t(*)[j->est_size])j->estimates,
+                              rxdataF_size,
+                              (c16_t(*)[rxdataF_size])j->rxdataF,
+                              &j->nvar);
+  completed_task_ans(j->ans);
+}
+
 static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   const UE_nr_rxtx_proc_t *proc,
                                   NR_UE_DLSCH_t *dlsch,
@@ -512,27 +548,39 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
   uint32_t nvar = 0;
 
   start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
+  // one job per DMRS symbol and layer, the last one in this thread; all in this thread if waking up others takes longer
+  const uint32_t dmrs_in_pdsch = dmrs_symb_bitmap & (((1U << dlschCfg->number_symbols) - 1) << dlschCfg->start_symbol);
+  const int nb_jobs = count_bits(&dmrs_in_pdsch, 1) * dlsch->cw_info.Nl;
+  const bool use_pool = nb_jobs * frame_parms->nb_antennas_rx * freq_alloc->num_rbs >= NR_PDSCH_CHEST_POOL_MIN_PRB;
+  tpool_t *pool = use_pool ? &get_nrUE_params()->Tpool : NULL;
+  pdsch_chest_job_t jobs[nb_jobs];
+  task_ans_t ans;
+  init_task_ans(&ans, nb_jobs);
+  int job = 0;
   for (int m = dlschCfg->start_symbol; m < (dlschCfg->start_symbol + dlschCfg->number_symbols); m++) {
     if (dmrs_symb_bitmap & (1 << m)) {
       for (int nl = 0; nl < dlsch->cw_info.Nl; nl++) { // for MIMO Config: it shall loop over no_layers
         LOG_D(PHY, "PDSCH Channel estimation layer %d, slot %d, symbol %d\n", nl, nr_slot_rx, m);
-        uint32_t nvar_tmp = 0;
-        nr_pdsch_channel_estimation(ue,
-                                    proc,
-                                    dlschCfg,
-                                    freq_alloc,
-                                    nl,
-                                    get_dmrs_port(nl, dlschCfg->dmrs_ports),
-                                    m,
-                                    pdsch_est_size,
-                                    pdsch_dl_ch_estimates,
-                                    frame_parms->samples_per_slot_wCP,
-                                    rxdataF,
-                                    &nvar_tmp);
-        nvar += nvar_tmp;
+        jobs[job] = (pdsch_chest_job_t){.ue = ue,
+                                        .proc = proc,
+                                        .dlsch = dlschCfg,
+                                        .freq_alloc = freq_alloc,
+                                        .layer = nl,
+                                        .port = get_dmrs_port(nl, dlschCfg->dmrs_ports),
+                                        .symbol = m,
+                                        .est_size = pdsch_est_size,
+                                        .estimates = (int32_t *)pdsch_dl_ch_estimates,
+                                        .rxdataF = (c16_t *)rxdataF,
+                                        .ans = &ans};
+        const task_t t = {.func = pdsch_chest_job, .args = &jobs[job]};
+        job++;
+        pushTpool_batch(pool, t, job == nb_jobs);
       }
     }
   }
+  join_task_ans(&ans);
+  for (int i = 0; i < nb_jobs; i++)
+    nvar += jobs[i].nvar;
   stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
   nvar /= (count_bits(&dmrs_symb_bitmap, 1) * dlsch->cw_info.Nl * frame_parms->nb_antennas_rx);
   int first_dmrs_symbol = get_first_bit_index_mask(&dmrs_symb_bitmap, 1, 0, NR_SYMBOLS_PER_SLOT);
