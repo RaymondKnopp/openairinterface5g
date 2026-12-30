@@ -1017,14 +1017,14 @@ static void ldpc_et_recorder_stop(void)
 /* Graphs of the early-terminating decode for Cb code blocks if recorded, NULL otherwise: decode with direct launches.
    A shape seen for the first time is queued for the background recorder. The cache keeps the most recently used ones. */
 static const ldpc_et_graph_t*
-ldpc_ctx_et_graph(ldpc_cuda_ctx_t* c, uint32_t Z, uint8_t R, uint32_t numLLR, int Cb, int budget, int chunk)
+ldpc_ctx_et_graph(ldpc_cuda_ctx_t* c, uint32_t Z, uint8_t R, uint8_t rows, uint32_t numLLR, int Cb, int budget, int chunk)
 {
   pthread_mutex_lock(&c->et_graphs_mutex);
   c->et_uses++;
   ldpc_et_graph_t* lru = NULL;
   for (int g = 0; g < c->n_et_graphs; g++) {
     ldpc_et_graph_t* x = &c->et_graphs[g];
-    if (x->Z == Z && x->R == R && x->n_segments == Cb && x->budget == budget && x->chunk == chunk) {
+    if (x->Z == Z && x->R == R && x->rows == rows && x->n_segments == Cb && x->budget == budget && x->chunk == chunk) {
       x->last_use = c->et_uses;
       const bool ready = x->state == ET_GRAPH_READY; // written by the recorder under the lock
       pthread_mutex_unlock(&c->et_graphs_mutex);
@@ -1055,6 +1055,7 @@ ldpc_ctx_et_graph(ldpc_cuda_ctx_t* c, uint32_t Z, uint8_t R, uint32_t numLLR, in
   if (x) {
     *x = (ldpc_et_graph_t){.Z = Z,
                            .R = R,
+                           .rows = rows,
                            .n_segments = Cb,
                            .budget = budget,
                            .chunk = chunk,
@@ -1074,8 +1075,10 @@ ldpc_ctx_et_graph(ldpc_cuda_ctx_t* c, uint32_t Z, uint8_t R, uint32_t numLLR, in
 
 /* Decode the C code blocks in context ci (input already in ldpc_cuda_ctx_llr(ci)). p_out receives C * K/8 bytes: the
    hard decision of each code block from the CRC check where it first passed, else the last one. passed[r] tells whether
-   code block r passed its CRC. Returns the number of code blocks that passed. */
-int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, uint8_t* p_out, bool* passed)
+   code block r passed its CRC. Returns the number of code blocks that passed.
+   rows: rows of the base graph to use, for R 13. The LLRs of the parity columns 22 + rows and above have to be 0: the check
+   nodes of the other rows would only send messages 0, so the output is the same as with all 46 rows. */
+int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, int rows, uint8_t* p_out, bool* passed)
 {
   ldpc_cuda_ctx_t* c = &ldpc_ctx[ci];
   const uint32_t Z = p_decParams->Z;
@@ -1084,6 +1087,8 @@ int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, uint8_t* p_ou
   const uint32_t K = 22 * Z;
   const uint32_t Kb = K >> 3;
   const uint32_t numLLR = (R == 13) ? NR_LDPC_NCOL_BG1_R13 * Z : ((R == 89) ? NR_LDPC_NCOL_BG1_R89 * Z : NR_LDPC_NCOL_BG1_R23 * Z);
+  // 4 rows per block of threads. All rows for the other rates: they do not use it, and share their graphs
+  rows = R == 13 ? min(ceil_mod(rows, 4), 46) : 46;
   const int budget = p_decParams->numMaxIter + 1;
   const int chunk = ldpc_chunk < budget ? ldpc_chunk : budget;
   const int crc =
@@ -1092,7 +1097,7 @@ int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, uint8_t* p_ou
   int n_passed = 0;
   if (ldpc_et_gpu && crc >= 0 && !(p_decParams->Kprime & 7)) {
     const int Cb = ldpc_et_bucket(C);
-    const ldpc_et_graph_t* et = cuda_graph_breaker == 0 ? ldpc_ctx_et_graph(c, Z, R, numLLR, Cb, budget, chunk) : NULL;
+    const ldpc_et_graph_t* et = cuda_graph_breaker == 0 ? ldpc_ctx_et_graph(c, Z, R, rows, numLLR, Cb, budget, chunk) : NULL;
     const uint32_t nbytes = p_decParams->Kprime >> 3;
     nrLDPC_decoder_cuda_ETSetup(c,
                                 C,
@@ -1111,7 +1116,7 @@ int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, uint8_t* p_ou
         LDPC_CUDA_CHECK(gpuGraphLaunch(et->exec[1], stream));
       }
     } else {
-      ldpc_et_graph_t shape = {.Z = Z, .R = R, .n_segments = Cb, .budget = budget, .chunk = chunk, .numLLR = numLLR};
+      ldpc_et_graph_t shape = {.Z = Z, .R = R, .rows = rows, .n_segments = Cb, .budget = budget, .chunk = chunk, .numLLR = numLLR};
       LDPC_CUDA_CHECK(nrLDPC_decoder_cuda_EnqueueET(c, &shape, &c->lane, false));
     }
     // the second part may still run after an early return: it leaves the output of passed code blocks unchanged
