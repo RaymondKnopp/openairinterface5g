@@ -27,6 +27,7 @@
 // Node-based graph dimensions
 #define num_TotalBlocks_cn_BG1_R13_Node 46 //based on number of CNs
 #define num_TotalBlocks_bn_BG1_R13_Node 68 //based on number of BNs
+#define num_TotalBlocks_bn_BG1_R13_deg1 42 //the first ones: parity columns of degree 1
 #define num_TotalBlocks_cn_BG1_R23_Node 13
 #define num_TotalBlocks_bn_BG1_R23_Node 35
 #define num_TotalBlocks_cn_BG1_R89_Node 5

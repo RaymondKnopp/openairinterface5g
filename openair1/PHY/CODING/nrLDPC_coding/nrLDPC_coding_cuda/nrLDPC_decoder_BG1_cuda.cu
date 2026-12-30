@@ -34,6 +34,13 @@ KernelLaunchConfig Kdim_bn_R23_Node[LDPC_CUDA_KDIM_SLOTS];
 KernelLaunchConfig Kdim_cn_R89_Node[LDPC_CUDA_KDIM_SLOTS];
 KernelLaunchConfig Kdim_bn_R89_Node[LDPC_CUDA_KDIM_SLOTS];
 
+// blocks of threads for num_rows messages or nodes
+static uint32_t num_blocks(uint32_t num_rows)
+{
+  const int block_scale = ldpc_cuda_get_config()->block_scale;
+  return (num_rows + (1u << block_scale) - 1) >> block_scale;
+}
+
 // === CUDA Error Checking ===
 // Wrap any CUDA API call with CHECK(...) to automatically print error info with file and line number
 // Example usage: CHECK(gpuMalloc(&ptr, size));
@@ -121,17 +128,19 @@ __global__ void cnProcKernel_BG1_R13_int8_Node(const int8_t *__restrict__ d_cnBu
                                                int8_t *__restrict__ d_bnBufAll,
                                                uint32_t Zc,
                                                uint32_t ZcIdx,
-                                               const uint8_t *skip)
+                                               const uint8_t *skip,
+                                               uint32_t rows)
 {
   uint32_t lane = threadIdx.x;
-  uint32_t row = (blockIdx.x * blockDim.y) + threadIdx.y;
+  const uint32_t baseRow = (blockIdx.x * blockDim.y) + threadIdx.y;
 
   uint32_t segIdx = blockIdx.y;
   if (skip && skip[segIdx]) // code block already decoded (early termination)
     return;
 
-  if (row >= num_TotalBlocks_cn_BG1_R13_Node)
+  if (baseRow >= rows)
     return;
+  const uint32_t row = lut_CnNodeOfRow_BG1_R13[baseRow];
 
   uint32_t CnGrpIdx = lut_CnGrpIdx_BG1_R13_Node[row] - 1;
   uint32_t CnIdx = lut_CnIdx_BG1_R13_Node[row] - 1;
@@ -153,13 +162,14 @@ void nrLDPC_cnProc_BG1_R13_cuda_stream_core(int8_t *cnProcBuf,
                                             uint32_t ZcIdx,
                                             gpuStream_t *streams,
                                             int8_t CudaStreamIdx,
-                                            const uint8_t *skip)
+                                            const uint8_t *skip,
+                                            uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node)
 {
   if (n_segments > nodeEdge_switch.cn_r13) {
-    cnProcKernel_BG1_R13_int8_Node<<<Kdim_cn_R13_Node[CudaStreamIdx].grid,
+    cnProcKernel_BG1_R13_int8_Node<<<dim3(num_blocks(rows), n_segments, 1),
                                      Kdim_cn_R13_Node[CudaStreamIdx].block,
                                      0,
-                                     streams[CudaStreamIdx]>>>(cnProcBuf, bnProcBuf, Z, ZcIdx, skip);
+                                     streams[CudaStreamIdx]>>>(cnProcBuf, bnProcBuf, Z, ZcIdx, skip, rows);
   } else {
     cnProcKernel_BG1_R13_int8_Edge<<<Kdim_R13_Edge[CudaStreamIdx].grid,
                                      Kdim_R13_Edge[CudaStreamIdx].block,
@@ -216,16 +226,21 @@ __global__ void bnProcKernel_BG1_R13_int8_Edge(const int8_t *__restrict__ d_bnPr
                                 Zc);
 }
 
+static const uint32_t num_bn_used_BG1_R13 = num_TotalBlocks_bn_BG1_R13_Node - num_TotalBlocks_bn_BG1_R13_deg1;
+
+// The bit nodes of degree 1 (parity columns of rows 4 to 45) are left out: their message to the check node is always the
+// channel LLR, which llrPreProc_Kernel_BG1_int8_BIG_stream() wrote
 __global__ void bnProcKernel_BG1_R13_int8_Node(const int8_t *__restrict__ d_bnProcBuf,
                                                int8_t *__restrict__ d_cnProcBuf,
                                                int8_t *__restrict__ d_llrProcBuf,
                                                int8_t *__restrict__ d_llrRes,
                                                uint32_t Zc,
                                                uint32_t ZcIdx,
-                                               const uint8_t *skip)
+                                               const uint8_t *skip,
+                                               uint32_t rows)
 {
   uint32_t lane = threadIdx.x;
-  uint32_t row = (blockIdx.x * blockDim.y) + threadIdx.y;
+  uint32_t row = num_TotalBlocks_bn_BG1_R13_deg1 + (blockIdx.x * blockDim.y) + threadIdx.y;
 
   uint32_t segIdx = blockIdx.y;
   if (skip && skip[segIdx]) // code block already decoded (early termination)
@@ -255,11 +270,12 @@ __global__ void bnProcKernel_BG1_R13_int8_Node(const int8_t *__restrict__ d_bnPr
                                     (int8_t *)p_llrRes_Grp,
                                     lane,
                                     BnGrpIdx,
-                                    BnIdx,
                                     GrpNum,
                                     Bn2MsgStartIdx,
                                     Zc,
-                                    ZcIdx);
+                                    ZcIdx,
+                                    rows,
+                                    false);
 }
 
 void nrLDPC_bnProc_BG1_R13_cuda_stream_core(int8_t *bnProcBuf,
@@ -271,13 +287,14 @@ void nrLDPC_bnProc_BG1_R13_cuda_stream_core(int8_t *bnProcBuf,
                                             uint32_t ZcIdx,
                                             gpuStream_t *streams,
                                             int8_t CudaStreamIdx,
-                                            const uint8_t *skip)
+                                            const uint8_t *skip,
+                                            uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node)
 {
   if (n_segments > nodeEdge_switch.bn_r13) {
-    bnProcKernel_BG1_R13_int8_Node<<<Kdim_bn_R13_Node[CudaStreamIdx].grid,
+    bnProcKernel_BG1_R13_int8_Node<<<dim3(num_blocks(num_bn_used_BG1_R13), n_segments, 1),
                                      Kdim_bn_R13_Node[CudaStreamIdx].block,
                                      0,
-                                     streams[CudaStreamIdx]>>>(bnProcBuf, cnProcBuf, llrProcBuf, llrRes, Z, ZcIdx, skip);
+                                     streams[CudaStreamIdx]>>>(bnProcBuf, cnProcBuf, llrProcBuf, llrRes, Z, ZcIdx, skip, rows);
   } else {
     bnProcKernel_BG1_R13_int8_Edge<<<Kdim_R13_Edge[CudaStreamIdx].grid,
                                      Kdim_R13_Edge[CudaStreamIdx].block,
@@ -339,10 +356,11 @@ __global__ void bnProcKernel_BG1_R13_int8_Node_last(const int8_t *__restrict__ d
                                                     int8_t *__restrict__ d_llrRes,
                                                     uint32_t Zc,
                                                     uint32_t ZcIdx,
-                                                    const uint8_t *skip)
+                                                    const uint8_t *skip,
+                                                    uint32_t rows)
 {
   uint32_t lane = threadIdx.x;
-  uint32_t row = (blockIdx.x * blockDim.y) + threadIdx.y;
+  uint32_t row = num_TotalBlocks_bn_BG1_R13_deg1 + (blockIdx.x * blockDim.y) + threadIdx.y;
 
   uint32_t segIdx = blockIdx.y;
   if (skip && skip[segIdx]) // code block already decoded (early termination)
@@ -366,17 +384,18 @@ __global__ void bnProcKernel_BG1_R13_int8_Node_last(const int8_t *__restrict__ d
   const int8_t *p_llrRes_Grp =
       (const int8_t *)(d_llrRes + baseBn + segIdx * NR_LDPC_MAX_NUM_LLR + d_lut_startAddrBnGroupsLlr_BG1_R13[BnToAddrIdx - 1]);
 
-  bnProcKernel_BG1_int8_Gn_Node_last(p_bnProcBuf_Grp,
-                                     (int8_t *)p_cnProcBuf_Grp,
-                                     p_llrProcBuf_Grp,
-                                     (int8_t *)p_llrRes_Grp,
-                                     lane,
-                                     BnGrpIdx,
-                                     BnIdx,
-                                     GrpNum,
-                                     Bn2MsgStartIdx,
-                                     Zc,
-                                     ZcIdx);
+  bnProcKernel_BG1_int8_Gn_Node_R13(p_bnProcBuf_Grp,
+                                    (int8_t *)p_cnProcBuf_Grp,
+                                    p_llrProcBuf_Grp,
+                                    (int8_t *)p_llrRes_Grp,
+                                    lane,
+                                    BnGrpIdx,
+                                    GrpNum,
+                                    Bn2MsgStartIdx,
+                                    Zc,
+                                    ZcIdx,
+                                    rows,
+                                    true);
 }
 
 void nrLDPC_bnProc_BG1_R13_cuda_stream_core_last(int8_t *bnProcBuf,
@@ -388,13 +407,14 @@ void nrLDPC_bnProc_BG1_R13_cuda_stream_core_last(int8_t *bnProcBuf,
                                                  uint32_t ZcIdx,
                                                  gpuStream_t *streams,
                                                  int8_t CudaStreamIdx,
-                                                 const uint8_t *skip)
+                                                 const uint8_t *skip,
+                                                 uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node)
 {
   if (n_segments > nodeEdge_switch.bn_r13) {
-    bnProcKernel_BG1_R13_int8_Node_last<<<Kdim_bn_R13_Node[CudaStreamIdx].grid,
+    bnProcKernel_BG1_R13_int8_Node_last<<<dim3(num_blocks(num_bn_used_BG1_R13), n_segments, 1),
                                           Kdim_bn_R13_Node[CudaStreamIdx].block,
                                           0,
-                                          streams[CudaStreamIdx]>>>(bnProcBuf, cnProcBuf, llrProcBuf, llrRes, Z, ZcIdx, skip);
+                                          streams[CudaStreamIdx]>>>(bnProcBuf, cnProcBuf, llrProcBuf, llrRes, Z, ZcIdx, skip, rows);
   } else {
     bnProcKernel_BG1_R13_int8_Edge_last<<<Kdim_R13_Edge[CudaStreamIdx].grid,
                                           Kdim_R13_Edge[CudaStreamIdx].block,
@@ -1103,14 +1123,16 @@ __global__ void llrPreProc_Kernel_BG1_int8_BIG_stream(ldpc_cuda_bridge_t *d_buff
                                                       int8_t *__restrict__ d_cnProcBuf,
                                                       uint32_t Zc,
                                                       uint32_t ZcIdx,
-                                                      uint32_t R)
+                                                      uint32_t R,
+                                                      uint32_t nb_msg)
 {
   uint32_t lane = threadIdx.x;
-  uint32_t row = (blockIdx.x * blockDim.y) + threadIdx.y;
+  const uint32_t col = (blockIdx.x * blockDim.y) + threadIdx.y; // also the column for the bit nodes: there are more messages
 
   uint32_t segIdx = blockIdx.y;
-  if (row >= num_TotalBlocks_BG1_R13_Edge)
+  if (col >= nb_msg)
     return;
+  const uint32_t row = lut_CnMsgByRow_BG1_R13[col];
 
   uint32_t groupIdx = lut_CnGrpIdx_BG1_R13_Edge[row] - 1;
   uint32_t CnIdx = lut_CnIdx_BG1_R13_Edge[row] - 1;
@@ -1124,7 +1146,7 @@ __global__ void llrPreProc_Kernel_BG1_int8_BIG_stream(ldpc_cuda_bridge_t *d_buff
   int8_t *p_llr = (int8_t *)(d_llr + segIdx * 68 * NR_LDPC_ZMAX);
   int8_t *p_llrProcBuf = (int8_t *)(d_llrProcBuf + segIdx * NR_LDPC_MAX_NUM_LLR);
 
-  llrPreProc_Kernel_BG1_int8_Gn_stream(p_llr, p_llrProcBuf, p_cnProcBuf, MsgIdx, lane, row, idxBn, groupIdx, circShift, Zc, R);
+  llrPreProc_Kernel_BG1_int8_Gn_stream(p_llr, p_llrProcBuf, p_cnProcBuf, MsgIdx, lane, col, idxBn, groupIdx, circShift, Zc, R);
 }
 
 void nrLDPC_llrPreProc_BG1_cuda_stream_core(ldpc_cuda_bridge_t *buffer,
@@ -1135,12 +1157,27 @@ void nrLDPC_llrPreProc_BG1_cuda_stream_core(ldpc_cuda_bridge_t *buffer,
                                             uint32_t ZcIdx,
                                             uint32_t R,
                                             gpuStream_t *streams,
-                                            int8_t CudaStreamIdx)
+                                            int8_t CudaStreamIdx,
+                                            uint32_t n_segments,
+                                            uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node)
 {
-  llrPreProc_Kernel_BG1_int8_BIG_stream<<<Kdim_R13_Edge[CudaStreamIdx].grid,
+  // messages of the check nodes of the first rows
+  static const uint16_t nb_msg[num_TotalBlocks_cn_BG1_R13_Node + 1] = {
+        0,  19,  38,  57,  76,  79,  87,  96, 103, 113, 122, 129, 137, 144, 150, 157,
+      164, 170, 176, 182, 188, 194, 200, 205, 210, 216, 221, 226, 230, 235, 240, 245,
+      250, 255, 260, 265, 270, 275, 279, 284, 289, 293, 298, 302, 307, 312, 316,
+  };
+  llrPreProc_Kernel_BG1_int8_BIG_stream<<<dim3(num_blocks(nb_msg[rows]), n_segments, 1),
                                           Kdim_R13_Edge[CudaStreamIdx].block,
                                           0,
-                                          streams[CudaStreamIdx]>>>(buffer, numLLR, llrProcBuf, cnProcBuf, Z, ZcIdx, R);
+                                          streams[CudaStreamIdx]>>>(buffer,
+                                                                    numLLR,
+                                                                    llrProcBuf,
+                                                                    cnProcBuf,
+                                                                    Z,
+                                                                    ZcIdx,
+                                                                    R,
+                                                                    nb_msg[rows]);
 
   CHECK(gpuGetLastError());
 }
@@ -1236,7 +1273,7 @@ static inline uint32_t get_lut_col_index_host(uint32_t Zc)
 #define ENQUEUE_LDPC_DECODER_SEQUENCE(q_streams, q_idx)                                                             \
   do {                                                                                                              \
     uint8_t ZcIdx = get_lut_col_index_host(Z);                                                                      \
-    nrLDPC_llrPreProc_BG1_cuda_stream_core(buffer, numLLR, llrProcBuf, cnProcBuf, Z, ZcIdx, R, q_streams, q_idx);   \
+    nrLDPC_llrPreProc_BG1_cuda_stream_core(buffer, numLLR, llrProcBuf, cnProcBuf, Z, ZcIdx, R, q_streams, q_idx, n_segments); \
     if (R == 13) {                                                                                                  \
       for (int i = 0; i < numMaxIter; i++) {                                                                       \
         nrLDPC_cnProc_BG1_R13_cuda_stream_core(cnProcBuf, bnProcBuf, n_segments, Z, ZcIdx, q_streams, q_idx, NULL); \
@@ -1323,7 +1360,7 @@ static inline uint32_t get_lut_col_index_host(uint32_t Zc)
 #define ENQUEUE_LDPC_CN(q_streams, q_idx, skip)                                                                   \
   do {                                                                                                            \
     if (R == 13)                                                                                                  \
-      nrLDPC_cnProc_BG1_R13_cuda_stream_core(cnProcBuf, bnProcBuf, n_segments, Z, ZcIdx, q_streams, q_idx, skip); \
+      nrLDPC_cnProc_BG1_R13_cuda_stream_core(cnProcBuf, bnProcBuf, n_segments, Z, ZcIdx, q_streams, q_idx, skip, rows); \
     else if (R == 23)                                                                                             \
       nrLDPC_cnProc_BG1_R23_cuda_stream_core(cnProcBuf, bnProcBuf, n_segments, Z, ZcIdx, q_streams, q_idx, skip); \
     else if (R == 89)                                                                                             \
@@ -1345,7 +1382,8 @@ static inline uint32_t get_lut_col_index_host(uint32_t Zc)
                                                     ZcIdx,      \
                                                     q_streams,  \
                                                     q_idx,      \
-                                                    skip);      \
+                                                    skip,  \
+                                               rows);  \
       else                                                      \
         nrLDPC_bnProc_BG1_R13_cuda_stream_core(bnProcBuf,       \
                                                cnProcBuf,       \
@@ -1356,7 +1394,8 @@ static inline uint32_t get_lut_col_index_host(uint32_t Zc)
                                                ZcIdx,           \
                                                q_streams,       \
                                                q_idx,           \
-                                               skip);           \
+                                               skip,  \
+                                               rows);  \
     } else if (R == 23) {                                       \
       if (last)                                                 \
         nrLDPC_bnProc_BG1_R23_cuda_stream_core_last(bnProcBuf,  \
@@ -1413,7 +1452,7 @@ static inline uint32_t get_lut_col_index_host(uint32_t Zc)
   do {                                                                                                              \
     uint8_t ZcIdx = get_lut_col_index_host(Z);                                                                      \
     if (prologue)                                                                                                   \
-      nrLDPC_llrPreProc_BG1_cuda_stream_core(buffer, numLLR, llrProcBuf, cnProcBuf, Z, ZcIdx, R, q_streams, q_idx); \
+      nrLDPC_llrPreProc_BG1_cuda_stream_core(buffer, numLLR, llrProcBuf, cnProcBuf, Z, ZcIdx, R, q_streams, q_idx, n_segments); \
     for (int i = 0; i < (iters); i++) {                                                                             \
       ENQUEUE_LDPC_CN(q_streams, q_idx, NULL);                                                                      \
       ENQUEUE_LDPC_BN(q_streams, q_idx, NULL, 0);                                                                   \
@@ -1423,14 +1462,12 @@ static inline uint32_t get_lut_col_index_host(uint32_t Zc)
 
 static void set_kernel_dims(uint8_t CudaStreamIdx, uint32_t Z, uint8_t n_segments)
 {
-  const int block_scale = ldpc_cuda_get_config()->block_scale;
-  const uint32_t msgs_per_block = 1u << block_scale;
+  const uint32_t msgs_per_block = 1u << ldpc_cuda_get_config()->block_scale;
 
   const dim3 block(Z >> 2, msgs_per_block, 1);
 
   const auto make_dims = [=](uint32_t num_rows) -> KernelLaunchConfig {
-    const uint32_t num_blocks = (num_rows + msgs_per_block - 1) >> block_scale;
-    return {dim3(num_blocks, n_segments, 1), block};
+    return {dim3(num_blocks(num_rows), n_segments, 1), block};
   };
 
   // Edge-based kernels
@@ -1609,6 +1646,7 @@ __global__ void ldpc_et_crc_kernel(const int8_t *__restrict__ llrRes,
                                                   gpuGraphExec_t *graphExecPtr)
   {
     LDPC_CTX_BUFFERS(c);
+    const uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node;
     const uint32_t K = 22 * Z;
     gpuStream_t *streams = c->lane.streams;
     const uint8_t CudaStreamIdx = c->lane.slot;
@@ -1631,6 +1669,7 @@ __global__ void ldpc_et_crc_kernel(const int8_t *__restrict__ llrRes,
                                               int iters)
   {
     LDPC_CTX_BUFFERS(c);
+    const uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node;
     const uint32_t K = 22 * Z;
     gpuStream_t *streams = c->lane.streams;
     const uint8_t CudaStreamIdx = c->lane.slot;
@@ -1673,7 +1712,7 @@ __global__ void ldpc_et_crc_kernel(const int8_t *__restrict__ llrRes,
     LDPC_CTX_BUFFERS(c);
     (void)outMode;
     const uint32_t Z = g->Z, K = 22 * Z, Kb = K >> 3, numLLR = g->numLLR;
-    const uint8_t R = g->R, n_segments = g->n_segments;
+    const uint8_t R = g->R, n_segments = g->n_segments, rows = g->rows;
     const int budget = g->budget, chunk = g->chunk;
     // output (out, pass_it) in et_dev, copied to et_host at the end of each part if not zero copy
     uint8_t *out = c->et_dev + LDPC_ET_PASS_IT_BYTES;
@@ -1700,7 +1739,17 @@ __global__ void ldpc_et_crc_kernel(const int8_t *__restrict__ llrRes,
     gpuError_t err = direct ? gpuSuccess : gpuStreamBeginCapture(stream, gpuStreamCaptureModeThreadLocal);
     if (err != gpuSuccess)
       return err;
-    nrLDPC_llrPreProc_BG1_cuda_stream_core(buffer, numLLR, llrProcBuf, cnProcBuf, Z, ZcIdx, R, streams, CudaStreamIdx);
+    nrLDPC_llrPreProc_BG1_cuda_stream_core(buffer,
+                                           numLLR,
+                                           llrProcBuf,
+                                           cnProcBuf,
+                                           Z,
+                                           ZcIdx,
+                                           R,
+                                           streams,
+                                           CudaStreamIdx,
+                                           n_segments,
+                                           rows);
     bool crc_pending = false;
     for (int it = 0, k; it < budget; it += k) {
       k = budget - it < chunk ? budget - it : chunk;

@@ -62,6 +62,20 @@ int nr_rate_matching_ldpc_rx_cuda(uint32_t Tbslbrm,
 extern int pageable, integrated;
 int16_t **harq_d_array;
 int16_t *harq_d_array_dev;
+// columns of the base graph with soft bits in each harq_d_array, from all transmissions of the TB
+static int *harq_columns;
+
+// Columns of the base graph, the 2 punctured ones included, up to the last one a transmission has soft bits for
+// (TS 38.212 5.4.2.1)
+static int last_column(const nrLDPC_TB_decoding_parameters_t *tb)
+{
+  static const uint8_t k0[2][4] = {{0, 17, 33, 56}, {0, 13, 25, 43}};
+  const int N = (tb->BG == 1 ? 66 : 50) * tb->Z;
+  const int Ncb = tb->tbslbrm ? min(N, 3 * tb->tbslbrm / (2 * tb->C)) : N;
+  const int start = k0[tb->BG - 1][tb->rv_index] * Ncb / N * tb->Z;
+  const int end = min(start + max(tb->E, tb->E2) + tb->F, Ncb); // F: at most the filler bits skipped
+  return 2 + (end + tb->Z - 1) / tb->Z;
+}
 
 void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
 {
@@ -209,11 +223,15 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
   }
 #endif
 
+  int *columns = &harq_columns[segs->harq_unique_pid];
+  *columns = max(last_column(segs), segs->d_to_be_cleared ? 0 : *columns);
+  const int rows = max(*columns - 22, 4);
+
   start_single_meas(&segs->ts_ldpc_decode[0]);
 
   t_nrLDPC_dec_params decParams = {.check_crc = check_crc};
   decParams.Z = Z;
-  decParams.R = segs->R;
+  decParams.R = 13; // with the rows in use only, the graph of rate 1/3 is the smallest one for any rate
   decParams.BG = segs->BG;
   decParams.crc_type = crcType(C, segs->A);
   decParams.Kprime = lenWithCrc(C, segs->A);
@@ -226,7 +244,7 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
   // as the CPU decoder: per code block, the output if it passed its CRC, else zeros. segs->abort_decode is not used: the
   // decoder always runs to the end of the code blocks' early termination or iteration budget.
   bool passed[MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * 4];
-  *segs->processedSegments = LDPCdecoder_cuda_ctx(ci, &decParams, segs->c, passed);
+  *segs->processedSegments = LDPCdecoder_cuda_ctx(ci, &decParams, rows, segs->c, passed);
   stop_single_meas(&segs->ts_ldpc_decode[0]);
   for (int r = 0; r < C; r++) {
     segs->decodeSuccess[r] = passed[r];
@@ -254,6 +272,7 @@ void LDPCint_rm_init(int max_num_pxsch)
   }
   const gpuError_t err = gpuMemcpy(harq_d_array_dev, harq_d_array, sizeof(int16_t *) * max_num_pxsch, gpuMemcpyHostToDevice);
   AssertFatal(err == gpuSuccess, "GPU error (harq_d_array_dev): %s\n", gpuGetErrorString(err));
+  harq_columns = calloc_or_fail(max_num_pxsch, sizeof(*harq_columns));
   d_array_size = max_num_pxsch;
 }
 

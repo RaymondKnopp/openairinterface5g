@@ -30,13 +30,14 @@ typedef struct {
   gpuEvent_t ev_fork, ev_join;
 } ldpc_cuda_lane_t;
 
-// Early-termination graphs are recorded per (Z, R, bucket of the number of code blocks, iteration budget): a handful
+// Early-termination graphs are recorded per (Z, R, rows, bucket of the number of code blocks, iteration budget): a handful
 // serve every TB size. A shape seen for the first time is decoded with direct launches while the background recorder
 // records its graphs, used from then on.
 typedef enum { ET_GRAPH_PENDING, ET_GRAPH_READY, ET_GRAPH_FAILED } ldpc_et_graph_state_t;
 typedef struct {
   uint32_t Z;
   uint8_t R, n_segments; // n_segments: the bucket
+  uint8_t rows; // of the base graph, for R 13 (see LDPCdecoder_cuda_ctx())
   int budget, chunk;
   uint32_t numLLR;
   ldpc_et_graph_state_t state;
@@ -125,7 +126,7 @@ void ldpc_cuda_ctx_release(int ci);
 int8_t *ldpc_cuda_ctx_llr(int ci);
 int16_t *ldpc_cuda_ctx_harq_e(int ci);
 int16_t *ldpc_cuda_ctx_harq_f(int ci);
-int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params *p_decParams, uint8_t *p_out, bool *passed);
+int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params *p_decParams, int rows, uint8_t *p_out, bool *passed);
 
 #ifdef __cplusplus
 }
