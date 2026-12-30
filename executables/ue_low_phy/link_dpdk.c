@@ -121,7 +121,7 @@ static const ue_low_phy_pkt_t *dpdk_recv(ue_low_phy_link_t *link, ue_low_phy_add
       const ue_low_phy_pkt_t *pkt = (const ue_low_phy_pkt_t *)(frame + FRAME_PKT);
       // The frame may be longer than the packet: the shortest ones are padded.
       if (m->nb_segs == 1 && m->data_len >= FRAME_PKT + sizeof(pkt->hdr) && (frame[12] << 8 | frame[13]) == LINK_ETHER_TYPE
-          && pkt->hdr.len <= m->data_len - FRAME_PKT - sizeof(pkt->hdr)
+          && !memcmp(frame, l->mac, 6) && pkt->hdr.len <= m->data_len - FRAME_PKT - sizeof(pkt->hdr)
           && ue_low_phy_link_valid(pkt, sizeof(pkt->hdr) + pkt->hdr.len)) {
         memcpy(from->mac, frame + 6, 6);
         l->cur = m;
@@ -225,6 +225,12 @@ static bool init_port(link_dpdk_t *l)
     rc = rte_eth_dev_start(l->port);
   if (!rc)
     rc = rte_eth_macaddr_get(l->port, &mac);
+  // mlx5 shares the port with its kernel driver, whose rule for the MAC address of the port gets the frames otherwise.
+  struct rte_eth_dev_info info;
+  if (!rc)
+    rc = rte_eth_dev_info_get(l->port, &info);
+  if (!rc && !strncmp(info.driver_name, "mlx5", 4))
+    rc = rte_eth_promiscuous_enable(l->port);
   if (rc) {
     LOG_E(PHY, "[ue-low-phy] DPDK port: %s\n", rte_strerror(-rc));
     return false;
