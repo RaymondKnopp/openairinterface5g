@@ -17,6 +17,7 @@
 #define OPT_NUM_CONTEXTS "num_contexts"
 #define OPT_CRC_CHECK_INTERVAL "crc_check_interval"
 #define OPT_CRC_CHECK "crc_check"
+#define OPT_SCHEDULE "schedule"
 
 #define OPT_BLOCK_SCALE "block_scale"
 
@@ -35,6 +36,8 @@
 #define HLP_BLOCK_SCALE "log2 of the number of messages/nodes per decoder thread block (0-3)"
 #define HLP_NODE_EDGE_SWITCH "code block count above which node-based kernels are selected (-1: automatic)"
 
+#define HLP_SCHEDULE "decoder schedule: flooding or layered"
+
 #define CRC_CHECK_INTERVAL_MAX 64
 #define LDPC_CUDA_LARGE_GPU_MIN_SM 64
 #define NODE_EDGE_SWITCH_AUTO (-1)
@@ -44,9 +47,12 @@
 #define WAIT_MODE_VALUES LDPC_CUDA_WAIT_SPIN, LDPC_CUDA_WAIT_YIELD, LDPC_CUDA_WAIT_BLOCK
 #define CRC_CHECK_NAMES "host", "gpu"
 #define CRC_CHECK_VALUES LDPC_CUDA_CRC_CHECK_HOST, LDPC_CUDA_CRC_CHECK_GPU
+#define SCHEDULE_NAMES "flooding", "layered"
+#define SCHEDULE_VALUES LDPC_CUDA_FLOODING, LDPC_CUDA_LAYERED
 
 const char *const ldpc_cuda_wait_mode_names[] = {WAIT_MODE_NAMES};
 static const char *const crc_check_names[] = {CRC_CHECK_NAMES};
+static const char *const schedule_names[] = {SCHEDULE_NAMES};
 
 // Static Node/Edge profiles based on the calibrated Jetson Orin
 // and GH200 configurations.
@@ -87,6 +93,8 @@ static const ldpc_cuda_config_t ldpc_cuda_config_default = {
         .cn_r89 = NODE_EDGE_SWITCH_AUTO,
         .bn_r89 = NODE_EDGE_SWITCH_AUTO,
     },
+
+    .schedule = LDPC_CUDA_FLOODING,
 };
 
 // value set by config_checkstr_assign_integer() for string option name, def if its check failed (if the config module
@@ -111,6 +119,7 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
   const ldpc_cuda_config_t *def = &ldpc_cuda_config_default;
   char *wait_mode = NULL, *def_wait = (char *)ldpc_cuda_wait_mode_names[def->wait_mode];
   char *crc_check = NULL, *def_crc = (char *)crc_check_names[def->crc_check];
+  char *schedule = NULL, *def_sched = (char *)schedule_names[def->schedule];
   // clang-format off
   checkedparam_t wait_check        = {.s3a = {config_checkstr_assign_integer, {WAIT_MODE_NAMES}, {WAIT_MODE_VALUES}, 3}};
   checkedparam_t contexts_check    = {.s2  = {config_check_intrange, {1, LDPC_CUDA_MAX_CTX}}};
@@ -118,13 +127,14 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
   checkedparam_t crc_check_chk     = {.s3a = {config_checkstr_assign_integer, {CRC_CHECK_NAMES}, {CRC_CHECK_VALUES}, 2}};
   checkedparam_t block_scale_check = {.s2  = {config_check_intrange, {0, LDPC_CUDA_BLOCK_SCALE_MAX}}};
   checkedparam_t switch_check      = {.s2  = {config_check_intrange, {NODE_EDGE_SWITCH_AUTO, UINT8_MAX}}};
-
+  checkedparam_t schedule_check    = {.s3a = {config_checkstr_assign_integer, {SCHEDULE_NAMES}, {SCHEDULE_VALUES}, 2}};
   paramdef_t params[] = {
     // Library execution parameters
     {OPT_WAIT_MODE,          HLP_WAIT_MODE,          0, .strptr = &wait_mode,            .defstrval = def_wait,                TYPE_STRING, 0, &wait_check},
     {OPT_NUM_CONTEXTS,       HLP_NUM_CONTEXTS,       0, .iptr = &cfg.num_contexts,       .defintval = def->num_contexts,       TYPE_INT,    0, &contexts_check},
     {OPT_CRC_CHECK_INTERVAL, HLP_CRC_CHECK_INTERVAL, 0, .iptr = &cfg.crc_check_interval, .defintval = def->crc_check_interval, TYPE_INT,    0, &interval_check},
     {OPT_CRC_CHECK,          HLP_CRC_CHECK,          0, .strptr = &crc_check,            .defstrval = def_crc,                 TYPE_STRING, 0, &crc_check_chk},
+    {OPT_SCHEDULE,           HLP_SCHEDULE,           0, .strptr = &schedule,             .defstrval = def_sched,               TYPE_STRING, 0, &schedule_check},
 
     // Decoder kernel launch parameters
     {OPT_BLOCK_SCALE, HLP_BLOCK_SCALE, 0, .iptr = &cfg.block_scale, .defintval = def->block_scale, TYPE_INT, 0, &block_scale_check},
@@ -146,6 +156,7 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
   }
   cfg.wait_mode = processed_or_default(params, nparams, OPT_WAIT_MODE, def->wait_mode);
   cfg.crc_check = processed_or_default(params, nparams, OPT_CRC_CHECK, def->crc_check);
+  cfg.schedule = processed_or_default(params, nparams, OPT_SCHEDULE, def->schedule);
   return &cfg;
 }
 

@@ -66,6 +66,10 @@ typedef struct {
   ldpc_cuda_bridge_t *bridge; // mapped host memory read by the kernels: llr / out pointers
   ldpc_chunk_graph_t graphs[LDPC_CUDA_CTX_GRAPHS];
   int n_graphs;
+  // layered decoder: base graph (device), and what it was last set up for
+  ldpc_cuda_lay_t *lay;
+  uint32_t lay_Z;
+  int lay_rows;
   // device-side early termination
   ldpc_cuda_et_state_t *st; // (device)
   // et_host: pass_it (iterations after which each code block passed, 0 if it did not), then the hard decision of each
@@ -98,6 +102,17 @@ void nrLDPC_decoder_cuda_ETSetup(ldpc_cuda_ctx_t *c,
                                  uint32_t crc_deg,
                                  uint32_t crc_low,
                                  const uint32_t *xpow);
+/// @brief Layered decode with early termination of C code blocks with `rows` rows of the rate 1/3 graph, enqueued on the
+/// stream of c. xpow: CRC combining factors for LDPC_LAY_THREADS threads
+void nrLDPC_decoder_cuda_EnqueueLayered(ldpc_cuda_ctx_t *c,
+                                        uint32_t Z,
+                                        int rows,
+                                        int C,
+                                        int budget,
+                                        uint32_t nbytes,
+                                        uint32_t crc_deg,
+                                        uint32_t crc_low,
+                                        const uint32_t *xpow);
 /// @brief Chunk of the decode with the CRC check on the host, recorded as a graph
 gpuError_t nrLDPC_decoder_cuda_GraphRecordChunk(ldpc_cuda_ctx_t *c,
                                                 uint32_t Z,

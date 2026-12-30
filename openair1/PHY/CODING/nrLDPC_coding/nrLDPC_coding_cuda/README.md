@@ -97,6 +97,10 @@ nr-uesoftmodem, or in a configuration file.
   The host check, with a round trip to the host every `crc_check_interval` iterations, is slower; it is meant for
   comparison and debugging.
 
+- `nrLDPC_coding_cuda.schedule` - *flooding* (default) or *layered*. The layered decoder updates the soft bits after each
+  row of the base graph, so it needs fewer iterations; it checks the CRC after every iteration, on the GPU, whatever
+  `crc_check_interval`. With `crc_check` *host* the decoder is always flooding.
+
 - `nrLDPC_coding_cuda.wait_mode` - how a host thread waits for the GPU: *spin*, *yield* (default) or *block*.
   Blocking costs a wake-up latency at least once per transport block (about 100 us on a DGX Spark). This setting
   applies to the whole process, i.e. also to other CUDA code running in it.

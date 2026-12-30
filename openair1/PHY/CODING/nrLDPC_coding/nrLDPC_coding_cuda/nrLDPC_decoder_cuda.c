@@ -714,6 +714,7 @@ static ldpc_cuda_ctx_t ldpc_ctx[LDPC_CUDA_MAX_CTX];
 static int ldpc_n_ctx = 0;
 static int ldpc_chunk = 2;
 static int ldpc_et_gpu = 1; // CRC checks and early termination on the GPU (nrLDPC_coding_cuda.crc_check)
+static int ldpc_layered = 0; // layered decoder (nrLDPC_coding_cuda.schedule), with the CRC checks on the GPU only
 static int ldpc_et_zero_copy = 0; // GPU coherent with the host (integrated, or ATS/NVLink-C2C): output written in place
 // CRC combining factors per CRC type (CRC24_A, CRC24_B, CRC16) and bytes per thread L (see ldpc_et_crc_kernel())
 static uint32_t* ldpc_et_xpow[3][LDPC_ET_MAX_L + 1];
@@ -749,6 +750,7 @@ void ldpc_cuda_ctx_init(void)
   AssertFatal(cfg->crc_check_interval >= 1, "CRC check interval %d, must be at least 1\n", cfg->crc_check_interval);
   ldpc_chunk = cfg->crc_check_interval;
   ldpc_et_gpu = cfg->crc_check == LDPC_CUDA_CRC_CHECK_GPU;
+  ldpc_layered = cfg->schedule == LDPC_CUDA_LAYERED;
   // pageable alone is not enough: x86 + HMM reports it for discrete GPUs, whose host memory is behind PCIe
   ldpc_et_zero_copy = integrated || pageable_uses_host;
   for (int type = 0; type < 3; type++) {
@@ -802,6 +804,8 @@ void ldpc_cuda_ctx_init(void)
       CTX_ALLOC(c->et_dev, et_bytes);
     }
     c->et_copy = !ldpc_et_zero_copy;
+    CTX_ALLOC(c->lay, sizeof(*c->lay));
+    c->lay_Z = 0;
     c->lane.streams = decoderStreams;
     c->lane.slot = i;
     e = gpuStreamCreateWithFlags(&c->lane.side_stream, gpuStreamNonBlocking);
@@ -821,9 +825,10 @@ void ldpc_cuda_ctx_init(void)
   ldpc_n_ctx = n;
   ldpc_et_recorder_start();
   LOG_I(NR_PHY,
-        "CUDA LDPC: %d concurrent decoder contexts, early termination every %d iteration(s), CRC on the %s%s\n",
+        "CUDA LDPC: %s decoder, %d concurrent contexts, early termination every %d iteration(s), CRC on the %s%s\n",
+        ldpc_layered ? "layered" : "flooding",
         n,
-        ldpc_chunk,
+        ldpc_layered ? 1 : ldpc_chunk,
         ldpc_et_gpu ? "GPU" : "host",
         ldpc_et_gpu ? (ldpc_et_zero_copy ? ", output zero-copy" : ", output copied") : "");
 }
@@ -866,6 +871,7 @@ void ldpc_cuda_ctx_shutdown(void)
     gpuFreeHost(c->et_host);
     gpuFreeHost(c->out_host);
     gpuFreeHost(c->bridge);
+    gpuFree(c->lay);
     gpuStreamDestroy(c->lane.side_stream);
     gpuEventDestroy(c->lane.ev_fork);
     gpuEventDestroy(c->lane.ev_join);
@@ -1133,6 +1139,7 @@ int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, int rows, uin
   AssertFatal(p_decParams->numMaxIter > 0,
               "Invalid numMaxIter %d: LDPC decoder requires at least one iteration\n",
               p_decParams->numMaxIter);
+  const int layered_rows = min(max(rows, 4), 46);
   // whole blocks of threads. All rows for the other rates: they do not use it, and share their graphs
   rows = R == 13 ? min(ceil_mod(rows, 1 << ldpc_cuda_get_config()->block_scale), 46) : 46;
   const int budget = p_decParams->numMaxIter;
@@ -1142,38 +1149,54 @@ int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params* p_decParams, int rows, uin
   gpuStream_t stream = c->lane.streams[c->lane.slot];
   int n_passed = 0;
   if (ldpc_et_gpu && crc >= 0 && !(p_decParams->Kprime & 7)) {
-    const int Cb = ldpc_et_bucket(C);
-    const ldpc_et_graph_t* et = cuda_graph_breaker == 0 ? ldpc_ctx_et_graph(c, Z, R, rows, numLLR, Cb, budget, chunk) : NULL;
     const uint32_t nbytes = p_decParams->Kprime >> 3;
-    nrLDPC_decoder_cuda_ETSetup(c,
-                                C,
-                                Cb,
-                                nbytes,
-                                ldpc_et_crc_deg[crc],
-                                ldpc_et_crc_low[crc],
-                                ldpc_et_xpow[crc][(nbytes + LDPC_ET_THREADS - 1) / LDPC_ET_THREADS]);
-    LDPC_CUDA_CHECK(gpuGetLastError());
-    // enqueue the whole decode, first chunk then the remaining ones, but first wait for the first one only: done if
-    // every code block passed
-    if (et) {
-      LDPC_CUDA_CHECK(gpuGraphLaunch(et->exec[0], stream));
-      if (et->exec[1]) {
-        LDPC_CUDA_CHECK(gpuEventRecord(c->ev_first, stream));
-        LDPC_CUDA_CHECK(gpuGraphLaunch(et->exec[1], stream));
-      }
-    } else {
-      ldpc_et_graph_t shape = {.Z = Z, .R = R, .rows = rows, .n_segments = Cb, .budget = budget, .chunk = chunk, .numLLR = numLLR};
-      LDPC_CUDA_CHECK(nrLDPC_decoder_cuda_EnqueueET(c, &shape, &c->lane, false));
-    }
-    // the second part may still run after an early return: it leaves the output of passed code blocks unchanged
     const int32_t* pass_it = (const int32_t*)c->et_host;
     bool all_passed = false;
-    if (budget > chunk) {
-      LDPC_CUDA_CHECK(gpuEventSynchronize(c->ev_first));
-      int r = 0;
-      while (r < C && pass_it[r] > 0)
-        r++;
-      all_passed = r == C;
+    if (ldpc_layered && R == 13) {
+      // thread t of the LDPC_LAY_THREADS last ones of LDPC_ET_THREADS has the same factor for the same bytes per thread
+      const uint32_t* xpow = ldpc_et_xpow[crc][(nbytes + LDPC_LAY_THREADS - 1) / LDPC_LAY_THREADS];
+      nrLDPC_decoder_cuda_EnqueueLayered(c,
+                                         Z,
+                                         layered_rows,
+                                         C,
+                                         budget,
+                                         nbytes,
+                                         ldpc_et_crc_deg[crc],
+                                         ldpc_et_crc_low[crc],
+                                         xpow + LDPC_ET_THREADS - LDPC_LAY_THREADS);
+      LDPC_CUDA_CHECK(gpuGetLastError());
+    } else {
+      const int Cb = ldpc_et_bucket(C);
+      const ldpc_et_graph_t* et = cuda_graph_breaker == 0 ? ldpc_ctx_et_graph(c, Z, R, rows, numLLR, Cb, budget, chunk) : NULL;
+      nrLDPC_decoder_cuda_ETSetup(c,
+                                  C,
+                                  Cb,
+                                  nbytes,
+                                  ldpc_et_crc_deg[crc],
+                                  ldpc_et_crc_low[crc],
+                                  ldpc_et_xpow[crc][(nbytes + LDPC_ET_THREADS - 1) / LDPC_ET_THREADS]);
+      LDPC_CUDA_CHECK(gpuGetLastError());
+      // enqueue the whole decode, first chunk then the remaining ones, but first wait for the first one only: done if
+      // every code block passed
+      if (et) {
+        LDPC_CUDA_CHECK(gpuGraphLaunch(et->exec[0], stream));
+        if (et->exec[1]) {
+          LDPC_CUDA_CHECK(gpuEventRecord(c->ev_first, stream));
+          LDPC_CUDA_CHECK(gpuGraphLaunch(et->exec[1], stream));
+        }
+      } else {
+        ldpc_et_graph_t shape =
+            {.Z = Z, .R = R, .rows = rows, .n_segments = Cb, .budget = budget, .chunk = chunk, .numLLR = numLLR};
+        LDPC_CUDA_CHECK(nrLDPC_decoder_cuda_EnqueueET(c, &shape, &c->lane, false));
+      }
+      // the second part may still run after an early return: it leaves the output of passed code blocks unchanged
+      if (budget > chunk) {
+        LDPC_CUDA_CHECK(gpuEventSynchronize(c->ev_first));
+        int r = 0;
+        while (r < C && pass_it[r] > 0)
+          r++;
+        all_passed = r == C;
+      }
     }
     if (!all_passed)
       LDPC_CUDA_CHECK(gpuStreamSynchronize(stream));

@@ -885,6 +885,13 @@ __device__ __constant__ uint16_t lut_CnMsgByRow_BG1_R13[316] = {
      17,  18, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,  19,  20,  21,  22,
 };
 
+// first entry of each row in lut_CnMsgByRow_BG1_R13, for the host and the device
+#define FIRST_MSG_OF_ROW_BG1_R13                                                                                                \
+  0, 19, 38, 57, 76, 79, 87, 96, 103, 113, 122, 129, 137, 144, 150, 157, 164, 170, 176, 182, 188, 194, 200, 205, 210, 216, 221, \
+      226, 230, 235, 240, 245, 250, 255, 260, 265, 270, 275, 279, 284, 289, 293, 298, 302, 307, 312, 316,
+static const uint16_t firstMsgOfRow_BG1_R13[47] = {FIRST_MSG_OF_ROW_BG1_R13};
+__device__ __constant__ uint16_t lut_firstMsgOfRow_BG1_R13[47] = {FIRST_MSG_OF_ROW_BG1_R13};
+
 //lut supporting Z >= 128
 __device__ const uint32_t llr_cn_preProc_map_BG1_Z_R13[316][14] = {
 //     idxBn,  circShift: 

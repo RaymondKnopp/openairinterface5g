@@ -36,6 +36,9 @@ typedef struct {
   int bn_r89;
 } nodeEdge_switch_t;
 
+// schedule of the decoder
+typedef enum { LDPC_CUDA_FLOODING, LDPC_CUDA_LAYERED } ldpc_cuda_schedule_t;
+
 typedef struct {
   // Library execution parameters
   ldpc_cuda_wait_mode_t wait_mode;
@@ -46,6 +49,7 @@ typedef struct {
   // Decoder kernel tuning parameters
   int block_scale;
   nodeEdge_switch_t node_edge_switch; // -1: automatic selection
+  ldpc_cuda_schedule_t schedule;
 } ldpc_cuda_config_t;
 
 #ifdef __cplusplus
