@@ -341,3 +341,40 @@ static inline void NRLB_NAME(nrlbw_store_llr)(int16_t *stream0_out, uint32_t re,
   }
 #endif
 }
+
+static inline NRLB_VF NRLB_NAME(nrlbw_clamp)(NRLB_VF x, float lo, float hi)
+{
+  return NRLB_MM(min_ps)(NRLB_MM(max_ps)(x, NRLB_MM(set1_ps)(lo)), NRLB_MM(set1_ps)(hi));
+}
+
+// float -> int32, rounded and saturated to the int16 range first: the x86 conversion returns
+// INT_MIN for out-of-range input (whatever its sign) while NEON saturates, so clamp to keep the
+// widths bit-exact; the int16 pack that follows saturates in range.
+static inline NRLB_VI NRLB_NAME(nrlbw_cvt_sat)(NRLB_VF x)
+{
+  return NRLB_MM(cvtps_epi32)(NRLB_NAME(nrlbw_clamp)(x, -32768.0f, 32767.0f));
+}
+
+// Piecewise-linear per-axis Gray-PAM LLR, nb bits per axis (M = 2^nb levels): v0 = est, v_b = M / 2^b - |v_(b-1)|,
+// out[b] = g4 * v_b with g4 = 4 g in level units. Equal to max-log g * (d1 - d0) within the inner decision region
+// of each bit; outside it max-log has steeper slopes, but only on bits that are already reliable (coded throughput
+// unchanged on TDL-A, 2 and 4 Rx, 64/256QAM), at ~40% of the 64/256QAM MMSE kernel cost.
+static inline void NRLB_NAME(nrlbw_pam_llr)(NRLB_VF est, NRLB_VF g4, int nb, NRLB_VF out[4])
+{
+  const NRLB_VF sgn = NRLB_MM(set1_ps)(-0.0f);
+  const float M = (float)(1 << nb);
+  NRLB_VF v = est;
+  out[0] = NRLB_MM(mul_ps)(g4, v);
+  if (nb >= 2) {
+    v = NRLB_MM(sub_ps)(NRLB_MM(set1_ps)(M / 2), NRLB_MM(andnot_ps)(sgn, v));
+    out[1] = NRLB_MM(mul_ps)(g4, v);
+  }
+  if (nb >= 3) {
+    v = NRLB_MM(sub_ps)(NRLB_MM(set1_ps)(M / 4), NRLB_MM(andnot_ps)(sgn, v));
+    out[2] = NRLB_MM(mul_ps)(g4, v);
+  }
+  if (nb >= 4) {
+    v = NRLB_MM(sub_ps)(NRLB_MM(set1_ps)(M / 8), NRLB_MM(andnot_ps)(sgn, v));
+    out[3] = NRLB_MM(mul_ps)(g4, v);
+  }
+}

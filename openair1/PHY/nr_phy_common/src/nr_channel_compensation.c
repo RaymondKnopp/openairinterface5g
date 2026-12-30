@@ -7,6 +7,7 @@
 #include "nr_layer_demapping.h"
 #if defined(NR_LBEST_F16)
 #include "nr_lbest_f16.h"
+#include "nr_mimo_deflation.h"
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -219,4 +220,21 @@ void nr_inner_rx(uint32_t length,
                           llr);
   if (llr_cw)
     nr_demap_descramble(nb_layer, mod_order, length, llr, scramble, llr_cw);
+}
+
+void nr_inner_rx_mmse(uint32_t length,
+                      uint32_t buffer_length,
+                      int nb_rx_ant,
+                      int nb_layer,
+                      const uint8_t mod_orders[nb_layer],
+                      const c16_t rxFext[nb_rx_ant][buffer_length],
+                      const float *filters,
+                      c16_t cpe,
+                      int16_t **llr,
+                      const int16_t *scramble,
+                      int16_t *llr_cw)
+{
+  nr_mimo_mmse_llr(nb_layer, nb_rx_ant, length, buffer_length, rxFext[0], filters, cpe, mod_orders, llr);
+  if (llr_cw)
+    nr_demap_descramble(nb_layer, mod_orders[0], length, llr, scramble, llr_cw);
 }

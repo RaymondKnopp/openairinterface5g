@@ -232,6 +232,15 @@ void nr_sl_rf_card_config_freq(PHY_VARS_NR_UE *ue,
                                openair0_config_t *openair0_cfg,
                                int freq_offset);
 
+/// Filters of the 3/4-layer MMSE receiver (nr_mimo_mmse_filters), kept by nr_rx_pdsch() from symbol to symbol of a PDSCH.
+/// Zero before the first symbol; w is freed by the caller after the last one
+typedef struct {
+  float *w;
+  bool valid;
+  int est; ///< DMRS symbol of the channel estimate
+  uint32_t csi_res_bitmap; ///< REs left out
+} nr_ue_mmse_filters_t;
+
 /** \brief This function is the top-level entry point to PDSCH demodulation, after frequency-domain transformation and channel
    estimation.  It performs
     - RB extraction (signal and channel estimates)
@@ -279,7 +288,8 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      uint32_t nvar,
                      pdsch_scope_req_t *scope_req,
                      uint16_t ptrs_symb_pos,
-                     const int16_t *scramble);
+                     const int16_t *scramble,
+                     nr_ue_mmse_filters_t *mmse_filters);
 
 /// PDSCH inner RX of the slot on the inner-RX offload module (ue->irx), in place of nr_rx_pdsch() on each symbol: 0 when
 /// the module wrote the descrambled codeword LLRs into llr, 1 when it does not take this PDSCH, -1 when its run failed

@@ -619,6 +619,7 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
     if (irx_ret < 0)
       LOG_E(NR_PHY, "%d.%d PDSCH inner RX offload failed, symbols processed on the CPU\n", frame_rx, nr_slot_rx);
   }
+  nr_ue_mmse_filters_t mmse_filters = {0};
   int16_t *llr_out = llr;
   const int16_t *scramble_out = scramble; // this symbol's slice of the codeword descrambling sequence
   for (int m = dlschCfg->start_symbol; irx_ret != 0 && m < (dlschCfg->number_symbols + dlschCfg->start_symbol); m++) {
@@ -649,10 +650,12 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                  nvar,
                                  &scope_req,
                                  IS_BIT_SET(ptrs_symb_pos, m),
-                                 scramble_out);
+                                 scramble_out,
+                                 &mmse_filters);
     llr_out += (size_t)nb_re * dlsch->cw_info.qamModOrder * dlsch->cw_info.Nl;
     scramble_out += (size_t)nb_re * dlsch->cw_info.qamModOrder * dlsch->cw_info.Nl;
   } // CRNTI active
+  free(mmse_filters.w);
   stop_meas_nr_ue_phy(ue, RX_PDSCH_STATS);
   if (scope_req.copy_rxdataF_comp_to_scope) {
     UEunlockScopeData(ue, pdschRxdataF_comp)

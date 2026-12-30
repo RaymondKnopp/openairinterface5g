@@ -391,6 +391,84 @@ TEST(mimo_deflation, receivers)
     }
 }
 
+// One filter per target layer: the same at all widths and in parts, and as the deflation with the 2-layer MMSE behind it,
+// which rounds to int16 in between
+TEST(mimo_deflation, mmse_filters)
+{
+  using filters_fn = decltype(&nr_mimo_mmse_filters);
+  using llr_fn = decltype(&nr_mimo_mmse_llr);
+  std::vector<std::pair<filters_fn, llr_fn>> f = {{nr_mimo_mmse_filters_w128, nr_mimo_mmse_llr_w128},
+                                                  {nr_mimo_mmse_filters_w256, nr_mimo_mmse_llr_w256}};
+#if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512F__)
+  f.push_back({nr_mimo_mmse_filters_w512, nr_mimo_mmse_llr_w512});
+#endif
+  f.push_back({nr_mimo_mmse_filters, nr_mimo_mmse_llr});
+  const c16_t cpes[] = {NO_CPE, {(int16_t)std::lrint(32767 * std::cos(0.3)), (int16_t)std::lrint(32767 * std::sin(0.3))}};
+  for (int nl = 3; nl <= 4; nl++)
+    for (int qm = 2; qm <= 8; qm += 2)
+      for (uint32_t n : {5u, 16u, 100u, 3276u})
+        for (c16_t cpe : cpes) {
+          const Mimo m = make_mimo(nl, qm, n, 10 + 3 * qm, 1000, 500 + 10 * nl + qm);
+          auto run = [&](auto rx) {
+            std::vector<int16_t> llr(nl * (n + PAD) * qm, 12345);
+            int16_t *l[4];
+            for (int t = 0; t < nl; t++)
+              l[t] = &llr[t * (n + PAD) * qm];
+            rx(l);
+            return llr;
+          };
+          const auto ref = run([&](int16_t **l) {
+            nr_compute_deflated_llr(nl, NR, n, m.bl, m.rx.data(), m.ch.data(), cpe, SHIFT, m.qms.data(), NR_LBEST_L1, m.lambda, l);
+          });
+          std::vector<int16_t> first;
+          for (size_t k = 0; k < f.size(); k++) {
+            auto filtered = [&](uint32_t part) {
+              std::vector<float> w(nr_mimo_mmse_filters_size(nl, NR, n));
+              for (uint32_t re = 0; re < n; re += part)
+                f[k].first(nl,
+                           NR,
+                           std::min(part, n - re),
+                           m.bl,
+                           &m.ch[re],
+                           SHIFT,
+                           m.lambda,
+                           &w[nr_mimo_mmse_filters_size(nl, NR, re)]);
+              return run([&](int16_t **l) { f[k].second(nl, NR, n, m.bl, m.rx.data(), w.data(), cpe, m.qms.data(), l); });
+            };
+            const auto llr = filtered(n);
+            EXPECT_EQ(llr, filtered(2 * NR_DEFLATION_MAX_VEC)) << "nl " << nl << " Qm " << qm << " n " << n << " width " << k;
+            if (k == 0)
+              first = llr;
+            int max_diff = 0;
+            for (size_t i = 0; i < llr.size(); i++)
+              max_diff = std::max(max_diff, std::abs(llr[i] - first[i]));
+#if defined(__x86_64__)
+            EXPECT_EQ(max_diff, 0) << "nl " << nl << " Qm " << qm << " n " << n << " width " << k;
+#else // the emulated widths contract other products to fused ones
+            EXPECT_LE(max_diff, 1) << "nl " << nl << " Qm " << qm << " n " << n << " width " << k;
+#endif
+          }
+          long off = 0, e = 0, eref = 0;
+          for (int t = 0; t < nl; t++) {
+            const int16_t *a = &first[t * (n + PAD) * qm], *b = &ref[t * (n + PAD) * qm];
+            for (uint32_t i = 0; i < n * qm; i++)
+              off += std::abs(a[i] - b[i]) > 3 + std::abs(b[i]) / 20;
+            e += bit_errors(a, m.bits[t]);
+            eref += bit_errors(b, m.bits[t]);
+            EXPECT_EQ(a[n * qm], 12345) << "written behind the end";
+          }
+          if (n == 3276) {
+            const long nb = (long)n * nl * qm;
+            printf("%d layers Qm %d: %ld of %ld LLRs off, bit errors %ld, deflation %ld\n", nl, qm, off, nb, e, eref);
+            // the FP16 deflation is further off
+            EXPECT_LT(off, nb / (nr_mimo_deflate_in_f16(nl, m.qms.data()) ? 20 : 50));
+            if (cpe.i == 0) {
+              EXPECT_LE(e, eref + eref / 20 + 5);
+            }
+          }
+        }
+}
+
 } // namespace
 
 int main(int argc, char **argv)

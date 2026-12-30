@@ -13,6 +13,7 @@
 #include "PHY/defs_nr_common.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "nr_channel_compensation.h"
+#include "PHY/nr_phy_common/inc/nr_mimo_deflation.h"
 #include "nr_compute_llr.h"
 #include "nr_layer_demapping.h"
 #include "common/utils/nr/nr_common.h"
@@ -211,8 +212,22 @@ static void pusch_extract_symbol(PHY_VARS_gNB *gNB,
   }
 }
 
+// The detector of the L-best family (pusch_mimo_receiver; mmse = L = 1). MU-MIMO UEs with different modulation orders:
+// L = 1, where the LLRs of a layer depend on its own constellation only
+static int pusch_lbest(const PHY_VARS_gNB *gNB, int nb_layer, int nb_rx_ant, const uint8_t mod_orders[nb_layer])
+{
+  const int qam = mod_orders[0];
+  bool mixed_qam = false;
+  for (int l = 1; l < nb_layer; l++)
+    mixed_qam |= mod_orders[l] != qam;
+  if (mixed_qam)
+    return NR_LBEST_L1;
+  return nr_mimo_rx_lbest(nr_mimo_rx_resolve(gNB->pusch_mimo_rx, qam, nb_rx_ant, nb_layer), gNB->pusch_mimo_hires, nb_layer);
+}
+
 // LLRs of one symbol. llr_cw: the symbol's slice of the UE's ulsch_llrs for the demapped LLRs, descrambled with scramble,
 // or NULL to get them per layer in llr[]. scope_iq: matched filter of the first layer for the scope, or NULL.
+// mmse_filters: those of the channel estimate of the symbol (pusch_mmse_filters), or NULL
 static void inner_rx(PHY_VARS_gNB *gNB,
                      int slot,
                      NR_DL_FRAME_PARMS *frame_parms,
@@ -233,7 +248,8 @@ static void inner_rx(PHY_VARS_gNB *gNB,
                      c16_t *chFext_slot,
                      const uint8_t mod_orders[rel15_ul->nrOfLayers],
                      int16_t *llr_cw,
-                     const int16_t *scramble)
+                     const int16_t *scramble,
+                     const float *mmse_filters)
 {
   int nb_layer = rel15_ul->nrOfLayers;
   int nb_rx_ant = rel15_ul->param_v4.numSpatialStreamIndices;
@@ -273,29 +289,24 @@ static void inner_rx(PHY_VARS_gNB *gNB,
     return;
   }
 
-  // the detector of the L-best family (pusch_mimo_receiver; mmse = L = 1). MU-MIMO UEs with different modulation orders:
-  // L = 1, where the LLRs of a layer depend on its own constellation only
-  bool mixed_qam = false;
-  for (int l = 1; l < nb_layer; l++)
-    mixed_qam |= mod_orders[l] != qam;
-  const int lbest =
-      mixed_qam
-          ? NR_LBEST_L1
-          : nr_mimo_rx_lbest(nr_mimo_rx_resolve(gNB->pusch_mimo_rx, qam, nb_rx_ant, nb_layer), gNB->pusch_mimo_hires, nb_layer);
-  nr_inner_rx(nb_re_pusch,
-              buffer_length,
-              nb_rx_ant,
-              nb_layer,
-              mod_orders,
-              rxFext,
-              chFext,
-              cpe,
-              output_shift,
-              lbest,
-              nb_layer > 1 ? nr_2layer_seed_lambda(nvar, output_shift) : 0,
-              llr,
-              scramble,
-              llr_cw);
+  if (mmse_filters) {
+    nr_inner_rx_mmse(nb_re_pusch, buffer_length, nb_rx_ant, nb_layer, mod_orders, rxFext, mmse_filters, cpe, llr, scramble, llr_cw);
+  } else {
+    nr_inner_rx(nb_re_pusch,
+                buffer_length,
+                nb_rx_ant,
+                nb_layer,
+                mod_orders,
+                rxFext,
+                chFext,
+                cpe,
+                output_shift,
+                pusch_lbest(gNB, nb_layer, nb_rx_ant, mod_orders),
+                nb_layer > 1 ? nr_2layer_seed_lambda(nvar, output_shift) : 0,
+                llr,
+                scramble,
+                llr_cw);
+  }
   if (scope_iq)
     nr_mrc_1layer(buffer_length, nb_rx_ant, rxFext, chFext[0], cpe, 2, output_shift, scope_iq, NULL, NULL, NULL);
 }
@@ -528,6 +539,7 @@ typedef struct puschSymbolProc_s {
   int *layer_offsets;
   int layers_attenuation;
   const bool *skip; ///< symbols handled elsewhere (inner-RX offload), or NULL
+  float *const *mmse_filters; ///< of the channel estimate of each symbol, or NULL (pusch_mmse_filters)
 } puschSymbolProc_t;
 
 /* n LLRs from the slot LLR buffer (a stack array of phy_procedures_gNB_uespec_RX()), 64 bytes aligned */
@@ -727,7 +739,8 @@ static void nr_pusch_symbol_processing(void *arg)
              rdata->pusch_ch_est_dmrs_interpl_slot_mem,
              mod_orders,
              llr_cw,
-             scramble);
+             scramble,
+             rdata->mmse_filters[symbol]);
     if (llr_cw)
       continue;
 
@@ -1076,6 +1089,108 @@ void nr_pusch_irx_flush(PHY_VARS_gNB *gNB, uint32_t frame, uint8_t slot)
                          slot);
     gNB->irx_pending.cpu_only = false;
   }
+}
+
+typedef struct {
+  int nl, nb_rx;
+  uint32_t length, buffer_length;
+  const c16_t *ch;
+  int output_shift;
+  float lambda;
+  float *w;
+  task_ans_t *ans;
+} mmse_filters_task_t;
+
+static void mmse_filters_task(void *arg)
+{
+  const mmse_filters_task_t *t = arg;
+  nr_mimo_mmse_filters(t->nl, t->nb_rx, t->length, t->buffer_length, t->ch, t->output_shift, t->lambda, t->w);
+  completed_task_ans(t->ans);
+}
+
+// Filters of the 3/4-layer MMSE receiver, before the symbols: one set per channel estimate that enough data symbols without
+// DMRS or PTRS share, filters[symbol]. NULL: the receiver works on the symbol alone. The sets are in the returned memory.
+static void *pusch_mmse_filters(PHY_VARS_gNB *gNB,
+                                NR_DL_FRAME_PARMS *frame_parms,
+                                c16_t **ul_ch_estimates,
+                                const nfapi_nr_pusch_pdu_t *rel15_ul,
+                                c16_t **rxF,
+                                int soffset,
+                                const int16_t *nb_re,
+                                const bool *skip,
+                                uint16_t ptrs_symb_pos,
+                                int output_shift,
+                                uint32_t nvar,
+                                c16_t *rxFext_slot,
+                                c16_t *chFext_slot,
+                                float *filters[NR_SYMBOLS_PER_SLOT])
+{
+  enum { PART = 16 * NR_DEFLATION_MAX_VEC }; // REs per task
+  const int nl = rel15_ul->nrOfLayers, nb_rx = rel15_ul->param_v4.numSpatialStreamIndices;
+  const int end = rel15_ul->start_symbol_index + rel15_ul->nr_of_symbols;
+  const uint32_t length = rel15_ul->rb_size * NR_NB_SC_PER_RB, buffer_length = ceil_mod(length, 16);
+  int count[NR_SYMBOLS_PER_SLOT] = {0}, est[NR_SYMBOLS_PER_SLOT], sets = 0;
+  for (int s = rel15_ul->start_symbol_index; s < end; s++) {
+    est[s] = -1;
+    if (nb_re[s] == 0 || skip[s] || ((rel15_ul->ul_dmrs_symb_pos | ptrs_symb_pos) >> s) & 1)
+      continue;
+    est[s] = pusch_chest_symbol(gNB, rel15_ul, s);
+    sets += ++count[est[s]] == NR_MMSE_FILTERS_MIN_SYMBOLS;
+  }
+  if (sets == 0)
+    return NULL;
+  const size_t size = nr_mimo_mmse_filters_size(nl, nb_rx, length), ch_size = (size_t)nl * nb_rx * buffer_length;
+  float *mem = malloc16(sets * (size * sizeof(*mem) + ch_size * sizeof(c16_t)));
+  if (!mem)
+    return NULL;
+  c16_t *ch = (c16_t *)(mem + sets * size);
+  const int parts = (length + PART - 1) / PART;
+  mmse_filters_task_t task[sets * parts];
+  task_ans_t ans;
+  init_task_ans(&ans, sets * parts);
+  int n = 0;
+  for (int s = rel15_ul->start_symbol_index; s < end; s++) {
+    if (est[s] < 0 || count[est[s]] < NR_MMSE_FILTERS_MIN_SYMBOLS)
+      continue;
+    float *w = mem + n * size;
+    c16_t *c = ch + n * ch_size;
+    c16_t rx[nb_rx][buffer_length] __attribute__((aligned(64)));
+    pusch_extract_symbol(gNB,
+                         frame_parms,
+                         ul_ch_estimates,
+                         rel15_ul,
+                         rxF,
+                         soffset,
+                         s,
+                         ptrs_symb_pos,
+                         buffer_length,
+                         rx[0],
+                         c,
+                         rxFext_slot,
+                         chFext_slot);
+    for (int p = 0; p < parts; p++) {
+      const uint32_t re = p * PART;
+      task[n * parts + p] = (mmse_filters_task_t){.nl = nl,
+                                                  .nb_rx = nb_rx,
+                                                  .length = min(length - re, PART),
+                                                  .buffer_length = buffer_length,
+                                                  .ch = c + re,
+                                                  .output_shift = output_shift,
+                                                  .lambda = nr_2layer_seed_lambda(nvar, output_shift),
+                                                  .w = w + nr_mimo_mmse_filters_size(nl, nb_rx, re),
+                                                  .ans = &ans};
+      pushTpool(&gNB->threadPool, (task_t){.func = &mmse_filters_task, .args = &task[n * parts + p]});
+    }
+    n++;
+    const int e = est[s];
+    for (int k = s; k < end; k++)
+      if (est[k] == e) {
+        filters[k] = w;
+        est[k] = -1;
+      }
+  }
+  join_task_ans(&ans);
+  return mem;
 }
 
 int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
@@ -1501,6 +1616,31 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   task_ans_t ans;
   init_task_ans(&ans, loop_iter);
 
+  float *mmse_filters[NR_SYMBOLS_PER_SLOT] = {0};
+  void *mmse_filters_mem = NULL;
+  if (total_layers > 2) {
+    uint8_t mod_orders[NR_MAX_NB_LAYERS];
+    int l = 0;
+    for (int u = 0; u < group_size; u++)
+      for (int i = 0; i < rel15_ul_group[u]->nrOfLayers; i++)
+        mod_orders[l++] = rel15_ul_group[u]->qam_mod_order;
+    if (pusch_lbest(gNB, total_layers, joint_pdu.param_v4.numSpatialStreamIndices, mod_orders) == NR_LBEST_L1)
+      mmse_filters_mem = pusch_mmse_filters(gNB,
+                                            frame_parms,
+                                            ul_ch_estimates,
+                                            &joint_pdu,
+                                            gNB->common_vars.rxdataF + ant_port_start,
+                                            soffset,
+                                            ul_valid_re_per_slot,
+                                            irx_off,
+                                            ptrs_info.ptrs_symbols,
+                                            log2_maxh + layers_attenuation,
+                                            nvar,
+                                            rxFext_slot_mem,
+                                            pusch_ch_est_dmrs_interpl_slot_mem,
+                                            mmse_filters);
+  }
+
   // fields common to the symbol tasks (and to the inline CPU fallback of the offload)
   const puschSymbolProc_t task_common = {.gNB = gNB,
                                          .frame_parms = frame_parms,
@@ -1524,7 +1664,8 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                                          .scrambling_gold = scrambling_gold,
                                          .layer_offsets = layer_offset,
                                          .layers_attenuation = layers_attenuation,
-                                         .skip = irx_ctx ? irx_off : NULL};
+                                         .skip = irx_ctx ? irx_off : NULL,
+                                         .mmse_filters = mmse_filters};
   int sz_arr = 0;
   for (uint8_t task_index = 0; task_index < loop_iter; task_index++) {
     int symbol = task_index * numSymbols + rel15_ul_ref->start_symbol_index;
@@ -1612,6 +1753,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   }
   // Complete symbol processing before copying its IQ and interpolated channel estimates.
   join_task_ans(&ans);
+  free(mmse_filters_mem);
 
 #if T_TRACER
   int dmrs_port = get_dmrs_port(0, rel15_ul_ref->dmrs_ports);
