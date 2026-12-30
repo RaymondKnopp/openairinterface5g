@@ -75,11 +75,19 @@ typedef struct {
   int8_t* p_out_ptr;
 } ldpc_cuda_bridge_t;
 
+// Base graph of the layered decoder for one Z and number of rows (see ldpc_lay_setup_kernel())
+typedef struct {
+  uint32_t edge[2][316]; // first iteration, later ones
+  uint16_t row[47]; // first edge of each row
+  uint16_t rot[22]; // rotation of each systematic column after an iteration
+} ldpc_cuda_lay_t;
+
 // early termination CRC kernel: threads per code block, bytes of a code block's hard decision (K = 22 Zc bits at most)
 // and bytes per thread
 #define LDPC_ET_THREADS 256
 #define LDPC_ET_MAX_KB (22 * 384 / 8)
-#define LDPC_ET_MAX_L ((LDPC_ET_MAX_KB + LDPC_ET_THREADS - 1) / LDPC_ET_THREADS)
+#define LDPC_LAY_THREADS 96 // per block of the layered decoder: Zc / 4 at most, and a multiple of 32
+#define LDPC_ET_MAX_L ((LDPC_ET_MAX_KB + LDPC_LAY_THREADS - 1) / LDPC_LAY_THREADS) // for the fewest threads
 
 // launch-dimension slots (Kdim_* arrays), indexed by stream: up to 8 decoder contexts, then the background graph recorder
 #define LDPC_CUDA_KDIM_SLOTS 9

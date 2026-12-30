@@ -1164,13 +1164,7 @@ void nrLDPC_llrPreProc_BG1_cuda_stream_core(ldpc_cuda_bridge_t *buffer,
                                             uint32_t n_segments,
                                             uint32_t rows = num_TotalBlocks_cn_BG1_R13_Node)
 {
-  // messages of the check nodes of the first rows
-  static const uint16_t nb_msg[num_TotalBlocks_cn_BG1_R13_Node + 1] = {
-        0,  19,  38,  57,  76,  79,  87,  96, 103, 113, 122, 129, 137, 144, 150, 157,
-      164, 170, 176, 182, 188, 194, 200, 205, 210, 216, 221, 226, 230, 235, 240, 245,
-      250, 255, 260, 265, 270, 275, 279, 284, 289, 293, 298, 302, 307, 312, 316,
-  };
-  llrPreProc_Kernel_BG1_int8_BIG_stream<<<dim3((nb_msg[rows] + 3) >> 2, n_segments, 1),
+  llrPreProc_Kernel_BG1_int8_BIG_stream<<<dim3((firstMsgOfRow_BG1_R13[rows] + 3) >> 2, n_segments, 1),
                                           Kdim_R13_Edge[CudaStreamIdx].block,
                                           0,
                                           streams[CudaStreamIdx]>>>(buffer,
@@ -1180,7 +1174,7 @@ void nrLDPC_llrPreProc_BG1_cuda_stream_core(ldpc_cuda_bridge_t *buffer,
                                                                     Z,
                                                                     ZcIdx,
                                                                     R,
-                                                                    nb_msg[rows]);
+                                                                    firstMsgOfRow_BG1_R13[rows]);
 
   CHECK(gpuGetLastError());
 }
@@ -1604,6 +1598,8 @@ __global__ void ldpc_et_crc_kernel(const int8_t *__restrict__ llrRes,
   }
 }
 
+#include "nrLDPC_CUDA_layered_BG1.h"
+
   extern "C" {
 
   // Record and instantiate a graph from the work captured on `stream` since gpuStreamBeginCapture()
@@ -1685,6 +1681,39 @@ __global__ void ldpc_et_crc_kernel(const int8_t *__restrict__ llrRes,
     gpuStream_t stream = c->lane.streams[c->lane.slot];
     int32_t *pass_it = (int32_t *)c->et_dev;
     ldpc_et_setup_kernel<<<1, LDPC_ET_THREADS, 0, stream>>>(c->st, pass_it, C, Cb, nbytes, crc_deg, crc_low, xpow);
+  }
+
+  // Layered decode of C code blocks (see nrLDPC_CUDA_layered_BG1.h), the output to et_host as nrLDPC_decoder_cuda_EnqueueET()
+  void nrLDPC_decoder_cuda_EnqueueLayered(ldpc_cuda_ctx_t *c,
+                                          uint32_t Z,
+                                          int rows,
+                                          int C,
+                                          int budget,
+                                          uint32_t nbytes,
+                                          uint32_t crc_deg,
+                                          uint32_t crc_low,
+                                          const uint32_t *xpow)
+  {
+    gpuStream_t stream = c->lane.streams[c->lane.slot];
+    if (c->lay_Z != Z || c->lay_rows != rows) {
+      ldpc_lay_setup_kernel<<<1, 1, 0, stream>>>(c->lay, rows, Z, get_lut_col_index_host(Z));
+      c->lay_Z = Z;
+      c->lay_rows = rows;
+    }
+    ldpc_lay_kernel<<<C, LDPC_LAY_THREADS, 0, stream>>>(c->llr,
+                                                        c->cnProcBuf,
+                                                        c->lay,
+                                                        rows,
+                                                        Z,
+                                                        budget,
+                                                        nbytes,
+                                                        crc_deg,
+                                                        crc_low,
+                                                        xpow,
+                                                        c->et_dev + LDPC_ET_PASS_IT_BYTES,
+                                                        (int32_t *)c->et_dev);
+    if (c->et_copy)
+      gpuMemcpyAsync(c->et_host, c->et_dev, LDPC_ET_PASS_IT_BYTES + (size_t)C * (22 * Z >> 3), gpuMemcpyDeviceToHost, stream);
   }
 
   // Early-terminating decode for n_segments code blocks (a bucket: the TB's own count and CRC parameters are set by

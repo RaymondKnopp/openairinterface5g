@@ -17,11 +17,15 @@ typedef enum { LDPC_CUDA_WAIT_SPIN, LDPC_CUDA_WAIT_YIELD, LDPC_CUDA_WAIT_BLOCK }
 // where the code block CRCs are checked during decoding
 typedef enum { LDPC_CUDA_CRC_CHECK_HOST, LDPC_CUDA_CRC_CHECK_GPU } ldpc_cuda_crc_check_t;
 
+// schedule of the decoder
+typedef enum { LDPC_CUDA_FLOODING, LDPC_CUDA_LAYERED } ldpc_cuda_schedule_t;
+
 typedef struct {
   ldpc_cuda_wait_mode_t wait_mode;
   int num_contexts; // decoder contexts: transport blocks decoded concurrently
   int crc_check_interval; // decoder iterations between two code block CRC checks (early termination)
   ldpc_cuda_crc_check_t crc_check;
+  ldpc_cuda_schedule_t schedule;
 } ldpc_cuda_config_t;
 
 /// names of the ldpc_cuda_wait_mode_t values in the configuration
