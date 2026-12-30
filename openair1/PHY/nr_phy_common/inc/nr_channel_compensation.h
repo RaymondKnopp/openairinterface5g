@@ -74,4 +74,18 @@ void nr_inner_rx(uint32_t length,
                  const int16_t *scramble,
                  int16_t *llr_cw);
 
+/// nr_inner_rx() of a symbol of 3 or 4 layers with NR_LBEST_L1 from the filters of its channel estimate, computed with
+/// nr_mimo_mmse_filters() for all the symbols that share it. Modulation orders may differ with llr_cw = NULL only.
+void nr_inner_rx_mmse(uint32_t length,
+                      uint32_t buffer_length,
+                      int nb_rx_ant,
+                      int nb_layer,
+                      const uint8_t mod_orders[nb_layer],
+                      const c16_t rxFext[nb_rx_ant][buffer_length],
+                      const float *filters,
+                      c16_t cpe,
+                      int16_t **llr,
+                      const int16_t *scramble,
+                      int16_t *llr_cw);
+
 #endif /* __NR_CHANNEL_COMPENSATION__H__ */

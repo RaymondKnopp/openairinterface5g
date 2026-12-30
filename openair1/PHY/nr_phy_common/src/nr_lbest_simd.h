@@ -111,6 +111,28 @@ NR_LBEST_SIMD_PROTOTYPES(512)
                             const uint8_t mod_orders[], \
                             float lambda,               \
                             const nr_deflated_2layer_t out[]);
+#define NR_MMSE_FILTERS_PROTOTYPES(W)                    \
+  void nr_mimo_mmse_filters_w##W(int nl,                 \
+                                 int nb_rx,              \
+                                 uint32_t length,        \
+                                 uint32_t buffer_length, \
+                                 const c16_t *ch,        \
+                                 int output_shift,       \
+                                 float lambda,           \
+                                 float *w);              \
+  void nr_mimo_mmse_llr_w##W(int nl,                     \
+                             int nb_rx,                  \
+                             uint32_t length,            \
+                             uint32_t buffer_length,     \
+                             const c16_t *rx,            \
+                             const float *w,             \
+                             c16_t cpe,                  \
+                             const uint8_t mod_orders[], \
+                             int16_t *const llr[]);
+NR_MMSE_FILTERS_PROTOTYPES(128)
+NR_MMSE_FILTERS_PROTOTYPES(256)
+NR_MMSE_FILTERS_PROTOTYPES(512)
+#undef NR_MMSE_FILTERS_PROTOTYPES
 NR_DEFLATE_SIMD_PROTOTYPES(128)
 NR_DEFLATE_SIMD_PROTOTYPES(256)
 NR_DEFLATE_SIMD_PROTOTYPES(512)

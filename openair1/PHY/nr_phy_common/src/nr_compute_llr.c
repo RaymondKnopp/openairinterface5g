@@ -3709,6 +3709,18 @@ static void nr_llr_2layer_mmse(const c16_t *z0,
 #endif
 }
 
+bool nr_mimo_deflate_in_f16(int nl, const uint8_t mod_orders[])
+{
+#if defined(NR_LBEST_F16)
+  int qm = 0;
+  for (int l = 0; l < nl; l++)
+    qm = max(qm, mod_orders[l]);
+  return nr_lbest_f16() && (nl == 3 || (nl == 4 && qm <= 4));
+#else
+  return false;
+#endif
+}
+
 void nr_mimo_deflate(int nl,
                      int nb_rx,
                      uint32_t length,
@@ -3722,7 +3734,7 @@ void nr_mimo_deflate(int nl,
                      const nr_deflated_2layer_t out[])
 {
 #if defined(NR_LBEST_F16)
-  if (nr_lbest_f16() && (nl == 3 || nl == 4)) {
+  if (nr_mimo_deflate_in_f16(nl, mod_orders)) {
     nr_mimo_deflate_f16(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
     return;
   }
@@ -3733,6 +3745,48 @@ void nr_mimo_deflate(int nl,
   nr_mimo_deflate_w512(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
 #else
   nr_mimo_deflate_w256(nl, nb_rx, length, buffer_length, rx, ch, cpe, output_shift, mod_orders, lambda, out);
+#endif
+}
+
+size_t nr_mimo_mmse_filters_size(int nl, int nb_rx, uint32_t length)
+{
+  return (size_t)ceil_mod(length, NR_DEFLATION_MAX_VEC) * nl * (2 * nb_rx + 1);
+}
+
+void nr_mimo_mmse_filters(int nl,
+                          int nb_rx,
+                          uint32_t length,
+                          uint32_t buffer_length,
+                          const c16_t *ch,
+                          int output_shift,
+                          float lambda,
+                          float *w)
+{
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
+  nr_mimo_mmse_filters_w128(nl, nb_rx, length, buffer_length, ch, output_shift, lambda, w);
+#elif defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512F__)
+  nr_mimo_mmse_filters_w512(nl, nb_rx, length, buffer_length, ch, output_shift, lambda, w);
+#else
+  nr_mimo_mmse_filters_w256(nl, nb_rx, length, buffer_length, ch, output_shift, lambda, w);
+#endif
+}
+
+void nr_mimo_mmse_llr(int nl,
+                      int nb_rx,
+                      uint32_t length,
+                      uint32_t buffer_length,
+                      const c16_t *rx,
+                      const float *w,
+                      c16_t cpe,
+                      const uint8_t mod_orders[],
+                      int16_t *const llr[])
+{
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
+  nr_mimo_mmse_llr_w128(nl, nb_rx, length, buffer_length, rx, w, cpe, mod_orders, llr);
+#elif defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512F__)
+  nr_mimo_mmse_llr_w512(nl, nb_rx, length, buffer_length, rx, w, cpe, mod_orders, llr);
+#else
+  nr_mimo_mmse_llr_w256(nl, nb_rx, length, buffer_length, rx, w, cpe, mod_orders, llr);
 #endif
 }
 

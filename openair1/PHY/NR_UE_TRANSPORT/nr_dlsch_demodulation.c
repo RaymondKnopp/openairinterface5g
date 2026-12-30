@@ -13,6 +13,7 @@
 #include "common/platform_constants.h"
 #include "nr_phy_common.h"
 #include "nr_channel_compensation.h"
+#include "PHY/nr_phy_common/inc/nr_mimo_deflation.h"
 #include "nr_compute_llr.h"
 #include "nr_layer_demapping.h"
 #include "PHY/defs_nr_UE.h"
@@ -284,6 +285,42 @@ static int32_t pdsch_log2_maxh(const UE_nr_rxtx_proc_t *proc,
 
 /* Main Function */
 
+// Filters of the 3/4-layer MMSE for a data symbol without DMRS or PTRS, computed with the first symbol of each channel
+// estimate; NULL when too few of the remaining symbols share it, or without memory: the receiver then works per symbol
+static const float *pdsch_mmse_filters(const PHY_VARS_NR_UE *ue,
+                                       const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                                       int symbol,
+                                       uint32_t csi_res_bitmap,
+                                       int nl,
+                                       int nb_rx,
+                                       uint32_t length,
+                                       uint32_t buffer_length,
+                                       const c16_t *chFext,
+                                       int output_shift,
+                                       float lambda,
+                                       nr_ue_mmse_filters_t *f)
+{
+  const uint32_t dmrs = dlsch_config->dlDmrsSymbPos;
+  const int est = ue->chest_time == 0 ? get_valid_dmrs_idx_for_channel_est(dmrs, symbol) : 0;
+  if (f->valid && f->est == est && f->csi_res_bitmap == csi_res_bitmap)
+    return f->w;
+  int n = 0;
+  for (int s = symbol; s < dlsch_config->start_symbol + dlsch_config->number_symbols; s++)
+    n += !((dmrs >> s) & 1) && (ue->chest_time != 0 || get_valid_dmrs_idx_for_channel_est(dmrs, s) == est)
+         && pdsch_csi_bitmap(dlsch_config, s) == csi_res_bitmap;
+  if (n < NR_MMSE_FILTERS_MIN_SYMBOLS)
+    return NULL;
+  if (!f->w) // for the largest symbol of the allocation
+    f->w = malloc16(nr_mimo_mmse_filters_size(nl, nb_rx, buffer_length) * sizeof(*f->w));
+  if (!f->w)
+    return NULL;
+  nr_mimo_mmse_filters(nl, nb_rx, length, buffer_length, chFext, output_shift, lambda, f->w);
+  f->valid = true;
+  f->est = est;
+  f->csi_res_bitmap = csi_res_bitmap;
+  return f->w;
+}
+
 uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      const UE_nr_rxtx_proc_t *proc,
                      NR_UE_DLSCH_t *dlsch,
@@ -306,7 +343,8 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      uint32_t nvar,
                      pdsch_scope_req_t *scope_req,
                      uint16_t is_ptrs,
-                     const int16_t *scramble)
+                     const int16_t *scramble,
+                     nr_ue_mmse_filters_t *mmse_filters)
 {
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   const int nl = dlsch->cw_info.Nl;
@@ -440,20 +478,48 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     mod_orders[l] = qamModOrder;
   }
   start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-  nr_inner_rx(nb_re_pdsch,
-              rx_size_symbol,
-              nbRx,
-              nl,
-              mod_orders,
-              rxdataF_ext,
-              chFext,
-              ptrs_phase,
-              *log2_maxh,
-              lbest,
-              nl > 1 ? nr_2layer_seed_lambda(nvar, *log2_maxh) : 0,
-              p_symllr,
-              scramble,
-              llr);
+  const float lambda = nl > 1 ? nr_2layer_seed_lambda(nvar, *log2_maxh) : 0;
+  const float *filters = NULL;
+  if (nl > 2 && lbest == NR_LBEST_L1 && !pilots && !is_ptrs)
+    filters = pdsch_mmse_filters(ue,
+                                 dlsch_config,
+                                 symbol,
+                                 csi_res_bitmap,
+                                 nl,
+                                 nbRx,
+                                 nb_re_pdsch,
+                                 rx_size_symbol,
+                                 chFext[0][0],
+                                 *log2_maxh,
+                                 lambda,
+                                 mmse_filters);
+  if (filters)
+    nr_inner_rx_mmse(nb_re_pdsch,
+                     rx_size_symbol,
+                     nbRx,
+                     nl,
+                     mod_orders,
+                     rxdataF_ext,
+                     filters,
+                     ptrs_phase,
+                     p_symllr,
+                     scramble,
+                     llr);
+  else
+    nr_inner_rx(nb_re_pdsch,
+                rx_size_symbol,
+                nbRx,
+                nl,
+                mod_orders,
+                rxdataF_ext,
+                chFext,
+                ptrs_phase,
+                *log2_maxh,
+                lbest,
+                lambda,
+                p_symllr,
+                scramble,
+                llr);
   stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
 
   // the matched filter of the first layer, for the displays only
