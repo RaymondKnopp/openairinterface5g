@@ -6,3 +6,10 @@ add_dependencies(tests test_thread-pool)
 target_link_libraries(test_thread-pool PRIVATE thread-pool pthread LOG minimal_lib)
 add_test(NAME test_thread-pool
   COMMAND ./test_thread-pool)
+
+add_executable(test_tpool_for
+  test_tpool_for.c)
+add_dependencies(tests test_tpool_for)
+target_link_libraries(test_tpool_for PRIVATE thread-pool pthread LOG minimal_lib)
+add_test(NAME test_tpool_for
+  COMMAND ./test_tpool_for)

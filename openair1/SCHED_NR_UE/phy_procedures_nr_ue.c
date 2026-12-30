@@ -43,6 +43,7 @@
 #endif
 
 #include "common/utils/LOG/log.h"
+#include "common/utils/threadPool/tpool_for.h"
 
 #include "UTIL/OPT/opt.h"
 #include "T.h"
@@ -479,6 +480,67 @@ static void pdsch_chest_job(void *arg)
   completed_task_ans(j->ans);
 }
 
+// The receiver of the symbols of a PDSCH, shared with the thread pool from this number of PRBs times layers on: about 5 us
+// per symbol
+#define NR_PDSCH_RX_POOL_MIN_PRB 100
+
+typedef struct {
+  PHY_VARS_NR_UE *ue;
+  const UE_nr_rxtx_proc_t *proc;
+  NR_UE_DLSCH_t *dlsch;
+  const freq_alloc_bitmap_t *freq_alloc;
+  fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config;
+  NR_DL_UE_HARQ_t *harq;
+  uint32_t est_size;
+  int32_t *estimates;
+  c16_t *rxdataF;
+  uint32_t buf_size_max;
+  int max_layers;
+  const c16_t *cpe;
+  uint16_t ptrs_symb_pos;
+  uint ptrs_re_symbol;
+  uint32_t nvar;
+  pdsch_scope_req_t *scope_req;
+  int16_t *llr;
+  const int16_t *scramble; ///< +-1 per LLR of the codeword
+  nr_ue_pdsch_shared_t shared;
+  int nb;
+  int symbol[NR_SYMBOLS_PER_SLOT];
+  uint32_t offset[NR_SYMBOLS_PER_SLOT]; ///< of the first LLR in the codeword
+  nr_ue_pdsch_symbol_meas_t meas[NR_SYMBOLS_PER_SLOT]; ///< by symbol number
+} pdsch_symbols_t;
+
+static void pdsch_symbol(void *arg, int i)
+{
+  pdsch_symbols_t *s = arg;
+  const int m = s->symbol[i];
+  const int rxdataF_size = s->ue->frame_parms.samples_per_slot_wCP;
+  const bool ptrs = IS_BIT_SET(s->ptrs_symb_pos, m);
+  nr_rx_pdsch(s->ue,
+              s->proc,
+              s->dlsch,
+              s->freq_alloc,
+              s->dlsch_config,
+              s->harq,
+              m,
+              s->dlsch_config->harq_process_nbr,
+              s->est_size,
+              (int32_t(*)[s->est_size])s->estimates,
+              s->llr + s->offset[i],
+              (c16_t(*)[rxdataF_size])s->rxdataF,
+              s->buf_size_max,
+              s->ue->frame_parms.nb_antennas_rx,
+              s->max_layers,
+              s->cpe[m],
+              ptrs ? s->ptrs_re_symbol : 0,
+              s->nvar,
+              s->scope_req,
+              ptrs,
+              s->scramble + s->offset[i],
+              &s->shared,
+              &s->meas[m]);
+}
+
 static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   const UE_nr_rxtx_proc_t *proc,
                                   NR_UE_DLSCH_t *dlsch,
@@ -634,8 +696,6 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
     first_symbol_with_data++;
   }
 
-  int32_t log2_maxh = 0;
-
   start_meas_nr_ue_phy(ue, RX_PDSCH_STATS);
   pdsch_scope_req_t scope_req = {0};
   /* nr_rx_pdsch() copies the data of each symbol, so the scope is locked before the loop. The lock uses the same upper-bound RE
@@ -668,9 +728,6 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
     if (irx_ret < 0)
       LOG_E(NR_PHY, "%d.%d PDSCH inner RX offload failed, symbols processed on the CPU\n", frame_rx, nr_slot_rx);
   }
-  nr_ue_mmse_filters_t mmse_filters = {0};
-  int16_t *llr_out = llr;
-  const int16_t *scramble_out = scratch->scramble; // this symbol's slice of the codeword descrambling sequence
   if (irx_ret != 0) {
     // Precompute the codeword descrambling sequence (+-1 per bit) once for this slot so the demod
     // folds it into the LLR store per symbol (symmetric with the gNB PUSCH), replacing the
@@ -679,40 +736,62 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
     nr_codeword_unscrambling_expand(gold, nb_gold_words, scratch->scramble);
     stop_meas_nr_ue_phy(ue, DLSCH_UNSCRAMBLING_STATS);
   }
+  pdsch_symbols_t symbols = {.ue = ue,
+                             .proc = proc,
+                             .dlsch = dlsch,
+                             .freq_alloc = freq_alloc,
+                             .dlsch_config = dlschCfg,
+                             .harq = dlsch_harq,
+                             .est_size = pdsch_est_size,
+                             .estimates = (int32_t *)pdsch_dl_ch_estimates,
+                             .rxdataF = (c16_t *)rxdataF,
+                             .buf_size_max = pdsch_buf_size_max,
+                             .max_layers = max_layers,
+                             .cpe = cpe,
+                             .ptrs_symb_pos = ptrs_symb_pos,
+                             .ptrs_re_symbol = ptrs_re_symbol,
+                             .nvar = nvar,
+                             .scope_req = &scope_req,
+                             .llr = llr,
+                             .scramble = scratch->scramble};
+  // The scope takes the symbols in their order
+  const bool scope = scope_req.copy_chanest_to_scope || scope_req.copy_rxdataF_to_scope || scope_req.copy_rxdataF_comp_to_scope;
+  if (!scope && freq_alloc->num_rbs * dlsch->cw_info.Nl >= NR_PDSCH_RX_POOL_MIN_PRB)
+    symbols.shared.tpool = &get_nrUE_params()->Tpool;
+  uint32_t offset = 0;
   for (int m = dlschCfg->start_symbol; irx_ret != 0 && m < (dlschCfg->number_symbols + dlschCfg->start_symbol); m++) {
     // Symbol fully occupied by DMRS with no multiplexed data (e.g. DMRS Type 1 with
     // n_dmrs_cdm_groups == 2): skip the call entirely, nr_rx_pdsch would just report 0 REs.
     if (dmrs_data_re == 0 && (dlschCfg->dlDmrsSymbPos & (1 << m)))
       continue;
-
-    uint32_t nb_re = nr_rx_pdsch(ue,
-                                 proc,
-                                 dlsch,
-                                 freq_alloc,
-                                 dlschCfg,
-                                 dlsch_harq,
-                                 m,
-                                 (m == first_symbol_with_data),
-                                 harq_pid,
-                                 pdsch_est_size,
-                                 pdsch_dl_ch_estimates,
-                                 llr_out,
-                                 rxdataF,
-                                 &log2_maxh,
-                                 pdsch_buf_size_max,
-                                 frame_parms->nb_antennas_rx,
-                                 max_layers,
-                                 cpe[m],
-                                 IS_BIT_SET(ptrs_symb_pos, m) ? ptrs_re_symbol : 0,
-                                 nvar,
-                                 &scope_req,
-                                 IS_BIT_SET(ptrs_symb_pos, m),
-                                 scramble_out,
-                                 &mmse_filters);
-    llr_out += (size_t)nb_re * dlsch->cw_info.qamModOrder * dlsch->cw_info.Nl;
-    scramble_out += (size_t)nb_re * dlsch->cw_info.qamModOrder * dlsch->cw_info.Nl;
-  } // CRNTI active
-  free(mmse_filters.w);
+    const bool ptrs = IS_BIT_SET(ptrs_symb_pos, m);
+    const int i = symbols.nb++;
+    symbols.symbol[i] = m;
+    symbols.offset[i] = offset;
+    const uint32_t nb_re = nr_pdsch_symbol_nb_re(dlschCfg, freq_alloc, m, ptrs ? ptrs_re_symbol : 0);
+    offset += nb_re * dlsch->cw_info.qamModOrder * dlsch->cw_info.Nl;
+    nr_pdsch_prepare(ue,
+                     proc,
+                     dlsch,
+                     freq_alloc,
+                     dlschCfg,
+                     m,
+                     m == first_symbol_with_data,
+                     pdsch_est_size,
+                     pdsch_dl_ch_estimates,
+                     rxdataF,
+                     ptrs ? ptrs_re_symbol : 0,
+                     ptrs,
+                     nvar,
+                     &symbols.shared);
+  }
+  tpool_for(symbols.shared.tpool, symbols.nb, pdsch_symbol, &symbols);
+  nr_pdsch_free_filters(&symbols.shared);
+  time_stats_t *stats = ue->phy_cpu_stats.cpu_time_stats;
+  for (int m = 0; m < NR_SYMBOLS_PER_SLOT; m++) {
+    merge_single_meas(&stats[DLSCH_EXTRACT_RBS_STATS], &symbols.meas[m].extract_rbs);
+    merge_single_meas(&stats[DLSCH_LLR_STATS], &symbols.meas[m].llr);
+  }
   stop_meas_nr_ue_phy(ue, RX_PDSCH_STATS);
   if (scope_req.copy_rxdataF_comp_to_scope) {
     UEunlockScopeData(ue, pdschRxdataF_comp)

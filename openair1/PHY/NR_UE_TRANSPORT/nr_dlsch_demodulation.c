@@ -8,6 +8,7 @@
 
 #include <stdatomic.h>
 #include <pthread.h>
+#include "common/utils/threadPool/tpool_for.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "common/platform_constants.h"
@@ -285,40 +286,170 @@ static int32_t pdsch_log2_maxh(const UE_nr_rxtx_proc_t *proc,
 
 /* Main Function */
 
-// Filters of the 3/4-layer MMSE for a data symbol without DMRS or PTRS, computed with the first symbol of each channel
-// estimate; NULL when too few of the remaining symbols share it, or without memory: the receiver then works per symbol
-static const float *pdsch_mmse_filters(const PHY_VARS_NR_UE *ue,
-                                       const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
-                                       int symbol,
-                                       uint32_t csi_res_bitmap,
-                                       int nl,
-                                       int nb_rx,
-                                       uint32_t length,
-                                       uint32_t buffer_length,
-                                       const c16_t *chFext,
-                                       int output_shift,
-                                       float lambda,
-                                       nr_ue_mmse_filters_t *f)
+uint32_t nr_pdsch_symbol_nb_re(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                               const freq_alloc_bitmap_t *freq_alloc,
+                               int symbol,
+                               uint ptrs_re_per_symbol)
+{
+  return pdsch_nb_re(dlsch_config, freq_alloc, symbol, pdsch_csi_bitmap(dlsch_config, symbol), ptrs_re_per_symbol);
+}
+
+static int pdsch_lbest(const PHY_VARS_NR_UE *ue, const NR_UE_DLSCH_t *dlsch)
+{
+  const int nl = dlsch->cw_info.Nl;
+  const nr_mimo_rx_t rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, dlsch->cw_info.qamModOrder, ue->frame_parms.nb_antennas_rx, nl);
+  return nr_mimo_rx_lbest(rx, ue->pdsch_mimo_hires, nl);
+}
+
+// The DMRS symbol whose channel estimate the symbol uses
+static int pdsch_est_symbol(const PHY_VARS_NR_UE *ue, uint32_t dmrs, int symbol)
+{
+  return ue->chest_time == 0 ? get_valid_dmrs_idx_for_channel_est(dmrs, symbol) : 0;
+}
+
+static const float *find_mmse_filters(const nr_ue_pdsch_shared_t *f, int est, uint32_t csi_res_bitmap)
+{
+  for (int i = 0; i < f->nb_filters; i++)
+    if (f->filters[i].est == est && f->filters[i].csi_res_bitmap == csi_res_bitmap)
+      return f->filters[i].w;
+  return NULL;
+}
+
+// true: symbol is the first of enough symbols to compute a set of filters for
+static bool new_mmse_filters(const PHY_VARS_NR_UE *ue,
+                             const NR_UE_DLSCH_t *dlsch,
+                             const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                             int symbol,
+                             bool is_ptrs,
+                             const nr_ue_pdsch_shared_t *f)
 {
   const uint32_t dmrs = dlsch_config->dlDmrsSymbPos;
-  const int est = ue->chest_time == 0 ? get_valid_dmrs_idx_for_channel_est(dmrs, symbol) : 0;
-  if (f->valid && f->est == est && f->csi_res_bitmap == csi_res_bitmap)
-    return f->w;
-  int n = 0;
+  if (dlsch->cw_info.Nl < 3 || is_ptrs || ((dmrs >> symbol) & 1) || pdsch_lbest(ue, dlsch) != NR_LBEST_L1)
+    return false;
+  const int est = pdsch_est_symbol(ue, dmrs, symbol);
+  const uint32_t csi_res_bitmap = pdsch_csi_bitmap(dlsch_config, symbol);
+  if (f->nb_filters == NR_UE_MAX_MMSE_FILTERS || find_mmse_filters(f, est, csi_res_bitmap))
+    return false;
+  int n = 0; // symbols left that use them
   for (int s = symbol; s < dlsch_config->start_symbol + dlsch_config->number_symbols; s++)
-    n += !((dmrs >> s) & 1) && (ue->chest_time != 0 || get_valid_dmrs_idx_for_channel_est(dmrs, s) == est)
-         && pdsch_csi_bitmap(dlsch_config, s) == csi_res_bitmap;
-  if (n < NR_MMSE_FILTERS_MIN_SYMBOLS)
-    return NULL;
-  if (!f->w) // for the largest symbol of the allocation
-    f->w = malloc16(nr_mimo_mmse_filters_size(nl, nb_rx, buffer_length) * sizeof(*f->w));
-  if (!f->w)
-    return NULL;
-  nr_mimo_mmse_filters(nl, nb_rx, length, buffer_length, chFext, output_shift, lambda, f->w);
-  f->valid = true;
-  f->est = est;
-  f->csi_res_bitmap = csi_res_bitmap;
-  return f->w;
+    n += !((dmrs >> s) & 1) && pdsch_est_symbol(ue, dmrs, s) == est && pdsch_csi_bitmap(dlsch_config, s) == csi_res_bitmap;
+  return n >= NR_MMSE_FILTERS_MIN_SYMBOLS;
+}
+
+void nr_pdsch_free_filters(nr_ue_pdsch_shared_t *f)
+{
+  for (int i = 0; i < f->nb_filters; i++)
+    free(f->filters[i].w);
+  f->nb_filters = 0;
+}
+
+typedef struct {
+  int nl, nb_rx;
+  uint32_t length, buffer_length;
+  const c16_t *ch;
+  int output_shift;
+  float lambda;
+  float *w;
+} mmse_filters_args_t;
+
+#define MMSE_FILTERS_PART (16 * NR_DEFLATION_MAX_VEC) // REs
+
+static void mmse_filters_part(void *arg, int i)
+{
+  const mmse_filters_args_t *a = arg;
+  const uint32_t re = i * MMSE_FILTERS_PART;
+  nr_mimo_mmse_filters(a->nl,
+                       a->nb_rx,
+                       min(a->length - re, MMSE_FILTERS_PART),
+                       a->buffer_length,
+                       a->ch + re,
+                       a->output_shift,
+                       a->lambda,
+                       a->w + nr_mimo_mmse_filters_size(a->nl, a->nb_rx, re));
+}
+
+// The filters depend on the channel estimate alone. Without memory for them, the receiver works on each symbol alone.
+static void add_mmse_filters(int nl,
+                             int nb_rx,
+                             uint32_t length,
+                             uint32_t buffer_length,
+                             const c16_t *ch,
+                             float lambda,
+                             int est,
+                             uint32_t csi_res_bitmap,
+                             nr_ue_pdsch_shared_t *f)
+{
+  float *w = malloc16(nr_mimo_mmse_filters_size(nl, nb_rx, buffer_length) * sizeof(*w));
+  if (!w)
+    return;
+  mmse_filters_args_t args = {nl, nb_rx, length, buffer_length, ch, f->log2_maxh, lambda, w};
+  tpool_for(f->tpool, (length + MMSE_FILTERS_PART - 1) / MMSE_FILTERS_PART, mmse_filters_part, &args);
+  f->filters[f->nb_filters].w = w;
+  f->filters[f->nb_filters].est = est;
+  f->filters[f->nb_filters].csi_res_bitmap = csi_res_bitmap;
+  f->nb_filters++;
+}
+
+void nr_pdsch_prepare(PHY_VARS_NR_UE *ue,
+                      const UE_nr_rxtx_proc_t *proc,
+                      const NR_UE_DLSCH_t *dlsch,
+                      const freq_alloc_bitmap_t *freq_alloc,
+                      const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                      int symbol,
+                      bool first_symbol,
+                      uint32_t pdsch_est_size,
+                      int32_t dl_ch_estimates[][pdsch_est_size],
+                      c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
+                      uint ptrs_re_per_symbol,
+                      bool is_ptrs,
+                      uint32_t nvar,
+                      nr_ue_pdsch_shared_t *shared)
+{
+  const uint32_t csi_res_bitmap = pdsch_csi_bitmap(dlsch_config, symbol);
+  const uint32_t nb_re = pdsch_nb_re(dlsch_config, freq_alloc, symbol, csi_res_bitmap, ptrs_re_per_symbol);
+  const bool new_filters = new_mmse_filters(ue, dlsch, dlsch_config, symbol, is_ptrs, shared);
+  if (nb_re == 0 || (!first_symbol && !new_filters))
+    return;
+  NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  const int nl = dlsch->cw_info.Nl, nb_rx = fp->nb_antennas_rx;
+  const uint32_t rx_size_symbol = ceil_mod(freq_alloc->num_rbs * NR_NB_SC_PER_RB, 16);
+  __attribute__((aligned(64))) c16_t rx_ext[nb_rx][rx_size_symbol];
+  __attribute__((aligned(64))) c16_t ch_ext[nl * nb_rx][rx_size_symbol];
+  nr_dlsch_extract_rbs(fp->samples_per_slot_wCP,
+                       rxdataF,
+                       rx_size_symbol,
+                       pdsch_est_size,
+                       dl_ch_estimates,
+                       rx_ext,
+                       ch_ext,
+                       symbol,
+                       (dlsch_config->dlDmrsSymbPos >> symbol) & 1,
+                       dlsch_config,
+                       freq_alloc,
+                       nl,
+                       fp,
+                       csi_res_bitmap,
+                       ue->chest_time,
+                       dlsch->rnti,
+                       is_ptrs);
+  if (first_symbol) {
+    const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, dlsch->cw_info.qamModOrder, nb_rx, nl);
+    const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires, nl);
+    const bool window = lbest == NR_LBEST_WINDOW || lbest == NR_LBEST_WINDOW_HIRES;
+    start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_LEVEL_STATS);
+    shared->log2_maxh = pdsch_log2_maxh(proc, dlsch, mimo_rx, window, nb_rx, rx_size_symbol, ch_ext, nb_re);
+    stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_LEVEL_STATS);
+  }
+  if (new_filters)
+    add_mmse_filters(nl,
+                     nb_rx,
+                     nb_re,
+                     rx_size_symbol,
+                     ch_ext[0],
+                     nr_2layer_seed_lambda(nvar, shared->log2_maxh),
+                     pdsch_est_symbol(ue, dlsch_config->dlDmrsSymbPos, symbol),
+                     csi_res_bitmap,
+                     shared);
 }
 
 uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
@@ -328,13 +459,11 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
                      NR_DL_UE_HARQ_t *dlsch_harq,
                      unsigned char symbol,
-                     bool first_symbol_flag,
                      unsigned char harq_pid,
                      uint32_t pdsch_est_size,
                      int32_t dl_ch_estimates[][pdsch_est_size],
                      int16_t *llr,
                      c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
-                     int32_t *log2_maxh,
                      uint32_t pdsch_buf_size_max,
                      int nbRx,
                      int max_layers,
@@ -344,7 +473,8 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      pdsch_scope_req_t *scope_req,
                      uint16_t is_ptrs,
                      const int16_t *scramble,
-                     nr_ue_mmse_filters_t *mmse_filters)
+                     const nr_ue_pdsch_shared_t *shared,
+                     nr_ue_pdsch_symbol_meas_t *meas)
 {
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   const int nl = dlsch->cw_info.Nl;
@@ -356,7 +486,6 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   // deflated to 2 per target layer.
   const nr_mimo_rx_t mimo_rx = nr_mimo_rx_resolve(ue->pdsch_mimo_rx, dlsch->cw_info.qamModOrder, nbRx, nl);
   const int lbest = nr_mimo_rx_lbest(mimo_rx, ue->pdsch_mimo_hires, nl);
-  const bool window = lbest == NR_LBEST_WINDOW || lbest == NR_LBEST_WINDOW_HIRES;
 
   // Reinterpret flat dl_ch_estimates_ext as [nl][nbRx][rx_size_symbol]
   c16_t(*chFext)[nbRx][rx_size_symbol] = (void *)dl_ch_estimates_ext;
@@ -365,6 +494,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   const int nr_slot_rx = proc->nr_slot_rx;
   uint8_t slot = 0;
 
+  const int32_t log2_maxh = shared->log2_maxh;
   uint32_t nb_re_pdsch = 0; // overwritten with the real RE count below
   DevAssert(dlsch_harq);
 
@@ -390,7 +520,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   //----------------------------------------------------------
   const bool meas_enabled = cpumeas(CPUMEAS_GETSTATE);
 
-  start_meas_nr_ue_phy(ue, DLSCH_EXTRACT_RBS_STATS);
+  start_single_meas(&meas->extract_rbs);
   __attribute__((aligned(64))) c16_t rxdataF_ext[nbRx][rx_size_symbol];
   memset(rxdataF_ext, 0, sizeof(rxdataF_ext));
 
@@ -411,7 +541,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                        ue->chest_time,
                        dlsch->rnti,
                        is_ptrs);
-  stop_meas_nr_ue_phy(ue, DLSCH_EXTRACT_RBS_STATS);
+  stop_single_meas(&meas->extract_rbs);
   if (scope_req->copy_chanest_to_scope) {
     size_t size = sizeof(c16_t) * nb_rb_pdsch * NR_NB_SC_PER_RB;
     int copy_index = symbol - dlsch_config->start_symbol;
@@ -425,7 +555,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
           nr_slot_rx,
           slot,
           symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_EXTRACT_RBS_STATS].p_time / (1000.0));
+          meas->extract_rbs.p_time / (1000.0));
   }
   if (ue->phy_sim_pdsch_rxdataF_ext)
     memcpy(ue->phy_sim_pdsch_rxdataF_ext + symbol * sizeof(rxdataF_ext), rxdataF_ext, sizeof(rxdataF_ext));
@@ -435,24 +565,6 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     int copy_index = symbol - dlsch_config->start_symbol;
     UEscopeCopyUnsafe(ue, pdschRxdataF, rxdataF_ext[0], size, scope_req->scope_rxdataF_offset, copy_index);
     scope_req->scope_rxdataF_offset += size;
-  }
-
-  //----------------------------------------------------------
-  //--------------------- Channel Level Calc. ----------------
-  //----------------------------------------------------------
-  start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_LEVEL_STATS);
-  if (first_symbol_flag)
-    *log2_maxh = pdsch_log2_maxh(proc, dlsch, mimo_rx, window, nbRx, rx_size_symbol, dl_ch_estimates_ext, nb_re_pdsch);
-  stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_LEVEL_STATS);
-  if (meas_enabled) {
-    LOG_D(PHY,
-          "[AbsSFN %u.%d] Slot%d Symbol %d first_symbol_flag %d: Channel Level  %5.2f \n",
-          frame,
-          nr_slot_rx,
-          slot,
-          symbol,
-          first_symbol_flag,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_CHANNEL_LEVEL_STATS].p_time / (1000.0));
   }
 
   // Please keep it: useful for debugging
@@ -477,22 +589,11 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     p_symllr[l] = sym_llr[l];
     mod_orders[l] = qamModOrder;
   }
-  start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
-  const float lambda = nl > 1 ? nr_2layer_seed_lambda(nvar, *log2_maxh) : 0;
+  start_single_meas(&meas->llr);
+  const float lambda = nl > 1 ? nr_2layer_seed_lambda(nvar, log2_maxh) : 0;
   const float *filters = NULL;
   if (nl > 2 && lbest == NR_LBEST_L1 && !pilots && !is_ptrs)
-    filters = pdsch_mmse_filters(ue,
-                                 dlsch_config,
-                                 symbol,
-                                 csi_res_bitmap,
-                                 nl,
-                                 nbRx,
-                                 nb_re_pdsch,
-                                 rx_size_symbol,
-                                 chFext[0][0],
-                                 *log2_maxh,
-                                 lambda,
-                                 mmse_filters);
+    filters = find_mmse_filters(shared, pdsch_est_symbol(ue, dlsch_config->dlDmrsSymbPos, symbol), csi_res_bitmap);
   if (filters)
     nr_inner_rx_mmse(nb_re_pdsch,
                      rx_size_symbol,
@@ -514,13 +615,13 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                 rxdataF_ext,
                 chFext,
                 ptrs_phase,
-                *log2_maxh,
+                log2_maxh,
                 lbest,
                 lambda,
                 p_symllr,
                 scramble,
                 llr);
-  stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
+  stop_single_meas(&meas->llr);
 
   // the matched filter of the first layer, for the displays only
   bool show_comp = scope_req->copy_rxdataF_comp_to_scope;
@@ -529,7 +630,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
 #endif
   __attribute__((aligned(64))) c16_t comp[show_comp ? rx_size_symbol : 1];
   if (show_comp)
-    nr_mrc_1layer(rx_size_symbol, nbRx, rxdataF_ext, chFext[0], ptrs_phase, 2, *log2_maxh, comp, NULL, NULL, NULL);
+    nr_mrc_1layer(rx_size_symbol, nbRx, rxdataF_ext, chFext[0], ptrs_phase, 2, log2_maxh, comp, NULL, NULL, NULL);
   if (scope_req->copy_rxdataF_comp_to_scope) {
     UEscopeCopyUnsafe(ue, pdschRxdataF_comp, comp, nb_re_pdsch * sizeof(c16_t), scope_req->scope_rxdataF_comp_offset, symbol);
     scope_req->scope_rxdataF_comp_offset += nb_re_pdsch * sizeof(c16_t);
@@ -542,7 +643,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
           nr_slot_rx,
           slot,
           symbol,
-          ue->phy_cpu_stats.cpu_time_stats[DLSCH_LLR_STATS].p_time / (1000.0),
+          meas->llr.p_time / (1000.0),
           ue->phy_cpu_stats.cpu_time_stats[DLSCH_LAYER_DEMAPPING].p_time / (1000.0));
   }
 
@@ -565,7 +666,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
       /* Reproduce the [symbol][layer][re] layout that dlsim expects in phy_sim_pdsch_rxdataF_comp. */
       size_t byte_offset = (size_t)(symbol * max_layers + l) * pdsch_buf_size_max * sizeof(c16_t);
       c16_t *out = (c16_t *)((char *)ue->phy_sim_pdsch_rxdataF_comp + byte_offset);
-      nr_mrc_1layer(rx_size_symbol, nbRx, rxdataF_ext, chFext[l], ptrs_phase, 2, *log2_maxh, out, NULL, NULL, NULL);
+      nr_mrc_1layer(rx_size_symbol, nbRx, rxdataF_ext, chFext[l], ptrs_phase, 2, log2_maxh, out, NULL, NULL, NULL);
     }
   }
   if (ue->phy_sim_pdsch_dl_ch_estimates_ext)
