@@ -232,14 +232,50 @@ void nr_sl_rf_card_config_freq(PHY_VARS_NR_UE *ue,
                                openair0_config_t *openair0_cfg,
                                int freq_offset);
 
-/// Filters of the 3/4-layer MMSE receiver (nr_mimo_mmse_filters), kept by nr_rx_pdsch() from symbol to symbol of a PDSCH.
-/// Zero before the first symbol; w is freed by the caller after the last one
+#define NR_UE_MAX_MMSE_FILTERS 4
+
+/// What the symbols of a PDSCH share: nr_pdsch_prepare() for all symbols, then nr_rx_pdsch(), which only reads it and may run for
+/// several symbols at the same time. The caller zeroes it before the slot, and frees the filters after it (nr_pdsch_free_filters).
 typedef struct {
-  float *w;
-  bool valid;
-  int est; ///< DMRS symbol of the channel estimate
-  uint32_t csi_res_bitmap; ///< REs left out
-} nr_ue_mmse_filters_t;
+  tpool_t *tpool; ///< shares the computation, or NULL
+  int32_t log2_maxh; ///< output shift of the LLRs
+  int nb_filters;
+  struct {
+    float *w; ///< of the 3/4-layer MMSE receiver (nr_mimo_mmse_filters)
+    int est; ///< DMRS symbol of the channel estimate
+    uint32_t csi_res_bitmap; ///< REs left out
+  } filters[NR_UE_MAX_MMSE_FILTERS];
+} nr_ue_pdsch_shared_t;
+
+/// Times of nr_rx_pdsch() for one symbol, for the caller to merge: the symbols may run at the same time
+typedef struct {
+  time_single_t extract_rbs, llr;
+} nr_ue_pdsch_symbol_meas_t;
+
+/// Data REs of a symbol, as returned by nr_rx_pdsch(). ptrs_re_per_symbol: 0 in symbols without PTRS
+uint32_t nr_pdsch_symbol_nb_re(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                               const freq_alloc_bitmap_t *freq_alloc,
+                               int symbol,
+                               uint ptrs_re_per_symbol);
+
+/// Adds what the symbol needs from nr_ue_pdsch_shared_t and no symbol before it did: the output shift with the first symbol with
+/// data, a set of MMSE filters with the first symbol of a channel estimate that enough symbols without DMRS and PTRS use.
+void nr_pdsch_prepare(PHY_VARS_NR_UE *ue,
+                      const UE_nr_rxtx_proc_t *proc,
+                      const NR_UE_DLSCH_t *dlsch,
+                      const freq_alloc_bitmap_t *freq_alloc,
+                      const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                      int symbol,
+                      bool first_symbol,
+                      uint32_t pdsch_est_size,
+                      int32_t dl_ch_estimates[][pdsch_est_size],
+                      c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
+                      uint ptrs_re_per_symbol,
+                      bool is_ptrs,
+                      uint32_t nvar,
+                      nr_ue_pdsch_shared_t *shared);
+
+void nr_pdsch_free_filters(nr_ue_pdsch_shared_t *shared);
 
 /** \brief This function is the top-level entry point to PDSCH demodulation, after frequency-domain transformation and channel
    estimation.  It performs
@@ -273,13 +309,11 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
                      NR_DL_UE_HARQ_t *dlsch_harq,
                      unsigned char symbol,
-                     bool first_symbol_flag,
                      unsigned char harq_pid,
                      uint32_t pdsch_est_size,
                      int32_t dl_ch_estimates[][pdsch_est_size],
                      int16_t *llr,
                      c16_t (*rxdataF)[ue->frame_parms.samples_per_slot_wCP],
-                     int32_t *log2_maxh,
                      uint32_t pdsch_buf_size_max,
                      int nbRx,
                      int max_layers,
@@ -289,7 +323,8 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                      pdsch_scope_req_t *scope_req,
                      uint16_t ptrs_symb_pos,
                      const int16_t *scramble,
-                     nr_ue_mmse_filters_t *mmse_filters);
+                     const nr_ue_pdsch_shared_t *shared,
+                     nr_ue_pdsch_symbol_meas_t *meas);
 
 /// PDSCH inner RX of the slot on the inner-RX offload module (ue->irx), in place of nr_rx_pdsch() on each symbol: 0 when
 /// the module wrote the descrambled codeword LLRs into llr, 1 when it does not take this PDSCH, -1 when its run failed
