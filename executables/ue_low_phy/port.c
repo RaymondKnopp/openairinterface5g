@@ -269,11 +269,9 @@ uint64_t ue_low_phy_client_next_published_slot(const ue_low_phy_client_t *c)
   return ue_low_phy_progress_get(&s->rx_published) / s->geo.symbols_per_slot;
 }
 
-int ue_low_phy_client_wait_slot(ue_low_phy_client_t *c, uint64_t abs_slot, int timeout_us)
+// Waits until the symbols below end are published; first: the slot they belong to.
+static int wait_published(ue_low_phy_port_mem_t *s, uint64_t first, uint64_t end, int timeout_us)
 {
-  ue_low_phy_port_mem_t *s = c->port->mem;
-  const uint64_t first = abs_slot * s->geo.symbols_per_slot;
-  const uint64_t end = first + s->geo.symbols_per_slot;
   switch (ue_low_phy_progress_wait(&s->rx_published, end, timeout_us)) {
     case UE_LOW_PHY_TIMEOUT:
       return 1;
@@ -283,6 +281,19 @@ int ue_low_phy_client_wait_slot(ue_low_phy_client_t *c, uint64_t abs_slot, int t
       break;
   }
   return rx_slot_in_ring(s, ue_low_phy_progress_get(&s->rx_published), first) ? 0 : -1;
+}
+
+int ue_low_phy_client_wait_slot(ue_low_phy_client_t *c, uint64_t abs_slot, int timeout_us)
+{
+  ue_low_phy_port_mem_t *s = c->port->mem;
+  const uint64_t first = abs_slot * s->geo.symbols_per_slot;
+  return wait_published(s, first, first + s->geo.symbols_per_slot, timeout_us);
+}
+
+int ue_low_phy_client_wait_symbol(ue_low_phy_client_t *c, uint64_t abs_sym, int timeout_us)
+{
+  ue_low_phy_port_mem_t *s = c->port->mem;
+  return wait_published(s, abs_sym - abs_sym % s->geo.symbols_per_slot, abs_sym + 1, timeout_us);
 }
 
 bool ue_low_phy_client_rx_symbol(ue_low_phy_client_t *c, uint64_t abs_sym, c16_t *const *dst, int nb_ant)

@@ -175,10 +175,9 @@ static void demodulate_ready_symbols(ue_low_phy_device_t *dev)
         memset(dst[a], 0, fp->ofdm_symbol_size * sizeof(c16_t));
     }
     k++;
-    if (k % sps == 0) {
-      ue_low_phy_progress_raise(&s->rx_published, k);
+    ue_low_phy_progress_raise(&s->rx_published, k);
+    if (k % sps == 0)
       ue_low_phy_progress_add(&s->host_work, 1); // the TX thread follows the radio
-    }
   }
 
   mutexlock(dev->tb_mutex);
