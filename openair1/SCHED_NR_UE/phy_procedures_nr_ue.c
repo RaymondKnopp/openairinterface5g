@@ -486,6 +486,7 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   fapi_nr_dl_config_dlsch_pdu_rel15_t *dlschCfg,
                                   int16_t *llr,
                                   c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
+                                  bool slot_fep_map[NR_SYMBOLS_PER_SLOT], // the symbols that are in rxdataF already
                                   freq_alloc_bitmap_t *freq_alloc,
                                   const uint32_t *gold, // of the codeword, 1 bit per LLR
                                   int nb_gold_words)
@@ -537,7 +538,8 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
   uint32_t nvar = 0;
 
   start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
-  // one job per DMRS symbol and layer, the last one in this thread; all in this thread if waking up others takes longer
+  // Reads the symbols, which waits for them in an FD-UE, and estimates the channel on each DMRS symbol as soon as it is there: one
+  // job per DMRS symbol and layer, the last one in this thread; all in this thread if waking up others takes longer
   const uint32_t dmrs_in_pdsch = dmrs_symb_bitmap & (((1U << dlschCfg->number_symbols) - 1) << dlschCfg->start_symbol);
   const int nb_jobs = count_bits(&dmrs_in_pdsch, 1) * dlsch->cw_info.Nl;
   const bool use_pool = nb_jobs * frame_parms->nb_antennas_rx * freq_alloc->num_rbs >= NR_PDSCH_CHEST_POOL_MIN_PRB;
@@ -547,6 +549,10 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
   init_task_ans(&ans, nb_jobs);
   int job = 0;
   for (int m = dlschCfg->start_symbol; m < (dlschCfg->start_symbol + dlschCfg->number_symbols); m++) {
+    if (!slot_fep_map[m]) {
+      nr_slot_fep(ue, frame_parms, proc->frame_rx, proc->nr_slot_rx, m, rxdataF, link_type_dl, 0, ue->common_vars.rxdata);
+      slot_fep_map[m] = true;
+    }
     if (dmrs_symb_bitmap & (1 << m)) {
       for (int nl = 0; nl < dlsch->cw_info.Nl; nl++) { // for MIMO Config: it shall loop over no_layers
         LOG_D(PHY, "PDSCH Channel estimation layer %d, slot %d, symbol %d\n", nl, nr_slot_rx, m);
@@ -1397,13 +1403,6 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 
     LOG_D(PHY," ------ --> PDSCH ChannelComp/LLR Frame.slot %d.%d ------  \n", frame_rx % 1024, nr_slot_rx);
 
-    for (int m = start_symb_sch; m < (nb_symb_sch + start_symb_sch) ; m++) {
-      if (!slot_fep_map[m]) {
-        nr_slot_fep(ue, &ue->frame_parms, proc->frame_rx, proc->nr_slot_rx, m, rxdataF, link_type_dl, 0, ue->common_vars.rxdata);
-        slot_fep_map[m] = true;
-      }
-    }
-
     freq_alloc_bitmap_t freq_alloc = {0};
     if (dlsch_config->resource_alloc == 0) {
       int alloc_size = (dlsch_config->BWPSize / 8) + (dlsch_config->BWPSize % 8 > 0);
@@ -1441,7 +1440,7 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
     NR_DL_UE_HARQ_t *harq = &ue->dl_harq_processes[dlsch->cw_info.tb_idx][dlsch_config->harq_process_nbr];
     // it returns -1 in case of internal failure, or 0 in case of normal result
     int ret_pdsch =
-        nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, &freq_alloc, gold, nb_words);
+        nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, slot_fep_map, &freq_alloc, gold, nb_words);
     TracyCPlot("pdsch mcs", dlsch->cw_info.mcs);
 
     UEscopeCopy(ue, pdschLlr, llr[c], sizeof(int16_t), 1, G, 0);
