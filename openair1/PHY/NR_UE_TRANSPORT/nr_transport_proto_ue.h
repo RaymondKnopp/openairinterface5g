@@ -234,8 +234,9 @@ void nr_sl_rf_card_config_freq(PHY_VARS_NR_UE *ue,
 
 #define NR_UE_MAX_MMSE_FILTERS 4
 
-/// What the symbols of a PDSCH share: nr_pdsch_prepare() for all symbols, then nr_rx_pdsch(), which only reads it and may run for
-/// several symbols at the same time. The caller zeroes it before the slot, and frees the filters after it (nr_pdsch_free_filters).
+/// What the symbols of a PDSCH share: nr_pdsch_prepare() for the symbols in their order, then nr_rx_pdsch() for each of them, which
+/// only reads it and may run for several symbols, and while later ones are prepared. The caller zeroes it before the slot, and
+/// frees the filters after it (nr_pdsch_free_filters).
 typedef struct {
   tpool_t *tpool; ///< shares the computation, or NULL
   int32_t log2_maxh; ///< output shift of the LLRs

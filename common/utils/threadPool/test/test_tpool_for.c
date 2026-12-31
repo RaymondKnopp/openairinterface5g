@@ -30,6 +30,33 @@ static void check(tpool_t *pool, int n)
     AssertFatal(calls[i] == (i < n), "n %d: index %d called %d times\n", n, i, calls[i]);
 }
 
+// calls released step by step, each only after what the caller wrote for it
+typedef struct {
+  int input[MAX_N];
+  atomic_int calls[MAX_N];
+} steps_t;
+
+static void step(void *arg, int i)
+{
+  steps_t *s = arg;
+  AssertFatal(s->input[i] == i + 1, "index %d called before its release\n", i);
+  count(s->calls, i);
+}
+
+static void check_loop(tpool_t *pool, int n, int inc)
+{
+  steps_t s = {0};
+  tpool_loop_t *l = tpool_loop_start(pool, n, step, &s);
+  for (int i = 0; i < n; i++) {
+    s.input[i] = i + 1;
+    if (i % inc == inc - 1)
+      tpool_loop_release(l, i + 1);
+  }
+  tpool_loop_finish(l);
+  for (int i = 0; i < MAX_N; i++)
+    AssertFatal(s.calls[i] == (i < n), "loop n %d step %d: index %d called %d times\n", n, inc, i, s.calls[i]);
+}
+
 typedef struct {
   atomic_bool release;
   task_ans_t ans;
@@ -52,6 +79,11 @@ int main(void)
   for (int k = 0; k < 500; k++)
     for (int n = 0; n <= MAX_N; n += 1 + n / 4)
       check(&pool, n);
+  for (int k = 0; k < 500; k++)
+    for (int n = 0; n <= MAX_N; n += 1 + n / 4)
+      check_loop(&pool, n, 1 + k % 5);
+  check_loop(NULL, MAX_N, 3);
+  check_loop(&none, MAX_N, 1);
   check(NULL, MAX_N);
   check(&none, MAX_N);
 

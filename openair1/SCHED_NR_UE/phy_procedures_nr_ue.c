@@ -499,7 +499,7 @@ typedef struct {
   const c16_t *cpe;
   uint16_t ptrs_symb_pos;
   uint ptrs_re_symbol;
-  uint32_t nvar;
+  uint32_t nvar[NR_SYMBOLS_PER_SLOT]; ///< by symbol number
   pdsch_scope_req_t *scope_req;
   int16_t *llr;
   const int16_t *scramble; ///< +-1 per LLR of the codeword
@@ -533,12 +533,78 @@ static void pdsch_symbol(void *arg, int i)
               s->max_layers,
               s->cpe[m],
               ptrs ? s->ptrs_re_symbol : 0,
-              s->nvar,
+              s->nvar[m],
               s->scope_req,
               ptrs,
               s->scramble + s->offset[i],
               &s->shared,
               &s->meas[m]);
+}
+
+// Channel estimation of the DMRS symbols in the mask, the sum of the noise variances returned
+static uint32_t pdsch_chest(PHY_VARS_NR_UE *ue,
+                            const UE_nr_rxtx_proc_t *proc,
+                            const NR_UE_DLSCH_t *dlsch,
+                            fapi_nr_dl_config_dlsch_pdu_rel15_t *dlschCfg,
+                            const freq_alloc_bitmap_t *freq_alloc,
+                            uint32_t symbols,
+                            uint32_t est_size,
+                            int32_t *estimates,
+                            c16_t *rxdataF)
+{
+  // one job per DMRS symbol and layer, the last one in this thread; all in this thread if waking up others takes longer
+  const int nb_jobs = count_bits(&symbols, 1) * dlsch->cw_info.Nl;
+  if (nb_jobs == 0)
+    return 0;
+  start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
+  const bool use_pool = nb_jobs * ue->frame_parms.nb_antennas_rx * freq_alloc->num_rbs >= NR_PDSCH_CHEST_POOL_MIN_PRB;
+  tpool_t *pool = use_pool ? &get_nrUE_params()->Tpool : NULL;
+  pdsch_chest_job_t jobs[nb_jobs];
+  task_ans_t ans;
+  init_task_ans(&ans, nb_jobs);
+  int job = 0;
+  for (int m = 0; m < NR_SYMBOLS_PER_SLOT; m++) {
+    if (!(symbols & (1 << m)))
+      continue;
+    for (int nl = 0; nl < dlsch->cw_info.Nl; nl++) { // for MIMO Config: it shall loop over no_layers
+      LOG_D(PHY, "PDSCH Channel estimation layer %d, slot %d, symbol %d\n", nl, proc->nr_slot_rx, m);
+      jobs[job] = (pdsch_chest_job_t){.ue = ue,
+                                      .proc = proc,
+                                      .dlsch = dlschCfg,
+                                      .freq_alloc = freq_alloc,
+                                      .layer = nl,
+                                      .port = get_dmrs_port(nl, dlschCfg->dmrs_ports),
+                                      .symbol = m,
+                                      .est_size = est_size,
+                                      .estimates = estimates,
+                                      .rxdataF = rxdataF,
+                                      .ans = &ans};
+      const task_t t = {.func = pdsch_chest_job, .args = &jobs[job]};
+      job++;
+      pushTpool_batch(pool, t, job == nb_jobs);
+    }
+  }
+  join_task_ans(&ans);
+  uint32_t nvar = 0;
+  for (int i = 0; i < nb_jobs; i++)
+    nvar += jobs[i].nvar;
+  stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
+  return nvar;
+}
+
+// Reads the symbols from first on that are not in rxdataF yet. In an FD-UE, this waits for them.
+static void pdsch_read_symbols(PHY_VARS_NR_UE *ue,
+                               const UE_nr_rxtx_proc_t *proc,
+                               int first,
+                               int nb,
+                               bool slot_fep_map[NR_SYMBOLS_PER_SLOT],
+                               c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP])
+{
+  for (int m = first; m < first + nb; m++) {
+    if (!slot_fep_map[m])
+      nr_slot_fep(ue, &ue->frame_parms, proc->frame_rx, proc->nr_slot_rx, m, rxdataF, link_type_dl, 0, ue->common_vars.rxdata);
+    slot_fep_map[m] = true;
+  }
 }
 
 static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
@@ -548,6 +614,7 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   fapi_nr_dl_config_dlsch_pdu_rel15_t *dlschCfg,
                                   int16_t *llr,
                                   c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
+                                  bool slot_fep_map[NR_SYMBOLS_PER_SLOT],
                                   freq_alloc_bitmap_t *freq_alloc,
                                   const uint32_t *gold, // of the codeword, 1 bit per LLR
                                   int nb_gold_words)
@@ -598,44 +665,26 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
   NR_DL_FRAME_PARMS *frame_parms = &ue->frame_parms;
   uint32_t nvar = 0;
 
-  start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
-  // one job per DMRS symbol and layer, the last one in this thread; all in this thread if waking up others takes longer
   const uint32_t dmrs_in_pdsch = dmrs_symb_bitmap & (((1U << dlschCfg->number_symbols) - 1) << dlschCfg->start_symbol);
-  const int nb_jobs = count_bits(&dmrs_in_pdsch, 1) * dlsch->cw_info.Nl;
-  const bool use_pool = nb_jobs * frame_parms->nb_antennas_rx * freq_alloc->num_rbs >= NR_PDSCH_CHEST_POOL_MIN_PRB;
-  tpool_t *pool = use_pool ? &get_nrUE_params()->Tpool : NULL;
-  pdsch_chest_job_t jobs[nb_jobs];
-  task_ans_t ans;
-  init_task_ans(&ans, nb_jobs);
-  int job = 0;
-  for (int m = dlschCfg->start_symbol; m < (dlschCfg->start_symbol + dlschCfg->number_symbols); m++) {
-    if (dmrs_symb_bitmap & (1 << m)) {
-      for (int nl = 0; nl < dlsch->cw_info.Nl; nl++) { // for MIMO Config: it shall loop over no_layers
-        LOG_D(PHY, "PDSCH Channel estimation layer %d, slot %d, symbol %d\n", nl, nr_slot_rx, m);
-        jobs[job] = (pdsch_chest_job_t){.ue = ue,
-                                        .proc = proc,
-                                        .dlsch = dlschCfg,
-                                        .freq_alloc = freq_alloc,
-                                        .layer = nl,
-                                        .port = get_dmrs_port(nl, dlschCfg->dmrs_ports),
-                                        .symbol = m,
-                                        .est_size = pdsch_est_size,
-                                        .estimates = (int32_t *)pdsch_dl_ch_estimates,
-                                        .rxdataF = (c16_t *)rxdataF,
-                                        .ans = &ans};
-        const task_t t = {.func = pdsch_chest_job, .args = &jobs[job]};
-        job++;
-        pushTpool_batch(pool, t, job == nb_jobs);
-      }
-    }
+  const int first_dmrs_symbol = get_first_bit_index_mask(&dmrs_symb_bitmap, 1, 0, NR_SYMBOLS_PER_SLOT);
+  const int nvar_div = dlsch->cw_info.Nl * frame_parms->nb_antennas_rx; // per DMRS symbol
+  // Symbol by symbol as they come, or all steps for the whole slot if one of them needs it: an average over the DMRS symbols, PTRS,
+  // the inner-RX offload module, the scope
+  const bool by_symbol = ue->chest_time == 0 && !(dlschCfg->pduBitmap & 1) && !ue->irx.run && !UEScopeHasTryLock(ue);
+  if (!by_symbol) {
+    pdsch_read_symbols(ue, proc, dlschCfg->start_symbol, dlschCfg->number_symbols, slot_fep_map, rxdataF);
+    nvar = pdsch_chest(ue,
+                       proc,
+                       dlsch,
+                       dlschCfg,
+                       freq_alloc,
+                       dmrs_in_pdsch,
+                       pdsch_est_size,
+                       (int32_t *)pdsch_dl_ch_estimates,
+                       (c16_t *)rxdataF);
+    nvar /= count_bits(&dmrs_symb_bitmap, 1) * nvar_div;
+    nr_ue_measurement_procedures(first_dmrs_symbol, ue, proc, freq_alloc->num_rbs, pdsch_est_size, pdsch_dl_ch_estimates);
   }
-  join_task_ans(&ans);
-  for (int i = 0; i < nb_jobs; i++)
-    nvar += jobs[i].nvar;
-  stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
-  nvar /= (count_bits(&dmrs_symb_bitmap, 1) * dlsch->cw_info.Nl * frame_parms->nb_antennas_rx);
-  int first_dmrs_symbol = get_first_bit_index_mask(&dmrs_symb_bitmap, 1, 0, NR_SYMBOLS_PER_SLOT);
-  nr_ue_measurement_procedures(first_dmrs_symbol, ue, proc, freq_alloc->num_rbs, pdsch_est_size, pdsch_dl_ch_estimates);
 
   // PTRS processing.
   const bool is_ptrs = dlschCfg->pduBitmap & 1;
@@ -710,7 +759,7 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
 
   // the inner-RX offload module takes the whole slot, unless the scope taps the per-symbol data it does not produce
   int irx_ret = 1;
-  if (!scope_req.copy_chanest_to_scope && !scope_req.copy_rxdataF_to_scope && !scope_req.copy_rxdataF_comp_to_scope) {
+  if (!by_symbol && !scope_req.copy_chanest_to_scope && !scope_req.copy_rxdataF_to_scope && !scope_req.copy_rxdataF_comp_to_scope) {
     irx_ret = nr_pdsch_irx_offload(ue,
                                    proc,
                                    dlsch,
@@ -750,7 +799,6 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                              .cpe = cpe,
                              .ptrs_symb_pos = ptrs_symb_pos,
                              .ptrs_re_symbol = ptrs_re_symbol,
-                             .nvar = nvar,
                              .scope_req = &scope_req,
                              .llr = llr,
                              .scramble = scratch->scramble};
@@ -770,22 +818,53 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
     symbols.offset[i] = offset;
     const uint32_t nb_re = nr_pdsch_symbol_nb_re(dlschCfg, freq_alloc, m, ptrs ? ptrs_re_symbol : 0);
     offset += nb_re * dlsch->cw_info.qamModOrder * dlsch->cw_info.Nl;
-    nr_pdsch_prepare(ue,
-                     proc,
-                     dlsch,
-                     freq_alloc,
-                     dlschCfg,
-                     m,
-                     m == first_symbol_with_data,
-                     pdsch_est_size,
-                     pdsch_dl_ch_estimates,
-                     rxdataF,
-                     ptrs ? ptrs_re_symbol : 0,
-                     ptrs,
-                     nvar,
-                     &symbols.shared);
   }
-  tpool_for(symbols.shared.tpool, symbols.nb, pdsch_symbol, &symbols);
+  tpool_loop_t *loop = tpool_loop_start(symbols.shared.tpool, symbols.nb, pdsch_symbol, &symbols);
+  uint32_t nvar_sum = 0;
+  int nb_dmrs = 0, ready = 0;
+  for (int m = dlschCfg->start_symbol; m < dlschCfg->start_symbol + dlschCfg->number_symbols && ready < symbols.nb; m++) {
+    if (by_symbol) {
+      pdsch_read_symbols(ue, proc, m, 1, slot_fep_map, rxdataF);
+      if (IS_BIT_SET(dmrs_in_pdsch, m)) {
+        nvar_sum += pdsch_chest(ue,
+                                proc,
+                                dlsch,
+                                dlschCfg,
+                                freq_alloc,
+                                1U << m,
+                                pdsch_est_size,
+                                (int32_t *)pdsch_dl_ch_estimates,
+                                (c16_t *)rxdataF);
+        nvar = nvar_sum / (++nb_dmrs * nvar_div); // of the DMRS symbols so far
+        if (m == first_dmrs_symbol)
+          nr_ue_measurement_procedures(m, ue, proc, freq_alloc->num_rbs, pdsch_est_size, pdsch_dl_ch_estimates);
+      }
+      if (nb_dmrs == 0)
+        continue; // no channel estimate yet
+    }
+    // the symbols that have all they need: a symbol uses the last DMRS symbol before it, or the first one
+    for (; ready < symbols.nb && symbols.symbol[ready] <= m; ready++) {
+      const int sym = symbols.symbol[ready];
+      const bool ptrs = IS_BIT_SET(ptrs_symb_pos, sym);
+      symbols.nvar[sym] = nvar;
+      nr_pdsch_prepare(ue,
+                       proc,
+                       dlsch,
+                       freq_alloc,
+                       dlschCfg,
+                       sym,
+                       sym == first_symbol_with_data,
+                       pdsch_est_size,
+                       pdsch_dl_ch_estimates,
+                       rxdataF,
+                       ptrs ? ptrs_re_symbol : 0,
+                       ptrs,
+                       nvar,
+                       &symbols.shared);
+    }
+    tpool_loop_release(loop, ready);
+  }
+  tpool_loop_finish(loop);
   nr_pdsch_free_filters(&symbols.shared);
   time_stats_t *stats = ue->phy_cpu_stats.cpu_time_stats;
   for (int m = 0; m < NR_SYMBOLS_PER_SLOT; m++) {
@@ -1479,13 +1558,6 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 
     LOG_D(PHY," ------ --> PDSCH ChannelComp/LLR Frame.slot %d.%d ------  \n", frame_rx % 1024, nr_slot_rx);
 
-    for (int m = start_symb_sch; m < (nb_symb_sch + start_symb_sch) ; m++) {
-      if (!slot_fep_map[m]) {
-        nr_slot_fep(ue, &ue->frame_parms, proc->frame_rx, proc->nr_slot_rx, m, rxdataF, link_type_dl, 0, ue->common_vars.rxdata);
-        slot_fep_map[m] = true;
-      }
-    }
-
     freq_alloc_bitmap_t freq_alloc = {0};
     if (dlsch_config->resource_alloc == 0) {
       int alloc_size = (dlsch_config->BWPSize / 8) + (dlsch_config->BWPSize % 8 > 0);
@@ -1523,7 +1595,7 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
     NR_DL_UE_HARQ_t *harq = &ue->dl_harq_processes[dlsch->cw_info.tb_idx][dlsch_config->harq_process_nbr];
     // it returns -1 in case of internal failure, or 0 in case of normal result
     int ret_pdsch =
-        nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, &freq_alloc, gold, nb_words);
+        nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, slot_fep_map, &freq_alloc, gold, nb_words);
     TracyCPlot("pdsch mcs", dlsch->cw_info.mcs);
 
     UEscopeCopy(ue, pdschLlr, llr[c], sizeof(int16_t), 1, G, 0);

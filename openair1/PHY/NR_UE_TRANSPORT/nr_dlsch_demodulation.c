@@ -309,7 +309,8 @@ static int pdsch_est_symbol(const PHY_VARS_NR_UE *ue, uint32_t dmrs, int symbol)
 
 static const float *find_mmse_filters(const nr_ue_pdsch_shared_t *f, int est, uint32_t csi_res_bitmap)
 {
-  for (int i = 0; i < f->nb_filters; i++)
+  const int n = __atomic_load_n(&f->nb_filters, __ATOMIC_ACQUIRE); // may grow meanwhile, for later symbols
+  for (int i = 0; i < n; i++)
     if (f->filters[i].est == est && f->filters[i].csi_res_bitmap == csi_res_bitmap)
       return f->filters[i].w;
   return NULL;
@@ -387,7 +388,7 @@ static void add_mmse_filters(int nl,
   f->filters[f->nb_filters].w = w;
   f->filters[f->nb_filters].est = est;
   f->filters[f->nb_filters].csi_res_bitmap = csi_res_bitmap;
-  f->nb_filters++;
+  __atomic_store_n(&f->nb_filters, f->nb_filters + 1, __ATOMIC_RELEASE);
 }
 
 void nr_pdsch_prepare(PHY_VARS_NR_UE *ue,
