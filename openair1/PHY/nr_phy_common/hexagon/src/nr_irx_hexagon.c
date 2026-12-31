@@ -319,9 +319,9 @@ void *nr_irx_staging(nr_irx_ctx_t *x, int k, int which)
 }
 
 /* The DSPs for one slot, in the order of arrival. Both, with the symbols shared, if both are idle and no other slot is waiting:
- * the shortest time. Otherwise the one that is free, so that slots run side by side when they come in faster than they are
- * processed. Returns a mask. */
-static int take_dsps(void)
+ * the shortest time, unless there is nothing to share (split false). Otherwise the one that is free, so that slots run side by side
+ * when they come in faster than they are processed. Returns a mask. */
+static int take_dsps(bool split)
 {
   pthread_mutex_lock(&sched.lock);
   const unsigned int ticket = sched.next++;
@@ -330,7 +330,7 @@ static int take_dsps(void)
     pthread_cond_wait(&sched.cond, &sched.lock);
   sched.serving++;
   const int idle = all & ~sched.busy;
-  const int mask = idle == all && sched.next == sched.serving ? all : idle & -idle;
+  const int mask = split && idle == all && sched.next == sched.serving ? all : idle & -idle;
   sched.busy |= mask;
   pthread_cond_broadcast(&sched.cond);
   pthread_mutex_unlock(&sched.lock);
@@ -549,7 +549,7 @@ int nr_irx_run(nr_irx_ctx_t *x, const nr_irx_sym_t *sym, int nsym, const nr_irx_
 
   const uint32_t ch_bytes = ch_end * sizeof(c16_t), ctl_bytes = sizeof(irx_hex_ctl_t) + (bits + 31) / 32 * 4 + 8;
   const uint64_t t0 = now_us();
-  const int mask = take_dsps();
+  const int mask = take_dsps(nsym > 1);
   const uint64_t t1 = now_us();
   const uint32_t my_seq = __sync_add_and_fetch(&seq, 1);
 

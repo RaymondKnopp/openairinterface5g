@@ -200,6 +200,9 @@ int main(int argc, char **argv)
             tmin = t < tmin ? t : tmin;
           }
         }
+        memset(cw, 0, NSYM * llr_max * 2);
+        for (int k = 0; k < NSYM && !r; k++) // one symbol per call: only one DSP has something to do
+          r = nr_irx_run(x, sym + k, 1, &p);
         const bool direct = !r && !in_place(x, sym, &p, cw1, llr_max, true) && !in_place(x, sym, &p, cw1, llr_max, false);
         nr_irx_release(x);
         long d1 = 0, big = 0, maxd = 0, flips = 0, ec = 0, ed = 0;
