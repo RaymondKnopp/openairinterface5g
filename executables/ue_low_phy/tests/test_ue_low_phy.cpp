@@ -1323,6 +1323,30 @@ TEST_F(UeLowPhyDevice, DlPublishAndSteering)
   ue_low_phy_device_destroy(dev);
 }
 
+// A symbol can be read before the rest of its slot is there.
+TEST_F(UeLowPhyDevice, RxSymbolBeforeSlotEnd)
+{
+  start(0);
+  ue_low_phy_client_t a;
+  ue_low_phy_client_open(port, &a);
+  const uint64_t first = 8 * fp.symbols_per_slot;
+  Buf out = buf(fp.ofdm_symbol_size);
+  c16_t *dst[1] = {out.get()};
+
+  run_clock_to((slot_ts(8) + slot_ts(9)) / 2);
+  EXPECT_EQ(ue_low_phy_client_wait_symbol(&a, first + 2, 1000000), 0) << "symbol of the slot being received not published";
+  EXPECT_TRUE(ue_low_phy_client_rx_symbol(&a, first + 2, dst, 1)) << "published symbol refused";
+  EXPECT_EQ(ue_low_phy_client_wait_symbol(&a, first + fp.symbols_per_slot - 1, 1000), 1) << "last symbol published too early";
+  EXPECT_EQ(ue_low_phy_client_wait_slot(&a, 8, 1000), 1) << "slot published before its end";
+  run_clock_to(slot_ts(8 + port->mem->ring_slots + 2));
+  EXPECT_EQ(ue_low_phy_client_wait_slot(&a, 8 + port->mem->ring_slots, 1000000), 0);
+  EXPECT_EQ(ue_low_phy_client_wait_symbol(&a, first + 2, 1000), -1) << "overwritten symbol";
+
+  fake_stop();
+  ue_low_phy_client_close(&a);
+  ue_low_phy_device_destroy(dev);
+}
+
 // RX symbol reads refuse unpublished and overwritten symbols.
 TEST_F(UeLowPhyDevice, RxSymbolOverwritten)
 {
