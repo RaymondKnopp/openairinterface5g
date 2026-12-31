@@ -124,17 +124,27 @@ static uint64_t abs_slot_of(const NR_DL_FRAME_PARMS *fp, int hfn, int frame, int
   return ((uint64_t)hfn * MAX_FRAME_NUMBER + frame) * fp->slots_per_frame + slot;
 }
 
+#define FD_SYMBOL_TIMEOUT_US 20000
+
 static bool fd_read_symbol(nr_ue_fd_ifdevice_t *dev, int frame, int slot, int symbol, c16_t *const *dst)
 {
   fd_ue_t *f = dev->priv;
   const NR_DL_FRAME_PARMS *fp = &f->UE->frame_parms;
-  // The PHY knows the SFN only (abs_frame % 1024 == SFN): the slot is the newest published
-  // one with this SFN and slot. A DL actor never lags a whole SFN cycle.
+  // The PHY knows the SFN only (abs_frame % 1024 == SFN): the slot is the newest one with this
+  // SFN and slot, up to the slot being received. A DL actor never lags a whole SFN cycle.
   const uint64_t period = (uint64_t)MAX_FRAME_NUMBER * fp->slots_per_frame;
-  const uint64_t newest = ue_low_phy_client_next_published_slot(&f->client) - 1;
+  const uint64_t newest = ue_low_phy_client_next_published_slot(&f->client);
   const uint64_t lag = (newest % period + period - ((uint64_t)frame * fp->slots_per_frame + slot)) % period;
   const uint64_t abs_slot = newest - lag;
-  if (!ue_low_phy_client_rx_symbol(&f->client, abs_slot * fp->symbols_per_slot + symbol, dst, fp->nb_antennas_rx)) {
+  const uint64_t abs_sym = abs_slot * fp->symbols_per_slot + symbol;
+  // The slot is processed while it is received
+  const int wait = ue_low_phy_client_wait_symbol(&f->client, abs_sym, FD_SYMBOL_TIMEOUT_US);
+  if (wait > 0 || wait == -2) {
+    if (wait > 0)
+      LOG_W(NR_PHY, "[fd-ue] UE %d: symbol %d of %d.%d did not come\n", f->UE->Mod_id, symbol, frame, slot);
+    return false;
+  }
+  if (wait < 0 || !ue_low_phy_client_rx_symbol(&f->client, abs_sym, dst, fp->nb_antennas_rx)) {
     LOG_W(NR_PHY, "[fd-ue] UE %d: symbol %d of %d.%d left the RX ring before it was read\n", f->UE->Mod_id, symbol, frame, slot);
     return false;
   }
@@ -366,7 +376,8 @@ static void *UE_fd_thread(void *arg)
       continue;
     }
 
-    const int wait = ue_low_phy_client_wait_slot(c, next_slot, 100000);
+    // from its first symbol on: fd_read_symbol() waits for the others
+    const int wait = ue_low_phy_client_wait_symbol(c, next_slot * fp->symbols_per_slot, 100000);
     if (wait == 1)
       continue;
     if (wait == -2)

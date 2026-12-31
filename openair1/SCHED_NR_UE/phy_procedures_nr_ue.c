@@ -451,6 +451,61 @@ static void nr_ue_measurement_procedures(uint16_t l,
   }
 }
 
+/// How far a PDSCH has been received
+typedef struct {
+  int next_symbol; ///< symbols before this one are in rxdataF, with the channel estimates of their DMRS
+  int nb_dmrs;
+  uint32_t nvar_sum;
+  uint32_t nvar; ///< noise variance, from the DMRS symbols so far
+} pdsch_rx_progress_t;
+
+// Receives the PDSCH symbols before end, those that are not there yet: reads them, which waits for them in an FD-UE, and estimates
+// the channel on the DMRS symbols.
+static void pdsch_receive_symbols(PHY_VARS_NR_UE *ue,
+                                  const UE_nr_rxtx_proc_t *proc,
+                                  const NR_UE_DLSCH_t *dlsch,
+                                  fapi_nr_dl_config_dlsch_pdu_rel15_t *dlschCfg,
+                                  freq_alloc_bitmap_t *freq_alloc,
+                                  int end,
+                                  uint32_t pdsch_est_size,
+                                  int32_t pdsch_dl_ch_estimates[][pdsch_est_size],
+                                  c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
+                                  bool slot_fep_map[NR_SYMBOLS_PER_SLOT],
+                                  pdsch_rx_progress_t *progress)
+{
+  const NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  for (; progress->next_symbol < end; progress->next_symbol++) {
+    const int m = progress->next_symbol;
+    if (!slot_fep_map[m]) {
+      nr_slot_fep(ue, fp, proc->frame_rx, proc->nr_slot_rx, m, rxdataF, link_type_dl, 0, ue->common_vars.rxdata);
+      slot_fep_map[m] = true;
+    }
+    if (!(dlschCfg->dlDmrsSymbPos & (1 << m)))
+      continue;
+    start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
+    for (int nl = 0; nl < dlsch->cw_info.Nl; nl++) { // for MIMO Config: it shall loop over no_layers
+      LOG_D(PHY, "PDSCH Channel estimation layer %d, slot %d, symbol %d\n", nl, proc->nr_slot_rx, m);
+      uint32_t nvar_tmp = 0;
+      nr_pdsch_channel_estimation(ue,
+                                  proc,
+                                  dlschCfg,
+                                  freq_alloc,
+                                  nl,
+                                  get_dmrs_port(nl, dlschCfg->dmrs_ports),
+                                  m,
+                                  pdsch_est_size,
+                                  pdsch_dl_ch_estimates,
+                                  fp->samples_per_slot_wCP,
+                                  rxdataF,
+                                  &nvar_tmp);
+      progress->nvar_sum += nvar_tmp;
+    }
+    progress->nb_dmrs++;
+    progress->nvar = progress->nvar_sum / (progress->nb_dmrs * dlsch->cw_info.Nl * fp->nb_antennas_rx);
+    stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
+  }
+}
+
 static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   const UE_nr_rxtx_proc_t *proc,
                                   NR_UE_DLSCH_t *dlsch,
@@ -458,6 +513,7 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                   fapi_nr_dl_config_dlsch_pdu_rel15_t *dlschCfg,
                                   int16_t *llr,
                                   c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
+                                  bool slot_fep_map[NR_SYMBOLS_PER_SLOT],
                                   freq_alloc_bitmap_t *freq_alloc)
 {
   int frame_rx = proc->frame_rx;
@@ -509,37 +565,27 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
   c16_t(*rho_dl)[pdsch_buf_size_max] = (c16_t(*)[pdsch_buf_size_max])scratch->rho_dl;
 
   NR_DL_FRAME_PARMS *frame_parms = &ue->frame_parms;
-  uint32_t nvar = 0;
 
-  start_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
-  for (int m = dlschCfg->start_symbol; m < (dlschCfg->start_symbol + dlschCfg->number_symbols); m++) {
-    if (dmrs_symb_bitmap & (1 << m)) {
-      for (int nl = 0; nl < dlsch->cw_info.Nl; nl++) { // for MIMO Config: it shall loop over no_layers
-        LOG_D(PHY, "PDSCH Channel estimation layer %d, slot %d, symbol %d\n", nl, nr_slot_rx, m);
-        uint32_t nvar_tmp = 0;
-        nr_pdsch_channel_estimation(ue,
-                                    proc,
-                                    dlschCfg,
-                                    freq_alloc,
-                                    nl,
-                                    get_dmrs_port(nl, dlschCfg->dmrs_ports),
-                                    m,
-                                    pdsch_est_size,
-                                    pdsch_dl_ch_estimates,
-                                    frame_parms->samples_per_slot_wCP,
-                                    rxdataF,
-                                    &nvar_tmp);
-        nvar += nvar_tmp;
-      }
-    }
-  }
-  stop_meas_nr_ue_phy(ue, DLSCH_CHANNEL_ESTIMATION_STATS);
-  nvar /= (count_bits(&dmrs_symb_bitmap, 1) * dlsch->cw_info.Nl * frame_parms->nb_antennas_rx);
-  int first_dmrs_symbol = get_first_bit_index_mask(&dmrs_symb_bitmap, 1, 0, NR_SYMBOLS_PER_SLOT);
+  const bool is_ptrs = dlschCfg->pduBitmap & 1;
+  // Symbol by symbol, in an FD-UE as they are received; PTRS and an average over the DMRS symbols need all of them first
+  const bool by_symbol = ue->chest_time == 0 && !is_ptrs;
+  pdsch_rx_progress_t progress = {.next_symbol = dlschCfg->start_symbol};
+  const int end_symbol = dlschCfg->start_symbol + dlschCfg->number_symbols;
+  const int first_dmrs_symbol = get_first_bit_index_mask(&dmrs_symb_bitmap, 1, 0, NR_SYMBOLS_PER_SLOT);
+  pdsch_receive_symbols(ue,
+                        proc,
+                        dlsch,
+                        dlschCfg,
+                        freq_alloc,
+                        by_symbol ? first_dmrs_symbol + 1 : end_symbol,
+                        pdsch_est_size,
+                        pdsch_dl_ch_estimates,
+                        rxdataF,
+                        slot_fep_map,
+                        &progress);
   nr_ue_measurement_procedures(first_dmrs_symbol, ue, proc, freq_alloc->num_rbs, pdsch_est_size, pdsch_dl_ch_estimates);
 
   // PTRS processing.
-  const bool is_ptrs = dlschCfg->pduBitmap & 1;
   c16_t cpe[NR_SYMBOLS_PER_SLOT];
   for (uint s = 0; s < NR_SYMBOLS_PER_SLOT; s++)
     cpe[s] = (c16_t){.r = INT16_MAX}; // zero phase error.
@@ -613,7 +659,18 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
   }
 
   int16_t *llr_out = llr;
-  for (int m = dlschCfg->start_symbol; m < (dlschCfg->number_symbols + dlschCfg->start_symbol); m++) {
+  for (int m = dlschCfg->start_symbol; m < end_symbol; m++) {
+    pdsch_receive_symbols(ue,
+                          proc,
+                          dlsch,
+                          dlschCfg,
+                          freq_alloc,
+                          m + 1,
+                          pdsch_est_size,
+                          pdsch_dl_ch_estimates,
+                          rxdataF,
+                          slot_fep_map,
+                          &progress);
     // Symbol fully occupied by DMRS with no multiplexed data (e.g. DMRS Type 1 with
     // n_dmrs_cdm_groups == 2): skip the call entirely, nr_rx_pdsch would just report 0 REs.
     if (dmrs_data_re == 0 && (dlschCfg->dlDmrsSymbPos & (1 << m)))
@@ -642,7 +699,7 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
                                  dl_ch_magr,
                                  cpe[m],
                                  IS_BIT_SET(ptrs_symb_pos, m) ? ptrs_re_symbol : 0,
-                                 nvar,
+                                 progress.nvar,
                                  &scope_req,
                                  rho_dl,
                                  IS_BIT_SET(ptrs_symb_pos, m));
@@ -1333,13 +1390,6 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
 
     LOG_D(PHY," ------ --> PDSCH ChannelComp/LLR Frame.slot %d.%d ------  \n", frame_rx % 1024, nr_slot_rx);
 
-    for (int m = start_symb_sch; m < (nb_symb_sch + start_symb_sch) ; m++) {
-      if (!slot_fep_map[m]) {
-        nr_slot_fep(ue, &ue->frame_parms, proc->frame_rx, proc->nr_slot_rx, m, rxdataF, link_type_dl, 0, ue->common_vars.rxdata);
-        slot_fep_map[m] = true;
-      }
-    }
-
     freq_alloc_bitmap_t freq_alloc = {0};
     if (dlsch_config->resource_alloc == 0) {
       int alloc_size = (dlsch_config->BWPSize / 8) + (dlsch_config->BWPSize % 8 > 0);
@@ -1372,7 +1422,7 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
     // dlsch_harq contains the previous transmissions data for this harq pid
     NR_DL_UE_HARQ_t *harq = &ue->dl_harq_processes[dlsch->cw_info.tb_idx][dlsch_config->harq_process_nbr];
     // it returns -1 in case of internal failure, or 0 in case of normal result
-    int ret_pdsch = nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, &freq_alloc);
+    int ret_pdsch = nr_ue_pdsch_procedures(ue, proc, dlsch, harq, dlsch_config, llr[c], rxdataF, slot_fep_map, &freq_alloc);
     TracyCPlot("pdsch mcs", dlsch->cw_info.mcs);
 
     UEscopeCopy(ue, pdschLlr, llr[c], sizeof(int16_t), 1, G, 0);
