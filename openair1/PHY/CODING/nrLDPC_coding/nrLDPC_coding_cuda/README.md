@@ -158,9 +158,10 @@ for every GPU architecture.
 ### Parameter Applicability
 
 `ldpctest` uses the fixed-iteration decoder (`LDPCdecoder_cuda()`), while the PHY simulators and the
-gNB/UE use the context-based decoder for PDSCH/PUSCH processing.
+gNB/UE use the context-based decoder for PDSCH/PUSCH processing. `ldpctest -T0` also uses the latter: it decodes
+all segments (`-S`) as one TB.
 
-| Parameter | `ldpctest` | Context-based decoder |
+| Parameter | `ldpctest` without `-T` | Context-based decoder |
 | --- | --- | --- |
 | `wait_mode` | Yes | Yes |
 | `num_contexts` | No | Yes |
@@ -207,6 +208,13 @@ The kernel tuning parameters can also be passed directly to `ldpctest`:
 ./ldpctest -r1 -n300 -S1 -s4 -i5 -v _cuda \
   --nrLDPC_coding_cuda.block_scale 1 \
   --nrLDPC_coding_cuda.cn_r13_switch 40
+```
+
+To measure the decoding time of a TB with the layered decoder:
+
+```bash
+./ldpctest -v _cuda -T0 -S64 -r22 -d25 -m8 -n100 -s5 -t30 -i8 \
+  --nrLDPC_coding_cuda.schedule layered --nrLDPC_coding_cuda.gpu_warm_us 200
 ```
 
 ## Unit Test

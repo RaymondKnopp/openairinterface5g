@@ -116,6 +116,16 @@ if(ENABLE_PHYSIM_TESTS)
   add_physim_test(ldpctest.ldpc_cuda.zc352 "ldpctest: base graph 1, Zc = 352 (block length 7744)" ldpctest -v _cuda -l7744 -n30 -S64 -s10)
   add_physim_test(ldpctest.ldpc_cuda.zc384 "ldpctest: base graph 1, Zc = 384 (block length 8448)" ldpctest -v _cuda -l8448 -n30 -S64 -s10)
 
+  # decoding of a TB as in the gNB and the UE (-T), which the tests above do not use. One SNR only (-t), for the layered
+  # decoder below what the flooding one needs for the same iterations
+  add_physim_test(ldpctest.ldpc_cuda.tb_r13 "ldpctest: TB, rate 1/3" ldpctest -v _cuda -T0 -S64 -n100 -s3 -t30 -i8)
+  set(layered --nrLDPC_coding_cuda.schedule layered)
+  add_physim_test(ldpctest.ldpc_cuda.tb_layered_r13 "ldpctest: TB, layered, rate 1/3" ldpctest -v _cuda -T0 -S64 -n100 -s2.2 -t30 -i8 ${layered})
+  add_physim_test(ldpctest.ldpc_cuda.tb_layered_r23 "ldpctest: TB, layered, rate 2/3" ldpctest -v _cuda -T0 -S64 -r2 -n100 -s3.3 -t30 -i8 ${layered})
+  add_physim_test(ldpctest.ldpc_cuda.tb_layered_r89 "ldpctest: TB, layered, rate 8/9" ldpctest -v _cuda -T0 -S64 -r22 -d25 -m8 -n100 -s4.5 -t30 -i8 ${layered})
+  add_physim_test(ldpctest.ldpc_cuda.tb_layered_zc176 "ldpctest: TB, layered, Zc = 176, filler bits" ldpctest -v _cuda -T0 -S33 -l3864 -r2 -m2 -n100 -s3.5 -t30 -i8 ${layered})
+  add_physim_test(ldpctest.ldpc_cuda.tb_layered_zc352 "ldpctest: TB, layered, Zc = 352, filler bits" ldpctest -v _cuda -T0 -S33 -l7736 -r2 -m4 -n100 -s3.5 -t30 -i8 ${layered})
+
   add_physim_test(ldpctest.ldpc_cuda.kernel_options "ldpctest: non-default CUDA kernel launch and dispatch parameters" ldpctest -v _cuda -r1 -l7744 -n30 -S33 -s10 -i5 --nrLDPC_coding_cuda.block_scale 0 --nrLDPC_coding_cuda.cn_r13_switch 255 --nrLDPC_coding_cuda.bn_r13_switch 255)
 
   add_physim_test(nr_dlsim.ldpc_cuda.9seg_r13 "nr_dlsim: 9 segments, rate 1/3" nr_dlsim -n100 -s20 -e13 -R273 -b273 -x1 -y1 -z1 -P --loader.ldpc.shlibversion _cuda)
