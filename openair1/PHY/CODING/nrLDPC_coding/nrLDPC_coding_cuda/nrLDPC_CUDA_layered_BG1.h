@@ -13,6 +13,10 @@
  * channel value itself and is read from the input. A column stays rotated the way the last row that used it left it: an edge
  * then costs one rotation, by the difference of two shifts. The differences are the same in every iteration but the first.
  *
+ * With HIP, the messages of a row are kept as the two magnitudes they can have, the edge that has the second one, and the
+ * signs: 5 words instead of 19 for 4 check nodes of the largest rows, and those of the first rows stay in shared memory. The
+ * memory bandwidth limits the integrated Radeon GPUs. It does not on a DGX Spark, where this is up to 13% slower.
+ *
  * Arithmetic: saturating int8 posteriors, input scaled down to a target mean magnitude, check-node messages x3/4, capped.
  */
 
@@ -28,6 +32,34 @@
 #define LAY_MAX_MSG 40 // cap of the check-node messages
 #define LAY_MEAN 22 // largest mean |LLR| after the input scaling
 #define LAY_MEAN_LOW_RATE 14 // the same for 40 rows and more
+#ifdef GPU_USE_HIP
+#define LAY_COMPACT true // messages kept as magnitudes, edge and signs
+#define LAY_SHARED_ROWS 12 // rows with their messages in shared memory
+#define LAY_SHARED_WORDS 44 // lay_words() of these rows
+#else
+#define LAY_COMPACT false
+#define LAY_SHARED_ROWS 0
+#define LAY_SHARED_WORDS 1
+#endif
+
+// Messages of 4 check nodes with `core` edges to the first LAY_CORE_COLS columns, in words of 4 bytes, one per check node:
+// - up to 3 edges, or without LAY_COMPACT: the messages
+// - otherwise: word 0: first magnitude (6 bits), word 1: second magnitude (6 bits), word 2: the edge that has the second
+//   magnitude, and the signs in the free bits and in up to 2 more words, see lay_sign_word() and lay_sign_bit()
+__host__ __device__ constexpr int lay_words(int core)
+{
+  return !LAY_COMPACT || core <= 3 ? core : (core <= 8 ? 3 : (core == 9 ? 4 : 5));
+}
+
+__host__ __device__ constexpr int lay_sign_word(int core, int i)
+{
+  return core <= 8 ? (i < 4 ? i / 2 : 2) : (core == 9 ? (i < 8 ? 3 : 0) : (i < 16 ? 3 + i / 8 : 2));
+}
+
+__host__ __device__ constexpr int lay_sign_bit(int core, int i)
+{
+  return core <= 8 ? (i < 4 ? 6 + i % 2 : i - 1) : (core == 9 ? (i < 8 ? i : 6) : (i < 16 ? i % 8 : i - 11));
+}
 
 // 4 x int8 in a register. h: 0x80 in the bytes to select, to 0xff
 __device__ __forceinline__ uint32_t lay_mask(uint32_t h)
@@ -70,6 +102,13 @@ __device__ __forceinline__ uint32_t lay_abs(uint32_t a)
 __device__ __forceinline__ uint32_t lay_ge(uint32_t a, uint32_t b)
 {
   return lay_mask(((a | 0x80808080u) - b) & 0x80808080u);
+}
+
+// -a where the sign bits n (0x80) are set, a within 0..127
+__device__ __forceinline__ uint32_t lay_neg(uint32_t a, uint32_t n)
+{
+  const uint32_t c = a ^ lay_mask(n);
+  return ((c & 0x7f7f7f7fu) + (n >> 7)) ^ (c & 0x80808080u);
 }
 
 // min(3/4 a, LAY_MAX_MSG)
@@ -129,6 +168,18 @@ __global__ void ldpc_lay_setup_kernel(ldpc_cuda_lay_t *p, uint32_t rows, uint32_
     p->rot[c] = rot[c];
 }
 
+// Message of edge i from the words w of its row
+template <int CORE>
+__device__ __forceinline__ uint32_t lay_message(const uint32_t *w, int i)
+{
+  if (lay_words(CORE) == CORE)
+    return w[i];
+  const uint32_t idx = w[2] & (CORE <= 8 ? 0x07070707u : 0x1f1f1f1fu);
+  const uint32_t other = lay_mask(((idx ^ (i * 0x01010101u)) + 0x7f7f7f7fu) & 0x80808080u);
+  const uint32_t mag = lay_sel(other, w[0], w[1]) & 0x3f3f3f3fu;
+  return lay_neg(mag, (w[lay_sign_word(CORE, i)] << (7 - lay_sign_bit(CORE, i))) & 0x80808080u);
+}
+
 // One row with DEG edges. The first 4 rows (19 edges) have no column of their own
 template <int DEG>
 __device__ __forceinline__ void lay_row(uint32_t *L,
@@ -140,38 +191,60 @@ __device__ __forceinline__ void lay_row(uint32_t *L,
                                         int f,
                                         bool first)
 {
-  const int core = DEG == 19 ? DEG : DEG - 1;
+  constexpr int core = DEG == 19 ? DEG : DEG - 1, words = lay_words(core);
+  constexpr bool compact = words != core;
   const uint32_t Z = Zw * 4;
   const bool active = t < Zw;
-  uint32_t v[DEG];
-  uint32_t min1 = 0x7f7f7f7fu, min2 = 0x7f7f7f7fu, sgn = 0;
+  uint32_t v[DEG], w[words];
+  uint32_t min1 = 0x7f7f7f7fu, min2 = 0x7f7f7f7fu, sgn = 0, idx = 0;
   if (active) {
+    if (!first) {
+#pragma unroll
+      for (int i = 0; i < words; i++)
+        w[i] = R[i * Zw + t];
+    }
 #pragma unroll
     for (int i = 0; i < DEG; i++) {
       const uint32_t x = e[i], col = x >> 16;
       uint32_t pos = 4 * t + (x & 0xffff);
       pos = pos >= Z ? pos - Z : pos;
       const uint32_t q = i < core ? lay_load(L + col * Zw, pos, Zw) : lay_scale(lay_load(ch + col * Zw, pos, Zw), f);
-      v[i] = first || i >= core ? q : lay_subs(q, R[i * Zw + t]); // the channel value has no message in it
+      v[i] = first || i >= core ? q : lay_subs(q, lay_message<core>(w, i)); // the channel value has no message in it
       const uint32_t a = lay_abs(v[i]), m = lay_ge(a, min1);
       min2 = lay_sel(m, lay_sel(lay_ge(a, min2), min2, a), min1);
       min1 = lay_sel(m, min1, a);
+      idx = lay_sel(m, idx, i * 0x01010101u);
       sgn ^= v[i];
     }
   }
   __syncthreads(); // all have read the row before its columns change
   if (active) {
+    // several edges with the smallest magnitude: both are equal
     const uint32_t m1 = lay_norm(min1), m2 = lay_norm(min2);
+    if (compact) {
+      // edge `core`, if there is one, has no message to keep: no edge has the second magnitude if it has the smallest one
+      const uint32_t own = lay_mask((idx + (0x80 - core) * 0x01010101u) & 0x80808080u);
+      w[0] = m1;
+      w[1] = lay_sel(own, m1, m2);
+      w[2] = lay_sel(own, 0, idx);
 #pragma unroll
-    for (int i = 0; i < DEG; i++) {
-      const uint32_t mag = lay_sel(lay_ge(min1, lay_abs(v[i])), m2, m1); // |v| >= min1: equal
-      const uint32_t n = (sgn ^ v[i]) & 0x80808080u, c = mag ^ lay_mask(n);
-      const uint32_t msg = ((c & 0x7f7f7f7fu) + (n >> 7)) ^ (c & 0x80808080u);
-      if (i < core) {
-        R[i * Zw + t] = msg;
-        L[(e[i] >> 16) * Zw + t] = lay_adds(v[i], msg);
-      }
+      for (int i = 3; i < words; i++)
+        w[i] = 0;
     }
+#pragma unroll
+    for (int i = 0; i < core; i++) {
+      const uint32_t n = (sgn ^ v[i]) & 0x80808080u;
+      const uint32_t other = lay_mask(((idx ^ (i * 0x01010101u)) + 0x7f7f7f7fu) & 0x80808080u);
+      const uint32_t msg = lay_neg(lay_sel(other, m1, m2), n);
+      if (compact)
+        w[lay_sign_word(core, i)] |= n >> (7 - lay_sign_bit(core, i));
+      else
+        w[i] = msg;
+      L[(e[i] >> 16) * Zw + t] = lay_adds(v[i], msg);
+    }
+#pragma unroll
+    for (int i = 0; i < words; i++)
+      R[i * Zw + t] = w[i];
   }
   __syncthreads();
 }
@@ -191,6 +264,7 @@ __global__ void ldpc_lay_kernel(const int8_t *__restrict__ llr,
                                 int32_t *__restrict__ pass_it)
 {
   __shared__ uint32_t L[LAY_CORE_COLS * NR_LDPC_ZMAX / 4];
+  __shared__ uint32_t Rs[LAY_SHARED_WORDS * NR_LDPC_ZMAX / 4];
   __shared__ uint32_t edge[LAY_EDGES];
   __shared__ uint32_t warp[2][LDPC_LAY_THREADS / 32];
   __shared__ uint8_t hd[LDPC_ET_MAX_KB];
@@ -238,22 +312,39 @@ __global__ void ldpc_lay_kernel(const int8_t *__restrict__ llr,
   bool passed = false;
   int it = 0;
   while (!passed && it < budget) {
-    for (uint32_t row = 0; row < rows; row++) {
-      const uint32_t b = p->row[row];
-#define LAY_ROW(d)                                              \
-  case d:                                                       \
-    lay_row<d>(L, ch, R + b * Zw, edge + b, t, Zw, f, it == 0); \
+    uint32_t o = 0; // first message word of the row, in Rs, then in R
+    for (int row = 0; row < (int)rows; row++) {
+      const uint32_t b = p->row[row], deg_row = p->row[row + 1] - b;
+      if (row == LAY_SHARED_ROWS)
+        o = 0;
+#define LAY_ROW(d, buf)                                           \
+  case d:                                                         \
+    lay_row<d>(L, ch, buf + o * Zw, edge + b, t, Zw, f, it == 0); \
+    o += lay_words(d == 19 ? d : d - 1);                          \
     break
-      switch (p->row[row + 1] - b) {
-        LAY_ROW(3);
-        LAY_ROW(4);
-        LAY_ROW(5);
-        LAY_ROW(6);
-        LAY_ROW(7);
-        LAY_ROW(8);
-        LAY_ROW(9);
-        LAY_ROW(10);
-        LAY_ROW(19);
+      if (row < LAY_SHARED_ROWS) {
+        switch (deg_row) {
+          LAY_ROW(3, Rs);
+          LAY_ROW(7, Rs);
+          LAY_ROW(8, Rs);
+          LAY_ROW(9, Rs);
+          LAY_ROW(10, Rs);
+          LAY_ROW(19, Rs);
+        }
+      } else {
+        switch (deg_row) {
+          LAY_ROW(4, R);
+          LAY_ROW(5, R);
+          LAY_ROW(6, R);
+          LAY_ROW(7, R);
+#if LAY_SHARED_ROWS == 0 // the later rows have none of these sizes, and with them the kernel is slower on Radeon
+          LAY_ROW(3, R);
+          LAY_ROW(8, R);
+          LAY_ROW(9, R);
+          LAY_ROW(10, R);
+          LAY_ROW(19, R);
+#endif
+        }
       }
 #undef LAY_ROW
     }
