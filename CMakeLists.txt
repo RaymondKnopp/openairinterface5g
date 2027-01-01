@@ -1976,14 +1976,15 @@ target_link_libraries(smallblocktest PRIVATE
 add_executable(ldpctest
   ${OPENAIR1_DIR}/PHY/CODING/TESTBENCH/ldpctest.c
   ${OPENAIR1_DIR}/PHY/CODING/nrLDPC_load.c
+  ${OPENAIR1_DIR}/PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface_load.c
 )
 target_link_libraries(ldpctest PRIVATE
   -Wl,--start-group UTIL SIMU PHY_COMMON PHY_NR_COMMON -Wl,--end-group
   m pthread dl ${T_LIB} ${CUDA_LIBRARIES}
-  # link 'check_crc' to make it resolved in the LDPC coding libraries
+  # link 'check_crc' and the thread pool to make them resolved in the LDPC coding libraries
   # 'check_crc' is not used in ldpctest so it is not linked in the executable by default
   # --whole-archive links 'check_crc' in the executable even though it is note used, see 'man ld'
-  -Wl,--whole-archive crc_byte -Wl,--no-whole-archive
+  -Wl,--whole-archive crc_byte thread-pool -Wl,--no-whole-archive
 )
 if (ENABLE_LDPC_CUDA)
   # ldpctest.c uses gpuHostAlloc(), so include dir/link libr to make available

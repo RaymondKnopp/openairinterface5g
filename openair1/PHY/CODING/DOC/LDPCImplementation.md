@@ -92,6 +92,15 @@ Loading libldpc_orig.so, the legacy implementation of the ldpc decoder:
 $ ./ldpctest -v _orig
 ```
 
+#### Decoding of a TB with ldpctest:
+
+By default, `ldpctest` calls the decoder of the segment coding interface. With `-T <threads>`, it decodes all segments as one TB with the slot coding interface, as the gNB and the UE do: deinterleaving, rate recovery and decoding until the CRC of each segment is correct. The decoding time is then the one of the TB. `-m` is the modulation order of the interleaver.
+For example 64 segments of rate 2/3 with 4 threads, at 4.4 dB only:
+
+```
+$ ./ldpctest -T4 -S64 -r2 -n100 -s4.4 -t30 -i8
+```
+
 ### LDPC libraries
 The prototypes for the functions of the interface are defined in [nrLDPC_defs.h](../nrLDPC_defs.h) as typedefs.
 Libraries implementing the LDPC algorithms must be named `libldpc<_version>.so`, they must implement four functions with the names and types:
