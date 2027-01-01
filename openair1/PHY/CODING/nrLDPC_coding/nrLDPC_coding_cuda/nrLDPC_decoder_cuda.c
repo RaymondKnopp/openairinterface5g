@@ -782,7 +782,6 @@ void ldpc_cuda_ctx_init(void)
     CTX_ALLOC(c->llr, nseg * 68 * 384);
     LDPC_CUDA_CHECK(gpuMemset(c->llr, 0, nseg * 68 * 384));
     CTX_ALLOC(c->out, nseg * NR_LDPC_MAX_NUM_LLR);
-    CTX_ALLOC(c->harq_e, LDPC_CUDA_MAXE * sizeof(int16_t));
     c->harq_f = NULL;
     if (!pageable && !integrated)
       CTX_ALLOC(c->harq_f, LDPC_CUDA_MAXE * sizeof(int16_t));
@@ -863,7 +862,6 @@ void ldpc_cuda_ctx_shutdown(void)
     gpuFree(c->llrProcBuf);
     gpuFree(c->llr);
     gpuFree(c->out);
-    gpuFree(c->harq_e);
     gpuFree(c->harq_f);
     gpuFree(c->st);
     if (!ldpc_et_zero_copy)
@@ -913,10 +911,6 @@ void ldpc_cuda_ctx_release(int ci)
 int8_t* ldpc_cuda_ctx_llr(int ci)
 {
   return ldpc_ctx[ci].llr;
-}
-int16_t* ldpc_cuda_ctx_harq_e(int ci)
-{
-  return ldpc_ctx[ci].harq_e;
 }
 int16_t* ldpc_cuda_ctx_harq_f(int ci)
 {

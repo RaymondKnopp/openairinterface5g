@@ -61,7 +61,6 @@ typedef struct {
   int8_t *llr; // decoder input: code block r at r * 68 * 384 (device)
   int8_t *out; // hard decisions, C * K/8 bytes (device)
   uint8_t *out_host; // pinned mirror of out
-  int16_t *harq_e; // deinterleaver output (device)
   int16_t *harq_f; // input LLRs copied to the device (discrete GPUs only)
   ldpc_cuda_bridge_t *bridge; // mapped host memory read by the kernels: llr / out pointers
   ldpc_chunk_graph_t graphs[LDPC_CUDA_CTX_GRAPHS];
@@ -139,7 +138,6 @@ void ldpc_cuda_ctx_shutdown(void);
 int ldpc_cuda_ctx_acquire(void);
 void ldpc_cuda_ctx_release(int ci);
 int8_t *ldpc_cuda_ctx_llr(int ci);
-int16_t *ldpc_cuda_ctx_harq_e(int ci);
 int16_t *ldpc_cuda_ctx_harq_f(int ci);
 int LDPCdecoder_cuda_ctx(int ci, t_nrLDPC_dec_params *p_decParams, int rows, uint8_t *p_out, bool *passed);
 

@@ -33,8 +33,7 @@ set(LDPC_GPU_KERNELS
     ldpc_BG1_Zc192_32bit.cu
     ldpc_BG1_Zc176_32bit.cu
     ldpc_input.cu
-    ldpc_deinterleave.cu
-    ldpc_rate_matching.cu
+    ldpc_rate_recovery.cu
 )
 target_sources(ldpc_cuda PRIVATE ${LDPC_GPU_KERNELS})
 

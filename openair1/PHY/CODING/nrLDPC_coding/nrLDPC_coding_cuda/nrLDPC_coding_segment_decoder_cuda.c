@@ -7,6 +7,8 @@
  */
 
 // [from gNB coding]
+#include "nrLDPC_CUDA_rate_recovery.h"
+#include "nrLDPC_coding_cuda_config.h"
 #include "openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_types.h"
 #include "openair1/PHY/CODING/nrLDPC_coding/nrLDPC_coding_interface.h"
 #include "openair1/PHY/CODING/coding_defs.h"
@@ -40,25 +42,6 @@ gpuStream_t decoderStreams[MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER * 4];
 
 int d_array_size = 0;
 
-void launch_deinterleave_i16(int Qm, int E1, int E2, int C, int r_firstE2,int16_t* e, const int16_t* f,gpuStream_t *s,int8_t sidx);
-int nr_rate_matching_ldpc_rx_cuda(uint32_t Tbslbrm,
-                                  uint8_t BG,
-                                  uint16_t Z,
-                                  int16_t *d,
-                                  int16_t *soft_input,
-                                  int8_t *llr_buffer,
-                                  uint32_t K,
-                                  uint8_t C,
-                                  uint8_t rvidx,
-                                  uint8_t clear,
-                                  uint32_t E1,
-                                  uint32_t E2,
-                                  uint32_t r_firstE2,
-                                  uint32_t F,
-                                  uint32_t Foffset,
-                                  gpuStream_t *s,
-                                  int8_t sidx);
-
 extern int pageable, integrated;
 int16_t **harq_d_array;
 int16_t *harq_d_array_dev;
@@ -88,6 +71,11 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
   const int K = segs->K;
   const int Kprime = K - segs->F;
 
+  int *columns = &harq_columns[segs->harq_unique_pid];
+  const int old_columns = segs->d_to_be_cleared ? 2 : *columns;
+  *columns = max(last_column(segs), old_columns);
+  const int rows = max(*columns - 22, 4);
+
 #ifdef USE_GPU_FOR_RM_DEINTER
   int E1 = segs->E;
   int E2 = segs->E2;
@@ -96,7 +84,6 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
   // one of several independent decoder contexts (buffers, stream, graphs): TBs of different slots decode concurrently
   const int ci = ldpc_cuda_ctx_acquire();
   int8_t *const llr_dev = ldpc_cuda_ctx_llr(ci);
-  int16_t *const e_dev = ldpc_cuda_ctx_harq_e(ci);
   int16_t *const f_dev = ldpc_cuda_ctx_harq_f(ci);
 
   *segs->processedSegments = 0;
@@ -110,66 +97,27 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
                            gpuMemcpyHostToDevice,
                            decoderStreams[ci]);
   }
-#if 0
-  if (1/*segs->rv_index==2*/)
-    for (int r=0;r<C;r++) {
-      int roffset = r < r_firstE2 ? r*E1 : ((r_firstE2*E1)+(r-r_firstE2)*E2);
-      int E = r < r_firstE2 ? E1 : E2;
-      for (int i=0;i<16;i++) {
-         printf("f(%d,%d) %d\n",r,i,segs->llr[roffset + i]);
-      }
-    }
-#endif
-  LOG_D(NR_PHY, "deinter: e %p llr %p\n", e_dev, pageable || integrated ? segs->llr : f_dev);
-  launch_deinterleave_i16(segs->Qm, E1, E2, C, r_firstE2, e_dev, pageable || integrated ? segs->llr : f_dev, decoderStreams, ci);
-#if 0
-  gpuError_t err;
-  if (1/*segs->rv_index == 2*/) {
-    int16_t elocal[E2];
-    for (int r=0;r<C;r++) {
-      int E = r<r_firstE2 ? E1 : E2;
-      int r_off = r<r_firstE2 ? (r*E1) : ((r_firstE2*E1) + (r-r_firstE2)*E2);
-      gpuMemcpyAsync_or_fail(elocal,&e_dev[r_off],sizeof(elocal),gpuMemcpyDeviceToHost,decoderStreams[ci]);
-      for (int i=0;i<E;i++) {
-	 if (elocal[i] != segs->llr[r_off + ((i<(E/2)) ? 2*i : (-E+1+2*i))])  { 
-            printf("e(%d,%d,%d) %d",r,i,E,elocal[i]);
-            printf("(%d**)\n",segs->llr[r_off + ((i<(E/2)) ? 2*i : -E+1+2*i)]); 
-	 }
-      }
-    }
-  }
-#endif
-  // printf("Running RM with id %d, d_to_be_cleared %d, rv_idx %d, Z %d, C %d, E1 %d, E2 %d, F %d,r_firstE2
-  // %d\n",segs->harq_unique_pid,segs->d_to_be_cleared,segs->rv_index,Z,C,E1,E2,segs->F,r_firstE2);
-#if 0
-  if (segs->d_to_be_cleared == 1) err = gpuMemsetAsync(harq_d_array[segs->harq_unique_pid],0,C*68*Z*sizeof(int16_t),decoderStreams[ci]);
-  AssertFatal(err==gpuSuccess,"gpuMemsetAsync failed with error %s on harq_d_array[%d] %p for %d bytes\n",gpuGetErrorString(err),segs->harq_unique_pid,harq_d_array[segs->harq_unique_pid],C*68*Z*sizeof(int16_t));
-  gpuMemsetAsync(llr_dev,0,C*68*Z*sizeof(int8_t),decoderStreams[ci]);
-  AssertFatal(err==gpuSuccess,"gpuMemsetAsync failed on llr_dev %p\n",llr_dev);
-#endif
   AssertFatal(segs->harq_unique_pid < d_array_size, "harq_unique_pid %d > %d\n", segs->harq_unique_pid, d_array_size);
-  nr_rate_matching_ldpc_rx_cuda(segs->tbslbrm,
-                                segs->BG,
-                                Z,
-                                harq_d_array[segs->harq_unique_pid],
-                                e_dev,
-                                llr_dev,
-                                K,
-                                C, // TB segments count
-                                segs->rv_index,
-                                segs->d_to_be_cleared,
-                                E1,
-                                E2,
-                                r_firstE2,
-                                segs->F,
-                                Kprime - 2 * Z,
-                                decoderStreams,
-                                ci);
-  // The GPU rate recovery and the decoder place segment r at r * 68 * 384 (fixed maximum stride), not at r * Kc * Z
-  const size_t segStride = 68 * 384;
-  // the punctured columns of all code blocks in one launch: launches one by one take longer than the decoding on some GPUs
-  const gpuError_t err = gpuMemset2DAsync(llr_dev, segStride, 0, 2 * Z, C, decoderStreams[ci]);
-  AssertFatal(err == gpuSuccess, "GPU error (punctured columns): %s\n", gpuGetErrorString(err));
+  const ldpc_rate_recovery_t rr = {.BG = segs->BG,
+                                   .Z = Z,
+                                   .C = C,
+                                   .Qm = segs->Qm,
+                                   .rv_index = segs->rv_index,
+                                   .tbslbrm = segs->tbslbrm,
+                                   .E = E1,
+                                   .E2 = E2,
+                                   .first_rE2 = r_firstE2,
+                                   .Foffset = Kprime - 2 * Z,
+                                   .F = segs->F,
+                                   .old_columns = old_columns,
+                                   .columns = *columns,
+                                   .llr_columns = 22 + min(ceil_mod(rows, 1 << LDPC_CUDA_BLOCK_SCALE_MAX), 46)};
+  const gpuError_t err = ldpc_rate_recovery_cuda(&rr,
+                                                 pageable || integrated ? segs->llr : f_dev,
+                                                 harq_d_array[segs->harq_unique_pid],
+                                                 llr_dev,
+                                                 decoderStreams[ci]);
+  AssertFatal(err == gpuSuccess, "GPU error (rate recovery): %s\n", gpuGetErrorString(err));
 
 #else // USE_GPU_FOR_RM_DEINTER
   const int Kc = segs->BG == 2 ? 52 : 68;
@@ -215,10 +163,6 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
     }
   }
 #endif
-
-  int *columns = &harq_columns[segs->harq_unique_pid];
-  *columns = max(last_column(segs), segs->d_to_be_cleared ? 0 : *columns);
-  const int rows = max(*columns - 22, 4);
 
   start_single_meas(&segs->ts_ldpc_decode[0]);
 
