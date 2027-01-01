@@ -2,6 +2,9 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include <time.h>
+#include "nrLDPC_coding_cuda_awake.h"
+#include "nrLDPC_coding_cuda_config.h"
 #include <stdint.h>
 #include <dlfcn.h>
 
@@ -112,36 +115,151 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *slot_params)
 }
 
 void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *);
+/* Sharing of a TB between the GPU and the CPU: its last code blocks are decoded as a TB of their own by the CPU library,
+ * the others as a TB of their own by the GPU (option cpu_share). Each part needs at least 2 code blocks: a TB with a single
+ * one has another CRC. */
+#define SHARE_MIN_CB 2
+#define MAX_TBS 32
+
+// The soft bits of a code block stay where its first transmission was decoded: the split is kept for the retransmissions
+static struct {
+  uint32_t pid;
+  uint32_t C;
+  int n;
+} split[64];
+static unsigned int split_next;
+static float cb_us_gpu, cb_us_cpu; // decoding time per code block of a TB, waiting included; 0 before the first measurement
+static int gpu_tbs; // TBs on the GPU now
+static pthread_mutex_t split_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static double now_us(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+static void average(float *avg, float v)
+{
+  mutexlock(split_lock);
+  *avg = *avg > 0 ? *avg + (v - *avg) / 8 : v;
+  mutexunlock(split_lock);
+}
+
+// Number of code blocks of a TB for the CPU
+static int cpu_code_blocks(const nrLDPC_TB_decoding_parameters_t *tb)
+{
+  const int share = ldpc_cuda_get_config()->cpu_share;
+  const int C = tb->C;
+  if (share == 0 || C < 2 * SHARE_MIN_CB)
+    return 0;
+  mutexlock(split_lock);
+  int i = 0;
+  while (i < sizeofArray(split) && (split[i].C == 0 || split[i].pid != tb->harq_unique_pid))
+    i++;
+  const bool known = i < sizeofArray(split);
+  if (!known)
+    i = split_next++ % sizeofArray(split);
+  if (!known || tb->d_to_be_cleared || split[i].C != C) {
+    float x = share / 100.0f;
+    if (share == LDPC_CUDA_CPU_SHARE_AUTO) {
+      // only if the GPU is decoding another TB; then both parts should end at the same time
+      x = gpu_tbs == 0 ? 0 : (cb_us_gpu > 0 && cb_us_cpu > 0 ? cb_us_gpu / (cb_us_gpu + cb_us_cpu) : 0.25f);
+    }
+    const int n = C * x + 0.5f;
+    split[i].pid = tb->harq_unique_pid;
+    split[i].C = C;
+    split[i].n = x > 0 ? min(max(n, SHARE_MIN_CB), C - SHARE_MIN_CB) : 0;
+  }
+  const int n = split[i].n;
+  mutexunlock(split_lock);
+  return n;
+}
+
+// The n code blocks of a TB from `first` on, as a TB
+static nrLDPC_TB_decoding_parameters_t tb_part(const nrLDPC_TB_decoding_parameters_t *tb, int first, int n, uint32_t *processed)
+{
+  nrLDPC_TB_decoding_parameters_t p = *tb;
+  const int nE1 = min(first, tb->first_rE2);
+  p.C = n;
+  p.first_rE2 = min(max(tb->first_rE2 - first, 0), n);
+  p.G = p.first_rE2 * tb->E + (n - p.first_rE2) * tb->E2;
+  p.A = n * (lenWithCrc(tb->C, tb->A) - 24) - 24; // the same lenWithCrc()
+  p.tbslbrm = (2 * n * (3 * tb->tbslbrm / (2 * tb->C)) + 2) / 3; // the same Nref
+  p.llr = tb->llr + nE1 * tb->E + (first - nE1) * tb->E2;
+  p.c = tb->c + first * (tb->K >> 3);
+  p.d = tb->d + first * (tb->BG == 2 ? 52 : 68) * tb->Z;
+  p.processedSegments = processed;
+  return p;
+}
+
 typedef struct {
   nrLDPC_TB_decoding_parameters_t *tb;
   task_ans_t *ans;
 } cuda_tb_task_t;
 
+static void cuda_decode_tb(nrLDPC_TB_decoding_parameters_t *tb)
+{
+  const double t0 = now_us();
+  __sync_fetch_and_add(&gpu_tbs, 1);
+  nr_process_decode_segment_cuda(tb);
+  __sync_fetch_and_sub(&gpu_tbs, 1);
+  average(&cb_us_gpu, (now_us() - t0) / tb->C);
+}
+
 static void cuda_decode_tb_task(void *arg)
 {
   cuda_tb_task_t *t = arg;
-  nr_process_decode_segment_cuda(t->tb);
+  cuda_decode_tb(t->tb);
   completed_task_ans(t->ans);
+}
+
+typedef struct {
+  nrLDPC_TB_decoding_parameters_t *tb; // the whole TB
+  nrLDPC_TB_decoding_parameters_t gpu; // its first code blocks
+  nrLDPC_TB_decoding_parameters_t *cpu; // the others
+  uint32_t processed[2];
+} shared_tb_t;
+
+static void join_parts(shared_tb_t *s)
+{
+  nrLDPC_TB_decoding_parameters_t *tb = s->tb;
+  const int n = s->gpu.C;
+  memcpy(tb->decodeSuccess, s->gpu.decodeSuccess, n * sizeof(*tb->decodeSuccess));
+  memcpy(tb->decodeSuccess + n, s->cpu->decodeSuccess, s->cpu->C * sizeof(*tb->decodeSuccess));
+  tb->ts_ldpc_decode[0] = s->gpu.ts_ldpc_decode[0];
+  *tb->processedSegments = s->processed[0] + s->processed[1];
 }
 
 int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params)
 {
-  // this should be the same as previous nrLDPC_coding_decoder() in nrLDPC_coding_segment_decoder.c
-  nrLDPC_TB_decoding_parameters_t tbCPU[32] = {0};
+  AssertFatal(slot_params->nb_TBs <= MAX_TBS, "%d TBs, at most %d supported\n", slot_params->nb_TBs, MAX_TBS);
+  nrLDPC_TB_decoding_parameters_t tbCPU[MAX_TBS];
   nrLDPC_slot_decoding_parameters_t cpu = {
       .frame = slot_params->frame,
       .slot = slot_params->slot,
       .threadPool = slot_params->threadPool,
       .TBs = tbCPU,
   };
-  AssertFatal(slot_params->nb_TBs <= 32, "%d TBs, at most 32 supported\n", slot_params->nb_TBs);
-  int offset[32];
-  nrLDPC_TB_decoding_parameters_t *tbGPU[32];
-  int nb_gpu = 0;
+  int offset[MAX_TBS]; // index in the slot of the TBs the CPU decodes, -1 if only a part of it
+  nrLDPC_TB_decoding_parameters_t *tbGPU[MAX_TBS];
+  shared_tb_t shared[MAX_TBS];
+  int nb_gpu = 0, nb_shared = 0;
   for (int pusch_id = 0; pusch_id < slot_params->nb_TBs; pusch_id++) {
     nrLDPC_TB_decoding_parameters_t *tbp = &slot_params->TBs[pusch_id];
     if (tbp->Z >= 128 && tbp->BG == 1) {
-      tbGPU[nb_gpu++] = tbp;
+      const int n = slot_params->threadPool ? cpu_code_blocks(tbp) : 0;
+      if (n > 0) {
+        shared_tb_t *s = &shared[nb_shared++];
+        s->tb = tbp;
+        s->gpu = tb_part(tbp, 0, tbp->C - n, &s->processed[0]);
+        s->cpu = &tbCPU[cpu.nb_TBs];
+        *s->cpu = tb_part(tbp, tbp->C - n, n, &s->processed[1]);
+        offset[cpu.nb_TBs++] = -1;
+        tbGPU[nb_gpu++] = &s->gpu;
+      } else {
+        tbGPU[nb_gpu++] = tbp;
+      }
     } else {
       // this is not handled by CUDA, handle with CPU
       offset[cpu.nb_TBs] = pusch_id;
@@ -151,7 +269,7 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params)
   // TBs decode concurrently, each in its own decoder context (see ldpc_cuda_ctx_acquire()), in the thread pool; the last
   // one in this thread unless it decodes the TBs the CPU handles
   task_ans_t ans;
-  cuda_tb_task_t tasks[32];
+  cuda_tb_task_t tasks[MAX_TBS];
   const int nb_pushed = !slot_params->threadPool ? 0 : (cpu.nb_TBs > 0 ? nb_gpu : (nb_gpu > 1 ? nb_gpu - 1 : 0));
   if (nb_pushed > 0) {
     init_task_ans(&ans, nb_pushed);
@@ -161,14 +279,20 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot_params)
     }
   }
   for (int i = nb_pushed; i < nb_gpu; i++)
-    nr_process_decode_segment_cuda(tbGPU[i]);
+    cuda_decode_tb(tbGPU[i]);
   if (cpu.nb_TBs > 0) {
+    const double t0 = now_us();
     ldpc_cpu.nrLDPC_coding_decoder(&cpu);
+    if (cpu.nb_TBs == 1 && nb_shared == 1)
+      average(&cb_us_cpu, (now_us() - t0) / tbCPU[0].C);
     for (int i = 0; i < cpu.nb_TBs; ++i)
-      slot_params->TBs[offset[i]] = cpu.TBs[i];
+      if (offset[i] >= 0)
+        slot_params->TBs[offset[i]] = cpu.TBs[i];
   }
   if (nb_pushed > 0)
     join_task_ans(&ans);
+  for (int i = 0; i < nb_shared; i++)
+    join_parts(&shared[i]);
   return 0;
 }
 
@@ -231,12 +355,15 @@ int32_t nrLDPC_coding_init(int max_num_pxsch)
   // hence use dlsym() directly.
   bool success = open_default_ldpc(&ldpc_cpu, max_num_pxsch);
   AssertFatal(success, "error loading LDPC library\n");
-  return nrLDPC_coding_init_cuda(max_num_pxsch);
+  const int32_t ret = nrLDPC_coding_init_cuda(max_num_pxsch);
+  ldpc_cuda_awake_start();
+  return ret;
 }
 
 extern int32_t nrLDPC_coding_shutdown_cuda(void);
 int32_t nrLDPC_coding_shutdown(void)
 {
+  ldpc_cuda_awake_stop();
   close_default_ldpc(&ldpc_cpu);
   return nrLDPC_coding_shutdown_cuda();
 }

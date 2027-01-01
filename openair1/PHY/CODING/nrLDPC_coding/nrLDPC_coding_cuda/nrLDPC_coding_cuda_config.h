@@ -12,6 +12,7 @@
 #define LDPC_CUDA_CONFIG_SECTION "nrLDPC_coding_cuda"
 #define LDPC_CUDA_MAX_CTX 8
 #define LDPC_CUDA_BLOCK_SCALE_MAX 3
+#define LDPC_CUDA_CPU_SHARE_AUTO (-1)
 
 // How a host thread waits for the GPU (gpuStreamSynchronize() and alike)
 typedef enum {
@@ -50,6 +51,9 @@ typedef struct {
   int block_scale;
   nodeEdge_switch_t node_edge_switch; // -1: automatic selection
   ldpc_cuda_schedule_t schedule;
+  int cpu_share; // percentage of the code blocks decoded on the CPU, or LDPC_CUDA_CPU_SHARE_AUTO
+  int cpu_latency_us; // longest wake-up time of the CPU, -1: not limited
+  int gpu_warm_us; // period of the job that keeps the GPU ready, 0: none
 } ldpc_cuda_config_t;
 
 #ifdef __cplusplus

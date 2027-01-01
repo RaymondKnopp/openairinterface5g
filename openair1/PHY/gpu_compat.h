@@ -119,6 +119,7 @@ typedef cudaEvent_t    gpuEvent_t;
 #define gpuStreamNonBlocking   hipStreamNonBlocking
 #define gpuStreamCreateWithFlags        hipStreamCreateWithFlags
 #define gpuStreamCreate        hipStreamCreate
+#define gpuStreamQuery         hipStreamQuery
 #define gpuStreamWaitEvent     hipStreamWaitEvent
 #define gpuStreamBeginCapture  hipStreamBeginCapture
 #define gpuStreamEndCapture    hipStreamEndCapture
@@ -177,6 +178,7 @@ typedef cudaEvent_t    gpuEvent_t;
 
 #define gpuStreamCreateWithFlags        cudaStreamCreateWithFlags
 #define gpuStreamCreate        cudaStreamCreate
+#define gpuStreamQuery         cudaStreamQuery
 #define gpuStreamWaitEvent     cudaStreamWaitEvent
 #define gpuStreamDestroy       cudaStreamDestroy
 #define gpuStreamSynchronize   cudaStreamSynchronize

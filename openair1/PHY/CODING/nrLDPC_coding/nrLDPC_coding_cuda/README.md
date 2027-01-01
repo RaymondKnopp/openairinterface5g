@@ -105,6 +105,19 @@ nr-uesoftmodem, or in a configuration file.
   Blocking costs a wake-up latency at least once per transport block (about 100 us on a DGX Spark). This setting
   applies to the whole process, i.e. also to other CUDA code running in it.
 
+- `nrLDPC_coding_cuda.cpu_share` - percentage of the code blocks of a transport block decoded on the CPU, in the thread
+  pool, while the GPU decodes the others (0 to 90, default *0*). With *auto*, only the transport blocks that arrive while
+  the GPU is decoding another one are shared, such that both parts should end at the same time, from the decoding times
+  measured so far. Retransmissions are shared as the first transmission, as each side keeps its soft bits.
+
+- `nrLDPC_coding_cuda.cpu_latency_us` - longest time in us the CPU may take to wake up, through `/dev/cpu_dma_latency`,
+  which needs the access rights to this file (default *-1*: as configured in the system). On a Ryzen AI MAX+ 395, the
+  deepest sleep state takes 350 us to leave, and a limit of *20* excludes it.
+
+- `nrLDPC_coding_cuda.gpu_warm_us` - period in us of a small job that keeps the GPU from lowering its clock between two
+  transport blocks (default *0*: none). For integrated GPUs; *200* is a good value on a Ryzen AI MAX+ 395. This and
+  `cpu_latency_us` increase the idle power.
+
 ### Decoder Kernel Tuning Parameters
 
 - `nrLDPC_coding_cuda.block_scale` - controls the number of messages or nodes assigned to each GPU thread block

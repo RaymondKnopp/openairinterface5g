@@ -8,6 +8,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "nrLDPC_coding_cuda_config.h"
 #include "common/config/config_paramdesc.h"
 #include "common/config/config_userapi.h"
@@ -18,6 +20,9 @@
 #define OPT_CRC_CHECK_INTERVAL "crc_check_interval"
 #define OPT_CRC_CHECK "crc_check"
 #define OPT_SCHEDULE "schedule"
+#define OPT_CPU_SHARE "cpu_share"
+#define OPT_CPU_LATENCY "cpu_latency_us"
+#define OPT_GPU_WARM "gpu_warm_us"
 
 #define OPT_BLOCK_SCALE "block_scale"
 
@@ -37,8 +42,12 @@
 #define HLP_NODE_EDGE_SWITCH "code block count above which node-based kernels are selected (-1: automatic)"
 
 #define HLP_SCHEDULE "decoder schedule: flooding or layered"
+#define HLP_CPU_SHARE "percentage of the code blocks of a TB decoded on the CPU (0-90), or auto: when the GPU is busy"
+#define HLP_CPU_LATENCY "longest wake-up time of the CPU in us while the library is loaded, -1: as configured in the system"
+#define HLP_GPU_WARM "period in us of a small job that keeps the GPU ready between TBs, 0: none"
 
 #define CRC_CHECK_INTERVAL_MAX 64
+#define CPU_SHARE_MAX 90
 #define LDPC_CUDA_LARGE_GPU_MIN_SM 64
 #define NODE_EDGE_SWITCH_AUTO (-1)
 
@@ -95,6 +104,9 @@ static const ldpc_cuda_config_t ldpc_cuda_config_default = {
     },
 
     .schedule = LDPC_CUDA_FLOODING,
+    .cpu_share = 0,
+    .cpu_latency_us = -1,
+    .gpu_warm_us = 0,
 };
 
 // value set by config_checkstr_assign_integer() for string option name, def if its check failed (if the config module
@@ -104,6 +116,23 @@ static int processed_or_default(paramdef_t *params, int nparams, const char *nam
 {
   paramdef_t *p = &params[config_paramidx_fromname(params, nparams, (char *)name)];
   return p->processedvalue ? *p->processedvalue : def;
+}
+
+static int read_cpu_share(const char *s, int def)
+{
+  if (!s)
+    return def;
+  if (!strcmp(s, "auto"))
+    return LDPC_CUDA_CPU_SHARE_AUTO;
+  char *end;
+  const long v = strtol(s, &end, 10);
+  AssertFatal(end != s && *end == 0 && v >= 0 && v <= CPU_SHARE_MAX,
+              "%s.%s %s: must be auto or a percentage up to %d\n",
+              LDPC_CUDA_CONFIG_SECTION,
+              OPT_CPU_SHARE,
+              s,
+              CPU_SHARE_MAX);
+  return v;
 }
 
 const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
@@ -119,6 +148,7 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
   const ldpc_cuda_config_t *def = &ldpc_cuda_config_default;
   char *wait_mode = NULL, *def_wait = (char *)ldpc_cuda_wait_mode_names[def->wait_mode];
   char *crc_check = NULL, *def_crc = (char *)crc_check_names[def->crc_check];
+  char *cpu_share = NULL;
   char *schedule = NULL, *def_sched = (char *)schedule_names[def->schedule];
   // clang-format off
   checkedparam_t wait_check        = {.s3a = {config_checkstr_assign_integer, {WAIT_MODE_NAMES}, {WAIT_MODE_VALUES}, 3}};
@@ -128,6 +158,8 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
   checkedparam_t block_scale_check = {.s2  = {config_check_intrange, {0, LDPC_CUDA_BLOCK_SCALE_MAX}}};
   checkedparam_t switch_check      = {.s2  = {config_check_intrange, {NODE_EDGE_SWITCH_AUTO, UINT8_MAX}}};
   checkedparam_t schedule_check    = {.s3a = {config_checkstr_assign_integer, {SCHEDULE_NAMES}, {SCHEDULE_VALUES}, 2}};
+  checkedparam_t cpu_latency_check = {.s2  = {config_check_intrange, {-1, 10000}}};
+  checkedparam_t gpu_warm_check    = {.s2  = {config_check_intrange, {0, 100000}}};
   paramdef_t params[] = {
     // Library execution parameters
     {OPT_WAIT_MODE,          HLP_WAIT_MODE,          0, .strptr = &wait_mode,            .defstrval = def_wait,                TYPE_STRING, 0, &wait_check},
@@ -135,6 +167,9 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
     {OPT_CRC_CHECK_INTERVAL, HLP_CRC_CHECK_INTERVAL, 0, .iptr = &cfg.crc_check_interval, .defintval = def->crc_check_interval, TYPE_INT,    0, &interval_check},
     {OPT_CRC_CHECK,          HLP_CRC_CHECK,          0, .strptr = &crc_check,            .defstrval = def_crc,                 TYPE_STRING, 0, &crc_check_chk},
     {OPT_SCHEDULE,           HLP_SCHEDULE,           0, .strptr = &schedule,             .defstrval = def_sched,               TYPE_STRING, 0, &schedule_check},
+    {OPT_CPU_SHARE,          HLP_CPU_SHARE,          0, .strptr = &cpu_share,            .defstrval = "0",                     TYPE_STRING, 0, NULL},
+    {OPT_CPU_LATENCY,        HLP_CPU_LATENCY,        0, .iptr = &cfg.cpu_latency_us,     .defintval = def->cpu_latency_us,     TYPE_INT,    0, &cpu_latency_check},
+    {OPT_GPU_WARM,           HLP_GPU_WARM,           0, .iptr = &cfg.gpu_warm_us,        .defintval = def->gpu_warm_us,        TYPE_INT,    0, &gpu_warm_check},
 
     // Decoder kernel launch parameters
     {OPT_BLOCK_SCALE, HLP_BLOCK_SCALE, 0, .iptr = &cfg.block_scale, .defintval = def->block_scale, TYPE_INT, 0, &block_scale_check},
@@ -157,6 +192,7 @@ const ldpc_cuda_config_t *ldpc_cuda_get_config(void)
   cfg.wait_mode = processed_or_default(params, nparams, OPT_WAIT_MODE, def->wait_mode);
   cfg.crc_check = processed_or_default(params, nparams, OPT_CRC_CHECK, def->crc_check);
   cfg.schedule = processed_or_default(params, nparams, OPT_SCHEDULE, def->schedule);
+  cfg.cpu_share = read_cpu_share(cpu_share, def->cpu_share);
   return &cfg;
 }
 
