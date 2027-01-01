@@ -42,8 +42,8 @@ if (LDPC_GPU_BACKEND STREQUAL "HIP")
   enable_language(HIP)
   # the kernels keep their .cu extension, so say what to compile them as
   set_source_files_properties(${LDPC_GPU_KERNELS} PROPERTIES LANGUAGE HIP)
-  # MI210 = gfx90a, Ryzen AI MAX+ 395 = gfx1151
-  set_target_properties(ldpc_cuda PROPERTIES HIP_ARCHITECTURES "gfx90a;gfx1151")
+  # MI210 = gfx90a, Radeon 890M = gfx1150, Ryzen AI MAX+ 395 = gfx1151, Radeon 860M = gfx1152
+  set_target_properties(ldpc_cuda PROPERTIES HIP_ARCHITECTURES "gfx90a;gfx1150;gfx1151;gfx1152")
   # hip::device adds the include directories, libamdhip64 and the platform
   # defines; the .c sources of this module include gpu_compat.h as well
   target_link_libraries(ldpc_cuda PRIVATE hip::device)
