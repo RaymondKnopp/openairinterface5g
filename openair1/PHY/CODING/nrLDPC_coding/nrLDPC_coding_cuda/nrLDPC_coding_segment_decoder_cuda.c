@@ -167,16 +167,9 @@ void nr_process_decode_segment_cuda(nrLDPC_TB_decoding_parameters_t *segs)
                                 ci);
   // The GPU rate recovery and the decoder place segment r at r * 68 * 384 (fixed maximum stride), not at r * Kc * Z
   const size_t segStride = 68 * 384;
-  for (int r = 0; r < C; ++r) {
-    gpuMemsetAsync(llr_dev + (size_t)r * segStride, 0, sizeof(int8_t) * 2 * Z, decoderStreams[ci]);
-#if 0
-     int8_t llr_local[segLen];
-     if (r==1 && segs->rv_index==2) {
-       gpuMemcpyAsync_or_fail(llr_local,llr_dev+(size_t)r*segLen,sizeof(int8_t)*segLen,gpuMemcpyDeviceToHost,decoderStreams[ci]);
-       for (int i=0;i<segLen;i++) printf("llr(%d,%d,%d/%d) %d\n",segs->rv_index,r,i,segLen,llr_local[i]);
-     }
-#endif
-  }
+  // the punctured columns of all code blocks in one launch: launches one by one take longer than the decoding on some GPUs
+  const gpuError_t err = gpuMemset2DAsync(llr_dev, segStride, 0, 2 * Z, C, decoderStreams[ci]);
+  AssertFatal(err == gpuSuccess, "GPU error (punctured columns): %s\n", gpuGetErrorString(err));
 
 #else // USE_GPU_FOR_RM_DEINTER
   const int Kc = segs->BG == 2 ? 52 : 68;
