@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
+#include <unistd.h>
 #include "assertions.h"
 #include "SIMULATION/TOOLS/sim.h"
 #include "common/config/config_userapi.h"
@@ -32,13 +34,22 @@
 ldpc_interface_t ldpc_orig, ldpc_toCompare;
 
 #define MAX_SEGMENTS (MAX_NUM_NR_XLSCH_SEGMENTS_PER_LAYER * 4)
+#define PREPARED_TBS 32
+#define WARM_UP_US 100000
 
 // decoding of all segments as one TB, as the gNB and the UE do
 typedef struct {
   nrLDPC_coding_interface_t itf;
   tpool_t pool;
   int Qm;
-  int16_t *llr; // input: interleaved soft bits of the TB
+  // Times without the pauses for the generation of the soft bits, in which GPUs and CPUs lower their clocks and sleep:
+  // prepare TBs, then decode them one after the other, or in bursts
+  bool paced;
+  int period, burst, gap; // us between bursts (0: no pauses), TBs per burst, us between the TBs of a burst
+  int n_prepared; // TBs in llr
+  double *times; // us, of each TB
+  int n_times;
+  int16_t *llr; // input: interleaved soft bits of the TBs
   int16_t *d; // soft buffer
   uint8_t *c; // output: segment j at j * K / 8
 } tb_decoder_t;
@@ -121,13 +132,13 @@ static void add_crc(uint8_t *seg, int n_segments, int Kprime)
 }
 
 // Soft bits of a TB as they come from the demodulation: without the filler bits, interleaved
-static int tb_soft_bits(const tb_decoder_t *tb, int n_segments, int Kprime, int K, int Zc, int end)
+static int tb_soft_bits(const tb_decoder_t *tb, int16_t *llr, int n_segments, int Kprime, int K, int Zc, int end)
 {
   const int E = (end - 2 * Zc - (K - Kprime)) / tb->Qm * tb->Qm;
   const int Eq = E / tb->Qm;
   for (int j = 0; j < n_segments; j++) {
     const int8_t *in = &channel_output_fixed[j * 68 * 384];
-    int16_t *f = &tb->llr[j * E];
+    int16_t *f = &llr[j * E];
     for (int e = 0, i = 2 * Zc; e < E; i++) {
       if (i >= Kprime && i < K)
         continue;
@@ -138,7 +149,34 @@ static int tb_soft_bits(const tb_decoder_t *tb, int n_segments, int Kprime, int 
   return E;
 }
 
-static void decode_tb(tb_decoder_t *tb, const t_nrLDPC_dec_params *par, int K, int E, decode_abort_t *ab, bool *ok, time_stats_t *t)
+static double now_us(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+// Wait until TB i of a sequence that starts at t0 is due
+static void wait_tb(const tb_decoder_t *tb, double t0, int i)
+{
+  if (tb->period == 0)
+    return;
+  const double due = t0 + (double)(i / tb->burst) * tb->period + i % tb->burst * tb->gap;
+  const double d = due - now_us();
+  if (d > 120)
+    usleep(d - 100);
+  while (now_us() < due)
+    ;
+}
+
+static void decode_tb(tb_decoder_t *tb,
+                      int16_t *llr,
+                      const t_nrLDPC_dec_params *par,
+                      int K,
+                      int E,
+                      decode_abort_t *ab,
+                      bool *ok,
+                      time_stats_t *t)
 {
   const int C = par->n_segments;
   uint32_t processed = 0;
@@ -160,14 +198,17 @@ static void decode_tb(tb_decoder_t *tb, const t_nrLDPC_dec_params *par, int K, i
                                        .E2 = E,
                                        .R2 = par->R,
                                        .first_rE2 = C,
-                                       .llr = tb->llr,
+                                       .llr = llr,
                                        .c = tb->c,
                                        .d = tb->d,
                                        .d_to_be_cleared = true};
   nrLDPC_slot_decoding_parameters_t slot = {.nb_TBs = 1, .threadPool = &tb->pool, .TBs = &p};
+  const double start = now_us();
   start_meas(t);
   const int ret = tb->itf.nrLDPC_coding_decoder(&slot);
   stop_meas(t);
+  if (tb->times)
+    tb->times[tb->n_times++] = now_us() - start;
   AssertFatal(ret == 0, "nrLDPC_coding_decoder() returned %d\n", ret);
   const int output_bytes = (par->Kprime + 7) / 8;
   for (int j = 0; j < C; j++) {
@@ -394,7 +435,6 @@ one_measurement_t test_ldpc(short max_iterations,
   init_abort(&dec_abort);
   uint32_t **output32 = NULL;
   for (int trial = 0; trial < ntrials; trial++) {
-    unsigned int segment_bler = 0;
     //// encoder
     start_meas(&time);
     for (int j = 0; j < n_segments; j++) {
@@ -468,69 +508,104 @@ one_measurement_t test_ldpc(short max_iterations,
     }
 
     // Decoder
-    const int output_bytes = (Kprime + 7) / 8;
-    bool seg_error[n_segments];
-    bool crc_ok[n_segments];
+    const size_t tb_size = n_segments * 68 * 384;
+    int E = 0, n_tb = 1;
+    double t0 = 0;
     if (tb) {
-      const int E = tb_soft_bits(tb, n_segments, Kprime, K, Zc, (Kb + nrows - no_punctured_columns) * Zc - removed_bit);
-      set_abort(&dec_abort, false);
-      decode_tb(tb, &decParams[0], K, E, &dec_abort, crc_ok, &ret.time_decoder);
-    }
-    for (int j = 0; j < n_segments; j++) {
-      if (!tb)
-        start_meas(&ret.time_decoder);
-      set_abort(&dec_abort, false);
-      int8_t *input = use32bit ? channel_output_fixed_dev : &channel_output_fixed[j * 68 * 384];
-      uint8_t *output = use32bit ? estimated_output_dev : &estimated_output[j * output_bytes];
-      // when using LDPC CUDA, the segment interface for decoding handles all
-      // segments, unlike the optim/orig libraries (so the API is handled
-      // differently). Account for this below by calling into it only on first
-      // segment; subsequent segments will be counted as 0 time, so the average
-      // per segment still holds.
-      if (!tb && (!use32bit || j == 0))
-        n_iter = ldpc_toCompare.LDPCdecoder(&decParams[j], input, output, &decoder_profiler, &dec_abort);
-      if (!tb)
-        stop_meas(&ret.time_decoder);
-
-      // count errors
-      seg_error[j] = memcmp(&estimated_output[j * output_bytes], test_input[j], output_bytes) != 0;
-      if (tb && crc_ok[j] == seg_error[j]) {
-        // Wrong output with a correct CRC: happens by chance, once in 2^24 checks of a wrong output. Accept one.
-        const int type = crcType(n_segments, tb_payload(n_segments, Kprime));
-        if (crc_ok[j] && check_crc(&estimated_output[j * output_bytes], Kprime, type)) {
-          seg_error[j] = ++ret.crc_undetected > 1;
-        } else { // the decoder reports a wrong result of the CRC
-          ret.crc_misses++;
-          seg_error[j] = true;
+      E = tb_soft_bits(tb,
+                       &tb->llr[tb->n_prepared * tb_size],
+                       n_segments,
+                       Kprime,
+                       K,
+                       Zc,
+                       (Kb + nrows - no_punctured_columns) * Zc - removed_bit);
+      if (tb->paced) {
+        if (++tb->n_prepared < PREPARED_TBS && trial < ntrials - 1)
+          continue;
+        n_tb = tb->n_prepared;
+        tb->n_prepared = 0;
+        // not measured: until the clocks are those of this load
+        bool ok[n_segments];
+        time_stats_t unused = {0};
+        double *times = tb->times;
+        tb->times = NULL;
+        t0 = now_us();
+        for (int i = 0; now_us() - t0 < WARM_UP_US; i++) {
+          wait_tb(tb, t0, i);
+          set_abort(&dec_abort, false);
+          decode_tb(tb, &tb->llr[i % n_tb * tb_size], &decParams[0], K, E, &dec_abort, ok, &unused);
         }
+        tb->times = times;
+        t0 = now_us() + tb->period;
       }
-      if (seg_error[j])
-        segment_bler++;
-      for (int i = 0; i < Kprime; i++) {
-        unsigned char estoutputbit = (estimated_output[j * output_bytes + (i / 8)] & (1 << (i & 7))) >> (i & 7);
-        unsigned char inputbit = (test_input[j][i / 8] & (1 << (i & 7))) >> (i & 7); // Further correct for multiple segments
-        if (estoutputbit != inputbit)
-          ret.errors_bit++;
-      }
-      // ldpctest uses parity-check termination (check_crc == NULL),
-      // so n_iter already represents the actual number of iterations.
-      n_iter_mean += n_iter;
-      n_iter_std += pow(n_iter, 2);
-
-      if (n_iter > n_iter_max)
-        n_iter_max = n_iter;
-
-    } // end segments
-
-    if (segment_bler != 0)
-      ret.errors++;
-    if (segment_bler != 0 && print_wrong_segments) {
-      printf("trial %d: segments in error:", trial);
-      for (int j = 0; j < n_segments; j++)
-        if (seg_error[j])
-          printf(" %d", j);
-      printf("\n");
     }
+    for (int i_tb = 0; i_tb < n_tb; i_tb++) {
+      unsigned int segment_bler = 0;
+      const int output_bytes = (Kprime + 7) / 8;
+      bool seg_error[n_segments];
+      bool crc_ok[n_segments];
+      if (tb) {
+        if (tb->paced)
+          wait_tb(tb, t0, i_tb);
+        set_abort(&dec_abort, false);
+        decode_tb(tb, &tb->llr[i_tb * tb_size], &decParams[0], K, E, &dec_abort, crc_ok, &ret.time_decoder);
+      }
+      for (int j = 0; j < n_segments; j++) {
+        if (!tb)
+          start_meas(&ret.time_decoder);
+        set_abort(&dec_abort, false);
+        int8_t *input = use32bit ? channel_output_fixed_dev : &channel_output_fixed[j * 68 * 384];
+        uint8_t *output = use32bit ? estimated_output_dev : &estimated_output[j * output_bytes];
+        // when using LDPC CUDA, the segment interface for decoding handles all
+        // segments, unlike the optim/orig libraries (so the API is handled
+        // differently). Account for this below by calling into it only on first
+        // segment; subsequent segments will be counted as 0 time, so the average
+        // per segment still holds.
+        if (!tb && (!use32bit || j == 0))
+          n_iter = ldpc_toCompare.LDPCdecoder(&decParams[j], input, output, &decoder_profiler, &dec_abort);
+        if (!tb)
+          stop_meas(&ret.time_decoder);
+
+        // count errors
+        seg_error[j] = memcmp(&estimated_output[j * output_bytes], test_input[j], output_bytes) != 0;
+        if (tb && crc_ok[j] == seg_error[j]) {
+          // Wrong output with a correct CRC: happens by chance, once in 2^24 checks of a wrong output. Accept one.
+          const int type = crcType(n_segments, tb_payload(n_segments, Kprime));
+          if (crc_ok[j] && check_crc(&estimated_output[j * output_bytes], Kprime, type)) {
+            seg_error[j] = ++ret.crc_undetected > 1;
+          } else { // the decoder reports a wrong result of the CRC
+            ret.crc_misses++;
+            seg_error[j] = true;
+          }
+        }
+        if (seg_error[j])
+          segment_bler++;
+        for (int i = 0; i < Kprime; i++) {
+          unsigned char estoutputbit = (estimated_output[j * output_bytes + (i / 8)] & (1 << (i & 7))) >> (i & 7);
+          unsigned char inputbit = (test_input[j][i / 8] & (1 << (i & 7))) >> (i & 7); // Further correct for multiple segments
+          if (estoutputbit != inputbit)
+            ret.errors_bit++;
+        }
+        // ldpctest uses parity-check termination (check_crc == NULL),
+        // so n_iter already represents the actual number of iterations.
+        n_iter_mean += n_iter;
+        n_iter_std += pow(n_iter, 2);
+
+        if (n_iter > n_iter_max)
+          n_iter_max = n_iter;
+
+      } // end segments
+
+      if (segment_bler != 0)
+        ret.errors++;
+      if (segment_bler != 0 && print_wrong_segments) {
+        printf("trial %d: segments in error:", trial - n_tb + 1 + i_tb);
+        for (int j = 0; j < n_segments; j++)
+          if (seg_error[j])
+            printf(" %d", j);
+        printf("\n");
+      }
+    } // end TBs
   }
 
   ret.dec_iter.n_iter_mean = n_iter_mean / (double)ntrials / (double)n_segments;
@@ -576,6 +651,12 @@ one_measurement_t test_ldpc(short max_iterations,
   return ret;
 }
 
+static int compare_double(const void *a, const void *b)
+{
+  const double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
 configmodule_interface_t *uniqCfg = NULL;
 int main(int argc, char *argv[])
 {
@@ -596,6 +677,8 @@ int main(int argc, char *argv[])
   bool print_wrong_segments = false;
   int tb_threads = -1; // decode the segments one by one
   int Qm = 6;
+  bool paced = false;
+  int period = 0, burst = 1, gap = 500;
 
   int n_trials = 1;
   double SNR_step = 0.1;
@@ -613,7 +696,7 @@ int main(int argc, char *argv[])
   }
   logInit();
 
-  while ((c = getopt(argc, argv, "--:O:q:r:s:S:l:Mn:d:i:t:u:hv:g:n:T:m:")) != -1) {
+  while ((c = getopt(argc, argv, "--:O:q:r:s:S:l:Mn:d:i:t:u:hv:g:n:T:m:p:")) != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
     if (c == 1 || c == '-' || c == 'O')
@@ -671,6 +754,12 @@ int main(int argc, char *argv[])
         tb_threads = atoi(optarg);
         AssertFatal(tb_threads >= 0, "%d threads\n", tb_threads);
         break;
+      case 'p': {
+        paced = true;
+        const int n = sscanf(optarg, "%d:%d:%d", &period, &burst, &gap);
+        AssertFatal(n >= 1 && period >= 0 && burst >= 1 && gap >= 0, "wrong period %s\n", optarg);
+        break;
+      }
       case 'm':
         Qm = atoi(optarg);
         AssertFatal(Qm == 2 || Qm == 4 || Qm == 6 || Qm == 8, "modulation order %d is not allowed\n", Qm);
@@ -696,6 +785,8 @@ int main(int argc, char *argv[])
         printf("-S Number of segments (Maximum: %d), Default: 1\n", MAX_SEGMENTS);
         printf("-T Decode all segments as one TB, with this number of threads in the pool (0: none): rate recovery and decoding\n");
         printf("   until the CRC is correct, as in the gNB and the UE. -l includes the CRC of the segment\n");
+        printf("-p us[:n[:gap]] With -T: times without pauses for the generation of the noise. n TBs (Default: 1) every us\n");
+        printf("   microseconds, with gap microseconds between them (Default: 500), -p0: one after the other\n");
         printf("-m Modulation order of the interleaver with -T (2, 4, 6, 8), Default: 6\n");
         printf("-t SNR simulation step, Default: 0.1\n");
         printf("-i Max decoder iterations, Default: 6\n");
@@ -734,7 +825,8 @@ int main(int argc, char *argv[])
   channel_output_fixed = calloc(n_segments, 68 * 384);
 #endif
 
-  tb_decoder_t tb = {.Qm = Qm};
+  tb_decoder_t tb = {.Qm = Qm, .paced = paced, .period = period, .burst = burst, .gap = gap};
+  AssertFatal(!paced || tb_threads >= 0, "-p only with -T\n");
   if (tb_threads >= 0) {
     crcTableInit();
     const int A = tb_payload(n_segments, Kprime);
@@ -743,10 +835,12 @@ int main(int argc, char *argv[])
     AssertFatal(ret_loader == 0, "error loading the TB interface of LDPC library %s\n", ldpc_version);
     initFloatingCoresTpool(tb_threads, &tb.pool, false, "ldpctest");
     const size_t n_soft = n_segments * 68 * 384;
+    const int n_tb = paced ? PREPARED_TBS : 1;
+    tb.times = malloc(max(n_trials, 1) * sizeof(*tb.times));
 #ifdef LDPC_CUDA
-    tb.llr = gpuHostAlloc_or_fail(n_soft * sizeof(*tb.llr), gpuHostAllocMapped);
+    tb.llr = gpuHostAlloc_or_fail(n_tb * n_soft * sizeof(*tb.llr), gpuHostAllocMapped);
 #else
-    tb.llr = malloc16(n_soft * sizeof(*tb.llr));
+    tb.llr = malloc16(n_tb * n_soft * sizeof(*tb.llr));
 #endif
     tb.d = aligned_alloc(64, n_soft * sizeof(*tb.d));
     tb.c = aligned_alloc(64, n_segments * 8448 / 8 + 64 - n_segments * 8448 / 8 % 64);
@@ -768,6 +862,7 @@ int main(int argc, char *argv[])
     else
       SNR_lin = pow(10, SNR / 10.0) * nom_rate / denom_rate;
     printf("Linear SNR: %d %f, %d/%d, Kprime %d\n", max_iterations, SNR_lin, nom_rate, denom_rate, Kprime);
+    tb.n_times = 0;
     one_measurement_t res = test_ldpc(max_iterations,
                                       nom_rate,
                                       denom_rate,
@@ -820,6 +915,13 @@ int main(int argc, char *argv[])
            sqrt((double)t_decoder->diff_square / t_decoder->trials / pow(1000, 2)
                 - pow((double)t_decoder->diff / t_decoder->trials / 1000.0, 2)));
     printf("Decoding time max: %15.3f us\n", (double)t_decoder->max / 1000.0);
+    if (tb.n_times > 0) {
+      qsort(tb.times, tb.n_times, sizeof(*tb.times), compare_double);
+      printf("Decoding time 50%%: %15.3f us\n", tb.times[tb.n_times / 2]);
+      printf("Decoding time 99%%: %15.3f us\n", tb.times[tb.n_times * 99 / 100]);
+      if (!paced)
+        printf("with pauses between the TBs, in which GPU and CPU may sleep: see -p\n");
+    }
 
     fprintf(fd,
             "%f %f %f %f %f %f %f %f %f %f %f %f %d \n",
@@ -861,6 +963,7 @@ int main(int argc, char *argv[])
 #endif
     free(tb.d);
     free(tb.c);
+    free(tb.times);
   }
   loader_reset();
   logTerm();

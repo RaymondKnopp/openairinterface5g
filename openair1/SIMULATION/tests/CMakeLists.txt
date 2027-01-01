@@ -70,7 +70,7 @@ add_physim_test(physim.5g.ldpctest.test18 "block length = 2000, BG1" ldpctest -l
 add_physim_test(physim.5g.ldpctest.test19 "block length = 3000, BG1" ldpctest -l3000 -s10 -n300)
 add_physim_test(physim.5g.ldpctest.test20 "block length = 3840, BG1" ldpctest -l3840 -s10 -n300)
 # all segments as one TB, as in the gNB and the UE, at one SNR (-t)
-add_physim_test(physim.5g.ldpctest.test21 "TB with 16 segments, BG1, rate 2/3" ldpctest -T4 -S16 -r2 -n100 -s4.4 -t30 -i8)
+add_physim_test(physim.5g.ldpctest.test21 "TB with 16 segments, BG1, rate 2/3" ldpctest -T4 -S16 -r2 -n100 -s4.4 -t30 -i8 -p0)
 add_physim_test(physim.5g.ldpctest.test22 "TB with 3 segments, BG2" ldpctest -T4 -S3 -l3000 -n100 -s4 -t30 -i8)
 
 ####################################################################################

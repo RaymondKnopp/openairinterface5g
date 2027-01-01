@@ -213,9 +213,13 @@ The kernel tuning parameters can also be passed directly to `ldpctest`:
 To measure the decoding time of a TB with the layered decoder:
 
 ```bash
-./ldpctest -v _cuda -T0 -S64 -r22 -d25 -m8 -n100 -s5 -t30 -i8 \
-  --nrLDPC_coding_cuda.schedule layered --nrLDPC_coding_cuda.gpu_warm_us 200
+./ldpctest -v _cuda -T0 -p2500:3 -S64 -r22 -d25 -m8 -n200 -s5 -t30 -i8 \
+  --nrLDPC_coding_cuda.schedule layered
 ```
+
+Without `-p`, the GPU and the CPU may sleep while `ldpctest` generates the noise for the next TB, and the same happens in
+`nr_dlsim` and `nr_ulsim`. On integrated Radeon GPUs, their decoding times can be 3 times those without pauses. See
+`cpu_latency_us` and `gpu_warm_us` to avoid this, in the gNB and the UE too.
 
 ## Unit Test
 

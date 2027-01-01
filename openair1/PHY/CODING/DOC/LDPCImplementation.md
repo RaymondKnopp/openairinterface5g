@@ -101,6 +101,8 @@ For example 64 segments of rate 2/3 with 4 threads, at 4.4 dB only:
 $ ./ldpctest -T4 -S64 -r2 -n100 -s4.4 -t30 -i8
 ```
 
+`ldpctest` generates the noise between two TBs, and `nr_dlsim` and `nr_ulsim` the whole signal. GPUs and CPUs may lower their clocks or sleep in these pauses, and the decoding times are then longer than in a gNB or a UE. With `-p`, `ldpctest -T` prepares the TBs in advance and measures after a warm-up: `-p0` decodes them one after the other, `-p2500:3` decodes 3 TBs with 500 us in between every 2500 us, as for 3 downlink slots of a DDDSU pattern.
+
 ### LDPC libraries
 The prototypes for the functions of the interface are defined in [nrLDPC_defs.h](../nrLDPC_defs.h) as typedefs.
 Libraries implementing the LDPC algorithms must be named `libldpc<_version>.so`, they must implement four functions with the names and types:
