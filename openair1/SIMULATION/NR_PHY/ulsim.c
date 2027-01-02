@@ -807,7 +807,7 @@ int main(int argc, char *argv[])
 
   //Configure UE
   int capability_rx2tx = 3;
-  NR_UE_MAC_INST_t* UE_mac = nr_l2_init_ue(0, mu, capability_rx2tx);
+  NR_UE_MAC_INST_t *UE_mac = nr_l2_init_ue(0, mu, capability_rx2tx, capability_rx2tx);
 
   ue_init_config_request(UE_mac, get_slots_per_frame_from_scs(mu));
   

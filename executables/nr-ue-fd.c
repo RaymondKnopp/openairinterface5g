@@ -284,7 +284,7 @@ static void *UE_fd_thread(void *arg)
   ue_low_phy_client_t *c = &f->client;
   NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
   const int nb_slot_frame = fp->slots_per_frame;
-  const int rx2tx = get_nrUE_params()->ue_capability_rx2tx;
+  const int rx2tx = get_nrUE_params()->ue_min_k2;
 
   InitSinLUT();
   for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++)

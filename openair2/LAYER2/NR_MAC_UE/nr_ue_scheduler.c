@@ -1056,12 +1056,10 @@ void nr_ue_aperiodic_srs_scheduling(NR_UE_MAC_INST_t *mac, long resource_trigger
   int scs = mac->current_UL_BWP->scs;
   const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, scs);
   const int effective_slot_offset = slot_offset + ntn_ue_koffset;
-  AssertFatal(effective_slot_offset > GET_DURATION_RX_TO_TX(mac, scs),
-              "gNB triggered aperiodic SRS %d slots after the DCI, not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-              effective_slot_offset,
-              GET_DURATION_RX_TO_TX(mac, scs),
-              GET_DURATION_RX_TO_TX(mac, scs),
-              mac->rx2tx_capability);
+  if (effective_slot_offset <= GET_DURATION_RX_TO_TX(mac, scs)) {
+    nr_ue_report_early_ul(mac, frame, slot, "aperiodic SRS", effective_slot_offset, GET_DURATION_RX_TO_TX(mac, scs) + 1, "skipped");
+    return;
+  }
   int n_slots_frame = mac->frame_structure.numb_slots_frame;
   int sched_slot = (slot + effective_slot_offset) % n_slots_frame;
   if (!is_ul_slot(sched_slot, &mac->frame_structure)) {
@@ -2907,6 +2905,28 @@ static void get_pusch_frame_slot(const int current_frame,
   *frame_tx = (current_frame + (current_slot + k2 + delta) / slots_per_frame) % MAX_FRAME_NUMBER;
 }
 
+void nr_ue_report_early_ul(NR_UE_MAC_INST_t *mac,
+                           int frame,
+                           int slot,
+                           const char *channel,
+                           long offset,
+                           long min_offset,
+                           const char *action)
+{
+  // can happen in every slot: do not flood the log
+  if (mac->num_early_ul++ % 128 == 0)
+    LOG_W(
+        NR_MAC,
+        "[%d.%d] gNB scheduled %s %ld slots after the DL slot, the UE needs %ld: %s (%u in total). See --ue-min-k1, --ue-min-k2\n",
+        frame,
+        slot,
+        channel,
+        offset,
+        min_offset,
+        action,
+        mac->num_early_ul);
+}
+
 // PUSCH scheduler:
 // - Calculate the slot in which ULSCH should be scheduled. This is current slot + K2,
 // - where K2 is the offset between the slot in which UL DCI is received and the slot
@@ -2914,7 +2934,7 @@ static void get_pusch_frame_slot(const int current_frame,
 // PUSCH Msg3 scheduler:
 // - scheduled by RAR UL grant according to 8.3 of TS 38.213
 // Note: Msg3 tx in the uplink symbols of mixed slot
-int nr_ue_pusch_scheduler(const NR_UE_MAC_INST_t *mac,
+int nr_ue_pusch_scheduler(NR_UE_MAC_INST_t *mac,
                           const uint8_t is_Msg3,
                           const frame_t current_frame,
                           const int current_slot,
@@ -2936,30 +2956,16 @@ int nr_ue_pusch_scheduler(const NR_UE_MAC_INST_t *mac,
 
     delta = get_delta_for_k2(mu);
 
-    AssertFatal((k2 + delta) > GET_DURATION_RX_TO_TX(mac, mu),
-                "gNB scheduled Msg3 %ld slots after the RAR (K2 %ld + delta %d), "
-                "not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-                k2 + delta,
-                k2,
-                delta,
-                GET_DURATION_RX_TO_TX(mac, mu),
-                GET_DURATION_RX_TO_TX(mac, mu),
-                mac->rx2tx_capability);
-
+    if (k2 + delta <= GET_DURATION_RX_TO_TX(mac, mu)) {
+      nr_ue_report_early_ul(mac, current_frame, current_slot, "Msg3", k2 + delta, GET_DURATION_RX_TO_TX(mac, mu) + 1, "skipped");
+      return -1;
+    }
 
     get_pusch_frame_slot(current_frame, current_slot, k2, delta, slots_per_frame, frame_tx, slot_tx);
   } else {
-    AssertFatal(k2 >= GET_DURATION_RX_TO_TX(mac, mu),
-                "gNB scheduled the PUSCH K2 = %ld slots after the DCI, "
-                "earlier than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-                k2,
-                GET_DURATION_RX_TO_TX(mac, mu),
-                GET_DURATION_RX_TO_TX(mac, mu),
-                mac->rx2tx_capability);
-
-
-    if (k2 < 0) { // This can happen when a false DCI is received
-      LOG_W(PHY, "%d.%d. Received k2 %ld\n", current_frame, current_slot, k2);
+    // also negative values, which can happen when a false DCI is received
+    if (k2 < GET_DURATION_RX_TO_TX(mac, mu)) {
+      nr_ue_report_early_ul(mac, current_frame, current_slot, "PUSCH", k2, GET_DURATION_RX_TO_TX(mac, mu), "skipped");
       return -1;
     }
 

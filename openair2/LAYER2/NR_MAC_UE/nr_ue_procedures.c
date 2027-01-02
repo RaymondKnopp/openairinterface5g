@@ -516,6 +516,26 @@ static void set_harq_status(NR_UE_MAC_INST_t *mac,
         current_harq->dai_cumul);
 }
 
+/* \brief Check if the HARQ feedback can be sent k1 slots after the PDSCH. If not, the PDSCH is decoded, but there is no feedback.
+ */
+static bool harq_feedback_possible(NR_UE_MAC_INST_t *mac, int harq_id, int k1, int scs, frame_t frame, int slot)
+{
+  const bool possible = k1 >= GET_DURATION_RX_TO_TX(mac, scs);
+  for (int tb = 0; tb < 2; tb++) {
+    NR_UE_DL_HARQ_STATUS_t *harq = &mac->dl_harq_info[harq_id][tb];
+    harq->feedback_skipped = !possible;
+    if (!possible) {
+      harq->active = false;
+      harq->ack_received = false;
+    }
+  }
+  if (!possible)
+    nr_ue_report_early_ul(mac, frame, slot, "HARQ-ACK", k1, GET_DURATION_RX_TO_TX(mac, scs), "skipped");
+  else if (k1 < GET_MIN_K1(mac, scs))
+    nr_ue_report_early_ul(mac, frame, slot, "HARQ-ACK", k1, GET_MIN_K1(mac, scs), "NACK if not decoded in time");
+  return possible;
+}
+
 static int nr_ue_process_dci_ul_00(NR_UE_MAC_INST_t *mac,
                                    frame_t frame,
                                    int slot,
@@ -1207,13 +1227,8 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
   if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
     if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
       feedback_ti = 1 + dci->pdsch_to_harq_feedback_timing_indicator.val + ntn_ue_koffset;
-      AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
-                  "gNB scheduled the HARQ-ACK %d slots after the PDSCH, "
-                  "earlier than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-                  feedback_ti,
-                  GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
-                  GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
-                  mac->rx2tx_capability);
+      if (!harq_feedback_possible(mac, dci->harq_pid.val, feedback_ti, dlsch_pdu->SubcarrierSpacing, frame, slot))
+        feedback_ti = 0;
     }
   }
 
@@ -1222,7 +1237,7 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
     mac->ra.t_crnti_dl_assigned = true;
 
   if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
-    if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
+    if (feedback_ti > 0) {
       // set the harq status at MAC for feedback
       const int tpc[] = {-1, 0, 1, 3};
       set_harq_status(mac,
@@ -1271,7 +1286,9 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
         dci->pucch_resource_indicator,
         feedback_ti);
 
-  dlsch_pdu->k1_feedback = feedback_ti;
+  // (RAR: to wait for the Msg3 grant). Below the minimum K1, the tx thread does not wait
+  const bool tx_waits = rnti_type == TYPE_RA_RNTI_ || feedback_ti >= GET_MIN_K1(mac, dlsch_pdu->SubcarrierSpacing);
+  dlsch_pdu->k1_feedback = tx_waits ? feedback_ti : 0;
   dlsch_pdu->harq_feedback_disabled = rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_
                                       && get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val);
 
@@ -1537,16 +1554,13 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   // according to TS 38.213 Table 9.2.3-1
   const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, dlsch_pdu->SubcarrierSpacing);
   uint16_t feedback_ti = 0;
+  bool send_feedback = true;
   const int tpc[] = {-1, 0, 1, 3};
   if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
     feedback_ti = pucch_Config->dl_DataToUL_ACK->list.array[dci->pdsch_to_harq_feedback_timing_indicator.val][0] + ntn_ue_koffset;
-    AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
-                "gNB scheduled the HARQ-ACK %d slots after the PDSCH, "
-                "earlier than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-                feedback_ti,
-                GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
-                GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
-                mac->rx2tx_capability);
+    send_feedback = harq_feedback_possible(mac, dci->harq_pid.val, feedback_ti, dlsch_pdu->SubcarrierSpacing, frame, slot);
+    if (!send_feedback)
+      feedback_ti = 0;
   }
 
 
@@ -1593,19 +1607,20 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
       mac->stats.dl.rounds[current_harq->round]++;
     accumulate_dl_stats(mac, dlsch_pdu, &dlsch_pdu->cw_info[cw], number_rbs);
     // set the harq status at MAC for feedback
-    set_harq_status(mac,
-                    dci->pucch_resource_indicator,
-                    dci->harq_pid.val,
-                    tb_idx,
-                    cw,
-                    tpc[dci->tpc],
-                    feedback_ti,
-                    dci->dai[0].val,
-                    dci_ind->n_CCE,
-                    dci_ind->N_CCE,
-                    dlsch_pdu->cw_info[cw].new_data_indicator,
-                    frame,
-                    slot);
+    if (send_feedback)
+      set_harq_status(mac,
+                      dci->pucch_resource_indicator,
+                      dci->harq_pid.val,
+                      tb_idx,
+                      cw,
+                      tpc[dci->tpc],
+                      feedback_ti,
+                      dci->dai[0].val,
+                      dci_ind->n_CCE,
+                      dci_ind->N_CCE,
+                      dlsch_pdu->cw_info[cw].new_data_indicator,
+                      frame,
+                      slot);
   }
 
   dlsch_pdu->n_codewords = cw_idx;
@@ -1628,7 +1643,8 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   // FIXME!!!
 
   // send the ack/nack slot number to phy to indicate tx thread to wait for DLSCH decoding
-  dlsch_pdu->k1_feedback = feedback_ti;
+  // Below the minimum K1, the tx thread does not wait
+  dlsch_pdu->k1_feedback = feedback_ti >= GET_MIN_K1(mac, dlsch_pdu->SubcarrierSpacing) ? feedback_ti : 0;
   dlsch_pdu->harq_feedback_disabled = get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val);
 
   // TBS_LBRM according to section 5.4.2.1 of 38.212

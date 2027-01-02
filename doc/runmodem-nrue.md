@@ -135,6 +135,8 @@ Here are some useful command line options for the NR UE:
 | `--clock-source`         | Sets the clock source (internal or external).                                                                 |
 | `--time-source`          | Sets the time source (internal or external).                                                                  |
 | `--ue-capability-rx2tx`  | Sets the minimum number of slots for the UE between RX command and TX of corresponding channel.               |
+| `--ue-min-k2`            | Minimum number of slots from DCI to PUSCH (K2), default `--ue-capability-rx2tx`. TX slots are processed this many slots ahead. |
+| `--ue-min-k1`            | Minimum number of slots from PDSCH to HARQ feedback (K1), default `--ue-capability-rx2tx`, at least `--ue-min-k2`. If the gNB uses a smaller K1, the UE does not wait for the decoder and sends NACK if it is not finished. |
 
 You can view all available options by typing:
 

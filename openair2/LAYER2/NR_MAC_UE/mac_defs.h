@@ -392,6 +392,8 @@ typedef struct {
 typedef struct {
   bool active;
   bool ack_received;
+  // the gNB expects the HARQ-ACK earlier than the UE can send it
+  bool feedback_skipped;
   uint8_t feedback_cw_idx; // transmitted codeword, independent of the HARQ transport block
   uint8_t  pucch_resource_indicator;
   /* -1: dedicated PUCCH-Config (38.213 9.2.3)
@@ -881,7 +883,12 @@ typedef struct NR_UE_MAC_INST_s {
   int ssb_start_subcarrier;
   uint64_t dl_frequency;
   int numerology;
-  int rx2tx_capability;
+  /// Minimum number of slots from PDSCH to HARQ feedback for which the TX slot waits for the decoder
+  int min_k1;
+  /// Minimum number of slots from DCI to PUSCH, also the lead of the TX slot processing
+  int min_k2;
+  /// Number of transmissions scheduled by the gNB earlier than these values
+  uint32_t num_early_ul;
 
   NR_SSB_meas_t ssb_measurements[MAX_NB_SSB];
   NR_CSIRS_meas_t csirs_measurements;
@@ -960,13 +967,14 @@ static inline int GET_NTN_UE_K_OFFSET(const fapi_nr_ntn_config_t *ntn_ta, int sc
 
 static inline long GET_DURATION_RX_TO_TX(const NR_UE_MAC_INST_t *mac, int scs)
 {
-  return mac->rx2tx_capability + (mac->phy_config.config_req.ntn_config.cell_specific_k_offset << scs);
+  return mac->min_k2 + (mac->phy_config.config_req.ntn_config.cell_specific_k_offset << scs);
 }
 
-// Remedy appended to the RX-to-TX assertions; arguments: UE RX-to-TX time (slots), configured --ue-capability-rx2tx
-#define RX_TO_TX_HINT                                                                                                  \
-  "With an OAI gNB set min_rxtxtime to at least %ld; with another gNB lower --ue-capability-rx2tx (now %d) if the UE " \
-  "processing keeps up with the shorter time.\n"
+/// Minimum number of slots between a PDSCH and its HARQ feedback
+static inline long GET_MIN_K1(const NR_UE_MAC_INST_t *mac, int scs)
+{
+  return mac->min_k1 + GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, scs);
+}
 
 /*@}*/
 #endif /*__LAYER2_MAC_DEFS_H__ */

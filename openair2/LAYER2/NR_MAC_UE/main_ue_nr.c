@@ -235,7 +235,7 @@ static void nr_ue_get_prs_config(NR_UE_MAC_INST_t *mac)
   }
 }
 
-NR_UE_MAC_INST_t *nr_l2_init_ue(int instance_id, int numerology, int rx2tx_capability)
+NR_UE_MAC_INST_t *nr_l2_init_ue(int instance_id, int numerology, int min_k1, int min_k2)
 {
   AssertFatal(instance_id < MAX_NUM_NR_UE_INST, "instance_id %d is out of range\n", instance_id);
   AssertFatal(nr_ue_mac_inst[instance_id] == NULL, "MAC instance %d already initialized\n", instance_id);
@@ -244,7 +244,8 @@ NR_UE_MAC_INST_t *nr_l2_init_ue(int instance_id, int numerology, int rx2tx_capab
   NR_UE_MAC_INST_t *mac = nr_ue_mac_inst[instance_id];
   mac->ue_id = instance_id;
   mac->numerology = numerology;
-  mac->rx2tx_capability = rx2tx_capability;
+  mac->min_k1 = min_k1;
+  mac->min_k2 = min_k2;
   initNotifiedFIFO(&mac->input_nf);
   nr_ue_init_mac(mac);
   nr_ue_get_prs_config(mac);

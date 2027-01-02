@@ -972,7 +972,7 @@ void *UE_thread(void *arg)
 
   bool ntn_targetcell = false;
   int ntn_koffset = 0;
-  int duration_rx_to_tx = get_nrUE_params()->ue_capability_rx2tx;
+  int duration_rx_to_tx = get_nrUE_params()->ue_min_k2;
   int timing_advance = UE->timing_advance + UE->timing_advance_ntn;
   UE->N_TA_offset = determine_N_TA_offset(UE);
   NR_UE_MAC_INST_t *mac = get_mac_inst(UE->Mod_id);
@@ -1398,11 +1398,11 @@ void *UE_thread(void *arg)
   return NULL;
 }
 
-void init_NR_UE(int nb_inst, char *uecap_file, char *reconfig_file, char *rbconfig_file, int rx2tx, int numerology)
+void init_NR_UE(int nb_inst, char *uecap_file, char *reconfig_file, char *rbconfig_file, int min_k1, int min_k2, int numerology)
 {
   for (int instance_id = 0; instance_id < nb_inst; instance_id++) {
     NR_UE_RRC_INST_t* rrc = nr_rrc_init_ue(uecap_file, instance_id, get_nrUE_params()->nb_antennas_tx);
-    NR_UE_MAC_INST_t *mac = nr_l2_init_ue(instance_id, numerology, rx2tx);
+    NR_UE_MAC_INST_t *mac = nr_l2_init_ue(instance_id, numerology, min_k1, min_k2);
 
     nr_rrc_set_mac_queue(instance_id, &mac->input_nf);
     mac->if_module = nr_ue_if_module_init(instance_id);

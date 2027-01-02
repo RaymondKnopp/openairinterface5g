@@ -103,7 +103,7 @@ typedef struct nr_neighbor_cell_info {
 void nr_rrc_mac_config_req_meas(module_id_t module_id, const nr_neighbor_cell_info_t *neighbor_cells, int num_neighbors);
 
 /**\brief initialization NR UE MAC instance(s)*/
-NR_UE_MAC_INST_t * nr_l2_init_ue(int nb_inst, int numerology, int rx2tx_capability);
+NR_UE_MAC_INST_t *nr_l2_init_ue(int nb_inst, int numerology, int min_k1, int min_k2);
 
 /**\brief fetch MAC instance by module_id
    \param module_id index of MAC instance(s)*/
@@ -318,13 +318,22 @@ fapi_nr_ul_config_request_pdu_t *fapiLockIterator(fapi_nr_ul_config_request_t *u
 void release_ul_config(fapi_nr_ul_config_request_pdu_t *pdu, bool clearIt);
 int16_t compute_nr_SSB_PL(NR_UE_MAC_INST_t *mac);
 
+/* \brief Report a transmission that the gNB scheduled earlier than the UE can prepare it, and what the UE does. */
+void nr_ue_report_early_ul(NR_UE_MAC_INST_t *mac,
+                           int frame,
+                           int slot,
+                           const char *channel,
+                           long offset,
+                           long min_offset,
+                           const char *action);
+
 // PUSCH scheduler:
 // - Calculate the slot in which ULSCH should be scheduled. This is current slot + K2,
 // - where K2 is the offset between the slot in which UL DCI is received and the slot
 // - in which ULSCH should be scheduled. K2 is configured in RRC configuration.
 // PUSCH Msg3 scheduler:
 // - scheduled by RAR UL grant according to 8.3 of TS 38.213
-int nr_ue_pusch_scheduler(const NR_UE_MAC_INST_t *mac,
+int nr_ue_pusch_scheduler(NR_UE_MAC_INST_t *mac,
                           const uint8_t is_Msg3,
                           const frame_t current_frame,
                           const int current_slot,

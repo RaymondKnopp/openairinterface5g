@@ -136,6 +136,18 @@ static void get_options(configmodule_interface_t *cfg)
   paramdef_t cmdline_params[] = CMDLINE_NRUEPARAMS_DESC;
   int numparams = sizeofArray(cmdline_params);
   config_get(cfg, cmdline_params, numparams, NULL);
+
+  nrUE_params_t *p = &nrUE_params;
+  if (p->ue_min_k2 < 0)
+    p->ue_min_k2 = p->ue_capability_rx2tx;
+  if (p->ue_min_k1 < 0)
+    p->ue_min_k1 = max(p->ue_capability_rx2tx, p->ue_min_k2);
+  AssertFatal(p->ue_min_k2 >= 1, "--ue-min-k2 %d: must be at least 1\n", p->ue_min_k2);
+  AssertFatal(p->ue_min_k1 >= p->ue_min_k2,
+              "--ue-min-k1 %d: must not be lower than the minimum K2 %d, the lead of the TX slot processing\n",
+              p->ue_min_k1,
+              p->ue_min_k2);
+  LOG_I(NR_MAC, "UE minimum K1 %d, minimum K2 %d slots\n", p->ue_min_k1, p->ue_min_k2);
 }
 
 // set PHY vars from command line
@@ -293,7 +305,8 @@ int main(int argc, char **argv)
              get_nrUE_params()->uecap_file,
              get_nrUE_params()->reconfig_file,
              get_nrUE_params()->rbconfig_file,
-             get_nrUE_params()->ue_capability_rx2tx,
+             get_nrUE_params()->ue_min_k1,
+             get_nrUE_params()->ue_min_k2,
              nrue_get_ru(0)->cell[0].numerology);
 
   // start time manager with some reasonable default for the running mode

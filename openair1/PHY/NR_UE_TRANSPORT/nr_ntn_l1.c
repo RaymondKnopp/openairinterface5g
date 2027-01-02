@@ -149,7 +149,7 @@ void apply_ntn_config(PHY_VARS_NR_UE *UE,
   const int mu = fp->numerology_index;
   const int koffset = ntn_config_params->cell_specific_k_offset;
 
-  *duration_rx_to_tx = get_nrUE_params()->ue_capability_rx2tx + (koffset << mu);
+  *duration_rx_to_tx = get_nrUE_params()->ue_min_k2 + (koffset << mu);
   if (koffset > *ntn_koffset)
     *timing_advance += get_samples_slot_duration(fp, slot_rx, (koffset - *ntn_koffset) << mu);
   else if (koffset < *ntn_koffset)
