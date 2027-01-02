@@ -645,6 +645,20 @@ static int udpServerSocket(openAddr_s addr)
 
   int sendbuff = 1000 * 1000 * 10;
   AssertFatal(0 == setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &sendbuff, sizeof(sendbuff)), "%s", strerror(errno));
+  // The downlink comes in bursts (TCP): with the default buffer, often 212 kB, packets are lost at a few 100 Mbit/s.
+  // SO_RCVBUF is limited to net.core.rmem_max, SO_RCVBUFFORCE is not but needs CAP_NET_ADMIN.
+  const int recvbuff = 1000 * 1000 * 10;
+  if (setsockopt(sockfd, SOL_SOCKET, SO_RCVBUFFORCE, &recvbuff, sizeof(recvbuff)) != 0
+      && setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &recvbuff, sizeof(recvbuff)) != 0)
+    LOG_W(GTPU, "cannot set the receive buffer size: %s\n", strerror(errno));
+  int actual = 0;
+  socklen_t len = sizeof(actual);
+  // the kernel returns twice the usable size
+  if (getsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &actual, &len) == 0 && actual / 2 < recvbuff)
+    LOG_W(GTPU,
+          "receive buffer of %d instead of %d bytes, downlink packets may be lost: increase net.core.rmem_max\n",
+          actual / 2,
+          recvbuff);
   LOG_D(GTPU,
         "[%d] Created listener for paquets to: %s:%s, send buffer size: %d\n",
         sockfd,
