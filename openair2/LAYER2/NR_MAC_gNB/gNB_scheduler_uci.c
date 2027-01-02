@@ -1717,7 +1717,6 @@ int nr_acknack_scheduling(nr_cell_sched_t *cell,
    * called often, don't try to lock every time */
   const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
   const int NTN_gNB_Koffset = get_NTN_Koffset(scc);
-  const int minfbtime = cell->radio_config.min_k1 + NTN_gNB_Koffset;
   const NR_UE_UL_BWP_t *ul_bwp = &UE->current_UL_BWP;
   const frame_structure_t *fs = &cell->frame_structure;
   const int n_slots_frame = fs->numb_slots_frame;
@@ -1729,6 +1728,10 @@ int nr_acknack_scheduling(nr_cell_sched_t *cell,
   nr_dci_format_t dci_format = NR_DL_DCI_FORMAT_1_0;
   if(is_common == 0)
    dci_format = UE->current_DL_BWP.dci_format;
+  // DCI format 1_0 signals 1 to 8 slots (TS 38.213, 9.2.3): with a minimum above 6, some DL slots of DDDSU have no
+  // UL slot in this range
+  const int min_k1 = dci_format == NR_DL_DCI_FORMAT_1_0 ? min(cell->radio_config.min_k1, 6) : cell->radio_config.min_k1;
+  const int minfbtime = min_k1 + NTN_gNB_Koffset;
   uint8_t pdsch_to_harq_feedback[8];
   int fb_size = get_pdsch_to_harq_feedback(pucch_Config, dci_format, pdsch_to_harq_feedback);
   for (int f = 0; f < fb_size; f++) {
