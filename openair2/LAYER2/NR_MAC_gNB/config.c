@@ -1089,6 +1089,7 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
   cell->common_channels.mib = get_new_MIB_NR(scc);
   cell->first_MIB = true;
   cell->ul_next = (fsn_t) {.f = UINT16_MAX, .mu = *scc->ssbSubcarrierSpacing};
+  cell->ul_next_dci00 = cell->ul_next;
   const int NTN_gNB_Koffset = get_NTN_Koffset(scc);
   const int n = get_slots_per_frame_from_scs(*scc->ssbSubcarrierSpacing);
   int size = n << ceil_log2_u32((NTN_gNB_Koffset + 13) / n + 1); // 13 is upper limit for max_fb_time
@@ -1169,7 +1170,7 @@ void nr_mac_cell_config_scc(nr_cell_sched_t *cell, NR_ServingCellConfigCommon_t 
                        scc->tdd_UL_DL_ConfigurationCommon,
                        csi_symbols_in_slot(scc),
                        num_symb_cset);
-  nr_rrc_config_ul_tda(scc, rc->min_k2, rc->do_SRS);
+  nr_rrc_config_ul_tda(scc, rc->min_k2, rc->min_k2_dci00, rc->do_SRS);
   seq_arr_init(&cell->ul_tda, sizeof(NR_tda_info_t));
   init_ul_tda_info(scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList, &cell->ul_tda);
 

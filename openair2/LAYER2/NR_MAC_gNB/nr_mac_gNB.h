@@ -244,6 +244,10 @@ typedef struct nr_mac_config_s {
   int pusch_AntennaPorts;
   int min_k1;
   int min_k2;
+  /// minimum K1 for PDSCH scheduled with DCI format 1_0, at most 8
+  int min_k1_dci10;
+  /// minimum K2 for PUSCH scheduled with DCI format 0_0, at least min_k2
+  int min_k2_dci00;
   int do_CSIRS;
   bool do_aperiodic_CSI_report;
   nr_srs_type_t do_SRS;
@@ -1453,6 +1457,8 @@ typedef struct nr_cell_sched_s {
   seq_arr_t ul_tda;
   /// Next UL slot targeted by the UL preprocessor look-ahead
   fsn_t ul_next;
+  /// same for UEs with DCI format 0_0, if they have a different minimum K2
+  fsn_t ul_next_dci00;
 
   /// Optional opaque state for stateful custom scheduling policies
   void *sched_stateful_data;

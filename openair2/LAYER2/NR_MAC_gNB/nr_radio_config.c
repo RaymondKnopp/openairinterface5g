@@ -1180,26 +1180,36 @@ static int tda_cmp(const void *tda_a, const void *tda_b)
   return 0;
 }
 
-/* \brief Set up a list of time domain allocations as suitable for the TDD
- * pattern. This will be used by get_num_ul_tda(), which requires a specific
- * ordering, hence we qsort() the list at the end according to tda_cmp(). */
-void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int k2, nr_srs_type_t do_SRS)
+/* \brief Add a time domain allocation, unless the list already has it. */
+static void add_ul_tda(NR_PUSCH_TimeDomainResourceAllocationList_t *tda_list, NR_PUSCH_TimeDomainResourceAllocation_t *tda)
 {
-  NR_PUSCH_TimeDomainResourceAllocationList_t *tda_list =
-      scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList;
-  AssertFatal(tda_list->list.count == 0, "already have pusch_TimeDomainAllocationList members\n");
+  for (int i = 0; i < tda_list->list.count; i++) {
+    if (tda_cmp(&tda_list->list.array[i], &tda) == 0
+        && tda_list->list.array[i]->startSymbolAndLength == tda->startSymbolAndLength) {
+      ASN_STRUCT_FREE(asn_DEF_NR_PUSCH_TimeDomainResourceAllocation, tda);
+      return;
+    }
+  }
+  asn1cSeqAdd(&tda_list->list, tda);
+}
 
+/* \brief Add the time domain allocations to reach all UL slots with a minimum K2. */
+static void add_ul_tdas(const NR_ServingCellConfigCommon_t *scc,
+                        NR_PUSCH_TimeDomainResourceAllocationList_t *tda_list,
+                        int k2,
+                        nr_srs_type_t do_SRS)
+{
   const int mu = scc->uplinkConfigCommon->initialUplinkBWP->genericParameters.subcarrierSpacing;
 
   // UL TDA index 0 is basic slot configuration starting in symbol 0 til the last but one symbol
   NR_PUSCH_TimeDomainResourceAllocation_t *tda;
   tda = set_TimeDomainResourceAllocation(k2, get_SLIV(0, 13));
-  asn1cSeqAdd(&tda_list->list, tda);
+  add_ul_tda(tda_list, tda);
 
   // UL TDA index 1 in case of SRS
   if (do_SRS != NO_SRS) {
     tda = set_TimeDomainResourceAllocation(k2, get_SLIV(0, 12));
-    asn1cSeqAdd(&tda_list->list, tda);
+    add_ul_tda(tda_list, tda);
   }
 
   if (scc->tdd_UL_DL_ConfigurationCommon) {
@@ -1229,15 +1239,15 @@ void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int k2, nr_srs_type
     if (has_ul_mixed && (k2 <= N_dl1 || (p2 && N_ul2 == 0))) {
       // UL TDA index 2 for mixed slot (TDD) (no pattern 2 and enough DL slots, or pattern2 only DL)
       tda = set_TimeDomainResourceAllocation(k2, mixed_sliv); // to be reached from suitable DL slot
-      asn1cSeqAdd(&tda_list->list, tda);
+      add_ul_tda(tda_list, tda);
     } else if (has_ul_mixed && !p2 && k2 > N_dl1) { // k2 > N_Dl1
       // UL TDA for mixed slot without pattern 2 and less DL slots than k2
       tda = set_TimeDomainResourceAllocation(nb_slots_per_period, mixed_sliv); // to be reached from last DL (mixed) slot, if any
-      asn1cSeqAdd(&tda_list->list, tda);
+      add_ul_tda(tda_list, tda);
     } else if (has_ul_mixed && N_ul2 > 0 && k2 > N_dl1) {
       // we have pattern 2 with UL, and less p1 DL slots than k2
       tda = set_TimeDomainResourceAllocation(N_dl1 + N_ul2 + 1, mixed_sliv);
-      asn1cSeqAdd(&tda_list->list, tda);
+      add_ul_tda(tda_list, tda);
     } else {
       LOG_I(NR_RRC, "mixed slot has %d UL symbols, cannot create mixed slot TDA\n", ul_symb);
     }
@@ -1250,10 +1260,10 @@ void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int k2, nr_srs_type
       AssertFatal(N_dl1 >= k2 - 1, "cannot fulfil TDD pattern: N_dl1 %d, k2 %d\n", N_dl1, k2);
       for (int i = k2 + 1; i <= N_ul; ++i) {
         tda = set_TimeDomainResourceAllocation(i, get_SLIV(0, 13));
-        asn1cSeqAdd(&tda_list->list, tda);
+        add_ul_tda(tda_list, tda);
         if (do_SRS != NO_SRS) {
           tda = set_TimeDomainResourceAllocation(i, get_SLIV(0, 12));
-          asn1cSeqAdd(&tda_list->list, tda);
+          add_ul_tda(tda_list, tda);
         }
       }
     }
@@ -1271,9 +1281,24 @@ void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int k2, nr_srs_type
         && !has_ul_mixed /* if mixed slot, even for DDDSU would reach */) {
       /* reach next UL from mixed slot in previous period */
       tda = set_TimeDomainResourceAllocation(k2_msg3, get_SLIV(0, 13));
-      asn1cSeqAdd(&tda_list->list, tda);
+      add_ul_tda(tda_list, tda);
     }
   }
+}
+
+/* \brief Set up a list of time domain allocations as suitable for the TDD
+ * pattern. This will be used by get_num_ul_tda(), which requires a specific
+ * ordering, hence we qsort() the list at the end according to tda_cmp(). */
+void nr_rrc_config_ul_tda(NR_ServingCellConfigCommon_t *scc, int k2, int k2_dci00, nr_srs_type_t do_SRS)
+{
+  NR_PUSCH_TimeDomainResourceAllocationList_t *tda_list =
+      scc->uplinkConfigCommon->initialUplinkBWP->pusch_ConfigCommon->choice.setup->pusch_TimeDomainAllocationList;
+  AssertFatal(tda_list->list.count == 0, "already have pusch_TimeDomainAllocationList members\n");
+
+  add_ul_tdas(scc, tda_list, k2, do_SRS);
+  // all UEs have the same list: add what the UEs with DCI format 0_0 need
+  if (k2_dci00 > k2)
+    add_ul_tdas(scc, tda_list, k2_dci00, do_SRS);
 
   AssertFatal(tda_list->list.count <= 16, "cannot reach all UL slots with current TDD configuration\n");
   qsort(tda_list->list.array, tda_list->list.count, sizeof(tda_list->list.array), tda_cmp);

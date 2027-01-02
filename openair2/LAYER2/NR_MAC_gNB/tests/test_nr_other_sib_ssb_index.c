@@ -59,13 +59,14 @@ int test_other_sib_ssb_index(uint64_t ssb_bitmap)
       .pusch_AntennaPorts = 1,
       .min_k1 = 6,
       .min_k2 = 6,
+      .min_k1_dci10 = 6,
+      .min_k2_dci00 = 6,
       .num_dlharq = 16,
       .num_ulharq = 16,
       .maxMIMO_layers = 1,
       .timer_config = {.sr_TransMax = 64, .t300 = 400, .t301 = 400, .t310 = 2000, .n310 = 10, .t311 = 3000, .n311 = 1, .t319 = 400},
       .num_agg_level_candidates = {0, 4, 4, 2, 0},
-      .beam_config.beams_per_period = 1
-  };
+      .beam_config.beams_per_period = 1};
   const nr_rlc_configuration_t rlc_config = {0};
   RC.nb_nr_macrlc_inst = 1;
 

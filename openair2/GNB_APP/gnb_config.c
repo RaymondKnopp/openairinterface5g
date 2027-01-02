@@ -1673,7 +1673,26 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
   } else {
     config.min_k2 = minRXTXTIME;
   }
-  LOG_I(GNB_APP, "minTXRXTIME %d min_k1 %d min_k2 %d\n", minRXTXTIME, config.min_k1, config.min_k2);
+  // DCI format 1_0 signals 1 to 8 slots (TS 38.213, 9.2.3): with a minimum above 6, some DL slots of DDDSU have no UL slot
+  // in this range
+  const int k1_dci10 = *gnb_p[GNB_MIN_K1_DCI10_IDX].iptr;
+  config.min_k1_dci10 = k1_dci10 >= 0 ? k1_dci10 : min(config.min_k1, 6);
+  AssertFatal(config.min_k1_dci10 >= 1 && config.min_k1_dci10 <= 8,
+              "Invalid min_k1_dci10 %d! DCI format 1_0 signals 1 to 8 slots\n",
+              config.min_k1_dci10);
+  const int k2_dci00 = *gnb_p[GNB_MIN_K2_DCI00_IDX].iptr;
+  config.min_k2_dci00 = k2_dci00 >= 0 ? k2_dci00 : config.min_k2;
+  AssertFatal(config.min_k2_dci00 >= config.min_k2,
+              "Invalid min_k2_dci00 %d! It shouldn't be lower than min_k2 %d\n",
+              config.min_k2_dci00,
+              config.min_k2);
+  LOG_I(GNB_APP,
+        "minTXRXTIME %d min_k1 %d (DCI format 1_0: %d) min_k2 %d (DCI format 0_0: %d)\n",
+        minRXTXTIME,
+        config.min_k1,
+        config.min_k1_dci10,
+        config.min_k2,
+        config.min_k2_dci00);
   config.do_TCI = *gnb_p[GNB_DO_TCI_IDX].iptr;
   config.do_CSIRS = *gnb_p[GNB_DO_CSIRS_IDX].iptr;
   config.do_aperiodic_CSI_report = *gnb_p[GNB_APERIODIC_CSIREP_IDX].iptr;

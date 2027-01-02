@@ -2856,6 +2856,9 @@ static int nr_ue_max_ul_inactivity_slots(const frame_structure_t *fs, int ulsch_
   return ulsch_max_frame_inactivity > 0 ? ulsch_max_frame_inactivity * fs->numb_slots_frame : fs->numb_slots_period;
 }
 
+/// UEs to schedule: all, or those with DCI format 0_0 or 0_1
+typedef enum { UL_FORMAT_ANY, UL_FORMAT_00, UL_FORMAT_01 } ul_format_filter_t;
+
 static int collect_ul_candidates(gNB_MAC_INST *mac,
                                  nr_cell_sched_t *cell,
                                  NR_UEs_t *UEs,
@@ -2865,7 +2868,8 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
                                  slot_t slot,
                                  int k2,
                                  int sched_frame,
-                                 int sched_slot)
+                                 int sched_slot,
+                                 ul_format_filter_t filter)
 {
   int numUE = 0;
   bool aperiodic_srs_scheduled = false;
@@ -2876,6 +2880,17 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
   FOR_EACH_CONNECTED_UE(UEs, UE) {
     if (UE->pcell != cell)
       continue;
+    const bool dci00 = UE->current_UL_BWP.dci_format == NR_UL_DCI_FORMAT_0_0;
+    if ((filter == UL_FORMAT_00 && !dci00) || (filter == UL_FORMAT_01 && dci00))
+      continue;
+    if (filter != UL_FORMAT_ANY) {
+      // the UE might have PUSCH in this slot already, scheduled before it changed the DCI format
+      const fsn_t sched = {sched_frame, sched_slot, UE->current_UL_BWP.scs};
+      const fsn_t last = {UE->UE_sched_ctrl.last_ul_frame, UE->UE_sched_ctrl.last_ul_slot, UE->current_UL_BWP.scs};
+      const int diff = fsn_get_diff(sched, last);
+      if (diff <= 0 && diff > -fs->numb_slots_frame)
+        continue;
+    }
     if (numUE >= max_candidates)
       break;
     /* Per-slot UL goodput EWMA (bps) — update once per DL slot, called for up
@@ -3014,7 +3029,15 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
   return numUE;
 }
 
-void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pusch_t *pp_pusch)
+/* \brief Schedule UEs in the UL slots that the current slot can reach with at least min_k2. next is the next UL slot to
+ * schedule. Returns the number of DCIs, at most max_dci. */
+static int schedule_ul_slots(gNB_MAC_INST *nr_mac,
+                             nr_cell_sched_t *cell,
+                             post_process_pusch_t *pp_pusch,
+                             ul_format_filter_t filter,
+                             int min_k2,
+                             fsn_t *next,
+                             int max_dci)
 {
   int frame = pp_pusch->frame;
   int slot = pp_pusch->slot;
@@ -3024,16 +3047,13 @@ void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_pro
   AssertFatal(scc, "We need one serving cell config common\n");
   const frame_structure_t *fs = &cell->frame_structure;
 
-  // we assume the same K2 for all UEs
   const int koffset = get_NTN_Koffset(scc);
-  const int min_rxtx = cell->radio_config.min_k2 + koffset;
+  const int min_rxtx = min_k2 + koffset;
 
   int num_beams = cell->beam_info.beam_allocation ? cell->beam_info.config.beams_per_period : 1;
   int bw = scc->uplinkConfigCommon->frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
 
-  // FAPI cannot handle more than MAX_DCI_CORESET DCIs
-  static_assert(4 < MAX_DCI_CORESET, "cannot have more concurrent UEs than MAX_DCI_CORESET\n");
-  int max_dci = 4;
+  const int start_dci = max_dci;
 
   fsn_t current = {frame, slot, *scc->ssbSubcarrierSpacing};
   fsn_t min_next = fsn_add_delta(current, min_rxtx);
@@ -3043,7 +3063,6 @@ void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_pro
    * but we might not necessarily reach it */
   bool last_dl = (current.s % fs->numb_slots_period) == (fs->period_cfg.num_dl_slots - 1);
 
-  fsn_t *next = &cell->ul_next;
   while (max_dci > 0) {
     /* go to the next UL slot, skipping DL if necessary */
     *next = fsn_get_max(*next, min_next);
@@ -3081,7 +3100,8 @@ void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_pro
                                        slot,
                                        k2,
                                        sched_fs.f,
-                                       sched_fs.s);
+                                       sched_fs.s,
+                                       filter);
     if (n_cand == 0 && !last_dl)
       break;
 
@@ -3108,6 +3128,23 @@ void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_pro
 
     *next = fsn_add_delta(*next, 1);
   }
+  return start_dci - max_dci;
+}
+
+void nr_ulsch_preprocessor(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, post_process_pusch_t *pp_pusch)
+{
+  // FAPI cannot handle more than MAX_DCI_CORESET DCIs
+  static_assert(4 < MAX_DCI_CORESET, "cannot have more concurrent UEs than MAX_DCI_CORESET\n");
+  const int max_dci = 4;
+  const nr_mac_config_t *rc = &cell->radio_config;
+
+  if (rc->min_k2_dci00 <= rc->min_k2) {
+    schedule_ul_slots(nr_mac, cell, pp_pusch, UL_FORMAT_ANY, rc->min_k2, &cell->ul_next, max_dci);
+    return;
+  }
+  // the UEs with DCI format 0_0 need a larger K2: schedule them separately, first because they are in the connection setup
+  int n = schedule_ul_slots(nr_mac, cell, pp_pusch, UL_FORMAT_00, rc->min_k2_dci00, &cell->ul_next_dci00, max_dci);
+  schedule_ul_slots(nr_mac, cell, pp_pusch, UL_FORMAT_01, rc->min_k2, &cell->ul_next, max_dci - n);
 }
 
 void nr_schedule_ulsch(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t frame, slot_t slot, nfapi_nr_ul_dci_request_t *ul_dci_req)

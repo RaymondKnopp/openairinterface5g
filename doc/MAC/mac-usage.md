@@ -358,6 +358,11 @@ configuration](../RRC/rrc-usage.md) as well for SIB configuration.
   if not present defaulting to `min_rxtxtime`
 * `min_k2`: minimum feedback time from DCI to PUSCH,
   if not present defaulting to `min_rxtxtime`
+* `min_k1_dci10`: minimum feedback time for ACK of a PDSCH scheduled with DCI
+  format 1_0 (e.g., Msg4), 1 to 8, if not present defaulting to `min_k1`, but at
+  most 6
+* `min_k2_dci00`: minimum feedback time from DCI format 0_0 to PUSCH, at least
+  `min_k2`, if not present defaulting to `min_k2`
 * `ul_prbblacklist`: PRBs that should not be used for UL scheduling. Cf with
   parameter `ul_prbblack_SNR_threshold` that does a similar thing based on
   measurements

@@ -84,6 +84,8 @@ typedef enum {
 #define GNB_CONFIG_STRING_MINRXTXTIME                   "min_rxtxtime"
 #define GNB_CONFIG_STRING_MIN_K1                        "min_k1"
 #define GNB_CONFIG_STRING_MIN_K2                        "min_k2"
+#define GNB_CONFIG_STRING_MIN_K1_DCI10                  "min_k1_dci10"
+#define GNB_CONFIG_STRING_MIN_K2_DCI00                  "min_k2_dci00"
 #define GNB_CONFIG_STRING_ULPRBBLACKLIST                "ul_prbblacklist"
 #define GNB_CONFIG_STRING_UMONDEFAULTDRB                "um_on_default_drb"
 #define GNB_CONFIG_STRING_FORCE256QAMOFF                "force_256qam_off"
@@ -169,6 +171,8 @@ typedef enum {
 {GNB_CONFIG_STRING_CONFIG_REP, GNB_CONFIG_HLP_CONFIG_REP, 0,          .strptr=NULL, .defstrval="ssb_rsrp",        TYPE_STRING,    0},  \
 {GNB_CONFIG_STRING_1ST_ACTIVE_BWP,               NULL,   0,            .iptr=NULL,  .defintval=0,                 TYPE_INT,       0},  \
 {GNB_CONFIG_STRING_LIMIT_RSRP_REPORT,            NULL,   0,            .iptr=NULL,  .defintval=0,                 TYPE_INT,       0},  \
+{GNB_CONFIG_STRING_MIN_K1_DCI10,                 NULL,   0,            .iptr=NULL,  .defintval=-1,                TYPE_INT,       0},  \
+{GNB_CONFIG_STRING_MIN_K2_DCI00,                 NULL,   0,            .iptr=NULL,  .defintval=-1,                TYPE_INT,       0},  \
 }
 // clang-format on
 
@@ -216,6 +220,8 @@ typedef enum {
 #define GNB_CONFIG_REP_IDX              40
 #define GNB_1ST_ACTIVE_BWP_IDX          41
 #define GNB_LIMIT_RSRP_REPORT_IDX       42
+#define GNB_MIN_K1_DCI10_IDX            43
+#define GNB_MIN_K2_DCI00_IDX            44
 
 #define TRACKING_AREA_CODE_OKRANGE {0x0001,0xFFFD}
 #define NUM_DL_HARQ_OKVALUES {2,4,6,8,10,12,16,32}
@@ -269,6 +275,8 @@ typedef enum {
              {"ssb_rsrp", "ssb_sinr", "cri_rsrp"}, \
              {SSB_RSRP, SSB_SINR, CRI_RSRP}, \
              3 } }, \
+  { .s5 = { NULL } },                                             \
+  { .s5 = { NULL } },                                             \
   { .s5 = { NULL } },                                             \
   { .s5 = { NULL } },                                             \
 }
