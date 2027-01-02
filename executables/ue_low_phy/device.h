@@ -47,6 +47,8 @@ int ue_low_phy_device_start(ue_low_phy_device_t *dev);
 void ue_low_phy_device_destroy(ue_low_phy_device_t *dev);
 ue_low_phy_port_t *ue_low_phy_device_port(ue_low_phy_device_t *dev);
 const NR_DL_FRAME_PARMS *ue_low_phy_device_fp(const ue_low_phy_device_t *dev);
+/// The radio configuration as the radio library left it: it may change the gains when it is loaded.
+const openair0_config_t *ue_low_phy_device_radio_cfg(const ue_low_phy_device_t *dev);
 
 /// Anchors the timeline: anchor_ts is the sample timestamp of the start of abs_frame.
 /// Demodulation starts with the slot being received; cell (may be NULL) is published to clients.

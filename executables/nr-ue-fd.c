@@ -494,6 +494,11 @@ static void fd_start_lowphy(const PHY_VARS_NR_UE *UE, int num_ues)
   };
 
   fd_device = ue_low_phy_device_create(&cfg);
+  // The simulated radios set the gain or its offset to 0: the PHY needs them for the RSRP in dBm.
+  const openair0_config_t *loaded = ue_low_phy_device_radio_cfg(fd_device);
+  openair0_config_t *radio_cfg = &openair0_cfg_g[UE->rf_map.card];
+  memcpy(radio_cfg->rx_gain, loaded->rx_gain, sizeof(radio_cfg->rx_gain));
+  memcpy(radio_cfg->rx_gain_offset, loaded->rx_gain_offset, sizeof(radio_cfg->rx_gain_offset));
   // As a monolithic initial sync: the band's GSCNs with --ue-scan-carrier, else the configured SSB.
   const int scan_band = get_nrUE_params()->UE_scan_carrier ? nrue_get_band(UE) : 0;
   ue_low_phy_device_enable_cell_search(fd_device, scan_band, UE->frame_parms.ssb_start_subcarrier);

@@ -1091,6 +1091,11 @@ const NR_DL_FRAME_PARMS *ue_low_phy_device_fp(const ue_low_phy_device_t *dev)
   return &dev->fp;
 }
 
+const openair0_config_t *ue_low_phy_device_radio_cfg(const ue_low_phy_device_t *dev)
+{
+  return &dev->radio_cfg;
+}
+
 void ue_low_phy_device_set_anchor_service(ue_low_phy_device_t *dev, ue_low_phy_anchor_service_t service, void *ctx)
 {
   dev->service = service;
