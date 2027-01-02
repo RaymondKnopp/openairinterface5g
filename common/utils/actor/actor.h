@@ -24,6 +24,9 @@ typedef struct {
 /// @param core_affinity Core affinity. Specify -1 for no affinity
 void init_actor(Actor_t *actor, const char *name, int core_affinity);
 
+/// @brief As init_actor(), with a scheduling priority of its own: for long jobs that must not delay the slot processing
+void init_actor_priority(Actor_t *actor, const char *name, int core_affinity, int priority);
+
 /// @brief Destroy the actor. Free the memory, stop the thread.
 /// @param actor
 void destroy_actor(Actor_t *actor);

@@ -9,13 +9,18 @@
 
 void *actor_thread(void *arg);
 
-void init_actor(Actor_t *actor, const char *name, int core_affinity)
+void init_actor_priority(Actor_t *actor, const char *name, int core_affinity, int priority)
 {
   actor->terminate = false;
   initNotifiedFIFO(&actor->fifo);
   char actor_name[16];
   snprintf(actor_name, sizeof(actor_name), "%s%s", name, "_actor");
-  threadCreate(&actor->thread, actor_thread, (void *)actor, actor_name, core_affinity, OAI_PRIORITY_RT_MAX);
+  threadCreate(&actor->thread, actor_thread, (void *)actor, actor_name, core_affinity, priority);
+}
+
+void init_actor(Actor_t *actor, const char *name, int core_affinity)
+{
+  init_actor_priority(actor, name, core_affinity, OAI_PRIORITY_RT_MAX);
 }
 
 /// @brief Main actor thread

@@ -175,6 +175,7 @@ void init_nr_ue_vars(PHY_VARS_NR_UE *ue, uint8_t UE_id)
 
   // initialize all signal buffers
   init_nr_ue_signal(ue, nb_connected_gNB);
+  init_actor_priority(&ue->cell_search_actor, "SEARCH_", -1, OAI_PRIORITY_RT_LOW);
 
   // intialize transport
   init_nr_ue_transport(ue);

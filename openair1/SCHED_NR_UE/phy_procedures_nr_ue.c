@@ -1241,8 +1241,10 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_da
     measurements->search_new_cells_pending = true;
     measurements->last_blind_slot = proc->nr_slot_rx;
     nr_meas_task_args_t *args = create_meas_task_args(proc, ue);
-    task_t t = {.func = nr_ue_search_new_neighboring_cell, .args = args};
-    pushTpool(&get_nrUE_params()->Tpool, t);
+    // Takes more than 100 ms on 100 MHz: in the thread pool, the jobs of the slots queued behind it would be late
+    notifiedFIFO_elt_t *job = newNotifiedFIFO_elt(0, 0, NULL, nr_ue_search_new_neighboring_cell);
+    job->msgData = args;
+    pushNotifiedFIFO(&ue->cell_search_actor.fifo, job);
   }
   measurements->last_slot = proc->nr_slot_rx;
 

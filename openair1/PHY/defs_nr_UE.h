@@ -431,6 +431,7 @@ typedef struct PHY_VARS_NR_UE_s {
   double dl_Doppler_shift; /// calculated DL Doppler shift
   double ul_Doppler_shift; /// calculated UL Doppler shift
   int disable_blind_search; /// flag disabling the blind search for UE searches by neighboring cells
+  Actor_t cell_search_actor; /// blind search for neighboring cells, at a low priority
 
   /// Timing Advance updates variables
   /// Timing advance update computed from the TA command signalled from gNB
